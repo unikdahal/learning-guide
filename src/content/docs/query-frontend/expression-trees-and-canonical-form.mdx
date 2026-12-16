@@ -2,15 +2,215 @@
 title: "Expression trees and canonical form"
 description: "Representing expressions, normalizing them, and comparing expressions for equality."
 level: I
-status: planned
+status: published
 module: "04"
 tableOfContents: false
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
+  attrs: {}
+pagefind: true
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ExpressionCanonicalizer from '@components/visuals/ExpressionCanonicalizer.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="expression-trees-and-canonical-form" />
+## The question
+
+A query projects both `(b + a) - c AS x` and `(a + b) - c AS y`. Must the engine compute the addition twice? The strings differ, but for ordinary exact integer addition with the same bound operands, they describe the same value. An optimizer needs a representation that makes this fact easy to discover without losing information that affects the answer.
+
+Prerequisites: [name resolution and binding](../name-resolution-and-binding/), [type checking and coercion](../type-checking-coercion-and-function-resolution/), and basic logical projection/filter operators. This article concerns scalar expression identity within a bound input scope, not arbitrary equivalence of entire queries.
+
+## The idea
+
+An expression is a recursive object. Leaves represent typed literals or bound column references; internal nodes represent operators, casts, calls, predicates or conditional expressions. The children are ordered: in subtraction the left child is the minuend and the right is the subtrahend.
+
+A parsed identifier is just a name. After binding it refers to a particular field in a particular input scope. The planner must also know the resolved operator or function, input and output types, and relevant semantic settings. For example, a cast from a string to an integer has a target type and failure policy; a string comparison may have a collation; a decimal has precision and scale. These are not cosmetic details.
+
+<Figure caption="A projection owns named output expressions; the tree describes a scalar calculation for each input row. The arrows represent expression dependencies, not a network exchange.">
+  <svg class="qe-diagram" width="350" viewBox="0 0 350 220" role="img" aria-label="Projection x contains a subtraction with an addition and column c as children. Addition has columns b and a.">
+    <rect class="qe-node" x="103" y="8" width="144" height="32" rx="5" />
+    <text x="175" y="29" text-anchor="middle">Projection: x</text>
+    <path class="qe-edge" d="M175 40 V54" />
+    <path class="qe-edge" d="M175 86 L90 110 M175 86 L260 110 M90 142 L40 174 M90 142 L140 174" />
+    <rect class="qe-node" x="141" y="54" width="68" height="32" rx="5" /><text x="175" y="75" text-anchor="middle">−</text>
+    <rect class="qe-node" x="56" y="110" width="68" height="32" rx="5" /><text x="90" y="131" text-anchor="middle">+</text>
+    <g class="build"><rect class="qe-batch" x="225" y="110" width="70" height="32" rx="4" /><text x="260" y="131" text-anchor="middle">c #3</text></g>
+    <g class="build"><rect class="qe-batch" x="5" y="174" width="70" height="32" rx="4" /><text x="40" y="195" text-anchor="middle">b #2</text></g>
+    <g class="build"><rect class="qe-batch" x="105" y="174" width="70" height="32" rx="4" /><text x="140" y="195" text-anchor="middle">a #1</text></g>
+  </svg>
+</Figure>
+
+There are three different equality questions:
+
+| Question | Example | What it buys |
+| --- | --- | --- |
+| Text equality | identical SQL spelling | cheap text cache, not bound identity |
+| Structural equality | same resolved node and ordered children | exact comparison of a representation |
+| Semantic equality | same result for every permitted input and context | permission to reuse a result or rewrite |
+
+Canonicalization maps expressions into a chosen normal form using rules that preserve the equivalence of interest. For deterministic expressions in the supported domain, equal canonical structures are sufficient evidence of equality. Different structures are not proof of different results: our small normalizer does not discover distributivity or every constant identity.
+
+A useful canonical key includes the operation tag, semantic parameters, bound field identity, typed literal value and child keys. Do not use formatted SQL, a display alias, or a hash alone as the key. A hash is a compact lookup accelerator; collisions require full key comparison. The original projection aliases, output types and field identities remain part of the plan contract even if a computation is reused.
+
+## Worked example: normalize from the leaves upward
+
+We deliberately restrict the educational model to nullable signed 32-bit inputs and a tree of at most two binary operations, evaluated as widened signed 64-bit integers. In that domain all arithmetic fits, leaves are deterministic and side-effect-free, and addition is commutative. Subtraction is not. The model uses stable local field IDs rather than textual names.
+
+```sql
+WITH t(a, b, c) AS (
+  VALUES (2, 5, 1), (-4, 4, 3), (NULL, 7, 2), (8, 0, NULL)
+)
+SELECT (CAST(b AS BIGINT) + CAST(a AS BIGINT)) - CAST(c AS BIGINT) AS x,
+       (CAST(a AS BIGINT) + CAST(b AS BIGINT)) - CAST(c AS BIGINT) AS y
+FROM t;
+```
+
+In the simplified bound representation, widening is already applied to each input; the SQL spells it out. The expected output multiset is:
+
+| Input a (#1) | b (#2) | c (#3) | x | y |
+| --- | --- | --- | --- | --- |
+| 2 | 5 | 1 | 6 | 6 |
+| -4 | 4 | 3 | -3 | -3 |
+| NULL | 7 | 2 | NULL | NULL |
+| 8 | 0 | NULL | NULL | NULL |
+
+No row ordering is guaranteed without ORDER BY. The row order in this table is for explanation.
+
+Start with two bound trees, represented here as prefix notation (operator followed by children).
+
+1. Left: `Sub(Add(#2,#1),#3)`; right: `Sub(Add(#1,#2),#3)`. They are structurally different.
+2. Visit leaves first. Column #2 stays #2 and #1 stays #1; no name substitution or NULL elimination is performed.
+3. Visit the left addition. Both child keys are ready. Compare them using a deterministic total ordering of complete structural keys. Swap #2 and #1 to obtain `Add(#1,#2)`.
+4. Visit the subtraction. Its child is normalized, but its two operand positions are preserved. The left root becomes `Sub(Add(#1,#2),#3)`.
+5. Repeat on the right tree: its addition is already ordered and its subtraction remains unchanged. The complete canonical keys now match.
+
+<ExpressionCanonicalizer />
+
+The visual compares two trees after each bottom-up visit. Try the subtraction scenario: despite the identical column set, swapping the operands changes the result. In the binding scenario two columns with the same printed name can refer to different inputs and must not share a key. The labels #1, #2 and #3 stand for resolved identities, not physical memory offsets.
+
+### From keys to reusable computation
+
+At a projection, a common-subexpression pass can walk the typed tree, look up eligible nodes in a map keyed by their canonical identity, and record occurrence counts. A repeated expensive computation may be evaluated once per row (or vector of rows) and reused by both consumers. In this example the engine could share the entire arithmetic result while still producing the two named output columns. Whether it does so is a physical/code-generation choice, not a SQL requirement.
+
+A tree may store owned nodes, shared pointers, or arena indices. Interning canonical nodes can make shared subexpressions a directed acyclic graph: one value node can feed several parents. A planner must not confuse a repeated expression with a repeated evaluation of a volatile function, or reuse a result across different input rows or evaluation scopes.
+
+## Correctness boundaries
+
+The safe rules are type- and context-dependent. In particular, commutativity is not associativity.
+
+| Tempting rule | Counterexample or restriction |
+| --- | --- |
+| Swap any two children | 5 − 2 = 3, but 2 − 5 = -3. |
+| Reassociate every addition | Binary64 arithmetic: (10^16 + -10^16) + 1 = 1, but 10^16 + (-10^16 + 1) = 0 with usual nearest-even rounding. |
+| Replace x − x by zero | NULL − NULL is NULL, not zero. |
+| Replace x = x by TRUE | For NULL, ordinary SQL equality gives UNKNOWN. In a filter UNKNOWN is not TRUE. |
+| Ignore cast or type information | Integer division and floating-point division can differ; invalid casts may throw or return NULL depending on policy. |
+| Compare names across scopes | After a self-join, left.a and right.a are distinct fields even if both are named a. |
+| Share every identical call | Two evaluations of a volatile random function need not return the same value. |
+
+Overflow and error behavior matter even for integer operators: with checked signed 64-bit arithmetic, (MAX + 1) − 1 raises overflow at the first addition, whereas MAX + (1 − 1) succeeds. The exact behavior depends on the engine and session settings. Do not use that rewrite without a proof that the relevant overflow, evaluation and error semantics are preserved. Boolean AND and OR are commutative under SQL three-valued logic considered as truth tables, but moving evaluation of expressions that can fail, have side effects, or depend on evaluation context requires additional care.
+
+<Aside type="caution" title="A canonical comparison key is not necessarily an executable rewrite">
+  An engine may use a normalized representation solely for comparison. Do not replace the executable tree with it unless the transformation also preserves evaluation behavior, error semantics, types and output names.
+</Aside>
+
+## In real engines
+
+**Spark 3.5.8.** Catalyst's [Expression.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala) defines `canonicalized`, which by default rebuilds an expression with canonicalized children. Individual expression types can override it. `semanticEquals` first checks that both expressions are deterministic, then compares their canonicalized representations; `semanticHash` hashes the canonicalized expression. The source also contains helpers for ordering commutative operands by hash. This is an implementation mechanism, not a proof that arbitrary algebraic reassociation is safe for every SQL type.
+
+Spark's [EquivalentExpressions.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/EquivalentExpressions.scala) collects deterministic expression equivalence classes and its key wrapper checks semantic equality and tree height, with a corresponding hash. It is used in subexpression-elimination machinery. The full engine has additional operator-specific eligibility rules; our model is not an implementation of Catalyst.
+
+**DataFusion.** Logical expressions are recursive `Expr` values, for example a binary expression containing left operand, operator and right operand. Its [expression simplifier at commit b494e975](https://apache.googlesource.com/datafusion/+/b494e975e0fb4ba2c004a95dced4f9291db89d71/datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs) has a configurable canonicalization phase before simplification. Its binary-expression canonicalization includes reversing comparisons when reordering operands (for example a greater-than b becomes b less-than a). That is different from simply sorting every operand. The same file documents cases such as some joins where canonicalization can be disabled. The [optimizer developer guide](https://datafusion.apache.org/library-user-guide/query-optimizer.html) distinguishes canonical comparison names from schema/display names and explains why rewrites must preserve expression names in plans.
+
+Both engines have richer type systems and expression classes than this lesson. Their rules and version-specific corner cases must be checked against the engine actually executing the query.
+
+## Costs and trade-offs
+
+With n expression nodes and tree depth h, a postorder traversal visits n nodes and needs O(h) traversal stack space. Rebuilding each node once costs O(n) node allocations in an owned-tree model; interning or arena allocation can reduce allocation overhead. Comparing two full trees takes O(n) in the worst case. If each node caches a fixed-size fingerprint, hashing the complete tree takes O(n), and a hash table can usually narrow comparisons to a small candidate set. Equality still requires checking structural keys on a collision.
+
+The small example serializes complete subtrees for ordering. On a skewed tree, repeatedly serializing or comparing large subtrees can cost O(n²) in total. A production implementation may cache keys, use structural fingerprints with a deterministic tie-break, or compare interned IDs in a suitable shared interner. Sorting k operands of an eligible flattened n-ary node requires O(k log k) comparisons, plus the cost of those comparisons. Flattening itself is permitted only when associativity is valid for that operator and domain.
+
+The optimization exchanges planning CPU and memory for possible savings during execution. A shared expensive expression can avoid repeated decoding, arithmetic, or calls on many rows; sharing a cheap calculation may introduce a temporary buffer, register pressure or extra memory traffic that costs more than recomputation. Canonicalization is normally local planner work, not a shuffle or network operation. Distributed caching has additional scope, serialization and versioning requirements: a process-local field ID or hash is not a portable cache key.
+
+These are algorithmic bounds and hypotheses, not measured performance results.
+
+## In Rust
+
+This dependency-free reference model normalizes only addition of widened, nullable i32 leaves in trees with at most two binary operations. The derived ordering is a deterministic ordering over the enum tags and children; equal keys are checked with structural equality, not a hash. The evaluation function uses checked i64 arithmetic so accidentally exceeding the stated domain does not silently wrap. The normalizer itself assumes callers have already established the model's preconditions.
+
+```rust title="canonical.rs"
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Expr {
+    Col(usize),
+    Add(Box<Expr>, Box<Expr>),
+    Sub(Box<Expr>, Box<Expr>),
+}
+use Expr::*;
+
+fn add(a: Expr, b: Expr) -> Expr {
+    Add(Box::new(a), Box::new(b))
+}
+fn sub(a: Expr, b: Expr) -> Expr {
+    Sub(Box::new(a), Box::new(b))
+}
+
+fn canonical(e: &Expr) -> Expr {
+    match e {
+        Col(i) => Col(*i),
+        Add(a, b) => {
+            let (a, b) = (canonical(a), canonical(b));
+            if a > b { add(b, a) } else { add(a, b) }
+        }
+        Sub(a, b) => sub(canonical(a), canonical(b)),
+    }
+}
+
+fn eval(e: &Expr, row: &[Option<i32>]) -> Option<i64> {
+    match e {
+        Col(i) => row[*i - 1].map(i64::from),
+        Add(a, b) => Some(eval(a, row)?.checked_add(eval(b, row)?).unwrap()),
+        Sub(a, b) => Some(eval(a, row)?.checked_sub(eval(b, row)?).unwrap()),
+    }
+}
+
+fn main() {
+    let x = sub(add(Col(2), Col(1)), Col(3));
+    let y = sub(add(Col(1), Col(2)), Col(3));
+    assert_ne!(x, y);
+    assert_eq!(canonical(&x), canonical(&y));
+    assert_eq!(canonical(&canonical(&x)), canonical(&x));
+    assert_ne!(canonical(&sub(Col(1), Col(2))),
+               canonical(&sub(Col(2), Col(1))));
+    assert_ne!(canonical(&Col(1)), canonical(&Col(2)));
+    let rows = [
+        ([Some(2), Some(5), Some(1)], Some(6)),
+        ([Some(-4), Some(4), Some(3)], Some(-3)),
+        ([None, Some(7), Some(2)], None),
+        ([Some(8), Some(0), None], None),
+        ([Some(i32::MAX), Some(i32::MAX), Some(i32::MIN)],
+         Some(6_442_450_942)),
+    ];
+    for (row, expected) in rows {
+        assert_eq!(eval(&x, &row), expected);
+        assert_eq!(eval(&y, &row), expected);
+        assert_eq!(eval(&canonical(&x), &row), expected);
+    }
+}
+```
+
+Save the snippet as canonical.rs and run `rustc canonical.rs && ./canonical` on a Rust-enabled machine. Success is silent; a failed assertion exits with an error. Field IDs in this model are one-based indices into a three-column row; invalid IDs, other operators and general SQL evaluation are outside its contract. A real engine must bind and validate before applying normalization.
+
+## Check yourself
+
+1. **Why not compare the SQL strings?** Different spellings can describe the same bound computation, and identical spellings can refer to different fields or contexts.
+2. **Does a different canonical key prove semantic inequality?** No. A limited rule set may fail to discover an equivalence, such as adding a typed zero in a proven-safe domain.
+3. **Why can't two matching hash values justify reusing a computation?** Hash collisions are possible. Compare the full canonical representation, and check evaluation eligibility.
+4. **Why does the example preserve the subtraction child order?** Subtraction is not commutative; swapping 2 and 5 changes -3 to 3.
+5. **Can the two projection outputs collapse into one named field?** Not merely because their computations match. The output schema must still contain both aliases and required field positions.
+
+## Further reading
+
+- [Spark 3.5.8 Catalyst Expression.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala) — canonicalization, semantic comparison and expression properties.
+- [Spark 3.5.8 EquivalentExpressions.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/EquivalentExpressions.scala) — equivalence bookkeeping.
+- [DataFusion expression simplifier, pinned source](https://apache.googlesource.com/datafusion/+/b494e975e0fb4ba2c004a95dced4f9291db89d71/datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs) — canonicalization and simplification.
+- [DataFusion: working with expressions](https://github.com/apache/datafusion/blob/main/docs/source/library-user-guide/working-with-exprs.md) — expression representation and transformations.
