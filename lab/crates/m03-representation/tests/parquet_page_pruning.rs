@@ -83,8 +83,7 @@ fn pruning_preserves_exact_results() {
 
 // Parquet split-block mask for one 256-bit block. Inputs are synthetic hash halves.
 const SALTS: [u32; 8] = [
-    0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947,
-    0x5c6bfb31,
+    0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31,
 ];
 
 fn mask(low: u32) -> [u32; 8] {
@@ -98,7 +97,10 @@ fn insert(block: &mut [u32; 8], low: u32) {
 }
 
 fn possibly_present(block: &[u32; 8], low: u32) -> bool {
-    block.iter().zip(mask(low)).all(|(&word, bit)| word & bit != 0)
+    block
+        .iter()
+        .zip(mask(low))
+        .all(|(&word, bit)| word & bit != 0)
 }
 
 #[test]

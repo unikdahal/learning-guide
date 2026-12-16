@@ -107,6 +107,6 @@ test('backup restores notebook and mock without replaying answers; legacy backup
   expect(await page.evaluate(()=>JSON.parse(localStorage.getItem('learning-guide:preparation:v1')!).answers)).toEqual({});
   delete backup.mock;delete backup.notebook;
   page.once('dialog',d=>d.accept());await app.locator('[data-backup-import]').setInputFiles({name:'legacy.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(backup))});
-  await expect(app.locator('[data-notice]')).toContainText('Imported');
-  expect(await page.evaluate(()=>JSON.parse(localStorage.getItem('exam-preparation:mock:v1')!).session)).toBeNull();
+  // The notice still reads "Imported" from the first import, so wait for the legacy import's own effect.
+  await expect.poll(()=>page.evaluate(()=>JSON.parse(localStorage.getItem('exam-preparation:mock:v1')!).session)).toBeNull();
 });
