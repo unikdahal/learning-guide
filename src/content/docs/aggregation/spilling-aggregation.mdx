@@ -2,15 +2,258 @@
 title: "Spilling aggregation"
 description: "Partitioning groups to disk, merging spilled states, and sort-based fallback."
 level: A
-status: planned
+status: published
 module: "09"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="09" slug="spilling-aggregation" />
+<ArticleMeta module="09" slug="spilling-aggregation" minutes={18} />
+
+## The question
+
+A hash aggregate keeps one accumulator per distinct grouping key. What happens when the next group cannot fit in memory? Returning the groups currently in the table as final answers would be wrong: later batches may contain those same keys. A spill is an external-memory strategy for preserving unfinished work while reclaiming RAM.
+
+**Prerequisites:** [hash aggregation](../hash-aggregation/), [partial and final aggregation](../partial-and-final-aggregation/), and [sort-based aggregation](../sort-based-aggregation/). We focus on mergeable, fixed-size states with a single integer grouping key. A production implementation must also handle composite and nullable keys, variable-length state, cancellation and I/O errors.
+
+## The idea: keep unfinished states, not final answers
+
+For integer inputs, represent `AVG(x)` by a pair of sum and non-null count. The empty state is (0, 0). Updating it with a non-null value adds that value and increments count. Merging two states adds both sums and both counts. Only after all input and all spills have been consumed do we divide sum by count. A count of zero yields SQL NULL for AVG and SUM.
+
+A partitioned spill strategy is:
+
+1. Update a bounded in-memory hash table as batches arrive.
+2. When memory is scarce, serialize groups and their partial states into files chosen by a stable partition hash of the **group key**, then release the evicted state. Flush residual groups at end of input.
+3. Read one partition at a time and combine states by full key equality, including repeated keys from different flushes.
+4. If a partition still cannot fit, repartition it using additional hash bits (or another suitable hash), or use an external sort by key and merge adjacent states. Finalize only complete groups.
+
+Equal keys must always reach the same partition within a partitioning pass. Different keys can collide; they must remain different groups. In real SQL, GROUP BY treats NULL grouping keys as belonging to one group, which is different from ordinary SQL equality in a join.
+
+<Figure caption="The spill boundary separates incomplete states from final output. Each disk partition may contain records from many flushes. Partition processing is sequential in this model.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 304" role="img" aria-label="Input batches enter a bounded hash table. Partial states flow to even and odd disk partitions; each partition is merged by key before final output.">
+    <defs><marker id="spill103-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0 L6 3 L0 6 Z" fill="currentColor" /></marker></defs>
+    <g class="build"><rect class="qe-batch" x="82" y="6" width="156" height="30" rx="4" /></g><text x="160" y="25" text-anchor="middle">Input batches</text>
+    <path class="qe-edge" d="M160 36 V58" marker-end="url(#spill103-arrow)" />
+    <rect class="qe-node qe-highlight" x="68" y="58" width="184" height="42" rx="4" /><text x="160" y="75" text-anchor="middle">Bounded hash table</text><text x="160" y="91" text-anchor="middle">key → (sum, count)</text>
+    <path class="qe-edge warn" d="M160 100 V118 H80 V144" marker-end="url(#spill103-arrow)" />
+    <path class="qe-edge warn" d="M160 118 H240 V144" marker-end="url(#spill103-arrow)" />
+    <text x="160" y="134" text-anchor="middle" class="qe-muted">spill</text>
+    <g class="warn"><rect class="qe-batch" x="12" y="144" width="136" height="42" rx="4" /><rect class="qe-batch" x="172" y="144" width="136" height="42" rx="4" /></g>
+    <text x="80" y="161" text-anchor="middle">Disk P0</text><text x="80" y="177" text-anchor="middle">even keys</text><text x="240" y="161" text-anchor="middle">Disk P1</text><text x="240" y="177" text-anchor="middle">odd keys</text>
+    <path class="qe-edge" d="M80 186 V204 H160 V222 M240 186 V204 H160" marker-end="url(#spill103-arrow)" />
+    <rect class="qe-node" x="70" y="222" width="180" height="30" rx="4" /><text x="160" y="241" text-anchor="middle">Merge one partition</text>
+    <path class="qe-edge" d="M160 252 V270" marker-end="url(#spill103-arrow)" />
+    <g class="emit"><rect class="qe-batch" x="82" y="270" width="156" height="28" rx="4" /></g><text x="160" y="288" text-anchor="middle">Finalize groups</text>
+  </svg>
+</Figure>
+
+## Worked example: two groups fit at once
+
+Run this query over the following eight rows. Input order is the teaching fixture, not a SQL guarantee. Values are nullable integers; keys are non-null integers. Duplicate rows and repeated keys must contribute independently. Assume no integer overflow. The output order is irrelevant unless ORDER BY is requested.
+
+```sql
+SELECT k, SUM(x), COUNT(x), AVG(x)
+FROM t GROUP BY k;
+```
+
+| Batch | Input rows (k, x) | In-memory states after batch |
+| --- | --- | --- |
+| 1 | (0, 10), (1, 4), (0, 6) | 0 → (16, 2); 1 → (4, 1) |
+| 2 | (2, 8), (1, 2), (2, 12) | 2 → (20, 2); 1 → (2, 1) |
+| 3 | (0, 5), (3, NULL) | 0 → (5, 1); 3 → (0, 0) |
+
+For clarity, flush at each batch boundary and clear the table. Each batch has at most two distinct keys. Actual engines account for bytes, not just groups, and flush when needed. Use the toy partition function `k % 2` for these nonnegative keys.
+
+<Figure caption="After all three flushes, P0 and P1 each contain three state records, but only two distinct keys. Read one file at a time. The two records for key 0 and the two for key 1 must be combined.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 260" role="img" aria-label="P0 contains 0:16,2; 2:20,2; 0:5,1 and merges to 0:21,3 and 2:20,2. P1 contains 1:4,1; 1:2,1; 3:0,0 and merges to 1:6,2 and 3:0,0.">
+    <g class="warn"><rect class="qe-batch" x="6" y="8" width="150" height="108" rx="4" /><rect class="qe-batch" x="164" y="8" width="150" height="108" rx="4" /></g>
+    <text x="81" y="26" text-anchor="middle">P0: disk records</text><text x="239" y="26" text-anchor="middle">P1: disk records</text>
+    <text x="81" y="50" text-anchor="middle">0: (16, 2)</text><text x="81" y="74" text-anchor="middle">2: (20, 2)</text><text x="81" y="98" text-anchor="middle">0: (5, 1)</text>
+    <text x="239" y="50" text-anchor="middle">1: (4, 1)</text><text x="239" y="74" text-anchor="middle">1: (2, 1)</text><text x="239" y="98" text-anchor="middle">3: (0, 0)</text>
+    <path class="qe-edge" d="M81 116 V148 M239 116 V148" /><path class="qe-edge" d="M76 142 L81 148 L86 142 M234 142 L239 148 L244 142" />
+    <text x="160" y="135" text-anchor="middle" class="qe-muted">merge</text>
+    <rect class="qe-node qe-highlight" x="6" y="148" width="150" height="76" rx="4" /><rect class="qe-node qe-highlight" x="164" y="148" width="150" height="76" rx="4" />
+    <text x="81" y="167" text-anchor="middle">P0: complete</text><text x="239" y="167" text-anchor="middle">P1: complete</text>
+    <text x="81" y="190" text-anchor="middle">0: (21, 3)</text><text x="81" y="211" text-anchor="middle">2: (20, 2)</text>
+    <text x="239" y="190" text-anchor="middle">1: (6, 2)</text><text x="239" y="211" text-anchor="middle">3: (0, 0)</text>
+    <text x="160" y="250" text-anchor="middle">Process P0, then P1</text>
+  </svg>
+</Figure>
+
+Now finalize each complete group:
+
+| k | SUM(x) | COUNT(x) | AVG(x) |
+| ---: | ---: | ---: | ---: |
+| 0 | 21 | 3 | 7 |
+| 1 | 6 | 2 | 3 |
+| 2 | 20 | 2 | 10 |
+| 3 | NULL | 0 | NULL |
+
+The counts sum to seven, the number of non-null input values, and the non-null sums total 47. The all-NULL group still exists. Averaging partial averages would give key 0 (8 + 5) / 2 = 6.5 instead of 7.
+
+## When the partition itself is too large
+
+A partition can hold too many distinct keys because there are too few partitions, the distribution is skewed, or the state is wide. A recursive hash pass uses additional hash bits and creates smaller subpartitions. Do not repeat the same partition function indefinitely: a partition that does not shrink needs a different approach.
+
+A sort-based fallback makes bounded sorted runs of state records, then merges runs by key (using multiple merge passes when necessary). Consider P0 above sorted into two runs:
+
+```text
+run A: (0,16,2) (2,20,2)
+run B: (0,5,1)
+merge: (0,16,2) (0,5,1) (2,20,2)
+reduce: (0,21,3) (2,20,2)
+```
+
+The merge visits records in key order. When the key changes, it can emit the previous key's final state: no later run can contain a smaller key. A fixed-size accumulator for the current key plus run readers suffices. Sort fallback also works when distinct keys hash to the same value, provided the sort ordering groups SQL-equivalent keys together.
+
+<Aside type="caution" title="A single state can exceed memory">
+A hot key does not by itself make fixed-size SUM or COUNT large. But an exact DISTINCT set, ordered list or other variable-size accumulator may exceed the budget even for one group. Repartitioning on the group key cannot split it. Such aggregates need a state-specific external algorithm, an explicitly approximate alternative when permitted, or a resource error. Sorting by the group key alone is not a universal cure.
+</Aside>
+
+## In real engines
+
+- Spark 3.5.8's [HashAggregateExec](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/HashAggregateExec.scala) uses a hash aggregation path with a sort-based fallback. See [TungstenAggregationIterator](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/TungstenAggregationIterator.scala) for the transition and state merging. Its actual sorter is not the toy modulo partitioner.
+- DuckDB's [external aggregation article](https://duckdb.org/2024/03/29/external-aggregation.html) and the ICDE 2024 paper below describe partitioned aggregation designed to work beyond RAM. Their approach integrates temporary pages and buffer management; it is not a claim that all engines write CSV files.
+- DataFusion's [physical aggregate implementation](https://github.com/apache/datafusion/tree/main/datafusion/physical-plan/src/aggregates) is a starting point for inspecting accumulator state, aggregation modes and memory accounting. Check the exact release before attributing a specific spill strategy to it.
+
+## Costs and trade-offs
+
+Let G be distinct groups, S average bytes of key plus state and table overhead, and M usable memory. The rough in-memory requirement is G × S, plus batch buffers, allocator overhead and other operators. Reserve space for spill serialization and read buffers before exhausting M.
+
+If F partial records of B serialized bytes each are spilled and read back once, logical spill traffic is approximately 2 × F × B bytes, ignoring headers and compression. Further repartitioning or external merge passes add more reads and writes. For the fixture, six state records are written and six read. F can exceed G when repeated keys occur in different flushes; high-cardinality input may barely reduce at all.
+
+More partitions reduce expected groups per partition, not the worst-case size. They increase file/buffer overhead. Large buffered writes and sequential reads can help; compression trades CPU for I/O. A spill file is usually query-local temporary data, not a durable checkpoint. Handle short writes, corrupt/truncated records, disk quotas and cleanup on error rather than dropping states silently.
+
+These are cost models, not measured performance. To measure a real engine, vary memory limit and distinct-key distribution while holding input constant; compare exact results, spilled bytes, number of passes and elapsed time. Verify the engine's actual spill metrics rather than inferring spill from wall time.
+
+## In Rust: reproduce the two files
+
+This standalone teaching example uses only the standard library, not an engine. Save as `spill.rs`, then run in a fresh temporary directory:
+
+```sh
+rustc --edition=2021 spill.rs -o spill
+work=$(mktemp -d)
+./spill "$work"
+rm -r "$work"
+```
+
+The group limit is intentionally two. State records are text for inspection; no performance or production memory-bound claim is made. The fixture fits on merge; the assertion rejects larger partitions rather than implementing the recursive/sort fallback above. It tests the exact merged states including the NULL-only group.
+
+```rust
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+
+type State = (i64, i64);
+
+fn merge(dst: &mut State, src: State) {
+    dst.0 += src.0;
+    dst.1 += src.1;
+}
+
+fn main() -> std::io::Result<()> {
+    let dir = std::env::args().nth(1).expect("fresh directory");
+    let dir = Path::new(&dir);
+    let paths = [dir.join("p0"), dir.join("p1")];
+    let mut writers = [
+        BufWriter::new(File::create(&paths[0])?),
+        BufWriter::new(File::create(&paths[1])?),
+    ];
+    let rows = [
+        (0, Some(10)), (1, Some(4)), (0, Some(6)),
+        (2, Some(8)), (1, Some(2)), (2, Some(12)),
+        (0, Some(5)), (3, None),
+    ];
+    let mut written = 0;
+    for batch in rows.chunks(3) {
+        let mut table = BTreeMap::<u32, State>::new();
+        for &(k, x) in batch {
+            let state = table.entry(k).or_default();
+            if let Some(x) = x { merge(state, (x, 1)); }
+            assert!(table.len() <= 2);
+        }
+        for (k, (sum, count)) in table {
+            writeln!(writers[(k % 2) as usize], "{k} {sum} {count}")?;
+            written += 1;
+        }
+    }
+    for w in &mut writers { w.flush()?; }
+    drop(writers);
+
+    let mut result = BTreeMap::new(); // small test collector only
+    let mut read = 0;
+    for (partition, path) in paths.iter().enumerate() {
+        let mut table = BTreeMap::<u32, State>::new();
+        for line in BufReader::new(File::open(path)?).lines() {
+            let line = line?;
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 3);
+            let k: u32 = fields[0].parse().unwrap();
+            let state = (fields[1].parse().unwrap(), fields[2].parse().unwrap());
+            assert_eq!((k % 2) as usize, partition);
+            merge(table.entry(k).or_default(), state);
+            assert!(table.len() <= 2);
+            read += 1;
+        }
+        for (k, state) in table {
+            assert!(result.insert(k, state).is_none());
+        }
+    }
+    assert_eq!(written, 6);
+    assert_eq!(read, written);
+    assert_eq!(result, BTreeMap::from([
+        (0, (21, 3)), (1, (6, 2)), (2, (20, 2)), (3, (0, 0)),
+    ]));
+    for (k, (sum, count)) in result {
+        let avg = (count != 0).then(|| sum as f64 / count as f64);
+        println!("{k}: sum={:?}, count={count}, avg={avg:?}",
+            (count != 0).then_some(sum));
+    }
+    Ok(())
+}
+```
+
+The BTreeMap gives deterministic order for the fixture, substituting for the production hash table. The final test collector is deliberately small; an external operator would stream completed output batches rather than retain every group. The fixture assumes sums and counts fit in signed 64-bit integers; use checked or widened arithmetic and the engine's decimal/floating-point semantics in production. Floating-point merge order can change rounding.
+
+## Check yourself
+
+<details>
+<summary>Why not emit key 0 immediately when the first table is spilled?</summary>
+
+A later batch contains another value for key 0. Its first sum and count are incomplete.
+</details>
+
+<details>
+<summary>Two different keys land in P0. Does that mean they should be merged?</summary>
+
+No. A partition hash routes work; equality of the complete grouping keys determines which states combine.
+</details>
+
+<details>
+<summary>Why does key 3 appear even though COUNT(x) is zero?</summary>
+
+Grouping creates the group from its input row even when the aggregate argument is NULL. SUM and AVG are NULL, while COUNT(x) is zero.
+</details>
+
+<details>
+<summary>What if all keys in an oversized partition share the same hash?</summary>
+
+Using additional bits of that same hash cannot separate them. A different hash or external key sort can make progress for fixed-size states, assuming key comparison matches grouping semantics.
+</details>
+
+<details>
+<summary>What happens if the same state record is merged twice after an I/O retry?</summary>
+
+SUM and COUNT are not idempotent; the result is overcounted. The spill protocol must provide exactly-once logical consumption or discard and recompute the affected work.
+</details>
+
+## Further reading
+
+- Goetz Graefe, [Query Evaluation Techniques for Large Databases](https://doi.org/10.1145/152610.152611), ACM Computing Surveys, 1993: external sorting, hashing and aggregation.
+- Laurens Kuiper, et al., [Robust External Hash Aggregation in the Solid State Age](https://duckdb.org/library/robust-external-hash-aggregation/), ICDE 2024.
+- Spark 3.5.8 source: [TungstenAggregationIterator](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/TungstenAggregationIterator.scala).
