@@ -2,15 +2,235 @@
 title: "ORC compared with Parquet"
 description: "Stripes, indexes and type system differences, and why ecosystems settled where they did."
 level: I
-status: planned
+status: published
 module: "03"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 15
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import Stepper from '@components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="03" slug="orc-compared-with-parquet" />
+<ArticleMeta module="03" slug="orc-compared-with-parquet" minutes={15} lab="m03-representation/examples/orc_parquet_pruning.rs" />
+
+## The question
+
+If ORC and Parquet both store columns, compress them and skip irrelevant data, why do we need two formats? The important difference is not whether they are columnar, but how a reader finds and decodes a subset of rows and how the ecosystem interprets their types.
+
+**Prerequisites:** [row vs column layout](../row-vs-column-layout/), [Parquet anatomy](../anatomy-of-an-apache-parquet-file/) and [row-group statistics](../parquet-row-groups-pages-and-statistics/). We focus on ordinary unencrypted ORC v1 and Parquet files, not table-level indexes or proprietary extensions.
+
+## The idea: two layouts for the same table
+
+Both formats split a table horizontally into groups of rows, then store the columns separately inside each group. The horizontal unit is an ORC **stripe** or a Parquet **row group**. These are analogous, not identical.
+
+<Figure caption="Conceptual ORC v1 byte order, top to bottom. The stripe footer describes streams within that stripe. The file footer describes stripes and types. The final byte gives the postscript length. Sizes are not to scale; optional sections are omitted.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 294" role="img" aria-label="ORC header, two stripes each with index, data and stripe footer, followed by file metadata, footer, postscript and length byte">
+    <rect class="qe-node" x="12" y="4" width="316" height="24" rx="3" /><text x="170" y="20" text-anchor="middle">ORC header</text>
+    <rect class="qe-node qe-highlight" x="12" y="34" width="316" height="76" rx="4" /><text x="24" y="50">Stripe 0</text>
+    <rect class="qe-node" x="20" y="58" width="91" height="42" rx="3" /><text x="65" y="76" text-anchor="middle">Index</text><text x="65" y="91" text-anchor="middle">streams</text>
+    <rect class="qe-node" x="117" y="58" width="112" height="42" rx="3" /><text x="173" y="76" text-anchor="middle">Data</text><text x="173" y="91" text-anchor="middle">streams</text>
+    <rect class="qe-node" x="235" y="58" width="85" height="42" rx="3" /><text x="277" y="76" text-anchor="middle">Stripe</text><text x="277" y="91" text-anchor="middle">footer</text>
+    <rect class="qe-node qe-highlight" x="12" y="116" width="316" height="76" rx="4" /><text x="24" y="132">Stripe 1</text>
+    <rect class="qe-node" x="20" y="140" width="91" height="42" rx="3" /><text x="65" y="158" text-anchor="middle">Index</text><text x="65" y="173" text-anchor="middle">streams</text>
+    <rect class="qe-node" x="117" y="140" width="112" height="42" rx="3" /><text x="173" y="158" text-anchor="middle">Data</text><text x="173" y="173" text-anchor="middle">streams</text>
+    <rect class="qe-node" x="235" y="140" width="85" height="42" rx="3" /><text x="277" y="158" text-anchor="middle">Stripe</text><text x="277" y="173" text-anchor="middle">footer</text>
+    <rect class="qe-node" x="12" y="198" width="316" height="26" rx="3" /><text x="170" y="215" text-anchor="middle">File metadata: stripe statistics</text>
+    <rect class="qe-node" x="12" y="228" width="316" height="26" rx="3" /><text x="170" y="245" text-anchor="middle">File footer: types, stripes, counts</text>
+    <rect class="qe-node" x="12" y="258" width="225" height="28" rx="3" /><text x="124" y="276" text-anchor="middle">Postscript</text>
+    <rect class="qe-node" x="241" y="258" width="87" height="28" rx="3" /><text x="284" y="276" text-anchor="middle">PS length</text>
+  </svg>
+</Figure>
+
+An ORC stripe contains streams for columns and their encodings. For example, nullable integers can use a PRESENT stream for validity and a DATA stream for encoded non-null values; variable-length strings may need LENGTH and DATA streams or dictionary-related streams. A stream can contain compressed blocks; an ORC row-index group is a logical range of rows, not a separately stored mini-stripe or necessarily a compression block.
+
+<Figure caption="Conceptual Parquet byte order, top to bottom. Each row group has one column chunk per primitive leaf; each chunk has pages. Optional indexes and Bloom filters are located using metadata offsets, not a fixed universal placement. Sizes are not to scale.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 288" role="img" aria-label="Parquet magic header, two row groups containing column chunks of pages, optional index and Bloom data, footer metadata, footer length and trailing magic">
+    <rect class="qe-node" x="12" y="4" width="316" height="24" rx="3" /><text x="170" y="20" text-anchor="middle">PAR1</text>
+    <rect class="qe-node qe-highlight" x="12" y="34" width="316" height="76" rx="4" /><text x="24" y="50">Row group 0</text>
+    <rect class="qe-node" x="20" y="58" width="146" height="42" rx="3" /><text x="93" y="75" text-anchor="middle">Column A chunk</text><text x="93" y="91" text-anchor="middle">pages</text>
+    <rect class="qe-node" x="174" y="58" width="146" height="42" rx="3" /><text x="247" y="75" text-anchor="middle">Column B chunk</text><text x="247" y="91" text-anchor="middle">pages</text>
+    <rect class="qe-node qe-highlight" x="12" y="116" width="316" height="76" rx="4" /><text x="24" y="132">Row group 1</text>
+    <rect class="qe-node" x="20" y="140" width="146" height="42" rx="3" /><text x="93" y="157" text-anchor="middle">Column A chunk</text><text x="93" y="173" text-anchor="middle">pages</text>
+    <rect class="qe-node" x="174" y="140" width="146" height="42" rx="3" /><text x="247" y="157" text-anchor="middle">Column B chunk</text><text x="247" y="173" text-anchor="middle">pages</text>
+    <rect class="qe-node" x="12" y="198" width="316" height="26" rx="3" /><text x="170" y="215" text-anchor="middle">Optional indexes / Bloom filters</text>
+    <rect class="qe-node" x="12" y="228" width="316" height="26" rx="3" /><text x="170" y="245" text-anchor="middle">File metadata: schema, chunks, stats</text>
+    <rect class="qe-node" x="12" y="258" width="220" height="26" rx="3" /><text x="122" y="275" text-anchor="middle">Footer length (4 bytes)</text>
+    <rect class="qe-node" x="236" y="258" width="92" height="26" rx="3" /><text x="282" y="275" text-anchor="middle">PAR1</text>
+  </svg>
+</Figure>
+
+A Parquet column chunk consists of data pages and may start with a dictionary page. Page boundaries can differ between columns. The file footer contains the schema, row-group and column-chunk locations, and available statistics. Unlike ORC's per-stripe stream directory, Parquet's chunk locations are described in file metadata.
+
+### How a reader skips work
+
+| Level | ORC | Parquet |
+| --- | --- | --- |
+| Coarse pruning | File and stripe statistics, when available | Row-group / column-chunk statistics, when available |
+| Fine pruning | Row-index entries: group statistics and stream seek positions | Optional ColumnIndex (page bounds) and OffsetIndex (page locations and row positions) |
+| Equality pruning | Optional Bloom-filter streams per indexed row group | Optional Bloom filter per column chunk |
+| Compression unit | Compressed stream blocks | Pages (page payload compression) |
+
+ORC row-index stride specifies a number of rows between entries (often 10,000 in Java writers; configurable). Parquet pages are sized by writers, and the row count may vary. The Parquet OffsetIndex connects page locations to row positions; it is not a min/max index.
+
+A Bloom filter can reject an absent equality value without false negatives when correctly built and interpreted. A positive answer means **possibly present**, not a matching row. Neither format's ordinary metadata replaces the final predicate evaluation.
+
+## Worked example: same rows, different skip boundaries
+
+Take eight ordered rows with columns `id: i32` and `amount: i32`. All values are non-null; IDs are unique in this fixture, though the algorithm does not require uniqueness. The query is:
+
+```sql
+SELECT amount FROM orders WHERE id BETWEEN 5 AND 6;
+```
+
+| id | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| amount | 10 | 20 | 30 | 40 | 50 | 60 | 70 | 80 |
+
+Assume two stripes or row groups of four rows, ORC row-index stride two, and Parquet id pages with ranges [1,3], [4,4], [5,7], [8,8]. These tiny boundaries are artificial for learning. Assume valid min/max metadata, usable indexes, flat non-null columns, and a reader that uses them. Output order is not guaranteed by SQL; compare results as a multiset.
+
+<Stepper caption="Follow the identical predicate through coarse pruning, ORC fine pruning, Parquet fine pruning and the final filter. Shaded boxes survive; text labels also identify every decision.">
+  <div data-step="Coarse pruning: reject the first stripe or row group">
+    <svg class="qe-diagram" width="320" viewBox="0 0 320 112" role="img" aria-label="IDs 1 through 4 skipped; IDs 5 through 8 retained">
+      <rect class="qe-node" x="8" y="8" width="148" height="67" rx="4" /><text x="82" y="30" text-anchor="middle">1–4</text><text x="82" y="52" text-anchor="middle">Skip</text>
+      <rect class="qe-node qe-highlight" x="164" y="8" width="148" height="67" rx="4" /><text x="238" y="30" text-anchor="middle">5–8</text><text x="238" y="52" text-anchor="middle">Keep</text>
+      <text x="160" y="99" text-anchor="middle">Candidate rows: 4</text>
+    </svg>
+    <p>Range [1,4] cannot intersect [5,6]. Range [5,8] can.</p>
+  </div>
+  <div data-step="ORC: use row-index group statistics within stripe 1">
+    <svg class="qe-diagram" width="320" viewBox="0 0 320 112" role="img" aria-label="ORC row-index group IDs 5 and 6 kept, IDs 7 and 8 skipped">
+      <rect class="qe-node qe-highlight" x="8" y="8" width="148" height="67" rx="4" /><text x="82" y="30" text-anchor="middle">5–6</text><text x="82" y="52" text-anchor="middle">Keep</text>
+      <rect class="qe-node" x="164" y="8" width="148" height="67" rx="4" /><text x="238" y="30" text-anchor="middle">7–8</text><text x="238" y="52" text-anchor="middle">Skip</text>
+      <text x="160" y="99" text-anchor="middle">Candidate rows: 2</text>
+    </svg>
+    <p>Seek positions help locate the surviving group in the relevant streams; a compressed block can still contain neighboring rows.</p>
+  </div>
+  <div data-step="Parquet: use the id column's page index within row group 1">
+    <svg class="qe-diagram" width="320" viewBox="0 0 320 112" role="img" aria-label="Parquet id page containing 5, 6 and 7 retained; page containing 8 skipped">
+      <rect class="qe-node qe-highlight" x="8" y="8" width="220" height="67" rx="4" /><text x="118" y="30" text-anchor="middle">5–7</text><text x="118" y="52" text-anchor="middle">Keep</text>
+      <rect class="qe-node" x="236" y="8" width="76" height="67" rx="4" /><text x="274" y="30" text-anchor="middle">8</text><text x="274" y="52" text-anchor="middle">Skip</text>
+      <text x="160" y="99" text-anchor="middle">Candidate rows: 3</text>
+    </svg>
+    <p>The id page covering 5–7 cannot be rejected. Its row positions guide reads of amount pages, whose boundaries need not match.</p>
+  </div>
+  <div data-step="Evaluate the exact predicate and project amount">
+    <svg class="qe-diagram" width="320" viewBox="0 0 320 112" role="img" aria-label="Both formats produce amounts 50 and 60; Parquet candidate id 7 fails the filter">
+      <rect class="qe-node qe-highlight" x="8" y="8" width="148" height="67" rx="4" /><text x="82" y="30" text-anchor="middle">ORC</text><text x="82" y="52" text-anchor="middle">50, 60</text>
+      <rect class="qe-node qe-highlight" x="164" y="8" width="148" height="67" rx="4" /><text x="238" y="30" text-anchor="middle">Parquet</text><text x="238" y="52" text-anchor="middle">50, 60</text>
+      <text x="160" y="99" text-anchor="middle">Result rows: 2</text>
+    </svg>
+    <p>Parquet rejects candidate id 7. Both return exactly the same two amounts.</p>
+  </div>
+</Stepper>
+
+| Stage | ORC candidate rows | Parquet candidate rows |
+| --- | ---: | ---: |
+| Original | 8 | 8 |
+| Coarse statistics | 4 | 4 |
+| Fine statistics | 2 | 3 |
+| Exact predicate | 2 | 2 |
+
+<Aside type="caution" title="Do not infer physical I/O from row counts">
+These counts are logical candidates, not bytes read, decoder calls or a speed comparison. Change the page boundaries and Parquet may keep fewer rows than ORC. Missing indexes, dictionary dependencies, compression blocks, prefetching and range-request coalescing can change physical I/O. When bounds are missing or unsafe, keep the candidate and evaluate the predicate.
+</Aside>
+
+## Type systems: same SQL type does not mean same bytes
+
+| Logical value | ORC | Parquet |
+| --- | --- | --- |
+| Small integers | BYTE, SHORT, INT, LONG | INT32 or INT64, with suitable integer annotations |
+| UTF-8 text | STRING, VARCHAR, CHAR | BYTE_ARRAY with STRING annotation; length or padding constraints need higher-level semantics |
+| Decimal | DECIMAL with precision and scale | DECIMAL annotation on INT32, INT64, BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY as appropriate |
+| Date | DATE | INT32 annotated DATE |
+| Timestamp | TIMESTAMP and TIMESTAMP_INSTANT | INT64 TIMESTAMP with unit and isAdjustedToUTC; legacy INT96 also exists |
+| Nested values | STRUCT, LIST, MAP, UNION | Groups, LIST and MAP annotations, repetition and definition levels; no equivalent general ORC UNION type |
+
+ORC represents the schema as a tree of numbered type nodes. A parent can use PRESENT bits, lists and maps use lengths, and child streams store their contents. Parquet flattens primitive leaves and uses definition levels to encode which optional ancestors exist and repetition levels to identify repeated boundaries.
+
+<Figure caption="The same nullable list [7, 8], NULL, [] has two non-null elements, one missing list and one present empty list. Logical illustration; ORC PRESENT/length streams shown before encoding and Parquet levels shown for the standard optional LIST with required element.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 194" role="img" aria-label="Three rows list 7 and 8, null list, empty list. ORC present bits 1 0 1, lengths 2 0, values 7 8. Parquet level pairs 0 2, 1 2, 0 0, 0 1">
+    <rect class="qe-node qe-highlight" x="8" y="6" width="324" height="30" rx="4" /><text x="170" y="25" text-anchor="middle">[7, 8]   |   NULL   |   []</text>
+    <rect class="qe-node" x="8" y="43" width="324" height="60" rx="4" /><text x="20" y="60">ORC: PRESENT 1 0 1</text><text x="20" y="77">LENGTH 2 0</text><text x="20" y="94">Child DATA 7 8</text>
+    <rect class="qe-node" x="8" y="110" width="324" height="77" rx="4" /><text x="20" y="127">Parquet: (rep, def) / value</text><text x="20" y="145">(0,2) / 7    (1,2) / 8</text><text x="20" y="163">(0,0) / —    (0,1) / —</text><text class="qe-muted" x="20" y="180">— means no physical element value</text>
+  </svg>
+</Figure>
+
+For the Parquet schema here, the outer list is optional, the repeated group adds one definition level, and the element is required. A null list has definition level 0; an empty list has level 1; a present element has level 2. A repeated element in the same list has repetition level 1. With optional elements, maximum definition level would instead be 3.
+
+During conversion, explicitly test null versus empty lists, null elements, decimal scale and overflow, and timezone semantics. A local wall-clock timestamp and an instant are not interchangeable. A file's internal type numbering is not automatically a stable table-level field identity; follow the table format's schema-evolution rules.
+
+## In real engines: why ecosystems settled differently
+
+- **Hive:** ORC was introduced in Hive 0.11, building around Hive types, predicate pushdown and its storage ecosystem. Hive ACID uses additional transactional layout and metadata; ordinary ORC is not itself a transaction protocol.
+- **Spark:** both formats have built-in columnar readers. Parquet is the default data source unless changed. The [Parquet](https://spark.apache.org/docs/3.5.8/sql-data-sources-parquet.html) and [ORC](https://spark.apache.org/docs/3.5.8/sql-data-sources-orc.html) documentation describe separate vectorization and pushdown options. Reader and writer options matter as much as the extension.
+- **Iceberg:** the table specification supports both ORC and Parquet, with Parquet the normal default in Iceberg configuration. Manifest pruning can reject files before the file reader evaluates stripe or row-group metadata. Field IDs and type mappings are defined by Iceberg, not guessed from a file suffix.
+- **Arrow/DataFusion:** Parquet has a substantial Rust-native ecosystem, including parquet-rs and DataFusion's Parquet datasource. Do not assume ORC support or identical pruning features in every distribution: check the actual reader, version and enabled extensions.
+
+The historical choices are partly path dependence: existing data, writer integrations, operational tooling and interoperability make switching expensive. They are not proof of universal performance superiority.
+
+## Costs and trade-offs
+
+Choose the format against a representative workload, not a single compression claim.
+
+| Workload | Measure |
+| --- | --- |
+| Wide table, narrow projection | Range requests, compressed bytes, decoded bytes |
+| Selective sorted filter | Coarse and fine candidates, exact output, bytes read |
+| Unsorted equality filter | Bloom coverage, false positives, metadata overhead |
+| Nested or evolved schema | Value and null round-trip, field identity, timestamp fidelity |
+| Bulk scans | Throughput, CPU, peak memory, file size |
+
+For a fair comparison, write identical rows and ordering, match codecs and practical target sizes, record writer and reader versions, and compare both cold and warm reads. Equal stripe and row-group row counts do not guarantee equal compressed bytes. Separate metadata and request costs from decode/filter costs. The fixture above is an analytical example, **not a measured format benchmark**.
+
+## In Rust: verify the pruning invariant
+
+Run the dependency-free model in the representation lab:
+
+```sh
+cd lab
+cargo run --locked -p m03-representation --example orc_parquet_pruning
+cargo test --locked -p m03-representation --example orc_parquet_pruning
+```
+
+The example computes candidate ranges from the same rows, asserts the counts in the diagram, and compares the final result to an unpruned scan for every inclusive integer range in its test domain. A second test keeps groups with missing statistics. It models valid integer min/max only; it does not parse ORC or Parquet bytes, handle SQL NULL semantics, or measure I/O.
+
+## Check yourself
+
+<details>
+<summary>Is an ORC row-index group equivalent to a Parquet row group?</summary>
+
+No. A stripe is the coarse counterpart to a Parquet row group. An ORC row-index group is a logical subset within a stripe; a Parquet data page belongs to one column chunk.
+</details>
+
+<details>
+<summary>Can a reader skip the Parquet page [5,7] for id BETWEEN 5 AND 6?</summary>
+
+No. The ranges intersect. It keeps all three candidates and evaluates the exact predicate, rejecting 7.
+</details>
+
+<details>
+<summary>Does a positive Bloom filter prove there is a matching row?</summary>
+
+No. It means possibly present. A correctly interpreted negative result can exclude that indexed unit for equality; positive results still require exact evaluation.
+</details>
+
+<details>
+<summary>Why can a list conversion silently change meaning?</summary>
+
+NULL and an empty list have different semantics. ORC presence and lengths must be translated into the corresponding Parquet definition/repetition levels, preserving both states and any null elements.
+</details>
+
+<details>
+<summary>When would you keep ORC rather than rewrite everything to Parquet?</summary>
+
+When the existing readers, writers, types and operational tooling already meet workload requirements, and measured benefits of a rewrite do not outweigh its cost and compatibility risk. Benchmark representative queries first.
+</details>
+
+## Further reading
+
+- Apache ORC, [ORC v1 specification](https://orc.apache.org/specification/ORCv1/) (file tail, stripes, streams, indexes and types).
+- Apache Parquet, [file format](https://parquet.apache.org/docs/file-format/), [page index specification](https://github.com/apache/parquet-format/blob/master/PageIndex.md), [Bloom filters](https://parquet.apache.org/docs/file-format/bloomfilter/) and [logical types](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md).
+- Apache Iceberg, [table specification](https://iceberg.apache.org/spec/) (file formats and schema mappings) and [configuration](https://iceberg.apache.org/docs/latest/configuration/).
+- Apache Arrow Rust, [Parquet implementation](https://github.com/apache/arrow-rs/tree/main/parquet).
