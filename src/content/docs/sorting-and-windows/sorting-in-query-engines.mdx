@@ -2,15 +2,195 @@
 title: "Sorting in query engines"
 description: "Where sorts appear in plans, multi-column keys, and NULL ordering."
 level: B
-status: planned
+status: published
 module: "10"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="10" slug="sorting-in-query-engines" />
+<ArticleMeta module="10" slug="sorting-in-query-engines" minutes={16} />
+
+## The question
+
+A query may read the same six rows in a different order on each execution. How does an engine turn that unordered input into the exact sequence requested by SQL? And why might a plan contain a sort even when the query has no final ORDER BY?
+
+**Prerequisites:** SQL SELECT, basic comparisons and the idea of an operator consuming rows from a child operator. We use signed integers, two ASCII region labels, and nullable amounts. No floating-point NaNs or locale-sensitive collation are involved.
+
+## The idea: sorting establishes an ordering property
+
+A sort consumes a multiset of rows and emits a permutation of those rows. It neither deduplicates nor filters them. The comparator defines a lexicographic order over one or more expressions.
+
+For each pair of rows:
+
+1. Compare the first key, respecting its direction and NULL placement.
+2. If unequal, stop: later keys cannot change the outcome.
+3. If equal under that key's ordering, compare the next key.
+4. If all keys tie, SQL does not specify which tied row comes first. Add a unique tie-breaker when a repeatable sequence matters.
+
+NULL placement is an ordering rule, not the result of evaluating SQL's ordinary comparison predicate against NULL. An engine can use an explicit NULL tag before comparing non-null values. Each sort key has its own direction and NULL placement.
+
+<Figure caption="Conceptual data flow. Scan produces rows; Sort establishes the requested ordering; the consumer receives the same rows in that order. The numbers are row IDs, not sort-key values.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 236" role="img" aria-label="Scan sends IDs 1 2 3 4 5 6 down to Sort; Sort sends IDs 3 5 2 4 1 6 to the consumer">
+    <rect class="qe-node" x="24" y="6" width="272" height="45" rx="4" />
+    <text x="160" y="24" text-anchor="middle">Scan</text>
+    <text x="160" y="42" text-anchor="middle">1  2  3  4  5  6</text>
+    <path class="qe-edge probe" d="M160,51 V84 M154,77 L160,84 L166,77" />
+    <rect class="qe-node qe-highlight" x="24" y="85" width="272" height="65" rx="4" />
+    <text x="160" y="104" text-anchor="middle">Sort</text>
+    <text x="160" y="122" text-anchor="middle">region ASC, amount DESC</text>
+    <text x="160" y="139" text-anchor="middle">NULLS LAST, id ASC</text>
+    <path class="qe-edge emit" d="M160,150 V183 M154,176 L160,183 L166,176" />
+    <rect class="qe-node" x="24" y="184" width="272" height="45" rx="4" />
+    <text x="160" y="203" text-anchor="middle">Consumer</text>
+    <text x="160" y="220" text-anchor="middle">3  5  2  4  1  6</text>
+  </svg>
+</Figure>
+
+The figure shows a single input stream. A distributed plan may instead sort several partitions and merge the sorted runs before emitting globally ordered rows.
+
+## Worked example: three keys, six rows
+
+Start with these rows in scan order. IDs are unique, region is non-null, and amount is nullable.
+
+| id | region | amount |
+| ---: | --- | ---: |
+| 1 | B | 20 |
+| 2 | A | NULL |
+| 3 | A | 30 |
+| 4 | B | 50 |
+| 5 | A | 30 |
+| 6 | B | NULL |
+
+```sql
+WITH orders(id, region, amount) AS (
+  VALUES (1,'B',20), (2,'A',NULL), (3,'A',30),
+         (4,'B',50), (5,'A',30), (6,'B',NULL)
+)
+SELECT id, region, amount FROM orders
+ORDER BY region ASC, amount DESC NULLS LAST, id ASC;
+```
+
+Read the comparator in priority order. The following trace is a conceptual decomposition of the comparison rule, not a claim that the engine performs three separate sorts.
+
+| Stage | Region A | Region B |
+| --- | --- | --- |
+| Partition the comparison by region | 2, 3, 5 | 1, 4, 6 |
+| Compare non-null amounts descending, NULL last | 3 and 5 (tie), then 2 | 4, 1, 6 |
+| Resolve ties by id ascending | 3, 5, 2 | 4, 1, 6 |
+
+The region key is primary: row 2 still comes before row 4 even though row 2's amount is NULL. Within A, rows 3 and 5 tie on amount, so their IDs decide their relative order.
+
+| output position | id | region | amount |
+| ---: | ---: | --- | ---: |
+| 1 | 3 | A | 30 |
+| 2 | 5 | A | 30 |
+| 3 | 2 | A | NULL |
+| 4 | 4 | B | 50 |
+| 5 | 1 | B | 20 |
+| 6 | 6 | B | NULL |
+
+Changing only NULLS LAST to NULLS FIRST moves row 2 to the beginning of A and row 6 to the beginning of B. The resulting IDs are 2, 3, 5, 6, 4, 1. Changing the direction of amount alone does not change the primary region order.
+
+<Aside type="caution" title="Stability is not an SQL guarantee">
+A stable implementation preserves the input order of tied keys. But the scan order may change, and SQL does not promise stable sorting across executions. Use explicit NULL placement and a unique final key when pagination or reproducible output requires a total order. Spark and PostgreSQL, for example, have different default NULL placement for ascending sorts.
+</Aside>
+
+## Where sorts appear in plans
+
+| Operator or requirement | Why ordering matters |
+| --- | --- |
+| Final ORDER BY | Establishes the sequence requested by the consumer. |
+| Sort-merge join | Both inputs must satisfy compatible join-key ordering so the join can advance through matching runs. A hash join does not require this. |
+| Window with PARTITION BY and ORDER BY | An implementation may group partition keys and sort within each partition so window frames can be evaluated. |
+| Streaming grouped aggregate | An ordered input makes equal grouping keys contiguous; a hash aggregate need not sort. |
+| ORDER BY with LIMIT | A top-K operator may maintain only the best K rows rather than fully sorting every row. |
+
+An optimizer reasons about ordering properties, not just whether the child contains an explicit Sort node. An ordered index scan may satisfy a required ordering. A projection can preserve the row sequence, but if it drops the required expression the ordering may not be expressible in its output schema. A hash redistribution or arbitrary interleaving of sorted partitions may destroy a global ordering guarantee.
+
+For example, if two partitions emit IDs [3, 2, 4] and [5, 1, 6], each is sorted for our comparator. Simply concatenating them gives [3, 2, 4, 5, 1, 6], which is not sorted. A merge repeatedly selects the smallest next row under the full comparator and gives [3, 5, 2, 4, 1, 6].
+
+## In real engines
+
+- [Apache DataFusion SortExec](https://docs.rs/datafusion/latest/datafusion/physical_plan/sorts/sort/struct.SortExec.html) implements physical sorting; [SortPreservingMergeExec](https://docs.rs/datafusion/latest/datafusion/physical_plan/sorts/sort_preserving_merge/struct.SortPreservingMergeExec.html) combines ordered streams into an ordered stream.
+- [Apache Spark ORDER BY](https://spark.apache.org/docs/latest/sql-ref-syntax-qry-select-orderby.html) specifies total output ordering by the listed expressions (ties remain unspecified). [SORT BY](https://spark.apache.org/docs/latest/sql-ref-syntax-qry-select-sortby.html) sorts within partitions.
+- [PostgreSQL sorting rows](https://www.postgresql.org/docs/current/queries-order.html) documents key direction, NULL placement and the fact that without sorting the returned order is unspecified. Its [indexes and ORDER BY](https://www.postgresql.org/docs/current/indexes-ordering.html) section shows when an index can replace an explicit sort.
+
+The SQL above specifies a result, not a particular physical algorithm. Run EXPLAIN on a corresponding table in your engine to see the chosen physical plan; operator names and optimizations vary by version.
+
+## Costs and trade-offs
+
+For a comparison-based in-memory sort, a typical general-purpose algorithm takes order n log n comparisons for n rows, with algorithm-dependent worst cases and auxiliary memory. The cost of comparing keys varies: comparing a long string or evaluating several tied keys can take more work than comparing a single integer. An engine may precompute expressions, normalize keys or sort row indices instead of moving whole rows during every comparison.
+
+A full sort generally needs to examine the entire unsorted input before returning its first row. If the data does not fit in the memory budget, external sorting creates sorted runs and merges them using bounded buffers, trading memory for storage I/O. A top-K plan can use a heap with order K retained candidates and order n log K comparison work for K greater than one; it must still examine all unsorted input absent safe pruning or a useful ordering property.
+
+These are algorithmic bounds and implementation choices, not measured performance claims.
+
+## In Rust: make the ordering rule explicit
+
+Save the following as sort.rs and run `rustc --edition=2021 sort.rs && ./sort`. This standalone example uses the standard library only. It does not implement an external sort or SQL expression evaluator.
+
+```rust
+use std::cmp::Ordering;
+
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    id: i32,
+    region: &'static str,
+    amount: Option<i32>,
+}
+
+fn amount_desc_nulls_last(a: Option<i32>, b: Option<i32>) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => y.cmp(&x),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn compare(a: &Row, b: &Row) -> Ordering {
+    a.region.cmp(b.region)
+        .then_with(|| amount_desc_nulls_last(a.amount, b.amount))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+fn main() {
+    let mut rows = [
+        Row { id: 1, region: "B", amount: Some(20) },
+        Row { id: 2, region: "A", amount: None },
+        Row { id: 3, region: "A", amount: Some(30) },
+        Row { id: 4, region: "B", amount: Some(50) },
+        Row { id: 5, region: "A", amount: Some(30) },
+        Row { id: 6, region: "B", amount: None },
+    ];
+    rows.sort_by(compare);
+    assert_eq!(rows.map(|r| r.id), [3, 5, 2, 4, 1, 6]);
+    assert!(rows.windows(2).all(|w| compare(&w[0], &w[1]) != Ordering::Greater));
+    assert_eq!(amount_desc_nulls_last(None, None), Ordering::Equal);
+    assert_eq!(amount_desc_nulls_last(Some(i32::MIN), None), Ordering::Less);
+    assert_eq!(amount_desc_nulls_last(Some(i32::MIN), Some(i32::MAX)), Ordering::Greater);
+    let mut ids = rows.map(|r| r.id);
+    ids.sort();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+}
+```
+
+The checks cover the exact output, adjacent ordering, two NULLs, extreme signed integers and preservation of row IDs. Reversing the comparison operands avoids negating a minimum signed integer. For general datasets, compare full row multisets rather than only IDs unless IDs uniquely identify rows.
+
+## Check yourself
+
+1. Why does row 2 come before row 4 despite NULLS LAST? **Answer:** Region is the first key, and A precedes B. NULL placement applies only after earlier keys tie.
+2. What happens if the id key is removed? **Answer:** Rows 3 and 5 tie on every specified key; either relative order is valid.
+3. Can two locally sorted partitions be concatenated to guarantee global order? **Answer:** Only if their key ranges and concatenation order guarantee that every preceding row compares before or equal to every following row. Otherwise an ordered merge or another global sort is needed.
+4. Does a hash join require sorted inputs? **Answer:** No. A sort-merge join requires compatible ordering; a hash join instead builds and probes a hash structure.
+5. Would changing amount to ASC NULLS LAST move NULLs first? **Answer:** No. NULL placement remains explicit; the non-null order changes within each region.
+
+## Further reading
+
+- [Rust slice sorting API](https://doc.rust-lang.org/std/primitive.slice.html#method.sort_by): comparator contract and stable sorting.
+- [PostgreSQL sorting rows](https://www.postgresql.org/docs/current/queries-order.html): SQL ordering semantics.
+- [DataFusion SortExec](https://docs.rs/datafusion/latest/datafusion/physical_plan/sorts/sort/struct.SortExec.html): physical execution and ordering.
