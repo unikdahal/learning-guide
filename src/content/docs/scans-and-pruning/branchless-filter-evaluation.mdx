@@ -2,15 +2,370 @@
 title: "Branchless filter evaluation"
 description: "Selection by predication, writing indexes unconditionally, and the selectivity crossover with branching."
 level: A
-status: planned
+status: published
 module: "07"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import BranchlessFilterLab from '@components/visuals/scans/BranchlessFilterLab.astro';
+import MeasuredChart from '@components/visuals/MeasuredChart.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="07" slug="branchless-filter-evaluation" />
+<ArticleMeta module="07" slug="branchless-filter-evaluation" minutes={16} lab="m02-hardware/examples/branches.rs" />
+
+## The question
+
+A scan has decoded a column of eight amounts. The query wants only rows with an amount below 50. The predicate
+is cheap; the expensive part can be deciding, for each row, whether to write its position into a selection vector.
+If the CPU guesses the direction of that decision incorrectly, instructions already in flight may have to be discarded.
+Can we avoid the decision without changing which rows survive?
+
+Prerequisites: [branch prediction](../../hardware/branch-prediction-and-why-branches-hurt/) explains why a data-dependent
+branch can stall a CPU; [selection vectors](../../data-representation/selection-vectors-vs-filtered-copies/) explains
+how a compact list of batch-local positions can describe a subset without copying every projected column. This article
+focuses on constructing that list, not on file pruning or changing SQL semantics.
+
+## The idea: write first, commit conditionally
+
+Consider a logical filter on a nullable integer column:
+
+```sql
+SELECT row_id, amount FROM sales WHERE amount < 50;
+```
+
+For each row the comparison produces TRUE, FALSE or UNKNOWN. A WHERE clause keeps only TRUE. The physical
+algorithm maps TRUE to 1 and both FALSE and UNKNOWN to 0 **at the filter boundary**, not in an arbitrary SQL
+Boolean expression. Row IDs in our example are local positions in one input batch, numbered from zero.
+
+A conventional scalar loop evaluates the comparison, then conditionally writes the row index and increments
+the output length. A predicated scalar loop instead writes the index unconditionally, then increments its
+output cursor by the predicate bit.
+
+```text
+Branching                            Predicated (capacity n)
+j = 0                                j = 0
+for i in 0..n:                       for i in 0..n:
+    b = keep(i)                          b = keep(i)
+    if b:                                out[j] = i
+        out[j] = i                       j = j + b
+        j = j + 1
+return out[0..j]                     return out[0..j]
+```
+
+This is software predication: a data value controls the cursor rather than selecting an instruction path.
+The store is unconditional, but committing the slot to the result is conditional. It is not hardware
+speculation; even rejected positions may really be written to private scratch memory. The output cursor
+is the boundary between valid and meaningless bytes.
+
+The comparison, loop back-edge and possibly bounds checks still exist. The term branchless describes the
+intent to remove the **per-row branch on the keep bit** from compaction, not a guarantee about the
+machine instructions produced by a particular compiler.
+
+## Worked example: where does the rejected row go?
+
+The input has eight positions and a duplicate amount. Both copies of 20 must survive. The NULL is unknown,
+not equal to zero. Try the stepper: predict the target slot and whether the cursor will advance, then move
+to the next row. Changing the threshold or scenario restarts the simulation. The sorted scenario changes
+the ordering of values and renumbers local positions; it has the same multiset of amounts as the mixed case.
+
+<BranchlessFilterLab />
+
+Here is the complete default trace, also usable without JavaScript. The scratch column shows the one slot
+written at each step, even when its content is outside the valid prefix.
+
+| Input position | Amount | Keep bit | Slot written | New j | Valid prefix |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 0 | 70 | 0 | 0 | 0 | [] |
+| 1 | 20 | 1 | 0 | 1 | [1] |
+| 2 | NULL | 0 | 1 | 1 | [1] |
+| 3 | 20 | 1 | 1 | 2 | [1, 3] |
+| 4 | 90 | 0 | 2 | 2 | [1, 3] |
+| 5 | 10 | 1 | 2 | 3 | [1, 3, 5] |
+| 6 | 80 | 0 | 3 | 3 | [1, 3, 5] |
+| 7 | 40 | 1 | 3 | 4 | [1, 3, 5, 7] |
+
+Initially the buffer contains no logical output. The first store writes 0 at slot 0 but j remains zero:
+there is still no output. Position 1 overwrites that slot and commits it. Position 2 writes into slot 1
+without committing, and position 3 replaces it. The remaining pairs repeat the pattern.
+
+Finally j is 4. Gathering the amount column at positions [1, 3, 5, 7] gives [20, 20, 10, 40].
+Both variants produce exactly that same ordered list. The branching loop performs four logical stores;
+the predicated loop performs eight. Neither is required to copy any other projected column at this stage.
+
+### Why the result is correct
+
+The loop invariant, immediately before input position i, is:
+
+- j equals the number of TRUE predicate results among positions strictly before i.
+- The first j output entries are exactly those positions in original order.
+- All other entries are scratch, regardless of their bit patterns.
+- j is at most i.
+
+The invariant holds initially because both processed input and output are empty. For a rejected row, the
+store targets j, outside the committed prefix; j remains unchanged. For an accepted row, the same store
+appends i, and incrementing j extends the valid prefix by exactly one. Neither case alters earlier output.
+Induction gives the desired result after n iterations.
+
+It also proves memory safety: before any store, j is at most i, and i is strictly less than n. An
+allocation of n initialized slots suffices; no extra sentinel is required for this exact scalar loop.
+After the final row, j may equal n, but no additional store occurs. An empty input makes no stores.
+
+<Aside type="caution" title="A buffer is not a selection vector until you know its length">
+With threshold 0 in the mixed example, nothing passes, but slot 0 contains the final position 7.
+Returning the whole buffer would incorrectly select rejected positions. Return only the committed prefix.
+Also, writing into spare capacity of a Rust Vec by ordinary indexing is not valid unless its length
+covers the store; capacity alone is not enough.
+</Aside>
+
+### Applying the same idea to an existing selection
+
+If a previous operator already selected positions [1, 3, 5, 7], the loop may iterate those four positions
+instead of all eight. It must write the original position, not its ordinal in the smaller list. This
+preserves alignment with the amount and all other columns. A read-only input and separate scratch output
+are the simplest ownership model. In-place compaction is possible when the algorithm never overwrites
+unread entries, but that requires a separate aliasing and bounds proof.
+
+NULL and invalid payloads deserve care: a Boolean array may have a validity bitmap separate from its value
+bits. For WHERE, the keep bit is validity AND value. A value bit in a NULL slot is not a true result.
+For a nullable integer comparison, check validity before reading or interpreting an invalid payload.
+A filter for IS NULL uses a different predicate; NULL is not universally rejected by all predicates.
+
+## In real engines
+
+**DuckDB v1.4.0.** In
+[binary_executor.hpp, SelectFlatLoop](https://github.com/duckdb/duckdb/blob/v1.4.0/src/include/duckdb/common/vector_operations/binary_executor.hpp),
+the flat-vector comparison path writes the current result index at the true selection cursor and increments
+that cursor by the comparison result. If a false-selection output is requested, it similarly writes at
+the false cursor and increments by the complement. This produces two compact lists when both are requested.
+The implementation specializes constant versus flat inputs and which output vectors are present; it can
+skip validity blocks with no valid rows or process all-valid blocks without a validity check per row.
+For a mixed-validity block the comparison is guarded by validity.
+
+This is not a universal DuckDB execution rule. The same file's generic path and
+[DefaultSelectLoop in expression_executor.cpp](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/expression_executor.cpp)
+use conditional branches for their selections. Also, the false-selection list here is the complement of
+TRUE (including unknown), not necessarily an array of SQL FALSE values.
+
+**Arrow Rust.** The [arrow-select filter source](https://arrow.apache.org/rust/src/arrow_select/filter.rs.html)
+exposes a different route: given a Boolean predicate array, iterate set-bit positions or contiguous true
+slices and copy selected values. It can choose its copying strategy using the filter's density. This
+separates predicate evaluation from compaction and permits word-level bitmap processing rather than requiring
+the scalar cursor trick. See [filter semantics](https://arrow.apache.org/rust/arrow_select/filter/fn.filter.html)
+for treatment of null selection entries. The linked source is the online Arrow Rust implementation, not a
+claim that every release uses identical thresholds.
+
+In a vectorized engine, a SIMD comparison can create a lane mask and combine it with validity bits.
+One option is to enumerate set bits of each word using trailing-zero count and clear-lowest-set-bit
+operations. Another is to compress lanes into contiguous output where supported, advancing the cursor by
+popcount(mask). Entire zero or all-one words can be handled specially. These are distinct physical
+algorithms with the same selected positions; the scalar loop is a useful baseline, not the fastest
+possible implementation.
+
+## Costs and trade-offs
+
+Let n be the batch length, k the number of TRUE rows, p = k/n the selectivity for nonempty input.
+Both scalar versions read n input positions and take O(n) time. With preallocated index storage:
+
+| Quantity | Branching | Predicated |
+| --- | ---: | ---: |
+| Predicate evaluations | n | n |
+| Logical index stores | k | n |
+| Committed indices | k | k |
+| Worst-case scratch capacity | n | n |
+| Data-dependent store decision | yes | no (in source) |
+
+For 32-bit positions the predicated scratch capacity is 4n bytes, though only 4k bytes are valid output.
+This assumes n fits in the chosen index representation and excludes allocation metadata and input storage.
+A branchy vector that grows on demand may allocate less when few rows survive; an already allocated
+buffer avoids growth checks in either implementation. Repeated writes to the same scratch slot may be
+absorbed by caches or store buffers, so logical store count is not DRAM traffic.
+
+An approximate, **hypothetical** cost model in cycles per input row is
+
+```text
+branching   ≈ c + p × s + m × L
+predicated  ≈ c + s + a
+```
+
+Here c is shared predicate and loop work, s is effective cost of one index store, m is mispredictions
+per row, L is effective penalty per misprediction, and a is extra cursor-update/dependency cost.
+Predication wins in this model when m × L exceeds (1 − p) × s + a.
+This is not a timing formula with universal constants: instruction overlap, store forwarding, cache
+misses, vectorization, capacity checks, compiler decisions and memory bandwidth can invalidate the
+additive approximation. For independent Bernoulli outcomes, an ideal majority predictor without other
+information has error min(p, 1 − p); real predictors and correlated data may behave differently.
+
+At 50% selectivity, a shuffled sequence of outcomes can be much less predictable than a sorted sequence.
+In the worked example the mixed input has TRUE interspersed with FALSE and UNKNOWN; the sorted input
+has a run of four TRUE outcomes then four non-TRUE outcomes. Both write the same number of committed
+indices, but their branch histories differ. Selectivity alone is not a measure of predictability.
+
+### Existing measurement: the crossover
+
+The module 02 lab already measured a related scalar loop that compacts u32 **values**, rather than row
+positions, with and without the per-row branch. The following points are reproduced from its existing
+[branch prediction article](../../hardware/branch-prediction-and-why-branches-hurt/) and chart.
+They are not new measurements of this article's nullable index loop.
+
+<MeasuredChart
+  title="Existing lab: filtering 10 million random u32 values"
+  caption="Median of seven runs per point on the lab VM, ns per input row. The threshold is the nominal passing percentage; actual counts vary slightly."
+  x={{ label: 'nominal selectivity', ticks: [0, 25, 50, 75, 100], format: 'pct' }}
+  y={{ label: 'ns per row', ticks: [0, 1, 2, 3, 4, 5, 6], format: 'ns' }}
+  series={[
+    { name: 'unconditional store', points: [[0,1.286],[5,1.186],[10,1.329],[15,1.341],[20,1.376],[25,1.223],[30,1.361],[35,1.195],[40,1.19],[45,1.232],[50,1.132],[55,1.135],[60,1.266],[65,1.294],[70,1.11],[75,1.19],[80,1.176],[85,1.643],[90,1.282],[95,1.239],[100,1.288]] },
+    { name: 'conditional store', points: [[0,0.764],[5,1.305],[10,1.732],[15,2.435],[20,2.908],[25,3.081],[30,3.945],[35,4.11],[40,4.047],[45,4.503],[50,4.665],[55,5.151],[60,4.662],[65,4.362],[70,4.181],[75,3.448],[80,3.134],[85,2.4],[90,2.495],[95,1.886],[100,1.697]] },
+  ]}
+/>
+
+At 0% the branching variant took about 0.76 ns/row versus 1.29 for predication; at 50%, 4.66 versus
+1.13. The sampled crossover near the low-selectivity end lies between 0% and 5%, not at a universal
+threshold. At 100% the measured branchy loop still loses in this particular implementation: its
+push and capacity check differ from the pre-sized unconditional store loop. In a separate 50%
+sorted-input run, the branchy loop took 0.96 ns/row versus 1.13 for predication. These data describe
+a particular lab workload, implementation, compiler and VM, not a promise for index compaction.
+
+To reproduce the existing measurement, from the repository's lab directory:
+
+```sh
+cargo run --release -p m02-hardware --example branches
+```
+
+For a new index benchmark, use the same predicate and output type in both variants, allocate scratch
+outside the timed region or measure allocation separately, assert exact output equality before timing,
+and vary selectivity, input ordering, batch size and NULL density. Inspect optimized assembly to check
+whether the compiler emitted a conditional jump or converted it into predicated instructions. Record
+CPU, compiler, optimization flags, timings and (when available) branch and branch-miss counters.
+Do not make a noisy speed ratio a test assertion.
+
+An expensive predicate changes the trade-off: eliminating short-circuit logic can evaluate more
+expressions than necessary. Do not eagerly evaluate an expression that can error or has semantics
+requiring a selected mask. Branchless compaction starts with a correctly computed keep bit; it is not a
+license to rewrite arbitrary SQL AND, OR or CASE expressions. In parallel scans, compact into one
+buffer per partition or chunk, then combine lengths or outputs in the required order. A shared atomic
+cursor per row would introduce contention; globally ordered results still need their usual ordering contract.
+
+## In Rust
+
+The following standalone program compacts batch-local indices of nullable i32 values. It intentionally
+uses safe initialized storage, not unsafe writes into uninitialized spare capacity. The comparison is
+shared and can still branch on NULL. The predicated loop removes the source-level branch on the
+result of keep, not necessarily every branch after compilation.
+
+```rust title="branchless_selection.rs"
+fn keep(value: Option<i32>, threshold: i32) -> bool {
+    value.is_some_and(|x| x < threshold)
+}
+
+fn branching(input: &[Option<i32>], threshold: i32) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (i, &value) in input.iter().enumerate() {
+        if keep(value, threshold) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+fn predicated(input: &[Option<i32>], threshold: i32) -> Vec<usize> {
+    let mut out = vec![0; input.len()];
+    let mut j = 0;
+    for (i, &value) in input.iter().enumerate() {
+        out[j] = i;
+        j += usize::from(keep(value, threshold));
+    }
+    out.truncate(j);
+    out
+}
+
+fn main() {
+    let input = [Some(70), Some(20), None, Some(20),
+                 Some(90), Some(10), Some(80), Some(40)];
+    let expected = vec![1, 3, 5, 7];
+    assert_eq!(predicated(&input, 50), expected);
+    assert_eq!(branching(&input, 50), expected);
+    assert_eq!(predicated(&input, 0), Vec::<usize>::new());
+    assert_eq!(predicated(&input, 100), vec![0, 1, 3, 4, 5, 6, 7]);
+    assert_eq!(predicated(&[None, None], 50), Vec::<usize>::new());
+    assert_eq!(predicated(&[Some(1), Some(1)], 2), vec![0, 1]);
+    assert_eq!(predicated(&[Some(50)], 50), Vec::<usize>::new());
+    assert_eq!(predicated(&[], 50), Vec::<usize>::new());
+    for t in 0..=100 {
+        assert_eq!(predicated(&input, t), branching(&input, t));
+    }
+    println!("selection: {:?}", expected);
+}
+```
+
+Save as the named file and run with a modern Rust compiler:
+
+```sh
+rustc --edition=2021 branchless_selection.rs
+./branchless_selection
+# expected: selection: [1, 3, 5, 7]
+```
+
+The assertions define the expected results; compilation and timings are not claimed here. The example
+uses usize positions rather than 32-bit indices, so its actual scratch footprint is n times the
+platform's usize size. Use checked conversions if narrowing positions for a real engine. The
+initialization of n slots is an additional O(n) operation, even if no rows pass.
+
+## Check yourself
+
+<details>
+<summary>At threshold 20, which default positions survive? What remains at the next scratch slot?</summary>
+
+Only position 5 (amount 10) survives; the duplicate 20 values fail the strict comparison. The final row
+writes position 7 at slot 1 without advancing j, so the valid output is [5] and slot 1 is scratch.
+
+</details>
+
+<details>
+<summary>Why can n slots be sufficient even if every row passes?</summary>
+
+Before processing i, j is at most i, so each store is inside the n-slot allocation. On the last row
+j can become n only after the final store. No further store is attempted.
+
+</details>
+
+<details>
+<summary>Can two filters with the same selectivity have different branching costs?</summary>
+
+Yes. Independent outcomes at 50% may be unpredictable, but a run of passing rows followed by a run of
+rejected rows can be predicted well. Predicate cost, layout and compiler behavior also matter.
+
+</details>
+
+<details>
+<summary>Why is the complement of a WHERE keep mask not necessarily a SQL FALSE mask?</summary>
+
+The complement includes UNKNOWN (NULL comparison) as well as FALSE. Negating a nullable Boolean expression
+preserves UNKNOWN; complementing a two-valued selection bit does not.
+
+</details>
+
+<details>
+<summary>A second filter reads a selection vector [1, 3, 5, 7]. If only its second entry passes, what index should it emit?</summary>
+
+Emit 3, the original batch position. Emitting the ordinal 1 would fetch an unrelated row when gathering
+another column from the original batch.
+
+</details>
+
+## Summary and further reading
+
+Predication turns a conditional store into an unconditional scratch write plus a conditional cursor advance.
+The committed prefix gives correctness; predictability, extra writes, and the surrounding kernels determine
+performance. Bitmap and SIMD compaction are alternatives when processing groups of rows at once.
+
+- Kenneth A. Ross, [Conjunctive Selection Conditions in Main Memory](https://doi.org/10.1145/543613.543631),
+  PODS 2002: cost-aware selection and short-circuit choices.
+- Peter Boncz, Marcin Zukowski and Niels Nes, [MonetDB/X100: Hyper-Pipelining Query Execution](https://ir.cwi.nl/pub/16497),
+  CIDR 2005: vector processing and selection primitives.
+- [DuckDB v1.4.0 binary executor](https://github.com/duckdb/duckdb/blob/v1.4.0/src/include/duckdb/common/vector_operations/binary_executor.hpp):
+  compare flat and generic selection paths.
+- [Arrow Rust filter kernel](https://arrow.apache.org/rust/src/arrow_select/filter.rs.html):
+  bitmap and slice-based filtering.
+- [Repository lab: branch comparison](https://github.com/unikdahal/learning-guide/blob/main/lab/crates/m02-hardware/examples/branches.rs).
