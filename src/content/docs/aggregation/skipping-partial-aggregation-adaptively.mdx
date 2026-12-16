@@ -2,15 +2,231 @@
 title: "Skipping partial aggregation adaptively"
 description: "Detecting when partial aggregation isn't reducing rows and passing data through."
 level: A
-status: planned
+status: published
 module: "09"
-tableOfContents: false
 sidebar:
   order: 15
-  attrs:
-    data-status: planned
+  attrs: {}
+pagefind: true
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import Figure from '@components/Figure.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="09" slug="skipping-partial-aggregation-adaptively" />
+<ArticleMeta module="09" slug="skipping-partial-aggregation-adaptively" minutes={16} />
+
+## The question
+
+A local hash aggregate is supposed to reduce the amount of data sent to the next stage. But suppose an input partition has a million rows and almost a million distinct grouping keys. Is building a million-entry hash table worth it?
+
+Prerequisites: [grouping semantics](../../relational-model-and-sql/grouping-and-aggregation-semantics/), [partial and final aggregation](../partial-and-final-aggregation/) and [decomposable aggregates](../decomposable-and-holistic-aggregates/). We use an unordered grouped integer SUM and COUNT example, with nullable amounts and non-null string keys. The same idea applies to more aggregates only if the engine supports converting their raw input to the correct intermediate state.
+
+## The idea
+
+Normally each worker accumulates states for its local groups, emits those states, and a downstream final aggregate merges states for the same key. With high local cardinality, the hash lookups, allocation and state updates may achieve almost no reduction.
+
+Let N be the number of rows observed during a probe and G the number of distinct local groups. The ratio G/N is close to zero when local aggregation is effective, and close to one when it is ineffective. A simple adaptive strategy waits until a minimum number of rows have arrived, then bypasses further local hash-table updates if the ratio is sufficiently high. Do not divide by zero on empty input.
+
+Bypass does **not** mean bypassing the final aggregate. It means emitting one valid intermediate state per remaining input row. The already accumulated states must also be emitted exactly once.
+
+<Figure caption="The two paths share the same intermediate schema and final merge. Only the local grouping work is skipped.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 350" role="img" aria-label="Input enters local probe; low ratio keeps aggregating, high ratio flushes and emits singleton states; both paths converge at final merge">
+    <rect class="qe-node" x="83" y="8" width="154" height="34" rx="5" /><text x="160" y="30" text-anchor="middle">Input rows</text>
+    <path class="qe-edge build" d="M160,42 V59 M155,54 L160,59 L165,54" />
+    <rect class="qe-node" x="69" y="60" width="182" height="40" rx="5" /><text x="160" y="85" text-anchor="middle">Probe: G / N</text>
+    <path class="qe-edge" d="M160,100 V117 H78 V148 M73,143 L78,148 L83,143 M160,117 H242 V148 M237,143 L242,148 L247,143" />
+    <text x="78" y="139" text-anchor="middle" class="qe-muted">Low ratio</text><text x="242" y="139" text-anchor="middle" class="qe-muted">High ratio</text>
+    <g class="build"><rect class="qe-batch" x="6" y="150" width="144" height="62" rx="5" /></g>
+    <text x="78" y="175" text-anchor="middle">Keep grouping</text><text x="78" y="195" text-anchor="middle">Emit states</text>
+    <g class="probe"><rect class="qe-batch" x="170" y="150" width="144" height="62" rx="5" /></g>
+    <text x="242" y="172" text-anchor="middle">Flush old states</text><text x="242" y="192" text-anchor="middle">Emit singletons</text>
+    <path class="qe-edge" d="M78,212 V229 H160 M242,212 V229 H160 V248 M155,243 L160,248 L165,243" />
+    <rect class="qe-node" x="58" y="249" width="204" height="36" rx="5" /><text x="160" y="272" text-anchor="middle">Exchange by group key</text>
+    <path class="qe-edge emit" d="M160,285 V303 M155,298 L160,303 L165,298" />
+    <g class="emit"><rect class="qe-batch" x="69" y="305" width="182" height="36" rx="5" /></g><text x="160" y="328" text-anchor="middle">Final merge + result</text>
+  </svg>
+</Figure>
+
+## Worked example: a partition changes mode
+
+Consider the query:
+
+```sql
+SELECT k, SUM(v), COUNT(v), COUNT(*)
+FROM t GROUP BY k ORDER BY k;
+```
+
+Represent each intermediate state by (sum, non-null count, row count). We use zero internally for an empty sum and convert it to SQL NULL when the non-null count is zero. In this example the first four rows are the probe; switch at G/N greater than 0.8. This is an illustrative policy, not an engine's exact default.
+
+| Arrival | k | v | Local mode |
+| --- | --- | ---: | --- |
+| 1 | A | 10 | Probe |
+| 2 | B | NULL | Probe |
+| 3 | C | 7 | Probe |
+| 4 | D | 4 | Probe |
+| 5 | A | 5 | Bypass |
+| 6 | B | NULL | Bypass |
+| 7 | C | 3 | Bypass |
+| 8 | E | 2 | Bypass |
+
+**Step 1.** Four rows create four groups. G/N = 4/4 = 1, exceeding 0.8. The local table contains A (10,1,1), B (0,0,1), C (7,1,1), D (4,1,1).
+
+**Step 2.** Emit those four states and clear the local table. Do not replay the four probe rows: the emitted states already represent them.
+
+**Step 3.** Convert each subsequent row directly to its singleton intermediate state. A NULL value contributes zero to the internal sum and non-null count but one to the row count.
+
+| Key | Flushed state | Bypassed state | Final merged state |
+| --- | --- | --- | --- |
+| A | (10,1,1) | (5,1,1) | (15,2,2) |
+| B | (0,0,1) | (0,0,1) | (0,0,2) |
+| C | (7,1,1) | (3,1,1) | (10,2,2) |
+| D | (4,1,1) | — | (4,1,1) |
+| E | — | (2,1,1) | (2,1,1) |
+
+**Step 4.** Route by grouping key and merge component-wise. There are eight emitted states but only five final groups. An ordinary local aggregate over all eight rows would emit five states. Adaptive bypass can therefore miss later opportunities to reduce rows; the final result still must be identical.
+
+| k | SUM(v) | COUNT(v) | COUNT(*) |
+| --- | ---: | ---: | ---: |
+| A | 15 | 2 | 2 |
+| B | NULL | 0 | 2 |
+| C | 10 | 2 | 2 |
+| D | 4 | 1 | 1 |
+| E | 2 | 1 | 1 |
+
+<Aside type="caution" title="Raw rows are not aggregate states">
+A raw value is not necessarily an intermediate value. AVG needs both sum and non-null count; COUNT(*) needs a state of one per row. An engine must support the singleton-state conversion for every aggregate in the operator, including its filters, NULL rules, and types. DISTINCT, ordering and grouping sets require their own semantics; do not assume they can use this shortcut.
+</Aside>
+
+## In real engines
+
+- [DataFusion 56.0.0 configuration](https://datafusion.apache.org/versions/56.0.0/user-guide/configs.html) documents the probe controls: `datafusion.execution.skip_partial_aggregation_probe_rows_threshold` (100,000) and `datafusion.execution.skip_partial_aggregation_probe_ratio_threshold` (0.8). The decision is local to a partial aggregation partition. See the [grouped hash aggregate source](https://github.com/apache/datafusion/blob/main/datafusion/physical-plan/src/aggregates/row_hash.rs) for the actual state machine and eligibility checks. Defaults and supported aggregates may change by release.
+- [Velox aggregation documentation](https://velox-lib.io/docs/develop/aggregations.html) describes adaptive disabling and [configuration](https://velox-lib.io/docs/configs.html) documents its percentage-based controls. Its [aggregate function contract](https://velox-lib.io/docs/develop/aggregate-functions.html) explains intermediate-state conversion.
+- [DataFusion Comet operator tuning](https://datafusion.apache.org/comet/user-guide/latest/tuning/operators.html) documents the native partial aggregate skip option in Spark workloads. This is not a claim that every Spark aggregate uses the same mechanism.
+
+A final merge may run on a different thread or host. Neither decision changes the need to bring equal grouping keys together, nor does it guarantee output ordering.
+
+## Costs and trade-offs
+
+Let H be the per-row cost of local hashing and updates, S the cost of singleton conversion, B the encoded bytes of a state row, and E the effective cost per byte of moving and merging data. In a simplified model with N remaining rows and G resulting groups:
+
+- Keep aggregating: approximately N × H + G × B × E.
+- Bypass: approximately N × S + N × B × E.
+
+This model omits flush cost, group overlap with earlier states, skew, memory pressure and compression. It predicts bypass is attractive when saved local work exceeds the cost of extra downstream states. It is not a measured performance result.
+
+A low-cardinality partition with 1,000 rows and 10 groups could eliminate 990 state rows by aggregating. One with 1,000 rows and 990 groups saves only 10. A wide AVG or sketch state may be more expensive to move than a raw value. A high-cardinality probe followed by repeated keys (as in the worked example) can make a one-way switch a bad cost decision. No threshold universally wins.
+
+Measure local input/output rows, state bytes, hash CPU, peak memory, shuffle bytes and final merge CPU across several cardinalities and input orders. Compare end-to-end results and runtimes under the same partitioning and aggregate definitions. A skipped operator is not automatically a faster query.
+
+## In Rust
+
+This dependency-free model uses bounded integer values, non-null keys, no filters, and a single partial partition. It demonstrates exactly-once flushing and nullable SUM; it is not a benchmark or a reproduction of an engine's full operator. Save as `adaptive.rs` and run `rustc --test adaptive.rs -o adaptive-test && ./adaptive-test`.
+
+```rust
+use std::collections::BTreeMap;
+
+type State = (i64, u64, u64);
+type Groups = BTreeMap<&'static str, State>;
+type Row = (&'static str, Option<i64>);
+
+fn singleton(v: Option<i64>) -> State {
+    (v.unwrap_or(0), u64::from(v.is_some()), 1)
+}
+
+fn merge(groups: &mut Groups, k: &'static str, s: State) {
+    let a = groups.entry(k).or_default();
+    a.0 += s.0;
+    a.1 += s.1;
+    a.2 += s.2;
+}
+
+fn partial(rows: &[Row], probe: usize, threshold: f64)
+    -> (Vec<(&'static str, State)>, bool)
+{
+    assert!(probe > 0);
+    let mut groups = Groups::new();
+    let mut out = Vec::new();
+    let mut skip = false;
+    for (i, &(k, v)) in rows.iter().enumerate() {
+        let s = singleton(v);
+        if skip {
+            out.push((k, s));
+        } else {
+            merge(&mut groups, k, s);
+            if i + 1 == probe
+                && groups.len() as f64 / probe as f64 > threshold
+            {
+                out.extend(std::mem::take(&mut groups));
+                skip = true;
+            }
+        }
+    }
+    out.extend(groups);
+    (out, skip)
+}
+
+fn finish(states: Vec<(&'static str, State)>) -> Groups {
+    let mut final_groups = Groups::new();
+    for (k, s) in states {
+        merge(&mut final_groups, k, s);
+    }
+    final_groups
+}
+
+fn sql_sum(s: State) -> Option<i64> {
+    (s.1 != 0).then_some(s.0)
+}
+
+#[test]
+fn mixed_modes() {
+    let rows = [
+        ("A", Some(10)), ("B", None), ("C", Some(7)),
+        ("D", Some(4)), ("A", Some(5)), ("B", None),
+        ("C", Some(3)), ("E", Some(2)),
+    ];
+    let (states, skipped) = partial(&rows, 4, 0.8);
+    assert!(skipped);
+    assert_eq!(states.len(), 8);
+    let result = finish(states);
+    let (ordinary, skipped) = partial(&rows, 4, 1.0);
+    assert!(!skipped);
+    assert_eq!(ordinary.len(), 5);
+    assert_eq!(result, finish(ordinary));
+    assert_eq!(result, BTreeMap::from([
+        ("A", (15, 2, 2)), ("B", (0, 0, 2)),
+        ("C", (10, 2, 2)), ("D", (4, 1, 1)),
+        ("E", (2, 1, 1)),
+    ]));
+    assert_eq!(sql_sum(result["B"]), None);
+}
+
+#[test]
+fn repeated_keys_and_empty_input() {
+    let rows = [("A", Some(1)); 4];
+    let (states, skipped) = partial(&rows, 4, 0.8);
+    assert!(!skipped);
+    assert_eq!(states, vec![("A", (4, 4, 4))]);
+    assert_eq!(partial(&[], 4, 0.8), (vec![], false));
+    assert_eq!(partial(&rows[..2], 4, 0.8),
+               (vec![("A", (2, 2, 2))], false));
+    let unique = [("A", None), ("B", Some(0))];
+    let (states, skipped) = partial(&unique, 2, 0.8);
+    assert!(skipped);
+    assert_eq!(states.len(), 2);
+    let result = finish(states);
+    assert_eq!(sql_sum(result["A"]), None);
+    assert_eq!(sql_sum(result["B"]), Some(0));
+}
+```
+
+The assertions distinguish a true zero sum from an all-NULL group, check the switch at end of input, and check that a short input does not trigger the decision. For general numeric types an engine must also preserve its overflow, precision and floating-point semantics.
+
+## Check yourself
+
+1. **Why does a high G/N suggest bypass?** There are nearly as many groups as input rows, so local hashing removes few state rows.
+2. **Why flush before switching?** Those accumulated states contain the already consumed rows. Dropping or replaying them loses or duplicates contributions.
+3. **Can you replace AVG with an average of emitted partial averages?** No; merge the sums and non-null counts, then divide once. Groups can have different sizes.
+4. **If all probe keys are unique but later keys repeat, does skipping give a wrong answer?** No, provided every input contributes exactly once in a valid state and the final merge groups correctly. It may produce more intermediate rows and cost more.
+5. **If one partition skips and another keeps grouping, what must remain compatible?** The grouping key semantics and intermediate schema, including aggregate state types and NULL/filter behavior.
+
+Further reading: [DataFusion configuration](https://datafusion.apache.org/versions/56.0.0/user-guide/configs.html), [Velox aggregations](https://velox-lib.io/docs/develop/aggregations.html), and [DataFusion issue #22405 on cost-aware decisions](https://github.com/apache/datafusion/issues/22405).
