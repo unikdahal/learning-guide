@@ -2,15 +2,294 @@
 title: "Low vs high cardinality grouping"
 description: "Perfect hashing for small domains, cache effects of large tables, and adaptive strategies."
 level: A
-status: planned
+status: published
 module: "09"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="09" slug="low-vs-high-cardinality-grouping" />
+<ArticleMeta module="09" slug="low-vs-high-cardinality-grouping" minutes={15} />
+
+## The question
+
+Why can one billion rows grouped by a four-valued status be easier to aggregate than
+ten million rows grouped by distinct customer IDs? The number of input rows determines
+how many updates we perform; the number of distinct groups determines how much state
+we retain and how scattered those updates may be.
+
+Prerequisites: [grouping semantics](../../relational-model-and-sql/grouping-and-aggregation-semantics/),
+[hash aggregation](../hash-aggregation/) and [aggregation hash table layout](../designing-the-aggregation-hash-table/).
+
+## The idea: count groups, but also measure the domain
+
+Let N be input rows, G the number of distinct group keys actually present, and D
+the number of possible slots in a bounded integer domain. For inclusive bounds
+L and H, D = H − L + 1. Compute the range in a wider integer type, check
+overflow and cap allocation before using it.
+
+For a small, dense domain, map key k directly to slot k − L. This is a simple
+collision-free (perfect) hash: different valid keys cannot share a slot. No
+general-purpose hash or equality probe is needed. Keep an occupancy bit or
+equivalent state per slot so a missing group is not mistaken for a group whose sum is zero.
+
+For sparse or wide domains, a general hash table stores observed keys and their
+states instead of reserving a slot for every possible key. Hash collisions still
+require full key equality checks.
+
+<Figure caption="The same number of observed groups can justify completely different layouts. The sparse table is conceptual, not a prediction of physical hash positions.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 226" role="img" aria-label="Three dense keys zero, one and three occupy three of four slots. Three sparse keys zero, one and one billion use three hash entries rather than a billion slots.">
+    <text x="12" y="19">Dense domain 0–3</text>
+    <g class="build"><rect class="qe-batch" x="12" y="29" width="92" height="28" rx="4" /><text x="58" y="47" text-anchor="middle">0, 1, 3</text></g>
+    <path class="qe-edge" d="M104 43 H127 M121 38 L127 43 L121 48" />
+    <text class="qe-muted" x="138" y="47">slot = key</text>
+    <g class="probe">
+      <rect class="qe-batch" x="12" y="66" width="72" height="32" rx="3" /><text x="48" y="86" text-anchor="middle">0: 4</text>
+      <rect class="qe-batch" x="92" y="66" width="72" height="32" rx="3" /><text x="128" y="86" text-anchor="middle">1: 7</text>
+      <rect class="qe-batch" x="252" y="66" width="72" height="32" rx="3" /><text x="288" y="86" text-anchor="middle">3: 8</text>
+    </g>
+    <rect class="qe-node" x="172" y="66" width="72" height="32" rx="3" /><text x="208" y="86" text-anchor="middle">2: empty</text>
+    <text class="qe-muted" x="12" y="114">G = 3, D = 4</text>
+    <text x="12" y="141">Sparse domain 0–1,000,000,000</text>
+    <g class="probe">
+      <rect class="qe-batch" x="12" y="153" width="70" height="29" rx="3" /><text x="47" y="172" text-anchor="middle">0: 4</text>
+      <rect class="qe-batch" x="90" y="153" width="70" height="29" rx="3" /><text x="125" y="172" text-anchor="middle">1: 7</text>
+      <rect class="qe-batch" x="168" y="153" width="156" height="29" rx="3" /><text x="246" y="172" text-anchor="middle">1,000,000,000: 8</text>
+    </g>
+    <text class="qe-muted" x="12" y="199">G = 3, D = 1,000,000,001</text>
+    <text class="qe-muted" x="12" y="216">Hash storage grows with observed groups.</text>
+  </svg>
+</Figure>
+
+Low G does not imply low D. Three arbitrary 64-bit customer IDs may be a poor
+candidate for direct addressing. A globally consistent dense dictionary can
+change that, but building or translating the dictionary has a cost. Local
+dictionary codes from different batches cannot be combined blindly.
+
+## Worked example: direct addressing
+
+Assume non-null integer keys in the expected domain 0–3 and non-null integer
+amounts. Duplicates must contribute to the same sum. The explicit sort at the
+end is for readable results, not a guarantee of the aggregate operator.
+
+```sql
+WITH orders(status, amount) AS (
+  VALUES (1, 5), (3, 8), (1, 2), (0, 4), (3, 0)
+)
+SELECT status, SUM(amount) AS total
+FROM orders GROUP BY status ORDER BY status;
+```
+
+Each cell below is the sum after consuming that row. A dash means the slot has
+never been seen. The initial state and every update are shown, so no JavaScript
+or animation is necessary.
+
+| Input just consumed | Slot 0 | Slot 1 | Slot 2 | Slot 3 |
+| :-- | --: | --: | --: | --: |
+| None | — | — | — | — |
+| (1, 5) | — | 5 | — | — |
+| (3, 8) | — | 5 | — | 8 |
+| (1, 2) | — | 7 | — | 8 |
+| (0, 4) | 4 | 7 | — | 8 |
+| (3, 0) | 4 | 7 | — | 8 |
+
+Output: (0, 4), (1, 7), (3, 8). There are five inputs but only three groups.
+Slot 2 is not emitted. An actual row (2, 0), by contrast, must create a group
+with sum zero.
+
+If the next row is (1000000000, 6), the bounded array cannot represent it.
+A safe adaptive implementation transfers the three occupied states to a general
+map, then applies the triggering row once. A following (1, −2) must update the
+existing state rather than start another group.
+
+| State | Key 0 | Key 1 | Key 3 | Key 1000000000 |
+| :-- | --: | --: | --: | --: |
+| After transfer | 4 | 7 | 8 | — |
+| After (1000000000, 6) | 4 | 7 | 8 | 6 |
+| After (1, −2) | 4 | 5 | 8 | 6 |
+
+<Aside type="caution" title="SQL correctness">
+Real SQL groups NULL keys together, and SUM ignores NULL amounts but returns NULL
+for a group containing only NULL amounts. For nullable keys reserve a separate
+slot or use a null-aware mapping. For nullable amounts track group presence
+separately from whether a non-null value contributed. Composite keys need a
+collision-free encoding whose full domain product fits the budget. The simplified
+Rust example below intentionally excludes NULLs.
+</Aside>
+
+## Costs and trade-offs
+
+With constant-size states of S bytes, direct addressing allocates roughly
+D × S bytes plus occupancy, while general hashing retains roughly G states plus
+keys, bucket slack, metadata and allocator overhead. Expected lookup for a
+well-sized hash table is constant time, not a worst-case guarantee. Dense
+initialization and scanning all slots at output can take O(D), while the input
+update loop takes O(N).
+
+Consider two estimates, not measurements:
+
+| Workload | N | G | D | State-only estimate (16 bytes per slot or group) |
+| :-- | --: | --: | --: | :-- |
+| Status | 10,000,000 | 4 | 4 | 64 bytes direct |
+| Sparse IDs | 10,000,000 | 4 | 1,000,000,001 | About 14.9 GiB direct; 64 bytes of hash payload |
+| Unique IDs | 10,000,000 | 10,000,000 | Unknown | About 152.6 MiB of hash payload |
+
+These figures exclude keys, table capacity and other overhead. A hot, small
+state array may remain in L1 cache. With a large randomly accessed table,
+cache and TLB misses can dominate the arithmetic. The precise crossover
+depends on state width, locality, CPU cache sizes, key representation,
+load factor and access skew. Even a high-G table can perform well with
+clustered input, and a tiny G can still be expensive for variable-sized
+states such as lists or exact distinct sets.
+
+For parallel execution, each worker can maintain private small states and merge
+them instead of updating shared cache lines. But P workers can replicate up
+to P copies of group state. Hash partitioning distributes groups and can bound
+local working sets; if they still exceed memory, spill or sort-based aggregation
+is an option. Account for temporary memory while merging or switching.
+
+## Adaptive strategies
+
+At planning time estimate G, key range, state width and per-worker memory.
+Choose direct addressing only if a valid mapping and the complete domain fit.
+Otherwise start with a general hash table, or exploit known input ordering
+with streaming sorted aggregation.
+
+At runtime measure new groups per row, allocated bytes, and rows per partial
+group. If an assumption fails, switch representation without dropping state.
+For partial aggregation, G/N near one suggests little row reduction: skipping
+local pre-aggregation can save CPU if downstream final aggregation can accept
+the equivalent input states. This is a different decision from changing the
+hash table representation; the final grouping must still happen.
+
+A possible policy is:
+
+1. Check the domain and memory budget before allocation.
+2. Start in the selected mode and monitor actual memory and cardinality.
+3. On an invalid domain assumption, migrate every occupied state before
+   accepting the out-of-range key; do not replay already consumed rows.
+4. On memory pressure, partition/spill or use a correct sort fallback.
+   Use a one-way switch or hysteresis to avoid oscillation.
+
+SUM and COUNT merge by addition, AVG merges a sum and count rather than
+averages. A more complicated aggregate needs its own valid state transfer or
+combine operation.
+
+## In real engines
+
+- DuckDB's [engine team's account of dimension tables](https://duckdb.org/2026/10/02/dimension-tables)
+  describes choosing a perfect hash aggregate for a sufficiently small key
+  range derived from statistics. Its [grouped aggregation design](https://duckdb.org/2022/03/07/aggregate-hashtable)
+  explains linear probing and separate payload blocks in the general case.
+  Its [external aggregation article](https://duckdb.org/2024/03/29/external-aggregation)
+  explains bounding thread-local table size and spilling when required.
+- Spark's [HashAggregateExec source](https://github.com/apache/spark/blob/master/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/HashAggregateExec.scala)
+  includes sort-fallback metrics and a fallback test hook. This is a different
+  adaptation from our illustrative direct-to-map migration.
+- DataFusion's [28.0.0 grouping implementation write-up](https://datafusion.apache.org/blog/2023/08/05/datafusion_fast_grouping/)
+  describes mapping keys to group indices and storing accumulator state
+  separately. Dense indices can make state storage compact even when the
+  original key domain is sparse. This describes that version, not every release.
+
+## In Rust
+
+Save the following as `grouping.rs` and run
+`rustc --edition=2021 grouping.rs && ./grouping`. No external crates are needed.
+The fixed array illustrates the domain 0–3 only; use the hash-only mode for a
+wide domain. Amounts are i64, with i128 sums to avoid overflow for the small
+fixtures. The example is single-threaded and does not implement memory spilling.
+The sorted return value is for deterministic checking.
+
+```rust title="grouping.rs"
+use std::collections::HashMap;
+
+fn aggregate(rows: &[(u32, i64)], try_dense: bool) -> Vec<(u32, i128)> {
+    let mut dense = try_dense.then_some([None::<i128>; 4]);
+    let mut sparse = HashMap::<u32, i128>::new();
+
+    for &(key, amount) in rows {
+        let value = i128::from(amount);
+        if key < 4 {
+            if let Some(slots) = dense.as_mut() {
+                *slots[key as usize].get_or_insert(0) += value;
+                continue;
+            }
+        }
+
+        // The first out-of-range key migrates all occupied states.
+        if let Some(slots) = dense.take() {
+            for (i, state) in slots.into_iter().enumerate() {
+                if let Some(sum) = state {
+                    sparse.insert(i as u32, sum);
+                }
+            }
+        }
+        *sparse.entry(key).or_insert(0) += value;
+    }
+
+    if let Some(slots) = dense {
+        for (i, state) in slots.into_iter().enumerate() {
+            if let Some(sum) = state {
+                sparse.insert(i as u32, sum);
+            }
+        }
+    }
+
+    let mut result: Vec<_> = sparse.into_iter().collect();
+    result.sort_unstable_by_key(|&(key, _)| key);
+    result
+}
+
+fn main() {
+    let dense = [(1, 5), (3, 8), (1, 2), (0, 4), (3, 0)];
+    let mut mixed = dense.to_vec();
+    mixed.extend([(1_000_000_000, 6), (1, -2)]);
+    let fixtures: &[(&[(u32, i64)], &[(u32, i128)])] = &[
+        (&dense, &[(0, 4), (1, 7), (3, 8)]),
+        (&mixed, &[(0, 4), (1, 5), (3, 8), (1_000_000_000, 6)]),
+        (&[], &[]),
+        (&[(2, 0)], &[(2, 0)]),
+        (&[(3, 7), (3, -7)], &[(3, 0)]),
+        (&[(u32::MAX, 1), (0, 2)], &[(0, 2), (u32::MAX, 1)]),
+    ];
+    for &(rows, expected) in fixtures {
+        assert_eq!(aggregate(rows, true).as_slice(), expected);
+        assert_eq!(aggregate(rows, false).as_slice(), expected);
+    }
+}
+```
+
+The assertions check the exact final keys and values for both paths, including
+an empty input, a present zero, cancellation, migration before an existing
+group update, and an out-of-range first row.
+
+For a reproducible performance experiment, generate N = 1,000,000 rows with
+key i modulo 4, then a second input with key i. Hold the amount and input
+order fixed. Compile with `rustc --edition=2021 -O`, time only the update loop
+(not fixture generation or result sorting), and repeat with shuffled input.
+Report CPU, compiler, input distribution, elapsed time and memory. Hypothesis:
+the small direct array has better locality; the unique-key input allocates much
+more map state. Do not treat the estimated memory table as benchmark results.
+
+## Check yourself
+
+1. **Two keys are 0 and 1,000,000. Is direct addressing automatically cheap?**
+   No. G is two, but D exceeds one million slots. A hash table may be smaller.
+2. **Why can a group with sum zero not be represented by an empty slot?**
+   A present group must be emitted even if its total is zero.
+3. **Why can a large hash table slow down even with constant expected lookup time?**
+   Its random accesses can miss in cache and TLB; constant expected probe
+   count does not imply constant hardware latency.
+4. **What happens to partial sums during a direct-to-hash switch?**
+   Transfer each occupied state once, then process the triggering row once.
+   Preserve the grouping and aggregate semantics.
+5. **Why might an engine skip local aggregation when G/N is close to one?**
+   There is little reduction before the next stage; local lookup and state
+   allocation may cost more than they save. The final aggregate must still
+   compute the same result.
+
+Further reading: the primary engine references above and
+[spilling aggregation](../spilling-aggregation/).
