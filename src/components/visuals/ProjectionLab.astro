@@ -1,0 +1,130 @@
+---
+import { columns, queries, projectionScan } from './projection-model';
+const initial = projectionScan('filtered', true, 3);
+const show = (v: unknown) => v === null ? 'NULL' : String(v);
+---
+<qe-projection class="qe-lab projection-lab not-content">
+  <section class="qe-lab-part">
+    <p class="qe-lab-h">Column-chunk reader · two groups, four rows</p>
+    <div data-controls hidden>
+      <label class="projection-label">Query
+        <select data-query>
+          <option value="filtered">Filter on a hidden column</option>
+          <option value="reordered">Reorder and repeat fields</option>
+          <option value="count">Count rows, no value columns</option>
+        </select>
+      </label>
+      <label class="projection-label"><input type="checkbox" data-push checked /> Enable projection pushdown</label>
+      <div class="qe-lab-row projection-actions">
+        <button type="button" class="qe-lab-btn quiet" data-prev>Previous</button>
+        <button type="button" class="qe-lab-btn" data-next>Next</button>
+        <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
+        <button type="button" class="qe-lab-btn quiet" data-finish>Finish</button>
+      </div>
+    </div>
+    <p class="qe-lab-sql" data-sql>{queries.filtered.sql}</p>
+    <div class="projection-plan">
+      <p><strong>Output positions:</strong> <span data-output-fields>amount</span></p>
+      <p><strong>Required physical fields:</strong> <span data-needed>amount, status</span></p>
+      <p><strong>Scan reads:</strong> <span data-read>amount, status</span></p>
+    </div>
+    <p class="qe-lab-cap">Byte ranges are half-open; sizes are illustrative compressed chunk bytes. Read/skip labels identify the decision without relying on color. Stored values are shown only for processed, read chunks.</p>
+    <div data-groups class="projection-groups">
+      {initial.chunks.map((group,i) => (
+        <section class="projection-group">
+          <h3>Group {i+1} · rows r{i*2+1}, r{i*2+2}</h3>
+          {group.map(c => (
+            <div class:list={['projection-chunk', c.read ? 'is-read' : 'is-skip']}>
+              <div><strong>{c.name}</strong> · {c.read ? 'Read' : 'Skip'}</div>
+              <div>[{c.start}, {c.end}) · {c.bytes} B</div>
+              <div class="projection-values">{c.read ? c.values.map((v,j) => 'r'+(i*2+j+1)+': '+show(v)).join(' · ') : 'Not decoded'}</div>
+            </div>
+          ))}
+        </section>
+      ))}
+    </div>
+    <div class="projection-result">
+      <p data-progress role="status">Step 3/3 · Complete · 24 of 120 data bytes read · 96 bytes avoided.</p>
+      <p><strong>Output so far:</strong> <span data-result>{initial.output.map(r => '('+r.map(show).join(', ')+')').join(' · ')}</span></p>
+    </div>
+    <p class="qe-lab-cap">Model: no row/page pruning; no footer, request or cache cost. COUNT(*) uses trusted group row counts with no deletes or filters; it emits one row at Finish.</p>
+  </section>
+</qe-projection>
+
+<script>
+  import { columns, groups, queries, projectionScan, type Query } from './projection-model';
+  const show = (v: unknown) => v === null ? 'NULL' : String(v);
+  class QeProjection extends HTMLElement {
+    step = 0;
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const select = this.querySelector<HTMLSelectElement>('[data-query]')!;
+      const push = this.querySelector<HTMLInputElement>('[data-push]')!;
+      const button = (key: string) => this.querySelector<HTMLButtonElement>('[data-'+key+']')!;
+      const restart = () => { this.step = 0; this.render(); };
+      select.addEventListener('change', restart);
+      push.addEventListener('change', restart);
+      button('prev').addEventListener('click', () => { this.step = Math.max(0, this.step-1); this.render(); });
+      button('next').addEventListener('click', () => { this.step = Math.min(3, this.step+1); this.render(); });
+      button('finish').addEventListener('click', () => { this.step = 3; this.render(); });
+      button('reset').addEventListener('click', () => { select.value='filtered'; push.checked=true; restart(); });
+      this.render();
+      this.querySelector<HTMLElement>('[data-controls]')!.hidden = false;
+    }
+    render() {
+      const query = this.querySelector<HTMLSelectElement>('[data-query]')!.value as Query;
+      const push = this.querySelector<HTMLInputElement>('[data-push]')!.checked;
+      const q = queries[query];
+      const state = projectionScan(query, push, this.step);
+      const set = (key: string, value: string) => { this.querySelector('[data-'+key+']')!.textContent = value; };
+      set('sql', q.sql);
+      set('output-fields', q.output.join(', '));
+      set('needed', q.needed.join(', ') || 'none (row counts only)');
+      set('read', (push ? q.needed : columns.map(c => c.name)).join(', ') || 'none');
+      const container = this.querySelector<HTMLElement>('[data-groups]')!;
+      const node = (tag: string, value: string, cls = '') => {
+        const el = document.createElement(tag); el.textContent = value; el.className = cls; return el;
+      };
+      container.replaceChildren(...state.chunks.map((group,i) => {
+        const section = node('section', '', 'projection-group'+(this.step===i+1?' active':''));
+        section.append(node('h3', 'Group '+(i+1)+' · rows r'+(i*2+1)+', r'+(i*2+2)));
+        for (const c of group) {
+          const status = c.processed ? c.read ? (c.required?'Read · needed':'Read · unused') : 'Skip' : c.read ? 'Pending read' : 'Pending skip';
+          const card = node('div', '', 'projection-chunk '+(c.processed ? c.read ? 'is-read' : 'is-skip' : ''));
+          card.append(node('div', c.name+' · '+status), node('div', '['+c.start+', '+c.end+') · '+c.bytes+' B'),
+            node('div', c.processed && c.read ? c.values.map((v,j) => 'r'+(i*2+j+1)+': '+show(v)).join(' · ') : c.processed ? 'Not decoded' : 'Awaiting group', 'projection-values'));
+          section.append(card);
+        }
+        return section;
+      }));
+      const processedFull = Math.min(groups.length, this.step) * (state.fullBytes / groups.length);
+      const action = ['Plan: collect dependencies', 'Group 1 processed', 'Group 2 processed', 'Complete'][this.step];
+      set('progress', 'Step '+this.step+'/3 · '+action+' · '+state.bytes+' of '+processedFull+' processed-group data bytes read · '+(processedFull-state.bytes)+' bytes avoided.');
+      set('result', query === 'count' && this.step < 3 ? state.count+' rows counted so far (no output yet)' : state.output.map(r => '('+r.map(show).join(', ')+')').join(' · ') || 'No rows yet');
+      this.querySelector<HTMLButtonElement>('[data-prev]')!.disabled = this.step===0;
+      this.querySelector<HTMLButtonElement>('[data-next]')!.disabled = this.step===3;
+      this.querySelector<HTMLButtonElement>('[data-finish]')!.disabled = this.step===3;
+    }
+  }
+  if (!customElements.get('qe-projection')) customElements.define('qe-projection', QeProjection);
+</script>
+
+<style is:global>
+  .projection-lab .projection-label { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .6rem 0; }
+  .projection-lab select { max-width: 100%; background: var(--sl-color-black); color: var(--sl-color-white); border: 1px solid var(--sl-color-gray-4); padding: .4rem; border-radius: 5px; }
+  .projection-lab .projection-actions { flex-wrap: wrap; gap: .4rem; }
+  .projection-lab :is(button,select,input):focus-visible { outline: 2px solid var(--sl-color-accent); outline-offset: 3px; }
+  .projection-lab .projection-plan { display: grid; gap: .3rem; padding: .6rem; background: var(--sl-color-black); border-radius: 6px; overflow-wrap: anywhere; }
+  .projection-lab .projection-plan p { margin: 0; }
+  .projection-lab .projection-groups { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr)); gap: .7rem; }
+  .projection-lab .projection-group { display: grid; gap: .35rem; padding: .5rem; border: 1px solid var(--sl-color-gray-5); border-radius: 6px; min-width: 0; }
+  .projection-lab .projection-group.active { outline: 2px solid var(--sl-color-accent); outline-offset: 1px; }
+  .projection-lab .projection-group h3 { font-size: .85rem; margin: 0; }
+  .projection-lab .projection-chunk { padding: .45rem .55rem; border: 1px solid var(--sl-color-gray-5); border-left: .3rem solid var(--sl-color-gray-4); border-radius: 4px; font-size: .78rem; overflow-wrap: anywhere; min-height: 4.6rem; }
+  .projection-lab .projection-chunk.is-read { border-left-color: var(--qe-series-2); background: color-mix(in srgb,var(--qe-series-2) 10%,transparent); }
+  .projection-lab .projection-chunk.is-skip { border-left-style: dashed; }
+  .projection-lab .projection-values { font-family: var(--sl-font-mono); font-size: .75rem; }
+  .projection-lab .projection-result { margin-top: .8rem; border: 1px solid var(--sl-color-gray-5); border-left: .3rem solid var(--qe-series-3); padding: .6rem; border-radius: 6px; overflow-wrap: anywhere; }
+  .projection-lab .projection-result p { margin: .2rem 0; }
+</style>
