@@ -1,16 +1,199 @@
 ---
 title: "Arrow IPC and Arrow Flight"
-description: "The IPC stream and file formats, and Flight as RPC for moving record batches between processes."
+description: "Follow two record batches from memory through IPC files and streams to a Flight RPC client."
 level: I
-status: planned
+status: published
 module: "03"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 17
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="03" slug="arrow-ipc-and-arrow-flight" />
+<ArticleMeta module="03" slug="arrow-ipc-and-arrow-flight" minutes={16} lab="m03-representation/examples/ipc_roundtrip.rs" />
+
+Prerequisites: [Arrow physical layout](../arrow-physical-layout/) and [Arrow as an in-memory standard](../apache-arrow-the-columnar-in-memory-standard/). We use a fixed schema, ordinary Int32 and nullable Utf8 arrays, no dictionaries, no compression, and two batches. No sort or deduplication is performed by the transport.
+
+## The question
+
+A query engine has already computed its result as Arrow record batches. How can a different process reconstruct those arrays without parsing each value as text? How does that change when the receiver is across a network?
+
+Arrow IPC (inter-process communication) describes how to serialize arrays and their metadata. Flight is a data service protocol that transports Arrow messages over RPC. Neither is a query execution algorithm.
+
+## The idea: describe the buffers, then carry them
+
+A batch needs more than a sequence of bytes. The receiver must know column types, array lengths, null counts and where each buffer begins. IPC represents the schema and batch metadata using FlatBuffers; the batch body holds the buffers with appropriate padding. Array metadata describes positions and lengths relative to the message body rather than process-local pointers.
+
+<Figure caption="One record batch: metadata describes the layout; the body carries the actual column buffers. Padding and field-node details are omitted here.">
+  <svg class="qe-diagram" width="350" viewBox="0 0 350 212" role="img" aria-label="Schema and batch metadata above an integer values buffer and string validity, offsets and bytes buffers.">
+    <rect class="qe-node" x="12" y="8" width="326" height="30" rx="5" />
+    <text x="175" y="27" text-anchor="middle">Schema: id Int32, name Utf8?</text>
+    <rect class="qe-node" x="12" y="50" width="326" height="34" rx="5" />
+    <text x="175" y="64" text-anchor="middle">Batch metadata: 2 rows</text>
+    <text x="175" y="77" text-anchor="middle" class="qe-muted">buffer offsets and lengths</text>
+    <path class="qe-edge" d="M175 84 V99 M170 94 L175 99 L180 94" />
+    <g class="build">
+      <rect class="qe-batch" x="12" y="104" width="326" height="32" rx="4" />
+      <text x="175" y="124" text-anchor="middle">id values: 10, 20</text>
+    </g>
+    <g class="probe">
+      <rect class="qe-batch" x="12" y="145" width="100" height="44" rx="4" />
+      <rect class="qe-batch" x="119" y="145" width="112" height="44" rx="4" />
+      <rect class="qe-batch" x="238" y="145" width="100" height="44" rx="4" />
+      <text x="62" y="161" text-anchor="middle">Validity</text><text x="62" y="178" text-anchor="middle">1, 0</text>
+      <text x="175" y="161" text-anchor="middle">Offsets</text><text x="175" y="178" text-anchor="middle">0, 2, 2</text>
+      <text x="288" y="161" text-anchor="middle">Bytes</text><text x="288" y="178" text-anchor="middle">AB</text>
+    </g>
+    <text class="qe-muted" x="175" y="205" text-anchor="middle">name buffers (logical contents)</text>
+  </svg>
+</Figure>
+
+For modern IPC encapsulation, a message begins with a continuation indicator and a little-endian metadata length; the padded metadata precedes the padded body. The schema message has no data body. The metadata for a batch describes buffers in schema traversal order, including nested children when relevant. Dictionary-encoded arrays can also require dictionary messages before dependent record batches. A reader must honor the declared metadata version and validate lengths and boundaries.
+
+## Worked example: two batches
+
+| Batch | id | name |
+| --- | ---: | --- |
+| A | 10 | AB |
+| A | 20 | NULL |
+| B | 30 | C |
+| B | 40 | empty string |
+
+The integer field is non-nullable; the string field is nullable. Follow the string field through serialization:
+
+| Logical buffer | Batch A | Batch B |
+| --- | --- | --- |
+| Validity, in row order | 1, 0 | 1, 1 (may be omitted) |
+| Offsets, in bytes | 0, 2, 2 | 0, 1, 1 |
+| UTF-8 bytes | AB | C |
+
+The equal offsets in A's second row do not mean an empty string: the validity bit is zero. In B the same pattern at offsets 1 and 1 means a valid empty string. When stored, the first two validity bits of A occupy the low two bits of the first bitmap byte. Each Int32 buffer has 8 logical bytes, each string offset buffer has 12, and A has 2 string bytes plus one logical bitmap byte. These are payload sizes, not file sizes; metadata and padding add overhead.
+
+## Stream or file?
+
+<Figure caption="Both IPC forms carry batches A and B. The file footer indexes message blocks; the stream reader advances sequentially. Boxes are logical structures, not byte-scale drawings.">
+  <svg class="qe-diagram" width="350" viewBox="0 0 350 280" role="img" aria-label="Side-by-side stream schema, A, B, end and file magic, schema, A, B, footer and trailer with footer references to both batches.">
+    <text x="85" y="15" text-anchor="middle">IPC stream</text><text x="265" y="15" text-anchor="middle">IPC file</text>
+    <rect class="qe-node" x="10" y="42" width="150" height="29" rx="4" /><text x="85" y="61" text-anchor="middle">Schema</text>
+    <g class="build"><rect class="qe-batch" x="10" y="82" width="150" height="32" rx="4" /><text x="85" y="103" text-anchor="middle">Batch A</text></g>
+    <g class="probe"><rect class="qe-batch" x="10" y="125" width="150" height="32" rx="4" /><text x="85" y="146" text-anchor="middle">Batch B</text></g>
+    <rect class="qe-node" x="10" y="168" width="150" height="30" rx="4" /><text x="85" y="187" text-anchor="middle">EOS or stream close</text>
+    <path class="qe-edge" d="M85 71 V82 M85 114 V125 M85 157 V168" />
+    <rect class="qe-node" x="190" y="20" width="150" height="20" rx="4" /><text x="265" y="34" text-anchor="middle">ARROW1 + padding</text>
+    <rect class="qe-node" x="190" y="42" width="150" height="29" rx="4" /><text x="265" y="61" text-anchor="middle">Schema</text>
+    <g class="build"><rect class="qe-batch" x="190" y="82" width="126" height="32" rx="4" /><text x="253" y="103" text-anchor="middle">Batch A</text></g>
+    <g class="probe"><rect class="qe-batch" x="190" y="125" width="126" height="32" rx="4" /><text x="253" y="146" text-anchor="middle">Batch B</text></g>
+    <rect class="qe-node" x="190" y="168" width="126" height="24" rx="4" /><text x="253" y="184" text-anchor="middle">EOS</text>
+    <g class="emit"><rect class="qe-batch" x="190" y="198" width="126" height="36" rx="4" /><text x="253" y="213" text-anchor="middle">Footer</text><text x="253" y="227" text-anchor="middle">schema + blocks</text></g>
+    <path class="qe-edge emit" d="M316 216 H330 V98 H316 M330 141 H316 M321 93 L316 98 L321 103 M321 136 L316 141 L321 146" />
+    <rect class="qe-node" x="190" y="242" width="150" height="30" rx="4" /><text x="265" y="255" text-anchor="middle">Footer length</text><text x="265" y="267" text-anchor="middle">+ ARROW1</text>
+  </svg>
+</Figure>
+
+**Stream:** the producer emits a schema, then batches (and dictionary messages if needed). A consumer can start after the first complete batch, without waiting for the last batch. An explicit end-of-stream marker or normal closure terminates the stream. A socket or pipe need not support seeking.
+
+**File:** leading and trailing magic bytes identify the format. The trailer lets a seekable reader locate the footer, whose schema and block index let it find batch B without decoding A. The file writer must finish the footer before this access pattern is available. Dictionary dependencies still matter. Seeking to a batch is not the same as indexing arbitrary rows by a predicate.
+
+For A and B, both forms decode the same four rows in the same batch order. The format changes access, not the values.
+
+## Flight: from a descriptor to a batch stream
+
+Flight uses gRPC methods and Arrow IPC metadata and data bodies. It is not simply an IPC file sent as one RPC response. Consider a service exposing the four rows above under a descriptor named sales.
+
+<Figure caption="Example download with one endpoint; the metadata server and data server may be different processes. Read top to bottom.">
+  <svg class="qe-diagram" width="350" viewBox="0 0 350 238" role="img" aria-label="Client sends GetFlightInfo sales to server, receives ticket T, sends DoGet T, receives schema then batches A and B.">
+    <rect class="qe-node" x="9" y="8" width="90" height="26" rx="4" /><text x="54" y="25" text-anchor="middle">Client</text>
+    <rect class="qe-node" x="251" y="8" width="90" height="26" rx="4" /><text x="296" y="25" text-anchor="middle">Service</text>
+    <path class="qe-edge" d="M54 34 V230 M296 34 V230" stroke-dasharray="4 4" />
+    <text x="175" y="53" text-anchor="middle">GetFlightInfo(sales)</text>
+    <path class="qe-edge build" d="M54 59 H296 M289 54 L296 59 L289 64" />
+    <text x="175" y="80" text-anchor="middle">FlightInfo: ticket T</text>
+    <path class="qe-edge" d="M296 86 H54 M61 81 L54 86 L61 91" />
+    <text x="175" y="107" text-anchor="middle">DoGet(T)</text>
+    <path class="qe-edge build" d="M54 113 H296 M289 108 L296 113 L289 118" />
+    <text x="175" y="134" text-anchor="middle">Schema</text>
+    <path class="qe-edge probe" d="M296 140 H54 M61 135 L54 140 L61 145" />
+    <text x="175" y="161" text-anchor="middle">Batch A: 2 rows</text>
+    <path class="qe-edge probe" d="M296 167 H54 M61 162 L54 167 L61 172" />
+    <text x="175" y="188" text-anchor="middle">Batch B: 2 rows</text>
+    <path class="qe-edge emit" d="M296 194 H54 M61 189 L54 194 L61 199" />
+    <text x="175" y="215" text-anchor="middle">RPC completes</text>
+    <path class="qe-edge" d="M296 221 H54 M61 216 L54 221 L61 226" />
+  </svg>
+</Figure>
+
+1. The client sends a path or command descriptor to GetFlightInfo. The service returns metadata including endpoints and tickets.
+2. The client passes a ticket to DoGet at a suitable endpoint. A ticket is opaque; the client must not infer its meaning or assume it can be reused indefinitely.
+3. The response supplies a schema and data messages; the client decodes A, then B. It can hand A to its consumer while B is still arriving.
+4. Normal RPC completion marks a successful download. A partial stream followed by an error is not a complete query result.
+
+A FlightInfo may contain multiple endpoints, each describing part of a result; multiple locations within an endpoint are alternatives, not additional partitions. Clients can read independent endpoints concurrently when the ordering contract permits it. Ordered results require honoring the endpoint order when indicated; parallel completion order is not necessarily SQL result order.
+
+Other RPCs include DoPut for uploading batches, DoExchange for bidirectional communication, GetSchema for obtaining schema metadata, and ListFlights for discovery. Applications decide what operations their server supports.
+
+## In real engines
+
+DataFusion operators already exchange Arrow record batches in memory. A Flight service can expose an execution stream to a remote consumer without first converting every row to a separate application object. It must still implement admission control, authentication, cancellation, and error propagation. The transport does not choose a join strategy, or provide a transaction by itself.
+
+[Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html) standardizes SQL-oriented commands on Flight, including statement queries, prepared statements and database metadata. For example, a statement query is submitted as a command descriptor and its result is retrieved using Flight tickets. [ADBC](https://arrow.apache.org/adbc/) is a database connectivity API; a Flight SQL driver can implement it, but ADBC is not itself a wire protocol.
+
+## Costs and trade-offs
+
+| Choice | Useful when | Cost or constraint |
+| --- | --- | --- |
+| IPC stream | Incremental pipeline or pipe | Sequential access |
+| IPC file | Seekable snapshot or local exchange | Footer must be finished |
+| Flight | Remote streaming or partitioned retrieval | RPC setup, network, server resources |
+| Parquet | Durable analytical storage | Decode into execution arrays |
+
+The main opportunity is avoiding row-to-column conversion at a columnar consumer. Actual savings depend on how the producer and consumer represent data, batch sizing, compression, network bandwidth and RPC implementation. Small batches increase per-message overhead; huge batches increase peak memory, latency before first output and pressure on flow control. Backpressure limits outstanding data, but does not by itself bound all application buffering.
+
+<Aside type="caution" title="Arrow format is not a zero-copy guarantee">
+A local uncompressed IPC file may be memory-mapped and its aligned buffers referenced directly by a compatible reader. Crossing the network generally involves receiving bytes into memory; TLS, decompression, alignment or incompatible layouts may add copies. See [what zero-copy really means](../what-zero-copy-really-means/).
+</Aside>
+
+## In Rust: round-trip the example
+
+From the lab directory:
+
+```sh
+cargo run --locked -p m03-representation --example ipc_roundtrip
+```
+
+The [example source](https://github.com/unikdahal/learning-guide/blob/main/lab/crates/m03-representation/examples/ipc_roundtrip.rs) uses the lab's DataFusion Arrow dependency. It writes both formats to in-memory byte vectors, reads them back, and asserts the schema, batch boundaries and every value, including the distinction between NULL and the empty string. It also checks direct access to the second file batch. No network service is needed. The expected result is four rows in two batches in each form; this is a correctness exercise, not a throughput benchmark.
+
+## Check yourself
+
+<details>
+<summary>Why do both NULL and the empty string have equal adjacent offsets in the worked example?</summary>
+Offsets identify the byte range, not validity. A NULL slot has a cleared validity bit, whereas the empty string is valid and has zero bytes.
+</details>
+
+<details>
+<summary>You need the second batch from a large local artifact without scanning the first. Which form helps?</summary>
+An IPC file: the footer's block locations support seeking to the desired batch. A stream normally needs sequential consumption.
+</details>
+
+<details>
+<summary>A Flight endpoint advertises two alternative locations. Should you download both?</summary>
+No. Choose a suitable location for that endpoint. Different endpoints describe distinct portions of the result.
+</details>
+
+<details>
+<summary>DoGet delivers A but fails before B. Can you report the query as successful?</summary>
+No. A is a partial result. Propagate the failure and use only the server's documented retry or re-execution contract.
+</details>
+
+<details>
+<summary>Does using Arrow Flight instead of a row-oriented transport prove that there are no memory copies?</summary>
+No. It can eliminate conversions, but transport, encryption, decompression and receiver layout may still require copies.
+</details>
+
+## Further reading
+
+- Apache Arrow [columnar format and IPC](https://arrow.apache.org/docs/format/Columnar.html).
+- Apache Arrow [Flight RPC specification](https://arrow.apache.org/docs/format/Flight.html).
+- Apache Arrow [Flight SQL specification](https://arrow.apache.org/docs/format/FlightSql.html).
+- [Arrow Rust IPC implementation](https://github.com/apache/arrow-rs/tree/main/arrow-ipc).
