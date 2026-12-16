@@ -1,16 +1,284 @@
 ---
 title: "Vectorized aggregate updates"
-description: "Computing group indexes for a batch, then updating accumulators column by column."
+description: "Compute dense group indexes once per batch, then scatter values into independent accumulator columns."
 level: A
-status: planned
+status: published
 module: "09"
-tableOfContents: false
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
+pagefind: true
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import VectorAggregateLab from '@components/visuals/VectorAggregateLab.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="09" slug="vectorized-aggregate-updates" />
+## The question
+
+A query asks for three aggregates per customer. The input arrives in columnar batches, perhaps thousands of rows at a time. Should the engine hash the customer key once for every aggregate? Should it turn the batch back into individual rows, dispatching a virtual function for every value? Neither is necessary.
+
+The key idea is to separate **finding the group** from **updating its state**. First compute a dense group index for each input row. Then let each aggregate run its own tight loop over that index vector and its argument columns. Group identity is shared; aggregate state is not.
+
+**Prerequisites:** SQL GROUP BY, hash tables, Arrow-style arrays and validity bits, and partial/final aggregation. See [hash aggregation](../hash-aggregation/) and [partial and final aggregation](../partial-and-final-aggregation/). We will use one nullable string key and nullable signed integer amounts; examples use small exact integers and make no assumption about SQL output order.
+
+## The idea: one lookup, many updates
+
+A hash table maps distinct *keys* to group IDs. An ID is a dense integer slot, not a hash value or necessarily a bucket offset. When a new key arrives, allocate a slot and initialize all accumulator states. When a familiar key arrives, return its existing ID. A hash collision still requires a key equality check.
+
+<Figure caption="A batch is interned once. The resulting group-index vector is reused by independent aggregate kernels; only the final emission combines their states into rows.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 220" role="img" aria-label="Keys flow into group interning, which produces group indices. Indices and amount values flow into SUM and COUNT state columns, then final output.">
+    <g class="build">
+      <rect class="qe-batch" x="8" y="8" width="148" height="30" rx="5" />
+      <text x="82" y="27" text-anchor="middle">keys [A, B, A, …]</text>
+      <path class="qe-edge" d="M82 38 V56 l-4 -5 m4 5 l4 -5" />
+      <rect class="qe-batch" x="8" y="58" width="148" height="30" rx="5" />
+      <text x="82" y="77" text-anchor="middle">intern → [0,1,0,…]</text>
+    </g>
+    <g class="probe">
+      <rect class="qe-batch" x="184" y="58" width="148" height="30" rx="5" />
+      <text x="258" y="77" text-anchor="middle">amount + validity</text>
+      <path class="qe-edge" d="M82 88 V104 H170 V121 M258 88 V104 H170 M82 104 V121 l-4 -5 m4 5 l4 -5 M258 104 V121 l-4 -5 m4 5 l4 -5" />
+      <rect class="qe-batch" x="8" y="123" width="148" height="30" rx="5" />
+      <text x="82" y="142" text-anchor="middle">SUM slots</text>
+      <rect class="qe-batch" x="184" y="123" width="148" height="30" rx="5" />
+      <text x="258" y="142" text-anchor="middle">COUNT slots</text>
+    </g>
+    <g class="emit">
+      <path class="qe-edge" d="M82 153 V168 H170 M258 153 V168 H170 V183 l-4 -5 m4 5 l4 -5" />
+      <rect class="qe-batch" x="96" y="185" width="148" height="30" rx="5" />
+      <text x="170" y="204" text-anchor="middle">result rows</text>
+    </g>
+  </svg>
+</Figure>
+
+The mapping for a batch of length B has B entries. Every entry is in the interval from zero (inclusive) to the current number of groups G (exclusive). Two rows with equal grouping keys must map to the same slot. Conversely, distinct keys must not alias. A group ID is local to the aggregation state: a later batch can reuse it, but a different partition may assign a different ID to the same key.
+
+The group table owns keys. The accumulator may store a structure of arrays: a contiguous SUM array, a seen bitmap or Boolean array, a COUNT array, and so on. Each kernel receives an input argument array, the group-index array, an optional aggregate filter, and the total number of groups. New slots must be initialized even for rows whose aggregate input is NULL or rejected by a filter.
+
+This is a **scatter** operation: read input lane i sequentially, but update state at index g[i]. It is vectorized in the batch-processing sense, not necessarily a single SIMD scatter-add instruction. Repeated destination indices are legal and must accumulate, not overwrite.
+
+## Worked example
+
+Consider the query (row IDs below are illustrative, not part of the query):
+
+```sql
+SELECT region, SUM(amount), COUNT(amount), COUNT(*)
+FROM sales
+GROUP BY region;
+```
+
+| Lane | region | amount | Group ID |
+| ---: | --- | ---: | ---: |
+| 0 | A | 10 | 0 |
+| 1 | B | NULL | 1 |
+| 2 | A | -3 | 0 |
+| 3 | NULL | 5 | 2 |
+| 4 | B | 0 | 1 |
+| 5 | NULL | NULL | 2 |
+
+All six rows survive grouping. SQL GROUP BY treats NULL grouping keys as one group; this is not the same as the SQL comparison NULL = NULL, which is UNKNOWN.
+
+### Pass 1 — intern the keys
+
+Start with an empty map. Lane 0 inserts A at slot 0; lane 1 inserts B at slot 1; lane 2 finds A; lane 3 inserts the NULL key at slot 2; lanes 4 and 5 reuse B and NULL. The completed index vector is `[0, 1, 0, 2, 1, 2]`. Every state column now has three slots.
+
+### Pass 2 — SUM(amount)
+
+Initialize numeric sums to zero and separate seen flags to false. At each valid lane, add the amount to its slot and set the corresponding seen flag. A NULL amount does not read or add the underlying physical value.
+
+| After lane | Raw sums [0,1,2] | Seen flags [0,1,2] |
+| --- | --- | --- |
+| start | [0,0,0] | [F,F,F] |
+| 0 | [10,0,0] | [T,F,F] |
+| 1 | [10,0,0] | [T,F,F] |
+| 2 | [7,0,0] | [T,F,F] |
+| 3 | [7,0,5] | [T,F,T] |
+| 4 | [7,0,5] | [T,T,T] |
+| 5 | [7,0,5] | [T,T,T] |
+
+Notice that B's valid zero changes its flag even though the raw sum stays zero. Without this flag, an all-NULL group and a group summing to zero would be indistinguishable.
+
+### Pass 3 — COUNT
+
+Reuse the same indexes. COUNT(amount) increments only for valid amounts; COUNT(*) increments for every row. For teaching, the interactive model computes both in the same pass; an engine can instead dispatch two independent aggregate kernels. Neither needs to hash the group key again.
+
+| After lane | COUNT(amount) | COUNT(*) |
+| --- | --- | --- |
+| start | [0,0,0] | [0,0,0] |
+| 0 | [1,0,0] | [1,0,0] |
+| 1 | [1,0,0] | [1,1,0] |
+| 2 | [2,0,0] | [2,1,0] |
+| 3 | [2,0,1] | [2,1,1] |
+| 4 | [2,1,1] | [2,2,1] |
+| 5 | [2,1,1] | [2,2,2] |
+
+### Explore the state transitions
+
+Predict the destination slot before pressing Next. Compare the all-NULL scenario with the mixed batch: B's valid zero is different from a NULL SUM. Try the hot group to observe repeated destinations, or empty input to see why grouped aggregation emits no rows.
+
+<VectorAggregateLab />
+
+### Pass 4 — emit
+
+After all relevant batches have been processed, materialize keys and aggregate results in the same slot order (or apply a shared permutation). The final SUM is NULL if its seen flag is false. COUNT is never NULL.
+
+| region | SUM(amount) | COUNT(amount) | COUNT(*) |
+| --- | ---: | ---: | ---: |
+| A | 7 | 2 | 2 |
+| B | 0 | 1 | 2 |
+| NULL | 5 | 1 | 2 |
+
+Without ORDER BY this ordering is not guaranteed. A later batch may add more groups or update existing ones, so emitting before the relevant input ends would be incorrect unless the engine can prove a group complete or is explicitly emitting partial state.
+
+## Correctness invariants and edge cases
+
+For each aggregate, its state after processing a prefix of lanes must equal the fold of precisely those lanes assigned to that group that qualify for that aggregate. This inductive invariant starts with the identity state, is preserved by every update, and implies the final result.
+
+- **Duplicate keys:** process every lane. A vector scatter of independently computed sums into repeated slots loses updates if it uses last-writer-wins stores.
+- **NULL grouping keys:** intern them as equal for grouping. A NULL argument is a separate question governed by the aggregate.
+- **Aggregate FILTER:** only TRUE updates the filtered aggregate. FALSE and UNKNOWN are skipped. The group must still exist even when all filters reject its rows. Different aggregates may have different masks.
+- **Empty input:** grouped aggregation with a nonempty GROUP BY list returns zero rows. Ungrouped aggregation creates one state even with no input: COUNT is zero and SUM is NULL.
+- **Multiple batches:** keep group lookup and states across batches. If a state table compacts or emits a subset, it must remap all surviving IDs consistently; never retain stale indexes.
+- **Partial merge:** local group IDs are not global. Re-intern the partial keys in the destination table, then combine states. For AVG, merge sums and counts, not averages; for COUNT, add partial counts instead of counting partial rows.
+- **Overflow and floating point:** the example uses checked i64 sums. Production SQL engines have different type widening, error and overflow rules; floating-point addition is not associative, and changing accumulation order may change low bits.
+- **DISTINCT and order-sensitive functions:** a SUM/COUNT update is not a general implementation of DISTINCT or ordered aggregates. Additional per-group structures or ordering are required.
+
+<Aside type="caution" title="The repeated-index trap">
+  Suppose two SIMD lanes both target slot 0, containing 10. One lane adds 2 and one adds 3. If both load 10 and scatter 12 and 13, one contribution is lost. The result must be 15. Use ordered scalar updates, conflict detection and reduction, private lane states with a correct merge, or another conflict-safe strategy.
+</Aside>
+
+## In real engines
+
+**Apache DataFusion 50.0.0.** The grouped hash aggregation stream in [row_hash.rs](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/aggregates/row_hash.rs) interns evaluated group values into a reusable `current_group_indices` vector. It obtains the total group count and loops over accumulators, invoking `update_batch` for raw input or `merge_batch` for intermediate states. The [GroupsAccumulator contract](https://github.com/apache/datafusion/blob/50.0.0/datafusion/expr-common/src/groups_accumulator.rs) explicitly accepts the index vector, optional filter and group count. This is the closest match to the teaching model. The exact accumulator storage, null handling and optimized path depend on the aggregate and type.
+
+**DuckDB v1.4.0.** [GroupedAggregateHashTable](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/aggregate_hashtable.cpp) uses vectors of group-state addresses rather than requiring every state access to be through a dense integer slot. Its dictionary path finds or creates groups for unique dictionary entries, caches their aggregate addresses, maps each input lane to an address, and invokes aggregate updates. The shared idea is separating group resolution from state updates; the memory representation is different.
+
+**Apache Spark v3.5.8.** [HashAggregateExec.scala](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/HashAggregateExec.scala) includes generated keyed consumption through `doConsumeWithKeys` and specialized aggregation maps. Its whole-stage codegen path can fuse grouping lookup and updates into generated row processing rather than exposing the same group-index-vector interface as DataFusion. Batch vectorization and code generation attack related overheads with different execution contracts.
+
+## Costs and trade-offs
+
+Let N be input rows, G groups, B rows per batch and K aggregates. With expected constant-time hashing of fixed-width keys, group resolution costs expected O(N); K ordinary update loops cost O(NK). Finalization costs O(GK). Variable-length key hashing and equality add key-byte costs; pathological collisions can increase lookup costs. The group-index scratch space costs O(B), and fixed-size state costs O(GK), in addition to key storage and hash-table overhead.
+
+For a 1,024-row batch with three aggregates, the teaching model resolves 1,024 group IDs instead of 3,072 if each aggregate independently looked up every key. This is a count of logical lookups, **not a measured 3× speedup**: a fused row-at-a-time implementation may also resolve each key only once. On a 64-bit platform, 1,024 usize indexes occupy 8 KiB, excluding capacity overhead.
+
+| Situation | Likely effect (hypothesis) |
+| --- | --- |
+| Few hot groups | State stays cache-resident; repeated dependencies can limit instruction-level parallelism. |
+| Many random groups | State scatter becomes less local; cache and TLB misses can dominate. |
+| Many simple aggregates | Reuse of the group mapping is valuable; each kernel has a predictable type and control flow. |
+| One aggregate, tiny batches | Extra mapping writes and passes may outweigh dispatch savings compared with fused execution. |
+| Large or variable states | Memory allocation and pointer chasing can overwhelm the benefit. |
+
+Contiguous argument loads and bitmap reads are friendly to CPU caches. The scattered state writes are less predictable. A structure-of-arrays layout lets a SUM pass touch SUM state without pulling in unrelated aggregate fields, while a row-state layout can be advantageous when a fused kernel updates several fields together.
+
+Parallel workers normally build private tables or own disjoint partitions to avoid shared-write contention; repartition or merge states later. Network traffic is governed by the number and size of emitted partial groups, not by vectorization alone. Memory limits may require partitioning/spilling or adaptive strategies; a batch-sized scratch vector does not cap total group-state memory.
+
+## In Rust
+
+This standalone standard-library example models the same input and output. It deliberately retains the group map across the two batches, keeps the SUM seen flag independent of COUNT, and uses separate aggregate passes. It is a small correctness reference, not an Arrow kernel or production benchmark.
+
+```rust title="vector_aggregate.rs"
+use std::collections::HashMap;
+
+type Key = Option<&'static str>;
+type Row = (Key, Option<i64>);
+type ResultRow = (Key, Option<i64>, usize, usize);
+
+#[derive(Default)]
+struct Groups {
+    ids: HashMap<Key, usize>,
+    keys: Vec<Key>,
+    sums: Vec<i64>,
+    seen: Vec<bool>,
+    counts: Vec<usize>,
+    rows: Vec<usize>,
+}
+
+impl Groups {
+    fn update(&mut self, batch: &[Row]) {
+        let mut indexes = Vec::with_capacity(batch.len());
+        for &(key, _) in batch {
+            let g = if let Some(&g) = self.ids.get(&key) {
+                g
+            } else {
+                let g = self.keys.len();
+                self.ids.insert(key, g);
+                self.keys.push(key);
+                self.sums.push(0);
+                self.seen.push(false);
+                self.counts.push(0);
+                self.rows.push(0);
+                g
+            };
+            indexes.push(g);
+        }
+        for (&g, &(_, amount)) in indexes.iter().zip(batch) {
+            if let Some(v) = amount {
+                self.sums[g] = self.sums[g].checked_add(v).unwrap();
+                self.seen[g] = true;
+            }
+        }
+        for (&g, &(_, amount)) in indexes.iter().zip(batch) {
+            self.rows[g] += 1;
+            if amount.is_some() {
+                self.counts[g] += 1;
+            }
+        }
+    }
+
+    fn finish(&self) -> Vec<ResultRow> {
+        self.keys.iter().enumerate().map(|(g, &key)| {
+            (key, self.seen[g].then_some(self.sums[g]),
+             self.counts[g], self.rows[g])
+        }).collect()
+    }
+}
+
+fn main() {
+    let mut groups = Groups::default();
+    groups.update(&[(Some("A"), Some(10)), (Some("B"), None),
+                    (Some("A"), Some(-3))]);
+    groups.update(&[(None, Some(5)), (Some("B"), Some(0)),
+                    (None, None)]);
+    assert_eq!(groups.finish(), vec![
+        (Some("A"), Some(7), 2, 2),
+        (Some("B"), Some(0), 1, 2),
+        (None, Some(5), 1, 2),
+    ]);
+
+    let mut nulls = Groups::default();
+    nulls.update(&[(None, None), (None, None)]);
+    assert_eq!(nulls.finish(), vec![(None, None, 0, 2)]);
+
+    let mut hot = Groups::default();
+    hot.update(&[(Some("A"), Some(2)), (Some("A"), Some(3))]);
+    assert_eq!(hot.finish(), vec![(Some("A"), Some(5), 2, 2)]);
+
+    assert!(Groups::default().finish().is_empty());
+    groups.update(&[]);
+    assert_eq!(groups.finish().len(), 3);
+}
+```
+
+Save as `vector_aggregate.rs` and run `rustc vector_aggregate.rs && ./vector_aggregate`. The assertions should pass without output; compilation and timing are not claimed here. For a real Arrow implementation, replace the tuple input with a key array, amount buffer and validity bitmap, and preserve the same index/state invariants. The reference panics on signed SUM overflow and does not implement spilling, filtering or a general SQL type system.
+
+## Check yourself
+
+1. **Keys [X,Y,X,X], amounts [1,NULL,2,-3]: what are the indexes and outputs?**  
+   Indexes [0,1,0,0]. X has SUM 0, COUNT(amount) 3, COUNT(*) 3. Y has NULL, 0, 1.
+2. **Why not use hash values as accumulator indexes?**  
+   Hashes can collide and span a huge sparse domain. Interning resolves equality and assigns dense slots.
+3. **Two workers independently assign slot 0 to different keys. Can their slot arrays be added directly?**  
+   No. Re-intern keys in the destination and combine their corresponding states.
+4. **What does an aggregate FILTER rejecting every row of a group do?**  
+   The group still exists. Filtered SUM returns NULL and filtered COUNT returns zero. Unfiltered aggregates can still update.
+5. **Is a vector scatter with duplicates automatically correct?**  
+   No. Conflicting destinations need a safe accumulation scheme; ordinary overwriting stores can drop updates.
+
+The takeaway: resolve group identity once, then update independently typed state columns using that mapping. The speed comes from amortized dispatch and potentially better locality, but scatter conflicts, cardinality and memory layout still determine the cost.
+
+## Further reading
+
+- [DataFusion 50.0.0 grouped hash aggregation stream](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/aggregates/row_hash.rs)
+- [DataFusion 50.0.0 GroupsAccumulator API](https://github.com/apache/datafusion/blob/50.0.0/datafusion/expr-common/src/groups_accumulator.rs)
+- [DuckDB v1.4.0 aggregate hash table](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/aggregate_hashtable.cpp)
+- [Spark v3.5.8 HashAggregateExec](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/HashAggregateExec.scala)
