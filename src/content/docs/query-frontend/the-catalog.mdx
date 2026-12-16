@@ -2,15 +2,381 @@
 title: "The catalog"
 description: "Schemas, tables, views, functions and statistics as a service the planner queries."
 level: I
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import Figure from '@components/Figure.astro';
+import CatalogLookup from '@components/visuals/CatalogLookup.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="the-catalog" />
+## The question
+
+A parser can recognize `SELECT abs(amount) FROM orders WHERE amount > 100` without knowing whether
+`orders` exists. It cannot know what `amount` means, whether it is numeric, or whether scanning
+the table will read four rows or four billion. Those are metadata questions, not grammar questions.
+
+The **catalog** is the metadata service a query engine consults to turn names into objects,
+obtain their types and definitions, and discover facts useful for planning. It need not be a
+separate server: it could be in-memory maps, transactional system tables, a remote metastore, or a
+collection of pluggable providers.
+
+Prerequisites: SQL selection and projection, basic SQL types and NULL semantics, and the
+distinction between a parsed expression and a bound expression. No familiarity with a particular
+metastore is required.
+
+## The idea
+
+Consider a session with a current catalog named `warehouse` and current schema named `sales`.
+The catalog contains two schemas, each with a relation called `orders`. The relation name is
+not globally unique. A schema here means a namespace; a *table schema* means the ordered
+collection of fields, their types and nullability.
+
+<Figure caption="The frontend asks for metadata, then builds a typed plan. Actual records follow a different path during execution.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 300" role="img" aria-label="Planner requests metadata from a catalog, receives definitions and statistics, produces a typed plan, and later executes against table storage">
+    <rect class="qe-node" x="75" y="8" width="190" height="38" rx="5" />
+    <text x="170" y="31" text-anchor="middle">Parsed SQL</text>
+    <path class="qe-edge" d="M170 46 V72 l-5 -7 m5 7 l5 -7" />
+    <rect class="qe-node qe-highlight" x="85" y="74" width="170" height="38" rx="5" />
+    <text x="170" y="97" text-anchor="middle">Planner</text>
+    <path class="qe-edge build" d="M115 112 V148 l-5 -7 m5 7 l5 -7" />
+    <path class="qe-edge build" d="M225 148 V112 l-5 7 m5 -7 l5 7" />
+    <text x="105" y="132" text-anchor="end">lookup</text>
+    <text x="235" y="132">metadata</text>
+    <g class="build"><rect class="qe-batch" x="55" y="150" width="230" height="52" rx="5" /></g>
+    <text x="170" y="171" text-anchor="middle">Catalog / providers</text>
+    <text x="170" y="187" text-anchor="middle">names · types · estimates</text>
+    <path class="qe-edge probe" d="M85 93 H20 V245 H65 l-7 -5 m7 5 l-7 5" />
+    <rect class="qe-node" x="67" y="226" width="115" height="38" rx="5" />
+    <text x="124" y="249" text-anchor="middle">Typed plan</text>
+    <path class="qe-edge emit" d="M182 245 H205 l-7 -5 m7 5 l-7 5" />
+    <rect class="qe-node" x="207" y="226" width="123" height="38" rx="5" />
+    <text x="268" y="249" text-anchor="middle">Execution</text>
+    <text x="268" y="287" text-anchor="middle" class="qe-muted">reads table data</text>
+  </svg>
+</Figure>
+
+A catalog's interface can be understood as five families of requests:
+
+| Request | Example response | Why the planner needs it |
+| --- | --- | --- |
+| Namespace lookup | `warehouse.sales` | Find the right scope |
+| Table lookup | Object 42, fields, provider | Construct a scan and bind columns |
+| View lookup | Stored query or logical plan | Expand or otherwise represent a derived relation |
+| Function lookup | `abs(BIGINT) → BIGINT` | Type and bind an expression |
+| Statistics lookup | Row count, null fraction, distribution | Estimate cardinality and compare plans |
+
+A storage provider also needs enough information to construct a physical scan: a location or
+handle, file format, partition information, or a connector. The planner should not have to
+discover a table's meaning by scanning all its records. Some systems fetch file metadata or
+infer a schema during registration, but that is not equivalent to executing the query.
+
+### Identity, not just spelling
+
+One possible in-memory design is a map of catalog names to schema maps, each schema mapping
+relation names to descriptors. A descriptor contains a stable identity (where supported),
+schema or metadata version, fields, relation kind and a provider or view definition. Separate
+registries may hold functions and statistics. Stable identity and version are conceptual here;
+not every engine implements them identically.
+
+A resolved expression can refer to a specific field in a particular relation instance, rather
+than looking up a string for every input row. In a self-join, two aliases of the same object
+must still have different binding identities. The catalog identifies the underlying object;
+the binder identifies the occurrence of that object in this query.
+
+## Worked example
+
+Use this small educational catalog. All names are lowercase; a one-part relation name resolves
+only in the current schema, while a two-part name is schema-qualified. The catalog is fixed
+to `warehouse`. Real engines may have search paths, temporary objects, case-folding or other
+precedence rules.
+
+| Relation | Object / version | Definition |
+| --- | --- | --- |
+| sales.orders | 42 / 7 | id BIGINT NOT NULL, amount BIGINT nullable, status VARCHAR NOT NULL |
+| archive.orders | 84 / 2 | id BIGINT NOT NULL, legacy_total VARCHAR nullable |
+| sales.paid_orders | 43 / 7 | SELECT id, amount FROM sales.orders WHERE status = 'paid' |
+
+The function registry contains the single modeled signature `abs(BIGINT) → BIGINT`. It is
+strict with respect to NULL; signed minimum-value overflow is outside the worked input and must
+be handled by a real implementation according to its dialect and settings. The actual
+`sales.orders` rows are:
+
+| id | amount | status |
+| ---: | ---: | --- |
+| 1 | 80 | paid |
+| 2 | 120 | paid |
+| 3 | NULL | pending |
+| 4 | -20 | pending |
+
+The stored view exposes only rows 1 and 2, and only the columns id and amount. Its schema is
+available to the binder independently of evaluating it.
+
+```sql
+SELECT abs(amount)
+FROM orders
+WHERE amount > 100;
+```
+
+### Step 1: resolve the relation
+
+The parser emits an unresolved relation reference `orders`. With current schema `sales`,
+the lookup key becomes `sales.orders`; the response identifies object 42, version 7.
+No rows are needed to answer this. With current schema `archive`, the same name refers to
+object 84. A fully qualified reference avoids this particular dependence on session defaults.
+
+### Step 2: bind columns and expand views
+
+The descriptor for object 42 has a nullable BIGINT `amount`. Bind both occurrences of
+`amount` to that field, and type the predicate as a nullable Boolean. If the reference were
+`archive.orders`, lookup would succeed but binding would fail because that object has no
+`amount` field. If it were `sales.paid_orders`, the planner would use the view's definition
+to represent a scan of sales.orders with an additional filter on status. View expansion must
+respect aliases, privileges, dependencies and the engine's view-binding policy; it is not
+arbitrary string substitution.
+
+### Step 3: resolve the function
+
+The binder asks for the function with argument type BIGINT. The modeled registry returns a
+BIGINT result, nullable because the input is nullable. In a real engine the lookup may involve
+overload candidates, implicit casts, argument count, volatility, return-type inference and
+session-local UDFs. An unknown function is a planning error, even if the relation exists.
+
+### Step 4: estimate the output
+
+For the example, assume catalog statistics or the estimation layer provides an input row count
+of four and a selectivity hint of 25% for the predicate. Estimated output is four multiplied
+by 0.25 = one row. For the view, assume an input estimate of two and a conditional selectivity
+of 50%; again the estimate is one. These are illustrative metadata values, not a measured
+engine estimate or a claim that a catalog stores a hint for every predicate.
+
+Missing statistics are represented as unknown, not zero. The optimizer may use fallback
+heuristics. A valid typed plan still exists.
+
+<CatalogLookup />
+
+Try switching the current schema to archive with the unqualified name. Then choose the
+qualified sales.orders: the binding succeeds again. Choose the view and follow the extra
+filter through to the final plan. Try a missing relation or function to see the exact stage
+that fails; disable statistics to see how this differs from a binding failure.
+
+### Step 5: execute the bound plan
+
+The following tree is a logical representation, not a promise about physical operator
+selection or filter pushdown. Data flows from the scan upward.
+
+<Figure caption="The catalog's metadata has been used; execution now evaluates the typed predicate against real rows.">
+  <svg class="qe-diagram" width="300" viewBox="0 0 300 218" role="img" aria-label="Scan sales.orders produces four rows, filter amount greater than 100 retains row 2, projection abs(amount) returns 120">
+    <g class="emit"><rect class="qe-batch" x="70" y="8" width="160" height="38" rx="5" /></g>
+    <text x="150" y="24" text-anchor="middle">Project abs(amount)</text>
+    <text x="150" y="38" text-anchor="middle">120</text>
+    <path class="qe-edge emit" d="M150 82 V46 l-5 7 m5 -7 l5 7" />
+    <rect class="qe-node qe-highlight" x="70" y="83" width="160" height="38" rx="5" />
+    <text x="150" y="99" text-anchor="middle">Filter amount &gt; 100</text>
+    <text x="150" y="113" text-anchor="middle">id 2</text>
+    <path class="qe-edge probe" d="M150 157 V121 l-5 7 m5 -7 l5 7" />
+    <g class="probe"><rect class="qe-batch" x="70" y="158" width="160" height="38" rx="5" /></g>
+    <text x="150" y="174" text-anchor="middle">Scan sales.orders</text>
+    <text x="150" y="188" text-anchor="middle">ids 1, 2, 3, 4</text>
+  </svg>
+</Figure>
+
+The predicate produces FALSE, TRUE, UNKNOWN, FALSE in the illustrated input order.
+A SQL WHERE keeps only TRUE, so the sole output is 120. There is no ordering guarantee
+without ORDER BY; the listed order is only for tracing. Selecting the paid view yields
+the same output in this fixture because the only qualifying row is paid. This equality
+is not generally true for arbitrary data.
+
+## Correctness boundaries
+
+<Aside type="caution" title="An estimate is not a constraint">
+  Even a fresh estimate of zero rows cannot generally justify replacing a scan with an empty
+  relation. Exact facts, when supported by the engine and tied to the scanned data, can enable
+  correctness-preserving pruning. Approximate cardinality estimates can only guide costs.
+</Aside>
+
+- **Ambiguous names:** resolve namespaces by dialect and session rules; ambiguous column
+  references across two inputs require a binding error, not arbitrary selection.
+- **NULL and duplicates:** column nullability constrains typing, not the actual number of NULLs;
+  uniqueness is not inferred from a distinct-count estimate. Repeated rows remain repeated
+  unless the query requests elimination.
+- **Empty inputs:** an existing table with zero rows is different from a missing table, and
+  a known exact zero is different from unknown statistics.
+- **DDL and stale caches:** a drop and recreate can change identity while retaining the name.
+  A rename or type change can invalidate cached plans. Use the engine's transaction, snapshot,
+  version validation or invalidation mechanism. A planning-time name must not silently bind
+  to an unrelated object at execution.
+- **Views:** dependency cycles must be rejected or otherwise handled by explicitly supported
+  recursion semantics. Privilege rules and changes to underlying fields need careful checking.
+- **Authorization:** being able to spell a name does not grant access. Engines differ in
+  whether unauthorized objects are hidden or reported as permission errors. Statistics can
+  leak data distributions and should follow the system's metadata access policy.
+
+In a lakehouse, the catalog may provide a pointer to table metadata while a snapshot determines
+which files are visible. A table name alone is not a snapshot identifier. Pinning a consistent
+snapshot or using the engine's equivalent consistency policy matters if commits occur while a
+plan is being constructed.
+
+## In real engines
+
+### DataFusion
+
+In DataFusion 46.0.0 the catalog layer exposes the catalog/schema/provider hierarchy. The
+[TableProvider trait](https://apache.googlesource.com/datafusion/+/refs/tags/46.0.0/datafusion/catalog/src/table.rs)
+supplies the Arrow schema, table kind, optional constraints and logical plan, and an async
+scan interface that accepts projection, filters and limit. It can also expose optional
+statistics. The provider is the boundary between a named relation and how the engine can read it.
+A logical plan may hold a table source derived from that provider rather than just a string.
+
+The [catalog guide](https://datafusion.apache.org/library-user-guide/catalogs.html) explains
+how to implement custom providers, including remote catalog access. Session state also
+manages registered functions; the function registry is not necessarily the same object as the
+table catalog. The planner can therefore obtain metadata without requiring every source to
+store it in a single database.
+
+### Spark SQL
+
+Spark 3.5.8 exposes a [catalog API](https://spark.apache.org/docs/3.5.8/api/java/org/apache/spark/sql/catalog/Catalog.html)
+for listing catalogs, databases, tables, columns and functions. Its V2 connector API separates
+table and [function catalog](https://spark.apache.org/docs/3.5.8/api/java/org/apache/spark/sql/connector/catalog/FunctionCatalog.html)
+capabilities. Session-local objects and built-in functions also participate in analysis.
+The Catalyst catalog manager selects the relevant catalog and namespace; session catalog
+and function registry logic handle session and legacy objects. The analyzer transforms
+unresolved relations and attributes into resolved logical expressions. Statistics can feed
+cost decisions later, independently of whether an expression binds successfully.
+
+### PostgreSQL
+
+PostgreSQL 16 keeps metadata in transactional system catalogs. For example,
+[`pg_class`](https://www.postgresql.org/docs/16/catalog-pg-class.html) describes relations,
+`pg_attribute` describes fields, and `pg_proc` describes routines.
+[`pg_stats` and planner statistics](https://www.postgresql.org/docs/16/planner-stats.html)
+expose distribution summaries collected through ANALYZE and related maintenance.
+Unlike the in-memory provider model, these are database relations that are themselves
+queryable under access controls. The planner uses approximate row counts and selectivities,
+not a per-query full count.
+
+The common contract is metadata discovery and binding. Storage location, durability,
+namespaces, caching and optimizer interfaces are engine-specific.
+
+## Costs and trade-offs
+
+For a local hash-map catalog, a fixed-depth qualified name takes expected constant-time
+map lookups (excluding hashing identifier bytes). A search path of length S can require
+up to S schema probes. A linear field search over C columns costs O(C); an index can trade
+extra metadata memory for faster lookup. Expanding a view incurs at least the cost of
+visiting its referenced plan and dependencies; repeated expansion can enlarge a plan.
+
+In a remote catalog, network round trips, serialization, authentication and metadata
+decoding can dominate the planning time even for tiny result sets. Reusing session
+descriptors, batching independent metadata requests, and caching immutable metadata by
+version can reduce latency. Cache invalidation, namespace changes, permissions and
+snapshot freshness become the hard part.
+
+Column statistics such as distinct counts, null fractions, ranges and histograms improve
+selectivity estimates but cost storage and collection work. Correlated predicates can
+defeat a simplistic independence assumption; stale statistics may make a join strategy
+or memory estimate poor. None of these observations is a benchmark. Actual planning
+latency depends on metadata size, cache state, concurrency and network latency.
+
+## In Rust
+
+Here is a deliberately small, dependency-free binder, not a SQL parser or a production
+catalog. It accepts the same lowercase one- or two-part relation references as the visual,
+binds one column and one function, and returns the optional output cardinality estimate.
+It models catalog metadata only; no table data is read. IDs are illustrative.
+
+```rust
+use std::collections::HashMap;
+
+#[derive(Debug, PartialEq)]
+struct Bound {
+    id: u32,
+    nullable: bool,
+    estimate: Option<u64>,
+}
+
+struct Relation {
+    id: u32,
+    amount: bool,
+    rows: u64,
+    selectivity_percent: u64,
+}
+
+fn bind(
+    catalog: &HashMap<&str, Relation>,
+    current: &str,
+    name: &str,
+    function: &str,
+    stats: bool,
+) -> Result<Bound, &'static str> {
+    let key = if name.contains('.') {
+        name.to_owned()
+    } else {
+        format!("{current}.{name}")
+    };
+    let table = catalog.get(key.as_str()).ok_or("unknown relation")?;
+    if !table.amount {
+        return Err("unknown column");
+    }
+    if function != "abs" {
+        return Err("unknown function");
+    }
+    // Wide intermediate avoids overflow for the toy integer percentage.
+    let estimate = stats.then(|| {
+        (u128::from(table.rows) * u128::from(table.selectivity_percent) / 100) as u64
+    });
+    Ok(Bound { id: table.id, nullable: true, estimate })
+}
+
+fn main() {
+    // Invariant: selectivity_percent is in 0..=100.
+    let catalog = HashMap::from([
+        ("sales.orders", Relation { id: 42, amount: true, rows: 4, selectivity_percent: 25 }),
+        ("archive.orders", Relation { id: 84, amount: false, rows: 0, selectivity_percent: 0 }),
+        ("sales.paid_orders", Relation { id: 43, amount: true, rows: 2, selectivity_percent: 50 }),
+    ]);
+    assert_eq!(bind(&catalog, "sales", "orders", "abs", true),
+        Ok(Bound { id: 42, nullable: true, estimate: Some(1) }));
+    assert_eq!(bind(&catalog, "archive", "orders", "abs", true), Err("unknown column"));
+    assert_eq!(bind(&catalog, "archive", "sales.orders", "abs", false),
+        Ok(Bound { id: 42, nullable: true, estimate: None }));
+    assert_eq!(bind(&catalog, "sales", "paid_orders", "abs", true),
+        Ok(Bound { id: 43, nullable: true, estimate: Some(1) }));
+    assert_eq!(bind(&catalog, "sales", "missing", "abs", true), Err("unknown relation"));
+    assert_eq!(bind(&catalog, "sales", "orders", "missing_fn", true), Err("unknown function"));
+}
+```
+
+Save as catalog.rs and run `rustc catalog.rs && ./catalog` on a Rust toolchain.
+The assertions are the expected correctness checks, not claimed compiler results.
+The view's output metadata is predeclared in this miniature binder; it does not implement
+dependency traversal or expansion. Real bindings include richer types, coercion,
+authorization and view definitions. Fractional estimates are rounded down in this model.
+
+## Check yourself
+
+1. **Why can the parser accept a query that the binder rejects?** Grammar does not require
+   a relation or field to exist. The binder needs actual metadata.
+2. **Why does switching to archive break the unqualified query but not sales.orders?**
+   Unqualified lookup uses the current namespace in this model; qualification fixes the target.
+3. **If statistics are missing, is the query invalid?** No. The plan can bind correctly;
+   its cardinality estimate is unknown or falls back to a heuristic.
+4. **Why not use a cached descriptor keyed only by relation name forever?** DDL can change
+   the object's identity or schema. Cache entries need consistency and invalidation rules.
+5. **Can a view be treated as an ordinary stored file?** Not generally. A logical view
+   represents a derived relation; materialized views and provider-specific implementations
+   have different storage and refresh semantics.
+
+The catalog connects names to identities and definitions; the binder uses those definitions
+for correctness, and the optimizer uses statistics for cost. The execution layer is responsible
+for reading and processing actual records.
+
+### Further reading
+
+- [DataFusion 46.0.0 TableProvider source](https://apache.googlesource.com/datafusion/+/refs/tags/46.0.0/datafusion/catalog/src/table.rs)
+- [DataFusion catalog provider guide](https://datafusion.apache.org/library-user-guide/catalogs.html)
+- [Spark 3.5.8 Catalog API](https://spark.apache.org/docs/3.5.8/api/java/org/apache/spark/sql/catalog/Catalog.html)
+- [PostgreSQL 16 system catalogs](https://www.postgresql.org/docs/16/catalogs.html) and [planner statistics](https://www.postgresql.org/docs/16/planner-stats.html)

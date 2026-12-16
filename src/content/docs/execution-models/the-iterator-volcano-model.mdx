@@ -2,15 +2,224 @@
 title: "The iterator (Volcano) model"
 description: "open, next and close, tuple-at-a-time execution, and why it composes so well."
 level: B
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import VolcanoTrace from '@components/visuals/VolcanoTrace.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="the-iterator-volcano-model" />
+<ArticleMeta module="05" slug="the-iterator-volcano-model" minutes={14} />
+
+## The question
+
+A physical plan is a tree of algorithms, not a result. Who decides when a scan reads its next row, when a filter checks it, and when a projection returns it? If each operator built a complete temporary table before invoking the next operator, even a query requesting one row could consume enormous memory and do unnecessary work.
+
+The iterator model answers this with a uniform interface: each parent asks its child for the next tuple only when it needs one. The child can itself ask another child. In the classic Volcano system, operators use the same three-operation protocol even when their internal algorithms differ.
+
+**Prerequisites:** selection and projection, bag semantics, and SQL's three-valued predicates. See [selection and projection](../../relational-model-and-sql/relational-algebra-selection-projection-rename/) and [NULL and three-valued logic](../../relational-model-and-sql/null-and-three-valued-logic/). A tuple is one row with a known schema; a physical operator is an executable implementation of a relational operation.
+
+## The idea: the parent pulls, the child returns
+
+Think of a restaurant order: the diner requests one dish, the server requests it from the kitchen, and the dish travels back. The customer does not need to know the kitchen's equipment. Similarly, a parent knows its child's output schema and interface, but need not know whether that child reads a file, looks up an index or calculates a join.
+
+| Operation | Meaning | Typical state change |
+| --- | --- | --- |
+| `open()` | Prepare a fresh execution | Open children; initialize cursors and state |
+| `next()` | Produce one tuple or signal end of stream (EOF) | Advance cursor, evaluate predicates, update state |
+| `close()` | Release resources even if not exhausted | Close children, release pins, files and buffers |
+
+A real interface must also represent errors separately from EOF. An error is not an empty result. An EOF is not a NULL value. The model here is synchronous and forward-only: after EOF the iterator stays exhausted until a new execution is initialized. Production interfaces can additionally support rescans, backward scans, cancellation, instrumentation and parameterized children.
+
+A physical plan node describes the operation; its execution state belongs to an invocation or partition. A scan may retain a page and offset, a filter a predicate and child handle, and a projection an expression list and child handle. A parent must not retain a borrowed tuple after the child reuses its buffer unless the lifetime contract explicitly permits that or the tuple is copied. Open initializes state; it need not read every row. Close is required even after a limit stops the query early.
+
+## Worked example: one call, potentially many input rows
+
+Consider this query, assuming a sequential scan in the displayed physical order, with no predicate pushdown or fusion:
+
+```sql
+SELECT amount
+FROM orders
+WHERE amount > 50;
+```
+
+| Scan row ID | amount |
+| --- | ---: |
+| A | 20 |
+| B | 80 |
+| C | NULL |
+| D | 80 |
+
+IDs are labels for the trace, not output columns. The schema is a nullable integer amount. The comparison is false on A, true on B, unknown on C and true on D. The two 80s are distinct input tuples; projection without DISTINCT retains both. The displayed order is an implementation trace, not a SQL ordering guarantee.
+
+The root is Project, its child is Filter, and the leaf is Scan. Control flows down the tree; data and exhaustion flow up. No intermediate result relation is materialized.
+
+<VolcanoTrace />
+
+Read the trace from the start. At first, all three operators are opened and the scan cursor is zero. The consumer requests one tuple from Project, which requests one from Filter. Filter asks Scan, which returns A and moves the cursor to one. Filter cannot return A because 20 is not greater than 50. It also cannot return EOF: B and subsequent rows remain unread. Instead it asks Scan again **within the same Filter.next invocation**. B passes. Project extracts amount, and the consumer receives 80 with the scan cursor at two.
+
+The second root request follows exactly the same route. C is rejected because WHERE keeps only TRUE, not UNKNOWN. D passes, so the consumer receives another 80. The third root request reaches Scan at cursor four; it returns EOF. Filter and Project propagate EOF unchanged. Close then releases the execution resources.
+
+| Root next call | Scan results observed during this call | Cursor after call | Root result |
+| --- | --- | ---: | --- |
+| 1 | A:20 rejected, B:80 accepted | 2 | 80 |
+| 2 | C:NULL rejected, D:80 accepted | 4 | 80 |
+| 3 | EOF | 4 | EOF |
+
+There are three root requests, three Filter requests from Project, and five Scan requests including the terminal EOF. Four actual rows are examined, two are projected, and two output rows are delivered. These are exact counts for this simplified plan, not measured timings.
+
+### Early termination is a consequence of pull
+
+If the consumer needs just one tuple, as with a LIMIT 1 above the projection, it can close after the first successful request. It has examined A and B; C and D have not been fetched by this logical scan. Actual storage might read ahead or decode a whole page even though those rows were never requested through the iterator.
+
+<details>
+<summary>Step through the early-stop execution</summary>
+<VolcanoTrace earlyStop />
+</details>
+
+LIMIT 0 can return without calling the child's next at all; depending on the engine it may still initialize and close resources. If the query also requires an unsupported order, a sort may first need to inspect every input row. Pull does not guarantee that LIMIT makes all upstream work cheap.
+
+## Why the interface composes
+
+To the consumer, a Scan, Filter, Project or join is just a producer of rows. We can replace a table scan with an index scan that yields the required schema, without rewriting the projection. We can insert a limit above a filter, or another filter above a join. Composition requires compatible schemas, ordering and other physical properties, as well as the iterator contract; identical method signatures alone are not enough.
+
+A streaming filter needs one input row at a time. A nested-loop join can hold its current outer tuple while iterating over matches from the inner child. It needs a way to rewind or reinitialize the inner side for each new outer tuple (unless materialized), and it may return several joined rows across consecutive next calls. A sort is different: its first next may need to consume all child tuples, buffer or spill runs, and then begin yielding ordered rows. A hash aggregate typically builds group state before returning results, although partial or ordered aggregation can behave differently.
+
+| Operator | State between requests | First result can appear |
+| --- | --- | --- |
+| Scan | File/page cursor | After first available tuple |
+| Filter | Child and predicate | After first TRUE |
+| Project | Child and expressions | After first input tuple |
+| Nested-loop join | Current outer tuple and inner progress | After first match |
+| Full sort | Buffered tuples or external runs | After input exhaustion |
+
+These operators can share an interface without sharing a memory bound or time to first row. The interface describes *how demand is expressed*, not *how much work is necessary to satisfy it*.
+
+<Aside type="caution" title="Three things not to conflate">
+A pull plan can be parallel; an exchange operator can coordinate independently executing producers and consumers. A tuple-at-a-time plan can also have blocking operators. Finally, a physical output order is not a SQL guarantee without ORDER BY. The model specifies control flow, not ordering, parallelism or SQL semantics.
+</Aside>
+
+## Correctness invariants and edge cases
+
+At the boundary of each successful Filter.next, every returned tuple has a TRUE predicate and no qualifying tuple earlier in the consumed prefix has been lost. The scan cursor advances exactly once per delivered input tuple. Filtering never changes the order of that scan's surviving rows; projection does not deduplicate. EOF is distinct from a valid tuple containing NULL.
+
+- **Empty input:** the first scan call yields EOF, so the whole pipeline yields EOF.
+- **All rejected:** one Filter.next can consume all input and the EOF sentinel before returning EOF.
+- **Duplicate values:** both copies survive unless a separate distinct operation removes them.
+- **NULL:** a nullable field is part of the tuple, not an EOF marker. A comparison with NULL yields UNKNOWN, which WHERE rejects.
+- **Errors and cancellation:** propagate errors distinctly and close initialized resources even if execution is interrupted. Do not convert failure into EOF.
+- **Overflow and memory:** production expression operators must preserve the engine's numeric error or overflow semantics; this projection only copies an integer. A streaming pipeline can retain bounded working state, but a sort or hash table can exceed a memory budget and require spill or an explicit error.
+
+## In real engines
+
+**Original Volcano (1994).** Graefe's [paper](https://doi.org/10.1109/69.273032), particularly its iterator and exchange sections, describes the uniform open/next/close interface. An exchange can preserve that interface while introducing parallel execution; the operators on either side need not implement parallel scheduling themselves.
+
+**PostgreSQL 17.** The [executor README](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/executor/README) describes recursive initialization through ExecInitNode, row production through ExecProcNode, and cleanup through ExecEndNode. A [sequential scan](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/executor/nodeSeqscan.c) returns tuple table slots. PostgreSQL's executor can combine qualification and projection inside scan machinery rather than requiring independent Filter and Project nodes in every plan. The resemblance is the recursive pull boundary, not an exact three-method API.
+
+**Spark 3.5.8.** In [basicPhysicalOperators.scala](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/basicPhysicalOperators.scala), ProjectExec and FilterExec implement doExecute for row RDDs and also support whole-stage code generation. In the non-fused row path, partition iterators provide a pull-like boundary. Whole-stage code generation can fuse neighboring operators into generated code, so a virtual next call per logical node per tuple is not inevitable. Spark partitions and shuffle stages add distributed scheduling beyond this single-thread model.
+
+**DataFusion.** The [execution model description in the core crate](https://github.com/apache/datafusion/blob/main/datafusion/core/src/lib.rs) describes polling SendableRecordBatchStreams from physical plan nodes. A stream yields a result containing an Arrow RecordBatch, not one tuple. Polling can return Pending while waiting, and partitions may run concurrently. This is still demand-driven at a boundary, but it changes the unit of work and the scheduling protocol. The linked DataFusion source follows main and may evolve.
+
+## Costs and trade-offs
+
+For a scan of N rows and K passing rows with full consumption, the example performs N+1 scan calls, K+1 filter calls and K+1 project calls. It performs N predicate evaluations and K projections. For fixed-width tuples and constant-cost predicates, the time is O(N), and the extra working state of this particular streaming tree is O(1), excluding input storage and collected output. With variable-width values or complex expressions, costs also depend on tuple sizes and expression work.
+
+The demand-driven pipeline does not allocate an intermediate table of N rows or K rows merely to connect the operators. It can return the first result as soon as its dependencies are available, and naturally avoids requesting more tuples once the consumer stops. But each row may cross several function-call boundaries; dynamic dispatch, branches, expression interpretation, pointer chasing and repeated tuple decoding can become expensive. Whether calls are actually indirect depends on the implementation and compiler. The per-row loop can also be harder to vectorize across independent rows.
+
+A batch-at-a-time interface amortizes these calls across many rows and can operate on contiguous typed arrays. For a hypothetical batch size B, a complete scan has roughly ceil(N/B) nonempty batch deliveries instead of N individual deliveries, assuming full batches except the last. This is an operation-count model, not a speedup prediction: filter selectivity, buffering, allocation and I/O all matter.
+
+A row iterator remains attractive when first-row latency and early exit dominate, when the working set is small, or when operators naturally produce irregular results. Batch or fused execution often reduces CPU overhead on large analytical scans; it can do extra work within a batch before a limit stops. Actual performance needs measurement on the same query, data, implementation and hardware.
+
+## In Rust: a small pull pipeline
+
+Rust's standard Iterator provides the next part of the protocol. Here construction plays the role of open for an in-memory slice; dropping the composed iterator plays the role of closing its borrowed resources. The nested Option distinguishes a row containing NULL from exhaustion. This deliberately models an infallible, forward-only, single-threaded scan; a storage engine would use a fallible result type and resource-owning state.
+
+```rust title="volcano.rs"
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    amount: Option<i32>,
+}
+
+struct Scan<'a> {
+    rows: &'a [Row],
+    cursor: usize,
+}
+
+impl Iterator for Scan<'_> {
+    type Item = Row;
+    fn next(&mut self) -> Option<Row> {
+        let row = self.rows.get(self.cursor).copied()?;
+        self.cursor += 1;
+        Some(row)
+    }
+}
+
+fn open(rows: &[Row]) -> impl Iterator<Item = i32> + '_ {
+    let scan = Scan { rows, cursor: 0 };
+    // Filter keeps pulling until a matching tuple or EOF.
+    scan.filter_map(|r| r.amount.filter(|a| *a > 50))
+}
+
+fn main() {
+    let rows = [
+        Row { amount: Some(20) },
+        Row { amount: Some(80) },
+        Row { amount: None },
+        Row { amount: Some(80) },
+    ];
+    assert_eq!(open(&rows).collect::<Vec<_>>(), vec![80, 80]);
+    assert_eq!(open(&rows).take(1).collect::<Vec<_>>(), vec![80]);
+    assert_eq!(open(&[]).next(), None);
+    assert_eq!(open(&rows[..1]).next(), None);
+    assert_eq!(open(&rows[2..3]).next(), None);
+
+    // Observe demand directly: take(1) stops after A and B.
+    let mut scan = Scan { rows: &rows, cursor: 0 };
+    let first = scan.by_ref()
+        .filter_map(|r| r.amount.filter(|a| *a > 50))
+        .take(1)
+        .collect::<Vec<_>>();
+    assert_eq!(first, vec![80]);
+    assert_eq!(scan.cursor, 2);
+    assert_eq!(scan.next().unwrap().amount, None); // C, not EOF
+    assert_eq!(scan.next().unwrap().amount, Some(80));
+    assert!(scan.next().is_none());
+    assert!(scan.next().is_none());
+}
+```
+
+Save the example as volcano.rs and run `rustc --edition=2021 volcano.rs && ./volcano`. No output means all assertions passed. The assertions specify expected results; the example has not been compiled as part of this article. The compact filter_map combines filtering and projection in one adapter; to inspect separate boundaries use the three-node trace above.
+
+## Check yourself
+
+<details><summary>1. Why does the first call to Project.next read two tuples?</summary>
+Filter cannot return the rejected A and cannot signal EOF while more input exists. It pulls again, finds B, and returns that row within the same call.
+</details>
+
+<details><summary>2. If only A and C exist, how many Scan.next calls occur before the root returns EOF?</summary>
+Three: one for A, one for C, and one for EOF. Neither row satisfies WHERE. A single root request may consume the entire input.
+</details>
+
+<details><summary>3. Why are there two output rows with amount 80?</summary>
+Projection and filtering preserve duplicates under SQL bag semantics. The input has two qualifying tuples; neither operator implements DISTINCT.
+</details>
+
+<details><summary>4. Does putting LIMIT 1 above a full sort mean the scan can read only one row?</summary>
+No. Without a known suitable input ordering, the sort must determine which row comes first; a full sort consumes all input. A bounded top-k algorithm can reduce memory but generally still examines all unsorted input.
+</details>
+
+<details><summary>5. Can DataFusion be pull-based while delivering batches rather than tuples?</summary>
+Yes. Demand direction and delivery granularity are independent. A parent polls a child stream for the next batch; the child may internally process many rows or wait for I/O.
+</details>
+
+## Further reading
+
+- Goetz Graefe, [Volcano—An Extensible and Parallel Query Evaluation System](https://doi.org/10.1109/69.273032), IEEE TKDE 6(1), 1994, pp. 120–135.
+- PostgreSQL 17, [executor README](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/executor/README) and [scan executor](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/executor/execScan.c).
+- Apache Spark 3.5.8, [row operators](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/basicPhysicalOperators.scala) and [whole-stage code generation](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/WholeStageCodegenExec.scala).
+- Apache DataFusion, [physical execution model](https://github.com/apache/datafusion/blob/main/datafusion/core/src/lib.rs).
+
+The lasting idea is the boundary: an operator provides a result on demand, keeps the state necessary for the next demand, and hides its algorithm behind the interface. The next article, [the cost of tuple-at-a-time execution](../the-cost-of-tuple-at-a-time-execution/), examines why analytical engines often change the unit of that interface.
