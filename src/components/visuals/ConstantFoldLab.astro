@@ -1,0 +1,159 @@
+---
+/** Small typed-by-construction model: nullable, bounded exact integers only. */
+type Expr = { kind: 'lit'; value: number | null } | { kind: 'col' } |
+  { kind: 'add' | 'mul'; left: Expr; right: Expr };
+const lit = (value: number | null): Expr => ({kind: 'lit', value});
+const col: Expr = {kind: 'col'};
+const bin = (kind: 'add' | 'mul', left: Expr, right: Expr): Expr => ({kind,left,right});
+const show = (e: Expr): string => e.kind === 'lit' ? String(e.value ?? 'NULL') :
+  e.kind === 'col' ? 'x' : '(' + show(e.left) + (e.kind === 'add' ? ' + ' : ' × ') + show(e.right) + ')';
+const evaluate = (e: Expr, x: number | null): number | null => {
+  if (e.kind === 'lit') return e.value;
+  if (e.kind === 'col') return x;
+  const a = evaluate(e.left,x), b = evaluate(e.right,x);
+  return a === null || b === null ? null : e.kind === 'add' ? a+b : a*b;
+};
+const ops = (e: Expr): number => e.kind === 'lit' || e.kind === 'col' ? 0 : 1+ops(e.left)+ops(e.right);
+type Rewrite = { expr: Expr; before: string; after: string; rule: string };
+function once(e: Expr): Rewrite | null {
+  if (e.kind === 'lit' || e.kind === 'col') return null;
+  const l = once(e.left);
+  if (l) return {...l, expr: {...e,left:l.expr}};
+  const r = once(e.right);
+  if (r) return {...r, expr: {...e,right:r.expr}};
+  const a = e.left, b = e.right;
+  let replacement: Expr | undefined, rule = '';
+  if (a.kind === 'lit' && b.kind === 'lit') {
+    replacement = lit(evaluate(e,null)); rule = 'Fold two typed literals';
+  } else if (e.kind === 'add' && b.kind === 'lit' && b.value === 0) {
+    replacement = a; rule = 'Remove integer + 0';
+  } else if (e.kind === 'mul' && b.kind === 'lit' && b.value === 1) {
+    replacement = a; rule = 'Remove integer × 1';
+  }
+  return replacement ? {expr:replacement,before:show(e),after:show(replacement),rule} : null;
+}
+const scenarios = [
+  {label:'Fold, then simplify', expr:bin('mul',bin('add',col,bin('mul',lit(2),lit(3))),bin('add',lit(1),lit(0))),
+    note:'The column must remain; the two constant branches and multiplication by one disappear.'},
+  {label:'Nullable × zero',expr:bin('mul',col,bin('add',lit(0),lit(0))),
+    note:'Do not replace x × 0 with 0: a NULL input still produces NULL.'},
+  {label:'All literals, including NULL',expr:bin('add',bin('mul',lit(2),lit(3)),lit(null)),
+    note:'A typed NULL propagates through strict integer arithmetic.'},
+];
+const rows = [{id:'r1',x:4},{id:'r2',x:null},{id:'r3',x:-2}];
+function trace(original: Expr) {
+  const frames = [{expr:original,before:'—',after:'—',rule:'Initial bound expression'}];
+  let current = original;
+  for (;;) {
+    const next = once(current);
+    if (!next) break;
+    if (ops(next.expr) >= ops(current)) throw new Error('Rewrite must shrink tree');
+    for (const row of rows) {
+      if (evaluate(next.expr,row.x) !== evaluate(original,row.x)) throw new Error('Rewrite changed result');
+    }
+    frames.push(next);
+    current = next.expr;
+  }
+  return frames;
+}
+const display = (value: number | null) => value === null ? 'NULL' : String(value);
+---
+<qe-fold-lab class="fold-lab not-content">
+  <p class="lab-title">Expression rewrite laboratory</p>
+  <p>Predict the next subtree replacement, then inspect the expression and every row result.</p>
+  <div data-controls hidden class="controls">
+    <label>Example <select data-scenario>
+      {scenarios.map((s,i) => <option value={i}>{s.label}</option>)}
+    </select></label>
+    <div class="buttons">
+      <button type="button" data-prev>Previous</button>
+      <button type="button" data-next>Next</button>
+      <button type="button" data-reset>Reset</button>
+    </div>
+    <p data-status aria-live="polite" class="status"></p>
+  </div>
+  {scenarios.map((scenario,i) => (
+    <section data-example={i} class="example">
+      <h3>{scenario.label}</h3>
+      {trace(scenario.expr).map((frame,j,frames) => (
+        <div data-frame={j} class="frame">
+          <p class="eyebrow">Step {j+1} of {frames.length} · {frame.rule}</p>
+          <div class="expression"><span>Current tree (parenthesized)</span><code>{show(frame.expr)}</code></div>
+          {j > 0 && <div class="rewrite">
+            <div><span>Matched subtree</span><code>{frame.before}</code></div>
+            <span aria-hidden="true" class="arrow">↓</span>
+            <div><span>Replacement</span><code>{frame.after}</code></div>
+          </div>}
+          <p class="count">Arithmetic nodes per row: <strong>{ops(scenario.expr)} → {ops(frame.expr)}</strong></p>
+          <div class="results" role="group" aria-label="Original and current values for each input row">
+            {rows.map(row => <div class="result">
+              <span>{row.id} · x = {display(row.x)}</span>
+              <strong>{display(evaluate(scenario.expr,row.x))} → {display(evaluate(frame.expr,row.x))}</strong>
+              <small>Original → current</small>
+            </div>)}
+          </div>
+          {j === frames.length-1 && <p class="final"><strong>Fixed point.</strong> {scenario.note}</p>}
+        </div>
+      ))}
+    </section>
+  ))}
+  <p class="caption">Educational model: exact small integers, strict NULL arithmetic, no volatile functions or errors. Node counts are not benchmark timings.</p>
+</qe-fold-lab>
+<script>
+  class QeFoldLab extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      const controls = this.querySelector<HTMLElement>('[data-controls]')!;
+      const selector = this.querySelector<HTMLSelectElement>('[data-scenario]')!;
+      const prev = this.querySelector<HTMLButtonElement>('[data-prev]')!;
+      const next = this.querySelector<HTMLButtonElement>('[data-next]')!;
+      const reset = this.querySelector<HTMLButtonElement>('[data-reset]')!;
+      const status = this.querySelector<HTMLElement>('[data-status]')!;
+      const examples = Array.from(this.querySelectorAll<HTMLElement>('[data-example]'));
+      let scenario = 0, step = 0;
+      const render = () => {
+        examples.forEach((example,i) => {
+          example.hidden = i !== scenario;
+          const frames = Array.from(example.querySelectorAll<HTMLElement>('[data-frame]'));
+          if (i === scenario) {
+            step = Math.max(0, Math.min(step, frames.length-1));
+            frames.forEach((frame,j) => { frame.hidden = j !== step; });
+            prev.disabled = step === 0;
+            next.disabled = step === frames.length-1;
+            reset.disabled = step === 0;
+            status.textContent = 'Step ' + (step+1) + ' of ' + frames.length + (next.disabled ? ' — fixed point' : '');
+          }
+        });
+      };
+      selector.addEventListener('change', () => { scenario = Number(selector.value); step=0; render(); });
+      prev.addEventListener('click', () => { step--; render(); });
+      next.addEventListener('click', () => { step++; render(); });
+      reset.addEventListener('click', () => { step=0; render(); });
+      this.dataset.ready = 'true';
+      controls.hidden = false;
+      render();
+    }
+  }
+  if (!customElements.get('qe-fold-lab')) customElements.define('qe-fold-lab', QeFoldLab);
+</script>
+<style>
+  .fold-lab {display:block; margin:2rem 0; padding:1rem; border:1px solid var(--sl-color-gray-5); border-radius:8px; background:var(--sl-color-gray-6); font:0.95rem/1.5 var(--sl-font); color:var(--sl-color-white);}
+  .lab-title {font-size:1.15rem; font-weight:750;}
+  .controls,.example,.frame {display:grid; gap:0.75rem; margin-top:1rem;}
+  .controls label {display:grid;gap:0.35rem;}
+  select,button {font:inherit; color:var(--sl-color-white); background:var(--sl-color-black); border:1px solid var(--sl-color-gray-4); border-radius:6px; padding:0.5rem; min-height:2.75rem; max-width:100%;}
+  button:disabled {opacity:0.55;}
+  .buttons {display:flex;gap:0.5rem;flex-wrap:wrap;}
+  .frame {padding:0.75rem; border:1px solid var(--sl-color-gray-4); border-radius:8px; background:var(--sl-color-black);}
+  .eyebrow,.caption,.status,.result small {color:var(--sl-color-gray-2);font-size:0.85rem;}
+  .expression,.rewrite>div {display:grid;gap:0.25rem; padding:0.6rem; border-left:3px solid var(--qe-pipe-build);}
+  .rewrite {display:grid;gap:0.25rem;}
+  .rewrite>div:last-child {border-color:var(--qe-pipe-emit);}
+  .arrow {text-align:center;color:var(--sl-color-gray-2);}
+  code {white-space:normal;overflow-wrap:anywhere;font-family:var(--sl-font-mono);font-size:0.9rem;}
+  .results {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr));gap:0.5rem;}
+  .result {display:grid;gap:0.25rem;padding:0.5rem;border:1px solid var(--sl-color-gray-5);border-top:3px solid var(--qe-pipe-probe);border-radius:4px;}
+  .final {border-left:3px solid var(--qe-pipe-emit);padding-left:0.6rem;}
+  .caption {margin-top:1rem;}
+  [hidden] {display:none !important;}
+</style>
