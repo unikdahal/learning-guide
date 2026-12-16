@@ -2,15 +2,221 @@
 title: "The AST is not a plan"
 description: "What the syntax tree knows and doesn't, and why engines need a separate logical representation."
 level: B
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="the-ast-is-not-a-plan" />
+<ArticleMeta module="04" slug="the-ast-is-not-a-plan" minutes={14} />
+
+## The question
+
+A SQL parser can recognize a perfectly grammatical query against a table that does not exist. Why does it succeed? Because recognizing the shape of a sentence is a different problem from establishing its meaning, and both differ from choosing how to execute it.
+
+**Prerequisites:** basic SELECT, FROM and WHERE, and the idea of a tree. We use ordinary SQL bag semantics, nullable signed integers and no overflow in our small fixture. No output ordering is assumed unless explicitly requested. The trees below are teaching representations, not verbatim debug output of a particular engine.
+
+## The idea: three different representations
+
+An abstract syntax tree (AST) represents the grammatical structure of a statement. It preserves enough information to distinguish a comparison from addition, a name from a literal, or an alias from its expression. It need not retain whitespace and comments.
+
+A bound logical plan represents the relational operations needed to produce the result. Its inputs and expressions have resolved meanings and types; each operator has an output schema. A physical plan chooses implementations and physical properties such as partitioning and ordering. Some engines interleave binding and planning or represent unresolved logical nodes before analysis; these are conceptual boundaries, not mandatory separate passes.
+
+<Figure caption="Read downward: representation transformations, not the flow of rows. The catalog provides metadata at the semantic-analysis boundary.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 322" role="img" aria-label="SQL text transforms into AST, then a bound logical plan using catalog metadata, then a physical plan">
+    <rect class="qe-node" x="12" y="6" width="190" height="48" rx="5" />
+    <text x="107" y="26" text-anchor="middle">SQL text</text><text x="107" y="43" text-anchor="middle">characters</text>
+    <path class="qe-edge" d="M107 54 V78 M102 72 L107 78 L112 72" />
+    <text class="qe-muted" x="119" y="70">parse</text>
+    <rect class="qe-node" x="12" y="78" width="190" height="48" rx="5" />
+    <text x="107" y="98" text-anchor="middle">AST</text><text x="107" y="115" text-anchor="middle">syntax and names</text>
+    <path class="qe-edge" d="M107 126 V176 M102 170 L107 176 L112 170" />
+    <text class="qe-muted" x="119" y="145">bind / lower</text>
+    <rect class="qe-node" x="220" y="126" width="92" height="40" rx="5" /><text x="266" y="143" text-anchor="middle">Catalog</text><text x="266" y="157" text-anchor="middle">metadata</text>
+    <path class="qe-edge" d="M220 151 H107 M113 146 L107 151 L113 156" />
+    <rect class="qe-node qe-highlight" x="12" y="176" width="190" height="48" rx="5" />
+    <text x="107" y="196" text-anchor="middle">Logical plan</text><text x="107" y="213" text-anchor="middle">typed operations</text>
+    <path class="qe-edge" d="M107 224 V272 M102 266 L107 272 L112 266" />
+    <text class="qe-muted" x="119" y="244">optimize / choose</text>
+    <rect class="qe-node" x="12" y="272" width="190" height="44" rx="5" />
+    <text x="107" y="290" text-anchor="middle">Physical plan</text><text x="107" y="306" text-anchor="middle">execution operators</text>
+  </svg>
+</Figure>
+
+| Question | Parsed AST | Bound logical plan | Physical plan |
+| --- | --- | --- | --- |
+| Is the statement grammatical? | Yes | Assumes parsed input | Assumes valid semantics |
+| Which column does a name refer to? | Name spelling | Resolved identity | Bound input slot or expression |
+| What is the result schema? | Not necessarily known | Derived | Must preserve required schema |
+| Which scan or join implementation? | Not chosen | Usually abstract | Selected |
+| Where is a sort or exchange needed? | Explicit syntax only | Required logical semantics | Physical requirements and operators |
+
+An AST may contain type names, literals, hints and explicit ORDER BY clauses. That does not establish the actual types of referenced columns or mean that it has selected an access path. A parser can reject unsupported grammar, but an ordinary syntactically valid identifier still needs resolution.
+
+## Worked example: syntax into relational operators
+
+Consider this query:
+
+```sql
+SELECT amount + 10 AS total
+FROM orders
+WHERE amount > 50;
+```
+
+Our catalog describes orders with id (non-null integer) and amount (nullable integer).
+
+| id | amount |
+| --- | --- |
+| 1 | 40 |
+| 2 | 70 |
+| 3 | NULL |
+| 4 | 70 |
+
+### 1. Parse: identify the clauses and expressions
+
+<Figure caption="Simplified AST. Downward edges mean syntactic containment, not evaluation order. An Alias node names the addition expression; the WHERE expression is a separate subtree.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 244" role="img" aria-label="SELECT syntax tree with projection alias total, FROM orders, and WHERE comparison amount greater than 50. Addition has children amount and 10.">
+    <rect class="qe-node qe-highlight" x="108" y="4" width="104" height="30" rx="4" /><text x="160" y="24" text-anchor="middle">SELECT</text>
+    <path class="qe-edge" d="M160 34 V44 H54 V58 M160 44 V58 M160 44 H266 V58" />
+    <rect class="qe-node" x="4" y="58" width="100" height="38" rx="4" /><text x="54" y="74" text-anchor="middle">Projection</text><text x="54" y="88" text-anchor="middle">alias total</text>
+    <rect class="qe-node" x="110" y="58" width="100" height="38" rx="4" /><text x="160" y="74" text-anchor="middle">FROM</text><text x="160" y="88" text-anchor="middle">orders</text>
+    <rect class="qe-node" x="216" y="58" width="100" height="38" rx="4" /><text x="266" y="74" text-anchor="middle">WHERE</text><text x="266" y="88" text-anchor="middle">predicate</text>
+    <path class="qe-edge" d="M54 96 V118 M266 96 V118" />
+    <rect class="qe-node" x="16" y="118" width="76" height="32" rx="4" /><text x="54" y="139" text-anchor="middle">+</text>
+    <rect class="qe-node" x="228" y="118" width="76" height="32" rx="4" /><text x="266" y="139" text-anchor="middle">&gt;</text>
+    <path class="qe-edge" d="M54 150 V164 H35 V181 M54 164 H101 V181 M266 150 V164 H219 V181 M266 164 H285 V181" />
+    <rect class="qe-node" x="3" y="181" width="64" height="34" rx="4" /><text x="35" y="202" text-anchor="middle">amount</text>
+    <rect class="qe-node" x="73" y="181" width="56" height="34" rx="4" /><text x="101" y="202" text-anchor="middle">10</text>
+    <rect class="qe-node" x="187" y="181" width="64" height="34" rx="4" /><text x="219" y="202" text-anchor="middle">amount</text>
+    <rect class="qe-node" x="257" y="181" width="56" height="34" rx="4" /><text x="285" y="202" text-anchor="middle">50</text>
+    <text class="qe-muted" x="160" y="236" text-anchor="middle">Names are not bound yet</text>
+  </svg>
+</Figure>
+
+Nothing in this tree establishes whether orders exists or whether amount is an integer. The same AST can be bound against different catalogs, and binding can succeed or fail.
+
+### 2. Bind and lower: turn names into meaning
+
+Resolve orders to a relation, both amount references to its nullable integer field, and both literals to compatible integer types under the engine's coercion rules. The predicate is Boolean (possibly unknown), while the arithmetic produces a nullable integer named total. The final schema has one field, not two.
+
+A simple unoptimized logical plan is:
+
+<Figure caption="Read from bottom to top: arrows show row flow, unlike the AST containment edges. Filter preserves the input schema; Projection creates a new schema.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 260" role="img" aria-label="Scan orders produces four rows, Filter amount greater than 50 produces two rows, Projection amount plus ten as total produces two rows with total 80">
+    <rect class="qe-node qe-highlight" x="40" y="8" width="240" height="56" rx="5" /><text x="160" y="26" text-anchor="middle">Projection: amount + 10</text><text x="160" y="43" text-anchor="middle">total: integer nullable</text><text x="160" y="57" text-anchor="middle">2 rows: 80, 80</text>
+    <path class="qe-edge probe" d="M160 102 V64 M154 72 L160 64 L166 72" />
+    <rect class="qe-node" x="40" y="102" width="240" height="56" rx="5" /><text x="160" y="120" text-anchor="middle">Filter: amount &gt; 50</text><text x="160" y="137" text-anchor="middle">id, amount</text><text x="160" y="151" text-anchor="middle">2 rows</text>
+    <path class="qe-edge probe" d="M160 196 V158 M154 166 L160 158 L166 166" />
+    <rect class="qe-node" x="40" y="196" width="240" height="56" rx="5" /><text x="160" y="214" text-anchor="middle">Scan: orders</text><text x="160" y="231" text-anchor="middle">id, amount</text><text x="160" y="245" text-anchor="middle">4 rows</text>
+  </svg>
+</Figure>
+
+The projection clause appears first in the SQL text, but here the filter logically consumes the scan before the projection consumes the filter.
+
+| Input id | amount | Predicate | Output total |
+| --- | --- | --- | --- |
+| 1 | 40 | FALSE | omitted |
+| 2 | 70 | TRUE | 80 |
+| 3 | NULL | UNKNOWN | omitted |
+| 4 | 70 | TRUE | 80 |
+
+The result is the multiset [80, 80]. The duplicate stays because there is no DISTINCT. WHERE admits only TRUE, not UNKNOWN. Without ORDER BY, this is not a claim about row sequence. A conservative output schema may still mark total nullable even though this particular predicate excludes NULL amounts.
+
+### 3. Optimize and select physical operators
+
+A logical optimizer can remove id from the scan's required output because neither the predicate nor the projection needs it. The logical predicate might be pushed into a source if the source supports the exact semantics; otherwise a residual filter must remain.
+
+The physical planner could choose a sequential scan with a vectorized filter and projection, or an index/range access path if one exists and the engine supports it. These choices have the same result contract. A physical scan that prunes a row group using statistics is not necessarily evaluating the predicate exactly; it may still need to inspect surviving rows.
+
+<Aside type="caution" title="A syntax tree is not a row-flow diagram">
+Do not interpret SELECT's first syntactic child as the first operator to execute. Also do not infer a particular physical algorithm from a logical Filter, Scan or Join node. Optimizations must preserve SQL semantics, including nulls and multiplicity.
+</Aside>
+
+### 4. A grammatical query can still fail
+
+Both statements below can be parsed as SELECT statements, but fail when resolved against our catalog.
+
+```sql
+SELECT missing FROM orders;
+SELECT amount FROM absent;
+```
+
+The first references an absent column; the second references an absent relation. In a join where two inputs both contain amount, an unqualified amount can also be ambiguous. A qualified name or an alias can resolve it. Dialects differ on when aliases are visible, so the analyzer must apply the dialect's actual rules.
+
+## In real engines
+
+- **DataFusion:** sqlparser-rs represents SQL statements; the SQL planner converts SQL to DataFusion's logical representation with catalog/context information. Logical and physical optimization use separate representations. See [SQL planner API](https://docs.rs/datafusion/latest/datafusion/sql/planner/index.html) and [LogicalPlan](https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html).
+- **Spark SQL:** the parser can construct unresolved Catalyst logical plans directly rather than exposing a separate general SQL AST to every consumer. The analyzer resolves attributes and relations; optimization and physical planning follow. See [Spark 3.5.8 Catalyst source](https://github.com/apache/spark/tree/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst) and [EXPLAIN](https://spark.apache.org/docs/3.5.8/sql-ref-syntax-qry-explain.html).
+- **DuckDB:** parsing, binding, logical optimization and physical planning have distinct responsibilities. See [internals overview](https://duckdb.org/docs/stable/internals/overview.html).
+
+These examples are architectural comparisons, not a claim that an engine exposes precisely the teaching tree above. For Spark, try EXPLAIN EXTENDED to inspect parsed, analyzed, optimized and physical plans. Compare names and schemas, not the number of displayed nodes.
+
+## Costs and trade-offs
+
+Parsing spends work on tokens and grammar. Binding requires catalog and scope lookups, type inference and coercion. Planning introduces more work to explore equivalent expressions and implementations, but allows the system to reason about dataflow, properties and costs without changing the user's query text. Planning time can matter for small interactive queries; a cached plan must still respect relevant catalog changes and execution context.
+
+No timing comparison is claimed here. To compare implementations, fix the schema, input, engine version, configuration and expected multiset before timing. An EXPLAIN plan alone is not a benchmark.
+
+## In Rust: a tiny executable contract
+
+This dependency-free model starts after parsing. It represents the two logical operations with ordinary Rust iterators. It is deliberately not a SQL parser, binder, or engine; it verifies the expected semantics on small nullable integers without overflow.
+
+```rust title="ast_plan_contract.rs"
+fn run(rows: &[(i64, Option<i64>)]) -> Vec<i64> {
+    rows.iter()
+        .filter_map(|(_, amount)| *amount)
+        .filter(|amount| *amount > 50)
+        .map(|amount| amount + 10)
+        .collect()
+}
+
+fn main() {
+    let rows = [(1, Some(40)), (2, Some(70)),
+                (3, None), (4, Some(70))];
+    let mut result = run(&rows);
+    result.sort_unstable();
+    assert_eq!(result, vec![80, 80]);
+    assert!(run(&[(1, None), (2, Some(50))]).is_empty());
+    assert!(run(&[]).is_empty());
+}
+```
+
+Save as ast_plan_contract.rs and run:
+
+```sh
+rustc --edition=2021 ast_plan_contract.rs -o ast_plan_contract
+./ast_plan_contract
+```
+
+For independent SQL evidence, the following fixture and queries run in SQLite. The SQLite results verify the relational contract, not DataFusion's or Spark's internal representation.
+
+```sql
+CREATE TABLE orders(id INTEGER NOT NULL, amount INTEGER);
+INSERT INTO orders VALUES (1,40),(2,70),(3,NULL),(4,70);
+SELECT amount + 10 AS total FROM orders WHERE amount > 50;
+SELECT id, amount FROM orders WHERE amount > 50 ORDER BY id;
+SELECT amount > 50 FROM orders ORDER BY id;
+```
+
+Expected results are two 80s; rows (2,70) and (4,70); and SQLite Boolean representations 0, 1, NULL, 1. Verified using SQLite 3.46.1 with assertions on these three results and the two expected missing-name errors. The Rust listing is a separate runnable model; compilation is not claimed by this evidence.
+
+## Check yourself
+
+1. **Can a query parse successfully against a nonexistent table?** Yes. Syntax recognition does not imply successful relation resolution.
+2. **Which operator produces the name total?** Projection, after the amount expression has been resolved and typed.
+3. **Why does the fixture return two identical 80s?** SQL preserves duplicates unless a distinct operation removes them; both qualifying rows project to the same value.
+4. **Would moving projection below the filter always work?** No. The filter still needs amount. Removing it or replacing it with an unrelated output would break the dependency unless a valid equivalent rewrite preserves semantics.
+5. **Does a logical scan prove a sequential file read?** No. It specifies the relation and required data; the physical planner and source implementation choose the access path.
+
+## Further reading
+
+- [sqlparser-rs AST API](https://docs.rs/sqlparser/latest/sqlparser/ast/index.html): syntax node definitions.
+- [DataFusion query planning](https://datafusion.apache.org/library-user-guide/query-planning.html): logical and physical planning.
+- [Spark EXPLAIN](https://spark.apache.org/docs/3.5.8/sql-ref-syntax-qry-explain.html): inspect the different stages.
+- [DuckDB internals](https://duckdb.org/docs/stable/internals/overview.html): parser, binder, optimizer and execution.
+
+**Takeaway:** the AST describes what was written; a bound logical plan describes what relational result is required; a physical plan describes how the engine intends to produce it.
