@@ -1,0 +1,147 @@
+---
+---
+<qe-catalog class="qe-lab catalog-lab not-content">
+  <section class="qe-lab-part" aria-label="Catalog lookup simulator">
+    <p class="intro">Follow a metadata request through four planner stages. No table rows are read in this model.</p>
+    <div class="inputs" data-controls hidden>
+      <label>Relation reference
+        <select data-relation>
+          <option value="orders">orders (unqualified)</option>
+          <option value="sales.orders">sales.orders</option>
+          <option value="sales.paid_orders">sales.paid_orders (view)</option>
+          <option value="sales.missing">sales.missing</option>
+        </select>
+      </label>
+      <label>Current schema
+        <select data-schema><option>sales</option><option>archive</option></select>
+      </label>
+      <label>Function
+        <select data-function><option>abs</option><option>missing_fn</option></select>
+      </label>
+      <label>Statistics
+        <select data-stats><option value="known">Available</option><option value="unknown">Unknown</option></select>
+      </label>
+    </div>
+    <p class="query"><code data-query>SELECT abs(amount) FROM orders WHERE amount &gt; 100</code></p>
+    <div class="stages" aria-label="Planning stages">
+      {['Resolve relation', 'Bind columns / view', 'Resolve function', 'Estimate rows'].map((label, i) => (
+        <div class="stage" data-stage={i} data-state={i === 0 ? 'active' : 'pending'}>
+          <span class="stage-number">{i + 1}</span><span>{label}</span><small data-stage-status>{i === 0 ? 'Current' : 'Pending'}</small>
+        </div>
+      ))}
+    </div>
+    <div class="detail" aria-live="polite" aria-atomic="true">
+      <p class="eyebrow" data-progress>Step 1 of 4 · Relation lookup</p>
+      <p data-request>Request: sales.orders</p>
+      <p data-response>Found table sales.orders (object 42, schema version 7).</p>
+      <p data-state-text>Next: inspect the table's fields.</p>
+    </div>
+    <div class="actions" data-controls hidden>
+      <button type="button" data-prev disabled>Previous</button>
+      <button type="button" data-next>Next</button>
+      <button type="button" data-reset>Reset</button>
+    </div>
+    <p class="note">The default path binds amount as nullable BIGINT, resolves abs(BIGINT), and estimates 1 of 4 rows using a 25% selectivity hint. A missing relation, missing field or missing function stops planning; missing statistics do not. This is a simplified single-schema lookup policy, not a replica of a particular engine.</p>
+  </section>
+</qe-catalog>
+
+<script>
+  type Frame = { title: string; request: string; response: string; state: string; error?: boolean };
+  type Relation = { id: number; version: number; amount: boolean; view: boolean };
+  const entries: Record<string, Relation> = {
+    'sales.orders': { id: 42, version: 7, amount: true, view: false },
+    'archive.orders': { id: 84, version: 2, amount: false, view: false },
+    'sales.paid_orders': { id: 43, version: 7, amount: true, view: true },
+  };
+
+  function trace(reference: string, schema: string, fn: string, stats: string): Frame[] {
+    const key = reference.includes('.') ? reference : schema + '.' + reference;
+    const relation = entries[key];
+    if (!relation) return [{ title: 'Relation lookup', request: key, response: 'Not found', state: 'Stop: unresolved relation.', error: true }];
+    const frames: Frame[] = [{ title: 'Relation lookup', request: key, response: 'Found ' + (relation.view ? 'view ' : 'table ') + key + ' (object ' + relation.id + ', schema version ' + relation.version + ').', state: 'Next: inspect fields and any view definition.' }];
+    frames.push({
+      title: 'Schema and view binding', request: 'Find amount in ' + key,
+      response: relation.amount ? (relation.view ? "Expand view: scan sales.orders → filter status = 'paid'; amount: nullable BIGINT." : 'Fields: id BIGINT NOT NULL; amount BIGINT nullable; status VARCHAR NOT NULL.') : 'Fields: id BIGINT NOT NULL; legacy_total VARCHAR nullable. No amount field.',
+      state: relation.amount ? 'Bind amount to its field; WHERE compares BIGINT values.' : 'Stop: unresolved column amount.',
+      error: !relation.amount,
+    });
+    if (!relation.amount) return frames;
+    const found = fn === 'abs';
+    frames.push({ title: 'Function resolution', request: fn + '(BIGINT)', response: found ? 'abs(BIGINT) → BIGINT; NULL propagates.' : 'No registered signature.', state: found ? 'Typed projection is valid.' : 'Stop: unresolved function.', error: !found });
+    if (!found) return frames;
+    frames.push({
+      title: 'Cardinality estimate', request: 'Row count and selectivity for amount > 100',
+      response: stats === 'unknown' ? 'No usable statistics; estimate unknown in this model.' : relation.view ? 'View input estimate: 2 rows × 50% = 1 row.' : 'Table input estimate: 4 rows × 25% = 1 row.',
+      state: 'Plan: scan sales.orders → ' + (relation.view ? "filter status = 'paid' → " : '') + 'filter amount > 100 → project abs(amount). Statistics do not change the predicate.',
+    });
+    return frames;
+  }
+
+  class QeCatalog extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const get = <T extends HTMLElement>(selector: string) => this.querySelector<T>(selector)!;
+      const relation = get<HTMLSelectElement>('[data-relation]');
+      const schema = get<HTMLSelectElement>('[data-schema]');
+      const fn = get<HTMLSelectElement>('[data-function]');
+      const stats = get<HTMLSelectElement>('[data-stats]');
+      const prev = get<HTMLButtonElement>('[data-prev]');
+      const next = get<HTMLButtonElement>('[data-next]');
+      let step = 0;
+      const render = () => {
+        const frames = trace(relation.value, schema.value, fn.value, stats.value);
+        step = Math.max(0, Math.min(step, frames.length - 1));
+        const frame = frames[step];
+        get('[data-query]').textContent = 'SELECT ' + fn.value + '(amount) FROM ' + relation.value + ' WHERE amount > 100';
+        get('[data-progress]').textContent = 'Step ' + (step + 1) + ' of ' + frames.length + ' · ' + frame.title;
+        get('[data-request]').textContent = 'Request: ' + frame.request;
+        get('[data-response]').textContent = frame.response;
+        get('[data-state-text]').textContent = frame.state;
+        this.querySelectorAll<HTMLElement>('[data-stage]').forEach((node, i) => {
+          const state = i < step ? 'done' : i === step ? (frame.error ? 'error' : 'active') : i >= frames.length ? 'skipped' : 'pending';
+          node.dataset.state = state;
+          node.querySelector('[data-stage-status]')!.textContent = {done:'Complete', active:'Current', error:'Error', skipped:'Not reached', pending:'Pending'}[state];
+          if (i === step) node.setAttribute('aria-current', 'step'); else node.removeAttribute('aria-current');
+        });
+        prev.disabled = step === 0;
+        next.disabled = step === frames.length - 1;
+      };
+      for (const select of [relation, schema, fn, stats]) select.addEventListener('change', () => { step = 0; render(); });
+      prev.addEventListener('click', () => { step--; render(); });
+      next.addEventListener('click', () => { step++; render(); });
+      get('[data-reset]').addEventListener('click', () => {
+        for (const select of [relation, schema, fn, stats]) select.selectedIndex = 0;
+        step = 0; render();
+      });
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach(node => { node.hidden = false; });
+      render();
+    }
+  }
+  if (!customElements.get('qe-catalog')) customElements.define('qe-catalog', QeCatalog);
+</script>
+
+<style>
+  qe-catalog { display: block; font-family: var(--sl-font); }
+  .inputs, .stages { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; }
+  .inputs[hidden], .actions[hidden] { display: none; }
+  label { display: grid; gap: .25rem; font-size: .8rem; color: var(--sl-color-gray-2); min-width: 0; }
+  select, button { font: inherit; color: var(--sl-color-white); background: var(--sl-color-black); border: 1px solid var(--sl-color-gray-4); border-radius: .4rem; min-height: 2.75rem; padding: .45rem; min-width: 0; max-width: 100%; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .55; cursor: default; }
+  select:focus-visible, button:focus-visible { outline: 2px solid var(--sl-color-accent); outline-offset: 2px; }
+  .intro, .note { font-size: .85rem; color: var(--sl-color-gray-2); }
+  .query { background: var(--sl-color-black); border-radius: .4rem; padding: .7rem; overflow-wrap: anywhere; }
+  .query code { white-space: normal; font-size: .85rem; }
+  .stage { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: .3rem .5rem; padding: .65rem; border: 1px solid var(--sl-color-gray-4); border-radius: .5rem; font-size: .85rem; }
+  .stage-number { border-radius: 50%; width: 1.6rem; height: 1.6rem; display: grid; place-items: center; border: 1px solid currentColor; }
+  .stage small { grid-column: 2; color: var(--sl-color-gray-2); }
+  .stage[data-state='active'] { border: 2px solid var(--qe-pipe-probe); background: var(--sl-color-accent-low); padding: calc(.65rem - 1px); }
+  .stage[data-state='done'] { border-color: var(--qe-pipe-build); }
+  .stage[data-state='error'] { border: 2px solid var(--qe-warn); padding: calc(.65rem - 1px); }
+  .detail { border-left: .25rem solid var(--qe-pipe-emit); background: var(--sl-color-black); padding: .75rem; border-radius: .3rem; min-height: 12rem; overflow-wrap: anywhere; font-size: .9rem; }
+  .eyebrow { color: var(--sl-color-accent-high); font-weight: 700; }
+  .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+  .actions button { flex: 1 1 5rem; }
+  @media (max-width: 30rem) { .inputs { grid-template-columns: 1fr; } }
+</style>
