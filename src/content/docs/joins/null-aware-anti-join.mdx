@@ -2,15 +2,205 @@
 title: "Null-aware anti join"
 description: "Why NOT IN with NULLs needs special handling, and how engines implement it correctly."
 level: A
-status: planned
+status: published
 module: "08"
 tableOfContents: false
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
+  attrs: {}
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="08" slug="null-aware-anti-join" />
+## The question
+
+A normal anti join returns left rows that have no matching right row. Is that enough to execute SQL `NOT IN`? No: a comparison with NULL can be UNKNOWN, not FALSE. A filter keeps only TRUE, so the absence of a known match is not sufficient to emit a row.
+
+Prerequisites: [join types](../join-types-inner-outer-semi-anti-mark/), equality hash joins, and SQL three-valued logic. We start with one nullable integer key on each side, an uncorrelated subquery, ordinary SQL equality, and bag semantics (duplicates on the left are preserved). Output order is unspecified unless SQL requests it.
+
+## The idea: absence of a match is not proof
+
+For a nonempty right input, `x NOT IN (subquery)` acts like an AND of inequalities with every right value. SQL uses TRUE, FALSE and UNKNOWN:
+
+- A known equality makes NOT IN FALSE, even if another comparison is UNKNOWN.
+- With no known equality, any UNKNOWN comparison makes NOT IN UNKNOWN.
+- Only if every comparison is TRUE is NOT IN TRUE. For an empty input this is vacuously true, even for a NULL probe key.
+
+Consider the predicate result before the WHERE filter, not just the emitted rows.
+
+| Left key | Right empty | Right = 2, 4 | Right = 2, NULL |
+| --- | --- | --- | --- |
+| 2 | TRUE | FALSE | FALSE |
+| 3 | TRUE | TRUE | UNKNOWN |
+| NULL | TRUE | UNKNOWN | UNKNOWN |
+
+A plain equality anti join would emit 3 and NULL against either nonempty right input. It tests whether a TRUE equality exists; it does not test whether every inequality is TRUE.
+
+<Figure caption="One global build-side summary, followed by one decision per probe row. The empty case must be checked before testing a NULL probe.">
+  <svg class="qe-diagram" width="360" viewBox="0 0 360 308" role="img" aria-label="Build right keys into a set, row count and NULL flag. An empty right input emits all left rows; otherwise a right NULL rejects all; otherwise emit only non-NULL left keys missing from the set.">
+    <g class="build"><rect class="qe-batch" x="15" y="10" width="330" height="36" rx="5" /><text x="180" y="32" text-anchor="middle">Right: count, has NULL, key set</text></g>
+    <path class="qe-edge build" d="M180 46 V59 l-4 -6 M180 59 l4 -6" />
+    <rect class="qe-node" x="15" y="60" width="330" height="34" rx="5" /><text x="180" y="81" text-anchor="middle">Right empty?</text>
+    <path class="qe-edge" d="M100 94 V116 l-4 -6 M100 116 l4 -6 M260 94 V116 l-4 -6 M260 116 l4 -6" />
+    <text x="72" y="109">yes</text><text x="268" y="109">no</text>
+    <g class="emit"><rect class="qe-batch" x="15" y="117" width="145" height="34" rx="5" /><text x="87" y="138" text-anchor="middle">Emit all left</text></g>
+    <rect class="qe-node" x="174" y="117" width="171" height="34" rx="5" /><text x="259" y="138" text-anchor="middle">Right has NULL?</text>
+    <path class="qe-edge" d="M210 151 V173 l-4 -6 M210 173 l4 -6 M305 151 V205 l-4 -6 M305 205 l4 -6" />
+    <text x="182" y="166">yes</text><text x="313" y="166">no</text>
+    <g class="warn"><rect class="qe-batch" x="137" y="174" width="145" height="29" rx="5" /><text x="209" y="193" text-anchor="middle">Emit nothing</text></g>
+    <rect class="qe-node" x="15" y="206" width="330" height="43" rx="5" /><text x="180" y="224" text-anchor="middle">Probe each left row:</text><text x="180" y="240" text-anchor="middle">non-NULL and absent from set?</text>
+    <path class="qe-edge probe" d="M100 249 V271 l-4 -6 M100 271 l4 -6 M260 249 V271 l-4 -6 M260 271 l4 -6" />
+    <text x="72" y="264">yes</text><text x="268" y="264">no</text>
+    <g class="emit"><rect class="qe-batch" x="15" y="272" width="145" height="30" rx="5" /><text x="87" y="292" text-anchor="middle">Emit row</text></g>
+    <rect class="qe-node" x="190" y="272" width="155" height="30" rx="5" /><text x="267" y="292" text-anchor="middle">Discard row</text>
+  </svg>
+</Figure>
+
+This is a filter-specific algorithm, not an implementation of a projected three-valued Boolean. For projection, distinguish FALSE (a known match) from UNKNOWN (no match, but at least one unknown comparison).
+
+## Worked example
+
+Suppose the left table contains four records, and a right table lists blocked keys:
+
+| Left row ID | Key |
+| --- | --- |
+| A | 2 |
+| B | 3 |
+| C | NULL |
+| D | 3 |
+
+Run the following SQL on a database with SQL-compliant scalar NOT IN (for example PostgreSQL):
+
+```sql
+CREATE TABLE candidates (id CHAR(1), k INTEGER);
+CREATE TABLE blocked (k INTEGER);
+INSERT INTO candidates VALUES ('A', 2), ('B', 3), ('C', NULL), ('D', 3);
+INSERT INTO blocked VALUES (2), (NULL);
+
+SELECT id, k FROM candidates
+WHERE k NOT IN (SELECT k FROM blocked)
+ORDER BY id;
+```
+
+**Step 1 — Build.** Read the two right rows. The non-NULL key set is {2}, the count is 2, and the NULL flag is true. The set is a membership structure, not the complete build state.
+
+**Step 2 — Compare.** The equality and inequality outcomes below explain why the filter cannot emit any left row.
+
+| ID | k != 2 | k != NULL | AND (NOT IN) | Action |
+| --- | --- | --- | --- | --- |
+| A | FALSE | UNKNOWN | FALSE | Discard |
+| B | TRUE | UNKNOWN | UNKNOWN | Discard |
+| C | UNKNOWN | UNKNOWN | UNKNOWN | Discard |
+| D | TRUE | UNKNOWN | UNKNOWN | Discard |
+
+**Step 3 — Change the right input.** Delete its NULL row with `DELETE FROM blocked WHERE k IS NULL;` and repeat the query. The build count is now 1, NULL flag false, set {2}. A has a match, C has a NULL key, and B and D miss the set. The result is B and D, both with key 3.
+
+**Step 4 — Empty build.** Delete the remaining right row with `DELETE FROM blocked;`. All four left rows qualify, including C. A build with a single NULL and an empty build have the same non-NULL key set, but opposite outputs. Therefore the engine cannot infer emptiness from the set alone.
+
+<Aside type="caution" title="NOT EXISTS is different">
+For `WHERE NOT EXISTS (SELECT 1 FROM blocked b WHERE b.k = candidates.k)`, the inner filter keeps only TRUE equalities. With blocked = (2, NULL), B, C and D pass NOT EXISTS. Do not rewrite NOT IN to an ordinary anti join unless the relevant nullability and emptiness semantics are preserved. Removing right NULLs also changes the original query's meaning.
+</Aside>
+
+## In real engines
+
+Spark's single-column null-aware anti join optimization recognizes the special predicate shape. In [Spark 3.5.8 BroadcastHashJoinExec](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/joins/BroadcastHashJoinExec.scala), the optimized form is a left anti join building the right side. The empty hashed relation passes through the streamed rows, the special all-null-key relation produces no rows, and the normal relation probes non-null streamed keys for missing matches. See [SparkStrategies](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala) for the planning rule. This is not a claim that every NOT IN query can use the optimized path.
+
+DataFusion also carries explicit null-aware join semantics in its [HashJoinExec implementation at revision 01f4796](https://apache.googlesource.com/datafusion/+/01f4796b21b660cae49168a7b72fc5c7462a7efc/datafusion/physical-plan/src/joins/hash_join/exec.rs). Its build/probe orientation and supported key shapes depend on the version and plan, so do not assume that the illustrative right-build algorithm is the exact implementation for every physical plan.
+
+### Beyond a single key
+
+A global NULL flag is insufficient for row-valued NOT IN. Compare (1, 2) with (NULL, 3): the second component is definitely unequal, so row equality is FALSE, not UNKNOWN. The left row can qualify if this is the only right row. Against (NULL, 2), equality is UNKNOWN, so it cannot qualify. Correlated subqueries likewise need the right summary for the relevant correlated group rather than one summary for the whole table. General implementations must preserve the full predicate semantics; a nested-loop evaluation is a useful correctness oracle.
+
+## Costs and trade-offs
+
+For the uncorrelated scalar case, a hash implementation takes expected O(R + L) time under ordinary hashing assumptions, where R and L are input row counts. It stores O(D) non-NULL distinct right keys and constant-size summary flags. Duplicates on the right need not affect membership, but duplicate left rows must be preserved. A quadratic comparison loop is simpler and generalizes to more predicates, at the cost of repeated comparisons.
+
+The build must be known complete before emitting a nonempty-build miss: a later NULL or matching key could invalidate it. In a partitioned engine, the global NULL flag is an OR across all right partitions and global emptiness is an AND of local emptiness. A partition-local miss alone is not enough. Broadcast can make the summary available to each probe worker, but broadcasting a large key set costs memory and network traffic. These are analytical costs, not benchmark results.
+
+## In Rust
+
+This self-contained reference uses `Option<i64>` as nullable integers. It deliberately models WHERE, not a projected Boolean, and returns original probe indexes so duplicates are observable. Save as `naaj.rs` and run `rustc --test naaj.rs -o naaj-tests && ./naaj-tests`.
+
+```rust title="naaj.rs"
+use std::collections::HashSet;
+
+fn not_in_filter(left: &[Option<i64>], right: &[Option<i64>]) -> Vec<usize> {
+    if right.is_empty() {
+        return (0..left.len()).collect();
+    }
+    if right.iter().any(Option::is_none) {
+        return Vec::new();
+    }
+    let keys: HashSet<i64> = right.iter().flatten().copied().collect();
+    left.iter()
+        .enumerate()
+        .filter_map(|(i, x)| match x {
+            Some(k) if !keys.contains(k) => Some(i),
+            _ => None,
+        })
+        .collect()
+}
+
+// WHERE keeps TRUE only: every comparison must be definitely unequal.
+fn oracle(left: &[Option<i64>], right: &[Option<i64>]) -> Vec<usize> {
+    left.iter()
+        .enumerate()
+        .filter_map(|(i, x)| {
+            right.iter().all(|y| match (x, y) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            }).then_some(i)
+        })
+        .collect()
+}
+
+#[test]
+fn cases() {
+    let l = [Some(2), Some(3), None, Some(3)];
+    assert_eq!(not_in_filter(&l, &[Some(2), None]), vec![]);
+    assert_eq!(not_in_filter(&l, &[Some(2), Some(2)]), vec![1, 3]);
+    assert_eq!(not_in_filter(&l, &[]), vec![0, 1, 2, 3]);
+    assert_eq!(not_in_filter(&l, &[None]), vec![]);
+    assert!(not_in_filter(&[], &[Some(2)]).is_empty());
+    let domain = [None, Some(2), Some(3)];
+    for a in domain {
+        for b in domain {
+            let r = [a, b];
+            assert_eq!(not_in_filter(&l, &r), oracle(&l, &r));
+        }
+        assert_eq!(not_in_filter(&l, &[a]), oracle(&l, &[a]));
+    }
+    assert_eq!(not_in_filter(&l, &[]), oracle(&l, &[]));
+}
+```
+
+The oracle tests whether every inequality is definitely true. It intentionally collapses FALSE and UNKNOWN only because this is a WHERE filter.
+
+## Check yourself
+
+1. What qualifies for left keys (1, NULL, 2) and right keys (NULL, 9)?
+
+   **Answer:** No rows. Every left key has at least one UNKNOWN comparison; no predicate is TRUE.
+
+2. Why must a build-side hash table distinguish an empty input from an input containing only NULL?
+
+   **Answer:** Both may have no stored non-NULL keys, but an empty right input emits all left rows while a right NULL suppresses all scalar NOT IN output.
+
+3. A left key is 7, and right keys are 7 and NULL. Is NOT IN FALSE or UNKNOWN?
+
+   **Answer:** FALSE, since one equality is TRUE. For key 8 the result is UNKNOWN. Both are rejected by WHERE, but projection must distinguish them.
+
+4. Can a worker emit an unmatched left row when its local right partition has no NULL?
+
+   **Answer:** Not until it knows the relevant global build has no NULL and membership is complete. Another partition could contain a NULL or the matching key.
+
+5. Does (1, 2) NOT IN a right input containing only (NULL, 3) qualify?
+
+   **Answer:** Yes. The second component proves inequality. The scalar global-NULL shortcut cannot be generalized to arbitrary row comparisons.
+
+## Further reading
+
+- [PostgreSQL: SQL subquery expressions](https://www.postgresql.org/docs/14/functions-subquery.html) — scalar and row-valued NOT IN and empty inputs.
+- [Spark 3.5.8 broadcast hash join source](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/joins/BroadcastHashJoinExec.scala) — inspect the null-aware branch.
+- [DataFusion HashJoinExec, pinned source](https://apache.googlesource.com/datafusion/+/01f4796b21b660cae49168a7b72fc5c7462a7efc/datafusion/physical-plan/src/joins/hash_join/exec.rs) — compare physical implementation and partition handling.
