@@ -2,15 +2,269 @@
 title: "Approximate quantiles"
 description: "t-digest and KLL sketches, their accuracy guarantees and mergeability."
 level: A
-status: planned
+status: published
 module: "09"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import Figure from '@components/Figure.astro';
+import QuantileSketchExplorer from '@components/visuals/QuantileSketchExplorer.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="09" slug="approximate-quantiles" />
+## The question
+
+A dashboard needs the p95 request latency per service and hour. Summing latencies or counting requests needs only a few bytes of state per group. But a percentile depends on the **ordering of the entire distribution**, not just its sum. A sort-based exact percentile may buffer all values, spill sorted runs and merge them. An exact selection algorithm can avoid a full sort for a single percentile, but it still needs access to the values or another exact representation.
+
+Can a worker retain a much smaller state, merge that state across batches and partitions, and report a useful percentile with a precisely understood accuracy contract?
+
+Prerequisites: grouped aggregation, partial/final aggregation, sorting, and the distinction between an aggregate's intermediate state and its final scalar. This lesson uses finite numeric observations, ignores SQL NULL input, and distinguishes discrete quantiles from interpolated continuous quantiles. No performance results are measured here.
+
+## The idea: keep a weighted distribution
+
+For sorted values $x_1,\ldots,x_n$, define the discrete quantile in this lesson as $x_{\max(1,\lceil pn\rceil)}$ for a probability $p$ in the closed interval from 0 to 1. For eight observations, p50 is the fourth item and p95 is the eighth. A continuous percentile has a different convention: with zero-based index $h=(n-1)p$, interpolate between the values at the floor and ceiling of $h$.
+
+A sketch approximates the empirical cumulative distribution function (CDF). For a threshold $v$, its inclusive rank is the number of observations at most $v$. Divide by $n$ to obtain normalized rank. The sketch can answer rank queries (how many requests finished within 20 ms?) and inverse rank queries (what latency is at p95?).
+
+Two families retain different information:
+
+- **KLL** retains selected original observations at levels with power-of-two weights. Randomized compaction drops half the entries and doubles the weights of the survivors.
+- **t-digest** retains centroids, each consisting of a mean and a weight. Compression groups nearby values while using smaller clusters near the tails of the rank distribution.
+
+Both produce bounded or compact state in practical configurations, but their error contracts are not interchangeable.
+
+<Figure caption="An exact aggregate keeps the entire ordered distribution; a sketch exchanges weighted summaries instead. The final operator merges states before extracting a percentile.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 218" role="img" aria-label="Raw values on two workers flow into separate local sketches, then a merged sketch, then a percentile">
+    <rect class="qe-node" x="10" y="5" width="150" height="35" rx="5"/>
+    <rect class="qe-node" x="180" y="5" width="150" height="35" rx="5"/>
+    <text x="85" y="27" text-anchor="middle">Worker A · rows</text>
+    <text x="255" y="27" text-anchor="middle">Worker B · rows</text>
+    <path class="qe-edge build" d="M85 40 V64 m-4 -5 l4 5 4 -5 M255 40 V64 m-4 -5 l4 5 4 -5"/>
+    <g class="build"><rect class="qe-batch" x="32" y="66" width="106" height="12" rx="3"/><rect class="qe-batch" x="202" y="66" width="106" height="12" rx="3"/></g>
+    <text x="85" y="96" text-anchor="middle">Local sketch A</text>
+    <text x="255" y="96" text-anchor="middle">Local sketch B</text>
+    <path class="qe-edge probe" d="M85 104 V116 H170 M255 104 V116 H170 V133 m-4 -5 l4 5 4 -5"/>
+    <rect class="qe-node qe-highlight" x="94" y="135" width="152" height="34" rx="5"/>
+    <text x="170" y="156" text-anchor="middle">Merge + compress</text>
+    <path class="qe-edge emit" d="M170 169 V189 m-4 -5 l4 5 4 -5"/>
+    <g class="emit"><rect class="qe-batch" x="128" y="191" width="84" height="8" rx="3"/></g>
+    <text x="170" y="214" text-anchor="middle">Final p95</text>
+  </svg>
+</Figure>
+
+### Rank error is not value error
+
+Suppose one million observations have an additive normalized rank tolerance of 0.01. The error allowance corresponds to 10,000 ranks, not 1% of the latency in milliseconds. If the distribution jumps from 4 ms to 1,000 ms within that rank interval, the returned latency may be far from the exact answer despite a small rank miss.
+
+For duplicate observations, distinguish strict rank (number less than a value) from inclusive rank (number at most that value). A repeated value occupies a range of discrete ranks. The explorer below reports the distance from the requested integer rank to this interval, or to the insertion boundary for an interpolated value that does not occur in the input. This is a diagnostic for one example, not a statistical confidence bound.
+
+## KLL: randomized weighted compaction
+
+A level $h$ stores observations with implicit weight $2^h$. Incoming observations enter level zero. When a compactor fills, sort an even-length portion, choose even or odd indices at random, promote the selected items to the next level, and remove the compacted portion from the current level. If the length is odd, a production implementation must preserve an unpaired item separately rather than losing its weight.
+
+Why is parity random? For a threshold, each pair contributes zero, one or two items below it. If both are on the same side of the threshold, retaining either and doubling the weight is exact. If the pair straddles the threshold, the estimate is either one weight too low or one weight too high, with zero expected error under a fair choice. Only one adjacent pair in a sorted compacted portion can straddle a given threshold. The rank error therefore comes from a sum of randomized compaction errors, not from assigning independent arbitrary weights to individual items.
+
+The KLL paper uses a carefully designed capacity schedule, reducing capacity at lower levels relative to the highest level, and analyzes the resulting error. Real implementations allocate and compact levels as the stream grows, preserve extrema, and may maintain separate sorted and unsorted regions. The small fixed demonstration below is the compactor primitive, **not** the complete KLL algorithm or its calibrated capacity schedule.
+
+The standard KLL guarantee concerns additive rank error: for a fixed query, the rank estimate differs from the true rank by at most $\varepsilon n$ with probability at least $1-\delta$, for appropriate parameters. Simultaneous guarantees for all ranks require their own analysis. The [original paper](https://arxiv.org/abs/1603.05346) develops space-efficient variants and discusses the space/mergeability trade-off; do not assume every theoretically optimal variant has identical merge guarantees. For fixed confidence, space scales on the order of the inverse error tolerance in the analyzed KLL constructions.
+
+In a concrete implementation, Apache DataSketches' default KLL parameter K=200 gives an approximately 1.65% normalized single-sided rank error at its documented 99% confidence level. It is not a promise about numeric value error, nor a deterministic maximum for every stream. Consult the library's error API for different K values, PMF queries and merged configurations.
+
+## t-digest: compress centroids near the center, protect the tails
+
+A centroid stores a floating-point mean $m$ and count $w$. For two centroids, the combined weight is $w_1+w_2$ and their combined mean is
+
+$$
+m' = \frac{m_1 w_1 + m_2 w_2}{w_1+w_2}.
+$$
+
+A merging implementation buffers observations or centroids, sorts by mean, then sweeps through them to decide which adjacent groups may be combined. The scale function $k(q)$ maps normalized rank into a space in which the centroid's size is constrained. In the classic invariant, a centroid is a singleton or its span in scale space is at most one:
+
+$$
+k(q_{right})-k(q_{left})\le 1.
+$$
+
+Here the rank endpoints are cumulative weights divided by total weight. A nonlinear scale with greater slope near the ends limits how much rank mass a tail centroid can hold. The compression parameter and chosen scale function govern the trade-off between the number of centroids and their resolution. Implementation variants differ in buffering, sorting, merge order, scale and interpolation.
+
+To answer a quantile, production implementations typically interpolate using centroid means and rank positions, with special handling for extrema and singleton clusters. This may return a value that never appeared in the data. KLL ordinarily returns retained observations for discrete inverse-rank queries.
+
+<Aside type="caution" title="A scale invariant is not a rank-error bound">
+  t-digest's centroid-size invariant has mathematical analysis, but it does not give the same distribution-independent probabilistic rank-error guarantee as KLL. The strong tail accuracy often observed in practice is empirical and depends on the data and implementation. Do not translate a compression parameter into a universal percentage error.
+</Aside>
+
+## Worked example: eight latencies, two workers
+
+Use the same eight observations throughout. Worker A receives 1, 2, 3, 4 ms; worker B receives 10, 20, 30, 100 ms. The exact discrete p50 is 4 ms, p75 is 20 ms, and p95 is 100 ms. The exact continuous p50 is 7 ms.
+
+### KLL compactor trace
+
+| Operation | Retained values × weight | Represented count |
+| --- | --- | ---: |
+| Read A | 1, 2, 3, 4 × 1 | 4 |
+| Compact A, even indices | 1, 3 × 2 | 4 |
+| Read B | 10, 20, 30, 100 × 1 | 4 |
+| Compact B, even indices | 10, 30 × 2 | 4 |
+| Merge level 1 | 1, 3, 10, 30 × 2 | 8 |
+| Compact level 1, odd indices | 3, 30 × 4 | 8 |
+
+The final weighted CDF jumps to 4/8 at value 3 and to 8/8 at value 30. The inverse weighted CDF returns 3 for p50, 30 for p75 and 30 for p95. Their exact one-based ranks are 3, 7 and 7, respectively; each misses the requested rank by one (12.5 percentage points). That large error reflects deliberately extreme compression in an eight-row model.
+
+Choosing the other parity can change the answer. In production random choices should follow the sketch's algorithm; in this example the choices are fixed by the reader to make each step reproducible. The demonstration omits the separate min/max metadata that production KLL sketches retain.
+
+### Centroid trace
+
+To make the weighted-mean operation visible, use a deliberately simplified compressor: preserve the first and last entries, and greedily merge adjacent interior entries while their combined weight is at most two. This constant cap is **not a t-digest scale function**, and the discrete weighted readout below is **not t-digest interpolation**.
+
+| Operation | Centroids (mean, weight) |
+| --- | --- |
+| Local A | (1,1), (2.5,2), (4,1) |
+| Local B | (10,1), (25,2), (100,1) |
+| Sorted union | (1,1), (2.5,2), (4,1), (10,1), (25,2), (100,1) |
+| Recompress | (1,1), (2.5,2), (7,2), (25,2), (100,1) |
+
+Notice that (4,1) and (10,1) produce (7,2). The weight remains eight and the weighted sum remains 170 ms. The discrete readout reaches cumulative weights 1, 3, 5, 7, 8 at the five centroids, giving 7, 25 and 100 for p50, p75 and p95. It coincidentally agrees with the continuous median, but this is not guaranteed.
+
+### Explore compression and merge
+
+Predict each stage before clicking Next. Change the quantile without changing the state; then switch parity, sketch model or input scenario. The duplicate scenario illustrates why equal values occupy multiple ranks, and the gap scenario demonstrates why rank error and value error are different.
+
+<QuantileSketchExplorer />
+
+The intermediate readout combines all currently displayed entries, including the still-raw partition when a worker has not yet compressed it. It is diagnostic, not a distributed query emitted early. Every frame conserves eight units of represented weight.
+
+## Correctness and distributed execution
+
+In a vectorized grouped aggregate, the physical state is normally one sketch per active group, potentially per worker. The update kernel reads valid values from each batch, finds the group ID, appends to that group's sketch and triggers compression when needed. Partial aggregation serializes state, not the scalar p95. The final aggregate deserializes compatible states, merges corresponding KLL levels or centroid lists, recompresses and extracts the requested quantiles.
+
+A local median of A is 2 (discrete), and a local median of B is 20. Their average is 11, not the global discrete median 4. Weighting the local medians by partition size also fails here. Percentiles are not decomposable as scalars; sketch state is the mergeable object.
+
+Important invariants and boundaries:
+
+- Count conservation: all represented weights sum to the number of valid observations. For KLL, each compacted even-length level preserves mass exactly. For centroids, also check weighted sum conservation within floating-point tolerance.
+- NULL is not a numeric sample. Ignore NULL inputs according to the aggregate contract. Empty/all-NULL groups have no mathematical quantile; expose the engine's empty-result convention (often SQL NULL), never invent zero.
+- Duplicates carry multiplicity. Deduplicating before sketching changes the distribution.
+- Define NaN, infinities and comparison policy. These examples reject non-finite observations; actual APIs differ. Check conversion of large integers to floating point, decimal precision, count overflow and overflow in weighted sums.
+- Validate quantile parameters and sketch compatibility (type, algorithm, serialization version, precision/configuration); do not silently combine unrelated formats. Some libraries support merging different K parameters but track the effective accuracy.
+- Mergeability means the combined sketch is useful under its algorithm's contract. It does not imply identical bytes, identical results for every merge tree, or exact associativity of floating-point arithmetic. Duplicate delivery of partial states double-counts observations; merge is not idempotent.
+- KLL randomness, t-digest ordering and floating-point arithmetic can affect repeatability. Use fixed fixtures and deterministic seeds where supported, and verify against rank tolerances rather than asserting universal exact values.
+
+## In real engines
+
+| Engine or library | Implementation distinction |
+| --- | --- |
+| Apache DataFusion | [46.0.1 accumulator source](https://apache.googlesource.com/datafusion/+/refs/tags/46.0.1/datafusion/functions-aggregate/src/approx_percentile_cont.rs) imports TDigest; the [55.0.0 SQL reference](https://datafusion.apache.org/versions/55.0.0/user-guide/sql/aggregate_functions.html) exposes approximate continuous percentiles with an optional centroid budget. Partial states are merged before evaluation. |
+| DuckDB | [Aggregate reference](https://duckdb.org/docs/stable/sql/functions/aggregates) documents t-digest for approx_quantile; the [implementation](https://github.com/duckdb/duckdb/blob/main/extension/core_functions/aggregate/holistic/approximate_quantile.cpp) is a separate engine integration, not a promise of identical results to DataFusion. |
+| Apache Spark | [ApproximatePercentile](https://github.com/apache/spark/blob/master/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/ApproximatePercentile.scala) uses PercentileDigest backed by QuantileSummaries, a Greenwald–Khanna-style summary, not t-digest despite the name. [Spark 3.5.8 approxQuantile](https://spark.apache.org/docs/3.5.8/api/java/org/apache/spark/sql/DataFrameStatFunctions.html) documents a deterministic rank bound for that API. |
+| Apache DataSketches | [KLL sketch](https://datasketches.apache.org/docs/KLL/KLLSketch.html) exposes K, rank queries and mergeable serialized state; its [accuracy and size reference](https://datasketches.apache.org/docs/KLL/KLLAccuracyAndSize.html) explains the parameter/error relationship. |
+
+An SQL function named approx_percentile is not an algorithm specification. Read the engine/version's API, input type rules and actual state/merge implementation. In particular, a percentile from one engine is not a portable serialized sketch for another.
+
+## Costs and trade-offs
+
+Let $n$ be valid rows, $g$ active groups, $P$ input partitions, and $s$ retained entries per sketch for a specific configuration.
+
+| Strategy | State and work |
+| --- | --- |
+| Exact sort | Up to $O(n)$ buffered values and $O(n\log n)$ comparison work; external runs reduce memory at the cost of I/O. Exact selection can reduce comparison work for one quantile. |
+| KLL | Compact contiguous arrays in batches; sorting a level of length $b$ takes $O(b\log b)$ comparison work unless already sorted, then promotion takes linear work. Compaction is amortized over updates. |
+| t-digest | Sorting a buffer and centroids takes comparison work proportional to their combined size times its logarithm; a merging sweep is linear after sorting. Querying uses cumulative weights and interpolation. |
+
+The exact number of retained entries depends on the implementation, input size and configuration; neither a toy cap nor K itself is a universal byte count. Rough distributed transfer cost for one group present on every worker is $O(Ps)$ entries rather than $O(n)$ observations, provided sketch state really is smaller. With many groups, memory may grow roughly as $O(gs)$ entries plus hash tables, object headers, buffers and allocator overhead. One million groups with tiny inputs may be cheaper to aggregate exactly or via an adaptive representation.
+
+Sorted contiguous buffers help locality and reduce pointer chasing, but many scattered group states may miss cache. A compaction sort consumes CPU and can introduce latency spikes; buffering trades extra memory for amortized cost. Parallel workers reduce per-worker state updates, but a skewed hot group may still create a merge bottleneck. Spilling sketch state, where supported, introduces serialization and I/O. Small input, tight error tolerance, or a requirement for exact/auditable percentiles can favor exact computation. Choose KLL for a documented rank-error contract; evaluate t-digest on representative distributions when tail resolution matters. Neither is universally faster.
+
+For an experiment, use fixed generated distributions (uniform, repeated values, long tail, two distant clusters), compute exact sorted quantiles, then compare rank miss, numeric error, state bytes, update/merge time, and sensitivity to partition count and merge order. Repeat randomized trials before claiming confidence. No timings or benchmark ratios are asserted here.
+
+## In Rust
+
+The following standalone example implements the same equal-weight compactor and discrete weighted readout, not a full KLL implementation. The parity arguments deliberately make the trace reproducible. It also checks duplicate ranks, empty queries and both compression outcomes. Save as quantiles.rs and run with rustc quantiles.rs followed by the resulting executable.
+
+```rust title="quantiles.rs"
+fn compact(mut xs: Vec<i64>, odd: bool) -> Vec<i64> {
+    assert!(xs.len() % 2 == 0);
+    xs.sort_unstable();
+    xs.into_iter().skip(usize::from(odd)).step_by(2).collect()
+}
+
+fn quantile(items: &[(i64, u64)], p: f64) -> Option<i64> {
+    assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+    let mut xs = items.to_vec();
+    xs.sort_unstable_by_key(|x| x.0);
+    let n = xs.iter().try_fold(0u64, |n, x| n.checked_add(x.1))
+        .expect("count overflow");
+    if n == 0 { return None; }
+    // This example uses small counts exactly representable as f64.
+    assert!(n <= (1u64 << 53));
+    assert!(xs.iter().all(|x| x.1 > 0));
+    let target = ((p * n as f64).ceil() as u64).max(1);
+    let mut cumulative = 0u64;
+    for (value, weight) in xs {
+        cumulative += weight;
+        if cumulative >= target { return Some(value); }
+    }
+    unreachable!()
+}
+
+fn combine(a: (f64, u64), b: (f64, u64)) -> (f64, u64) {
+    let w = a.1.checked_add(b.1).expect("count overflow");
+    ((a.0 * a.1 as f64 + b.0 * b.1 as f64) / w as f64, w)
+}
+
+fn main() {
+    let a = vec![1, 2, 3, 4];
+    let b = vec![10, 20, 30, 100];
+    let exact: Vec<_> = a.iter().chain(&b).map(|&x| (x, 1)).collect();
+    assert_eq!(quantile(&exact, 0.5), Some(4));
+    assert_eq!(quantile(&exact, 0.75), Some(20));
+    assert_eq!(quantile(&exact, 0.95), Some(100));
+
+    let mut level1 = compact(a.clone(), false);
+    level1.extend(compact(b.clone(), false));
+    assert_eq!(level1, vec![1, 3, 10, 30]);
+    let sketch: Vec<_> = compact(level1, true)
+        .into_iter().map(|v| (v, 4)).collect();
+    assert_eq!(sketch, vec![(3, 4), (30, 4)]);
+    assert_eq!(sketch.iter().map(|x| x.1).sum::<u64>(), 8);
+    assert_eq!(quantile(&sketch, 0.5), Some(3));
+    assert_eq!(quantile(&sketch, 0.75), Some(30));
+    assert_eq!(quantile(&sketch, 0.95), Some(30));
+
+    assert_eq!(compact(a, true), vec![2, 4]);
+    assert_eq!(quantile(&[(2, 3), (9, 1)], 0.75), Some(2));
+    assert_eq!(quantile(&[], 0.5), None);
+    assert_eq!(combine((4.0, 1), (10.0, 1)), (7.0, 2));
+    assert_eq!(combine((2.0, 3), (10.0, 1)), (4.0, 4));
+}
+```
+
+The assertions specify expected outputs, rather than claiming an execution result. For a production implementation, add odd-level handling, an analyzed capacity schedule, unbiased randomness, min/max metadata, serialization compatibility, finite-number policy, and rank-accuracy property tests. The centroid merge function assumes small finite inputs and omits a scale function; a production digest must enforce its chosen invariant and implement interpolation.
+
+## Check yourself
+
+<details>
+  <summary>1. Why does doubling survivor weight preserve count?</summary>
+  <p>Each even-length compaction retains exactly half the entries, each with twice its previous weight. A level of four entries of weight two becomes two entries of weight four; both represent eight observations.</p>
+</details>
+<details>
+  <summary>2. Is a 1% rank tolerance a 1% latency tolerance?</summary>
+  <p>No. Rank describes position, not distance in value space. A steep jump in the distribution can translate a tiny rank difference into a large numeric difference.</p>
+</details>
+<details>
+  <summary>3. Why not average p95 values from different workers?</summary>
+  <p>The local quantiles lose the distributions needed to locate the global rank. Merge weighted summaries instead, then compute p95 from the merged state.</p>
+</details>
+<details>
+  <summary>4. What changes if a centroid of mean 2 has weight 3 and a centroid of mean 10 has weight 1?</summary>
+  <p>The merged mean is 4, not 6, and its weight is 4. The weighted sum remains 16. Equal weighting of centroid means would corrupt the distribution.</p>
+</details>
+<details>
+  <summary>5. Which sketch offers a documented additive rank guarantee, and what is t-digest's distinguishing feature?</summary>
+  <p>KLL offers a probabilistic rank-error guarantee when configured according to its algorithm. t-digest uses rank-dependent centroid compression and is known for empirical tail accuracy, not the same universal error contract.</p>
+</details>
+
+## Further reading
+
+- Karnin, Lang and Liberty, [Optimal Quantile Approximation in Streams](https://arxiv.org/abs/1603.05346), 2016 — randomized compactors, capacity design and mergeability.
+- Dunning and Ertl, [Computing Extremely Accurate Quantiles Using t-Digests](https://arxiv.org/abs/1902.04023) — centroid compression, scale functions and tail estimates.
+- Dunning, [Conservation of the t-digest Scale Invariant](https://arxiv.org/abs/1903.09919) — proof of the structural invariant, distinct from an accuracy theorem.
+- Apache DataSketches, [Quantiles overview](https://datasketches.apache.org/docs/QuantilesAll/QuantilesOverview.html) and [KLL vs t-digest study](https://datasketches.apache.org/docs/QuantilesStudies/KllSketchVsTDigest.html) — documented error semantics and empirical comparisons.
