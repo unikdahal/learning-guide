@@ -2,15 +2,200 @@
 title: "Nested loop join"
 description: "The simplest join, its cost, block nested loops, and when it is still the right choice."
 level: B
-status: planned
+status: published
 module: "08"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import NestedLoopLab from '@components/visuals/joins/NestedLoopLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="08" slug="nested-loop-join" />
+<ArticleMeta module="08" slug="nested-loop-join" minutes={22} />
+
+## The question
+
+How can an engine implement a join when it knows nothing about the predicate except how to evaluate it? A hash join needs an equality key; a merge join needs a usable ordering. A nested loop needs neither. It turns the logical Cartesian product and filter into an executable algorithm without storing the entire product.
+
+**Prerequisites:** [joins in relational algebra](../../relational-model-and-sql/joins-in-relational-algebra/), [NULL and three-valued logic](../../relational-model-and-sql/null-and-three-valued-logic/). We use SQL bags (duplicates count), nullable signed integer keys and an inner join. No output order is promised without ORDER BY.
+
+## The idea: hold one row, scan the other side
+
+Take one row from outer input L. Walk through every row of inner input R. Evaluate the ON predicate; emit the pair only if it is TRUE. Advance L, restart R, repeat. Outer and inner here describe loop placement, not SQL outer and inner join types.
+
+```text
+for l in L:
+    for r in R:
+        if predicate(l, r) is TRUE:
+            emit(l, r)
+```
+
+The state is small: current left row, current right cursor, predicate and output state. A pull operator remembers these across next() calls: after returning a match it resumes at the following candidate. On inner exhaustion it advances the outer cursor and rewinds the inner child. A non-rewindable input must be buffered, materialized, or regenerated correctly; an exhausted stream cannot be reused.
+
+## Worked example: nine candidates, two results
+
+| L.id | L.key |
+| --- | --- |
+| A | 2 |
+| B | 1 |
+| C | NULL |
+
+| R.id | R.key |
+| --- | --- |
+| X | 2 |
+| Y | 2 |
+| Z | 3 |
+
+```sql
+WITH l(id,k) AS (VALUES ('A',2),('B',1),('C',CAST(NULL AS INTEGER))),
+     r(id,k) AS (VALUES ('X',2),('Y',2),('Z',3))
+SELECT l.id AS lid, r.id AS rid
+FROM l JOIN r ON l.k = r.k
+ORDER BY lid, rid;
+```
+
+Expected output: (A,X), (A,Y). X and Y are separate row positions even though their keys are equal. The product has nine candidates but two outputs.
+
+### Walk the execution
+
+Start with block size one, the ordinary row-at-a-time loop. Predict the next comparison before advancing. Each matrix cell represents a candidate; active rows, predicate outcome, scan count and output change together. Try a larger block, a non-equality predicate, NULL-safe equality, or an empty inner input.
+
+<NestedLoopLab />
+
+The first three operations hold A fixed: X matches, Y matches, Z fails. The fourth rewinds R and compares B with X. All B comparisons fail. C compares with X, Y and Z, each producing UNKNOWN. After the ninth comparison the operator has exhausted the product.
+
+| After comparison | Active pair | ON result | Output so far |
+| --- | --- | --- | --- |
+| 1 | A,X | TRUE | A,X |
+| 2 | A,Y | TRUE | A,X; A,Y |
+| 3 | A,Z | FALSE | A,X; A,Y |
+| 6 | B,Z | FALSE | A,X; A,Y |
+| 9 | C,Z | UNKNOWN | A,X; A,Y |
+
+Every pair of input positions is visited exactly once: completeness follows because every qualifying pair is visited, and soundness follows because only TRUE pairs are emitted. This works for any deterministic pair predicate, not just equality.
+
+## Block nested loops: reuse an inner pass
+
+Instead of keeping one L row, buffer B rows of L. For each R row, evaluate it against all rows of that block. Discard the block after R is exhausted and load the next one.
+
+```text
+for block in chunks(L, B):
+    for r in R:
+        for l in block:
+            if predicate(l, r) is TRUE:
+                emit(l, r)
+```
+
+With B = 2, load A and B together. Compare X with A then B; Y with A then B; Z with A then B. The second block contains C, so X, Y and Z are visited again. Nine comparisons still happen, but R is traversed twice, not three times.
+
+| Block capacity | Outer blocks | Inner passes | Comparisons |
+| --- | --- | --- | --- |
+| 1 | 3 | 3 | 9 |
+| 2 | 2 | 2 | 9 |
+| 3 | 1 | 1 | 9 |
+
+The simulator changes actual visitation order when block capacity changes. Results are the same multiset, not necessarily the same sequence. This is a conceptual blocked algorithm, not a claim that every vectorized engine uses this loop order. A vectorized implementation might evaluate tiles of pairs in batches, then gather output positions; its tile size can be limited independently of the buffered input.
+
+<Aside type="caution" title="Blocking does not eliminate comparisons">
+Blocking reduces rescans and may improve locality, but arbitrary predicates still require all candidate comparisons in the worst case. Do not confuse inner passes with predicate evaluations.
+</Aside>
+
+## Correctness and edge cases
+
+- **Duplicates:** track row positions, not just keys. Two left and three right rows sharing a key yield six pairs.
+- **NULL:** ordinary equality and ordering yield UNKNOWN when either key is NULL. ON accepts only TRUE. IS NOT DISTINCT FROM matches two NULLs; this is a different predicate.
+- **Empty inputs:** an inner join with either input empty produces no rows. For a left outer join with empty R, each L row is emitted once with NULL-padded R fields.
+- **Left outer join:** remember whether each L row has had a TRUE ON match during the entire inner scan; emit the padded row only after that scan finishes. For a block, keep one matched flag per L position. Full outer join also tracks R positions and needs a final unmatched-right phase.
+- **Semi and anti joins:** semi emits each left row at most once after its first match; NOT EXISTS anti emits it only after no TRUE match is found. NOT IN with nullable keys needs different three-valued semantics.
+- **Ordering and overflow:** loop order is not a SQL ordering guarantee. Large Cartesian cardinalities can overflow counters; use checked estimates and bounded output batches, not product-sized preallocation.
+
+ON determines matching before NULL extension; WHERE may subsequently remove padded rows. Setting the outer-join matched flag based on WHERE rather than ON is incorrect.
+
+## In real engines
+
+**PostgreSQL 17.6.** [nodeNestloop.c](https://github.com/postgres/postgres/blob/REL_17_6/src/backend/executor/nodeNestloop.c) implements the pull case in ExecNestLoop: fetch a new outer tuple, set runtime parameters for the inner plan, call ExecReScan, and fetch inner tuples until a join qualification passes or input ends. It tracks MatchedOuter separately from other qualifications. The same design drives parameterized index scans, which are not plain full-inner scans. A Materialize child can make non-parameterized rescans cheaper.
+
+**Apache Spark 3.5.8.** [BroadcastNestedLoopJoinExec.scala](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/joins/BroadcastNestedLoopJoinExec.scala) broadcasts an Array of InternalRow on its selected build side, streaming the other side. Its inner path tests each streamed row against broadcast rows; supported code-generated paths specialize this work. Outer and existence paths treat unmatched rows differently, and the general path uses matched broadcast-row bitsets. Broadcast avoids repeated network transfers of the relation for each pair, not pairwise comparisons. [Spark's join strategy documentation](https://spark.apache.org/docs/3.5.8/sql-performance-tuning.html#join-strategy-hints) describes broadcast hints with or without equi-keys.
+
+**Apache DataFusion 50.0.0.** [nested_loop_join.rs](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/joins/nested_loop_join.rs) buffers the left input and probes it using right-side record batches. The stream's process_probe_batch and process_single_left_row_join methods manage candidate evaluation and output buffering; matched-state tracking supports outer semantics. The [50.0.0 upgrade notes](https://datafusion.apache.org/versions/50.0.0/library-user-guide/upgrading.html) withdraw the prior input-sort-order preservation claim after the rewrite. These are version-specific details.
+
+## Costs and trade-offs
+
+Let N = |L|, M = |R|, K = emitted pairs and B = positive block capacity in rows. A complete ordinary or blocked inner nested loop performs N × M predicate evaluations and K emissions. With constant-time predicates, CPU work is O(NM + K), plus input setup/scanning costs. Expensive predicates multiply the candidate term by their cost. The algorithm does not need O(NM) memory: it can emit incrementally.
+
+If R occupies P pages, the conceptual blocked model makes ceil(N/B) × P inner page visits plus the outer scan, assuming every pass reads every page. These are logical page visits, not necessarily disk I/O: cache residency, buffering and prefetch change physical traffic. A block of B fixed-width W-byte rows needs about B × W bytes plus metadata and output buffers. A byte budget is more realistic for variable-width rows.
+
+For N = 10,000 and M = 1,000, there are ten million comparisons. B = 100 changes 10,000 inner passes into 100 without changing comparison count. These are derived counts, not measurements.
+
+Contiguous keys can exploit cache reuse and SIMD; row-wise expression dispatch and scattered payload loads can dominate cheap comparisons. Vectorized pair generation must bound temporary index arrays and output batches. Parallelizing outer blocks spreads comparisons across workers, while broadcasting replicates build memory and incurs network distribution costs. Full outer joins may require coordination to decide which broadcast rows were never matched.
+
+| Situation | Trade-off |
+| --- | --- |
+| One input has very few rows | Few candidates; little setup |
+| Arbitrary predicate without usable equality key | General correctness baseline |
+| Semi join or LIMIT | May terminate early when matches arrive |
+| Large equi-join | Hash or merge usually avoids most pair comparisons |
+| Large range join | Specialized range algorithms may prune candidates |
+
+An index nested loop replaces a full scan with a lookup and has a different cost model. A hash join can use equality keys and then evaluate a residual predicate. Check cardinalities and the physical plan rather than concluding from SQL syntax alone.
+
+## In Rust
+
+This self-contained example implements both orders, treating block size one as the ordinary case. It supports nullable i32 keys and retains duplicate row identities. It returns a Vec for a small test; production operators should stream matches instead.
+
+```rust title="nested_loop.rs"
+type Row = (&'static str, Option<i32>);
+
+fn join(l: &[Row], r: &[Row], block: usize) -> Vec<(&'static str, &'static str)> {
+    assert!(block > 0);
+    let mut out = Vec::new();
+    for chunk in l.chunks(block) {
+        for &(rid, rk) in r {
+            for &(lid, lk) in chunk {
+                if matches!((lk, rk), (Some(a), Some(b)) if a == b) {
+                    out.push((lid, rid));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn main() {
+    let l = [("A", Some(2)), ("B", Some(1)), ("C", None)];
+    let r = [("X", Some(2)), ("Y", Some(2)), ("Z", Some(3))];
+    for b in [1, 2, 3, 8] {
+        let mut got = join(&l, &r, b);
+        got.sort_unstable();
+        assert_eq!(got, vec![("A", "X"), ("A", "Y")]);
+        assert!(join(&l, &[], b).is_empty());
+        assert!(join(&[], &r, b).is_empty());
+        assert!(join(&[("C", None)], &[("N", None)], b).is_empty());
+        let dup = [("D", Some(2)), ("E", Some(2))];
+        assert_eq!(join(&dup, &r, b).len(), 4);
+    }
+}
+```
+
+Compile with rustc nested_loop.rs and run the executable. No dependencies are needed. The assertions specify expected results, not benchmark measurements.
+
+## Check yourself
+
+<details><summary>1. With 100 outer rows and 80 inner rows, how many comparisons and inner passes occur for block size 16?</summary>8,000 comparisons and seven passes: six full blocks and a block of four rows.</details>
+
+<details><summary>2. Why is ordinary equality hashing insufficient for an arbitrary less-than predicate?</summary>It groups equal keys, not all keys in a range. A range-aware strategy or general pairwise evaluation is needed.</details>
+
+<details><summary>3. If X and Y have the same key, may you emit just one?</summary>No. SQL bags retain multiplicity unless a separate DISTINCT operation is specified.</details>
+
+<details><summary>4. When can a left outer join emit a NULL-padded row?</summary>After all relevant right candidates have been exhausted without a TRUE ON match.</details>
+
+<details><summary>5. Does increasing block capacity guarantee faster wall time?</summary>No. Memory footprint and locality may worsen, the inner input may already be cached, and comparison work stays unchanged.</details>
+
+## Further reading
+
+- PostgreSQL 17.6 [executor source](https://github.com/postgres/postgres/blob/REL_17_6/src/backend/executor/nodeNestloop.c) and [EXPLAIN guide](https://www.postgresql.org/docs/17/using-explain.html).
+- Spark 3.5.8 [broadcast nested loop source](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/joins/BroadcastNestedLoopJoinExec.scala).
+- DataFusion 50.0.0 [nested loop source and implementation tests](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/joins/nested_loop_join.rs).
+
+**Remember:** nested loops enumerate candidates; the predicate selects matches. Blocking changes reuse and visitation order, not logical results or worst-case candidate count.
