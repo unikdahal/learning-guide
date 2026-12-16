@@ -10,7 +10,287 @@ sidebar:
   attrs:
     data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="09" slug="aggregation-pushdown-below-joins" />
+## The question
+
+A fact table may have millions of sales but only thousands of store IDs. To compute revenue per region, must we join every sale to its store first? Or can we sum sales per store, join those much smaller states, and then sum the states per region?
+
+This is **eager aggregation**: introduce an aggregate below a join while preserving the meaning of the original aggregate above it. It is a logical rewrite, independent of whether the physical operators use hash tables or sorted input.
+
+**Prerequisites:** inner equijoins, SQL bag semantics, grouping, and partial/final aggregation. We start with integer amounts, nullable values, equality on one store key, no arithmetic overflow, and no predicates depending on individual sales after grouping. Output order is unspecified unless explicitly requested.
+
+## The idea
+
+A join normally duplicates a left row once per matching right row. If several left rows share a join key, and their individual values are only needed by a mergeable aggregate, the engine can carry a single aggregate state instead. Every matching right row receives that state. The final aggregate combines states, not raw values.
+
+<Figure caption="Read top to bottom. Both plans use the same three stores and return the same two regions. Eager aggregation replaces five fact probes with three; the final grouping is still required.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 256" role="img" aria-label="Original plan: five sales join three stores, produce five joined rows, and aggregate into two regions. Eager plan: five sales aggregate into three store states, join three stores into three rows, and aggregate into two regions.">
+    <text x="78" y="16" text-anchor="middle">Original</text>
+    <text x="242" y="16" text-anchor="middle">Eager</text>
+    <g class="build">
+      <rect class="qe-batch" x="8" y="28" width="140" height="30" rx="4" />
+      <rect class="qe-batch" x="172" y="28" width="140" height="30" rx="4" />
+    </g>
+    <text x="78" y="47" text-anchor="middle">Sales: 5 rows</text>
+    <text x="242" y="47" text-anchor="middle">Sales: 5 rows</text>
+    <path class="qe-edge" d="M78 58 V122 M242 58 V76 M242 106 V122 M78 158 V181 M242 158 V181 M78 215 V228 M242 215 V228" />
+    <path class="qe-edge" d="M73 116 L78 122 L83 116 M237 70 L242 76 L247 70 M237 116 L242 122 L247 116 M73 175 L78 181 L83 175 M237 175 L242 181 L247 175 M73 222 L78 228 L83 222 M237 222 L242 228 L247 222" />
+    <rect class="qe-node qe-highlight" x="172" y="76" width="140" height="30" rx="4" />
+    <text x="242" y="95" text-anchor="middle">Group: 3 states</text>
+    <rect class="qe-node" x="8" y="122" width="140" height="36" rx="4" />
+    <rect class="qe-node" x="172" y="122" width="140" height="36" rx="4" />
+    <text x="78" y="136" text-anchor="middle">Join 3 stores</text>
+    <text x="78" y="151" text-anchor="middle">5 rows out</text>
+    <text x="242" y="136" text-anchor="middle">Join 3 stores</text>
+    <text x="242" y="151" text-anchor="middle">3 rows out</text>
+    <rect class="qe-node" x="8" y="181" width="140" height="34" rx="4" />
+    <rect class="qe-node" x="172" y="181" width="140" height="34" rx="4" />
+    <text x="78" y="202" text-anchor="middle">Group by region</text>
+    <text x="242" y="202" text-anchor="middle">Merge by region</text>
+    <g class="emit">
+      <rect class="qe-batch" x="8" y="228" width="140" height="25" rx="4" />
+      <rect class="qe-batch" x="172" y="228" width="140" height="25" rx="4" />
+    </g>
+    <text x="78" y="245" text-anchor="middle">2 regions</text>
+    <text x="242" y="245" text-anchor="middle">2 regions</text>
+  </svg>
+</Figure>
+
+## Worked example
+
+Create the following fixture in a SQL engine such as SQLite:
+
+```sql
+CREATE TABLE sales(k INTEGER, amount INTEGER);
+CREATE TABLE stores(k INTEGER, region TEXT);
+INSERT INTO sales VALUES
+  (1, 10), (1, 20), (2, 7), (2, NULL), (3, 9);
+INSERT INTO stores VALUES (1, 'East'), (2, 'East'), (3, 'West');
+```
+
+The original query joins first:
+
+```sql
+SELECT region, SUM(amount), COUNT(amount), COUNT(*)
+FROM sales s JOIN stores d ON s.k = d.k
+GROUP BY region ORDER BY region;
+```
+
+| Joined store | Region | Amount |
+| --- | --- | --- |
+| 1 | East | 10 |
+| 1 | East | 20 |
+| 2 | East | 7 |
+| 2 | East | NULL |
+| 3 | West | 9 |
+
+Now introduce a partial aggregate grouped by the join key:
+
+```sql
+WITH p AS (
+  SELECT k, SUM(amount) AS total, COUNT(amount) AS n,
+         COUNT(*) AS rows_n
+  FROM sales GROUP BY k
+)
+SELECT region, SUM(total), SUM(n), SUM(rows_n)
+FROM p JOIN stores d ON p.k = d.k
+GROUP BY region ORDER BY region;
+```
+
+**Step 1: compress the fact rows.** Store 2 has two input rows but only one non-NULL amount.
+
+| k | total | n | rows_n |
+| --- | ---: | ---: | ---: |
+| 1 | 30 | 2 | 2 |
+| 2 | 7 | 1 | 2 |
+| 3 | 9 | 1 | 1 |
+
+**Step 2: join states to stores.** The three rows remain separate, but now carry their destination region.
+
+| k | Region | total | n | rows_n |
+| --- | --- | ---: | ---: | ---: |
+| 1 | East | 30 | 2 | 2 |
+| 2 | East | 7 | 1 | 2 |
+| 3 | West | 9 | 1 | 1 |
+
+**Step 3: merge by region.** East combines two store states. Both queries return:
+
+| Region | SUM | COUNT(amount) | COUNT(*) |
+| --- | ---: | ---: | ---: |
+| East | 37 | 3 | 4 |
+| West | 9 | 1 | 1 |
+
+Counting partial rows would instead give East 2, not 4. Averaging store averages would give East 11, not the correct 37/3. Carry the sum and non-NULL count, then divide once, using the engine's intended numeric type.
+
+## When the rewrite is correct
+
+For the inner equijoin above, fix a key k and one matching dimension row. The raw join contributes every fact value for k. The pushed plan contributes a state summarizing exactly those values. If the state merge preserves the aggregate under multiset union, merging one such state per matching dimension row yields the same result. Repeating the argument for all keys and dimension rows establishes equivalence for this example.
+
+The dimension does not have to be unique on k for this particular rewrite: duplicates multiply contributions in both plans. However, uniqueness may allow further simplifications, and assuming it without a constraint can make those simplifications wrong.
+
+| Aggregate | State below join | Final operation |
+| --- | --- | --- |
+| SUM(x) | nullable sum | SUM of sums |
+| COUNT(x) | non-NULL count | SUM of counts |
+| COUNT(*) | row count | SUM of counts |
+| MIN / MAX | nullable extremum | MIN / MAX |
+| AVG(x) | sum, non-NULL count | sum / count, NULL if count is zero |
+| COUNT(DISTINCT x) | set of values or equivalent exact state | cardinality of union, not sum of counts |
+
+For SUM, distinguish a group of all NULL values from a group whose sum is zero. A physical implementation might carry a validity bit along with its numeric accumulator.
+
+The lower grouping must preserve all left-side attributes that determine join matches, residual predicates, and final grouping. Push any eligible fact-only filters below it first. If a later predicate needs each individual amount, grouping only by store has lost information. A predicate such as `s.amount > d.threshold` cannot generally be evaluated from the sum alone.
+
+<Aside type="caution" title="Do not generalize inner-join rules to outer joins">
+  A left join with stores on the preserved side produces one NULL-extended row for a store with no sales. COUNT(*) is 1 for that group, while COUNT(sales.amount) is 0 and SUM(sales.amount) is NULL. A missing partial state is not the same as an ordinary zero-count state for every aggregate. An outer-join rewrite needs explicit treatment of unmatched rows, and a global count on an empty input must still return zero.
+</Aside>
+
+Other limits include ordered aggregates (ordering information may be lost), DISTINCT states (possibly as large as the input), volatile expressions, and floating-point sums (reassociation can change rounding). If both sides are aggregated, multiplicities must be retained: for a key with m fact rows and n matching dimension rows, the original join contains m × n pairs. A fact-side SUM is replicated n times, not once.
+
+## In real engines
+
+Apache Calcite exposes the [AggregateJoinTransposeRule](https://calcite.apache.org/javadocAggregate/org/apache/calcite/rel/rules/AggregateJoinTransposeRule.html), a logical rule for moving aggregation across joins; its [CoreRules source](https://github.com/apache/calcite/blob/main/core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java) distinguishes an extended variant supporting aggregate functions. Apache Hive has its own [Calcite-based rule](https://github.com/apache/hive/blob/master/ql/src/java/org/apache/hadoop/hive/ql/optimizer/calcite/rules/HiveAggregateJoinTransposeRule.java).
+
+In DataFusion, Spark, or DuckDB, the explicit SQL rewrite above is a useful experiment even if an optimizer does not apply it automatically. Compare EXPLAIN output: does the aggregate sit on the fact input, and is a final aggregate above the join still present? Inspect actual operator row counts with the engine's profiling facilities. Do not assume a specific optimizer version or rule fires; no engine-specific plan capture is claimed here.
+
+## Costs and trade-offs
+
+Let N be the number of filtered fact rows, G the number of distinct lower grouping keys, and assume for this simple model a unique dimension key and all fact keys matching.
+
+| Work | Join first | Eager |
+| --- | ---: | ---: |
+| Rows entering join from fact side | N | G |
+| Rows entering final grouping | N | G |
+| Additional lower grouping | none | N state updates |
+| Extra lower state storage | none | roughly G × state-and-key width |
+
+For N = 1,000,000 and G = 1,000, fact probes decrease by a factor of 1,000. This is a derived row-count ratio, not a measured speedup. The extra grouping still reads all N rows and may spill. Wide states can offset row-count savings.
+
+If almost every fact row has its own key, G is close to N and the added aggregate is unlikely to help. If the join is very selective, joining first may discard most fact rows before an aggregate would touch them. Skew, existing ordering, memory limits, and distribution also matter; a local partial aggregate can reduce shuffle bytes only if its state representation and reduction ratio justify the extra work.
+
+## In Rust
+
+This dependency-free model uses a nullable integer sum represented by a sum and non-NULL count. It tests inner-join bag semantics with duplicate dimension keys, NULL keys and all-NULL values. Integers are small enough not to overflow. It is a model of the rewrite, not a vectorized execution engine.
+
+Save as `eager.rs`; run `rustc --test eager.rs -o eager-test` and then `./eager-test`.
+
+```rust
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct State {
+    sum: i64,
+    n: u64,
+    rows: u64,
+}
+
+impl State {
+    fn add(&mut self, value: Option<i64>) {
+        self.rows += 1;
+        if let Some(x) = value {
+            self.sum += x;
+            self.n += 1;
+        }
+    }
+    fn merge(&mut self, rhs: Self) {
+        self.sum += rhs.sum;
+        self.n += rhs.n;
+        self.rows += rhs.rows;
+    }
+    fn sql_sum(self) -> Option<i64> {
+        (self.n != 0).then_some(self.sum)
+    }
+}
+
+type Fact = (Option<i32>, Option<i64>);
+type Dim = (Option<i32>, &'static str);
+type Output = BTreeMap<&'static str, State>;
+
+fn original(facts: &[Fact], dims: &[Dim]) -> Output {
+    let mut out = Output::new();
+    for &(key, value) in facts {
+        for &(dkey, region) in dims {
+            if key.is_some() && key == dkey {
+                out.entry(region).or_default().add(value);
+            }
+        }
+    }
+    out
+}
+
+fn eager(facts: &[Fact], dims: &[Dim]) -> Output {
+    let mut partial = BTreeMap::<i32, State>::new();
+    for &(key, value) in facts {
+        if let Some(k) = key {
+            partial.entry(k).or_default().add(value);
+        }
+    }
+    let mut out = Output::new();
+    for &(key, region) in dims {
+        if let Some(state) = key.and_then(|k| partial.get(&k)) {
+            out.entry(region).or_default().merge(*state);
+        }
+    }
+    out
+}
+
+#[test]
+fn equivalent_bags() {
+    let f = [
+        (Some(1), Some(10)), (Some(1), Some(20)),
+        (Some(2), Some(7)), (Some(2), None),
+        (Some(3), Some(9)), (None, Some(5)),
+        (Some(4), None),
+    ];
+    let d = [
+        (Some(1), "East"), (Some(2), "East"),
+        (Some(3), "West"), (Some(4), "North"),
+        (None, "Null"), (Some(1), "West"),
+        (Some(1), "East"),
+    ];
+    for (facts, dims) in [
+        (&f[..5], &d[..3]), (&f[..], &d[..5]),
+        (&f[..], &d[..]), (&f[..0], &d[..]),
+        (&f[..], &d[..0]),
+    ] {
+        assert_eq!(original(facts, dims), eager(facts, dims));
+    }
+    let out = eager(&f, &d);
+    assert_eq!(out["East"].sql_sum(), Some(67));
+    assert_eq!(out["East"].rows, 6);
+    assert_eq!(out["West"].sql_sum(), Some(39));
+    assert_eq!(out["North"].sql_sum(), None);
+    assert!(!out.contains_key("Null"));
+}
+```
+
+### Reproducible SQL checks
+
+Run both SQL queries on the original fixture, then add the following rows and run them again. Compare the entire results, including NULLs and counts; they must match.
+
+```sql
+INSERT INTO sales VALUES (NULL, 5), (4, NULL);
+INSERT INTO stores VALUES (4, 'North'), (NULL, 'Null');
+-- Expected: East (37,3,4), North (NULL,0,1), West (9,1,1)
+INSERT INTO stores VALUES (1, 'West'), (1, 'East');
+-- Expected: East (67,5,6), North (NULL,0,1), West (39,3,3)
+```
+
+The two queries were also compared with an empty fact input and an empty dimension input; both return zero grouped rows. These are correctness checks, not timing benchmarks.
+
+## Check yourself
+
+1. **Why do we still aggregate above the join?** Multiple stores can belong to the same region. Their states must be merged to obtain one result per region.
+2. **Can we replace the final COUNT(*) with COUNT(*) over partial rows?** No. SUM of the stored row counts preserves the number of original joined rows.
+3. **What changes if a store row is duplicated?** Each duplicate receives the same partial state, reproducing the original join's multiplicity. Dropping duplicates would change the result.
+4. **Why cannot we add distinct counts across stores?** A value appearing in two stores would be counted twice. Merge sets or an appropriate sketch, depending on the required accuracy.
+5. **When might the rewrite be slower?** Near-unique lower groups, selective joins, wide aggregate states, or memory pressure can make the added aggregation more expensive than the saved join work.
+
+## Further reading
+
+- Yan and Larson, [Performing Group-By before Join](https://www.microsoft.com/en-us/research/publication/performing-group-by-before-join/), ICDE 1994.
+- Yan and Larson, [Eager Aggregation and Lazy Aggregation](https://www.vldb.org/dblp/db/conf/vldb/YanL95.html), VLDB 1995.
+- Apache Calcite, [AggregateJoinTransposeRule](https://calcite.apache.org/javadocAggregate/org/apache/calcite/rel/rules/AggregateJoinTransposeRule.html).
+- [Practical planning and execution of groupjoin and nested aggregates](https://link.springer.com/article/10.1007/s00778-022-00765-x), for related fused execution strategies.
