@@ -6,7 +6,8 @@ export const columns = [
 ] as const;
 export type Column = typeof columns[number]['name'];
 export type Query = 'filtered' | 'reordered' | 'count';
-export const groups = [
+type Row = { id: number; amount: number | null; status: string | null; note: string };
+export const groups: readonly (readonly Row[])[] = [
   [{ id: 11, amount: 90, status: 'paid', note: 'alpha' },
    { id: 12, amount: 90, status: null, note: 'beta' }],
   [{ id: 13, amount: null, status: 'paid', note: 'gamma' },
@@ -29,7 +30,7 @@ export function projectionScan(query: Query, push: boolean, step: number) {
       processed: group < done, values: rows.map(r => r[c.name]) };
   }));
   const rows = groups.slice(0, done).flatMap(g => [...g]);
-  const output = query === 'count' ? (step >= 3 ? [[rows.length]] : [])
+  const output: (number | null)[][] = query === 'count' ? (step >= 3 ? [[rows.length]] : [])
     : rows.flatMap(r => query === 'filtered'
       ? r.status === 'paid' ? [[r.amount]] : []
       : [[r.amount, r.id, r.amount]]);
