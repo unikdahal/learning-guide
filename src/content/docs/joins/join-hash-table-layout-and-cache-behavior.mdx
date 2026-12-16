@@ -2,15 +2,295 @@
 title: "Join hash table layout and cache behavior"
 description: "Separating keys from payloads, tagged pointers, bucket arrays, and counting cache misses per probe."
 level: A
-status: planned
+status: published
 module: "08"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import CacheLayoutLab from '@components/visuals/joins/CacheLayoutLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="08" slug="join-hash-table-layout-and-cache-behavior" />
+<ArticleMeta module="08" slug="join-hash-table-layout-and-cache-behavior" minutes={28} />
+
+## The question
+
+Two hash joins can execute the same number of hash computations and produce exactly the same rows, yet spend very different amounts of time waiting for memory. Why? The processor does not retrieve a SQL key in isolation. It fetches a cache line containing that key, and an address obtained from a bucket often determines the address of the next load. If every unsuccessful candidate causes a dependent random load of a wide build row, cheap integer comparisons cease to be the limiting factor.
+
+**Prerequisites:** hash join build and probe, hash collisions and open addressing, fixed-width column buffers, and the distinction between cache lines and virtual memory pages. We use a finite inner equijoin, nonnegative integer keys with SQL ordinary equality, nullable probe keys, duplicate build rows and no required output order.
+
+## The idea: make rejection cheap
+
+A hash join has three distinct tasks: find candidates, prove equality, and materialize the matching row pairs. Store what the first task needs in a dense bucket array. A bucket can hold a row identifier or pointer, occupancy information and a hash fingerprint (also called a tag or salt). When the fingerprint disagrees, there is no reason to fetch the actual key or its payload.
+
+A second, compact directory can store keys and references to matching build positions. Payloads live in a separate store, perhaps the original columnar batches or a row store optimized for gathers. A key hit returns positions; the final materialization reads projected payload columns only for qualifying pairs. A residual ON predicate may require additional columns before a candidate is truly a match.
+
+<Figure caption="An open-addressing design: a probe reads a dense bucket, then a key header on a tag match, and gathers payload only after full equality. The dashed route represents rejection without a payload read.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 246" role="img" aria-label="Probe hash selects bucket. Different tag continues probing. Equal tag loads full key; equal key gathers payload and emits, unequal key continues.">
+    <g class="probe"><rect class="qe-batch" x="105" y="8" width="130" height="32" rx="5"/><text x="170" y="28" text-anchor="middle">Probe hash</text></g>
+    <path class="qe-edge probe" d="M170 40 V59"/>
+    <g class="build"><rect class="qe-batch" x="105" y="60" width="130" height="34" rx="5"/><text x="170" y="81" text-anchor="middle">Bucket + tag</text></g>
+    <path class="qe-edge" d="M170 94 V120"/>
+    <text class="qe-muted" x="182" y="111">tag agrees</text>
+    <g class="build"><rect class="qe-batch" x="105" y="121" width="130" height="34" rx="5"/><text x="170" y="142" text-anchor="middle">Full key</text></g>
+    <path class="qe-edge" d="M105 77 H25 V137 H105" stroke-dasharray="4 4"/>
+    <text class="qe-muted" x="30" y="69">next slot</text><text class="qe-muted" x="30" y="155">if unequal</text>
+    <path class="qe-edge emit" d="M170 155 V181"/>
+    <text class="qe-muted" x="182" y="173">equal</text>
+    <g class="emit"><rect class="qe-batch" x="105" y="182" width="130" height="32" rx="5"/><text x="170" y="202" text-anchor="middle">Gather payload</text></g>
+    <path class="qe-edge emit" d="M170 214 V232"/><text x="182" y="238">emit pairs</text>
+  </svg>
+</Figure>
+
+The diagram describes the successful path and retry loop; an empty slot terminates an unsuccessful probe when there have been no deletions. An actual engine can combine the directory and payload in one row record; separation is a design choice, not a correctness requirement.
+
+### Why a tag works (and why it cannot prove equality)
+
+For a deterministic hash compatible with equality, equal keys have equal hashes. Any deterministic subset of hash bits must therefore also agree. A different tag proves inequality. The converse is false: two different keys can have identical tags, and even identical full hashes. Always compare the original keys, respecting type-specific equality, before emitting.
+
+One representation uses a 64-bit bucket word containing a nonzero encoded row offset and a fingerprint. Zero can denote empty; reserve it explicitly. For example, use 48 bits for an unsigned one-based row reference and 16 bits for a tag. Decode the reference with a low-bit mask, extract the tag by shifting right. Check the offset range before packing; do not truncate a machine pointer or assume arbitrary virtual addresses fit in 48 bits. Real pointer tagging depends on alignment, platform and allocation representation. An alternative uses a separate control-byte array: scan many tags together, then load only matching entries.
+
+With independent uniform tag bits, an unrelated occupied candidate has probability 1/2^t of passing a t-bit tag. This is conditional on a candidate being visited and assumes tag bits retain entropy after bucket selection. Taking the same low bits for the index and tag can destroy that independence. The probability is a model, not a universal workload guarantee.
+
+## Worked example: from build rows to cache lines
+
+| Build ID | Key | Payload |
+| --- | ---: | --- |
+| A | 1 | a |
+| B | 17 | b |
+| C | 65 | c |
+| D | 1 | d |
+
+| Probe ID | Key |
+| --- | ---: |
+| Q1 | 65 |
+| Q2 | 33 |
+| Q3 | 1 |
+| Q4 | 129 |
+| Q5 | NULL |
+| Q6 | 65 |
+
+For transparency, use the key itself as a toy hash, 16 buckets, home slot = key mod 16, and two tag bits = floor(key / 16) mod 4. This intentionally creates collisions and is not a production hash function. All non-null input keys in this example have home slot 1. The build has no deletions and groups duplicate full keys into one directory entry.
+
+| Insert | Operation | Result |
+| --- | --- | --- |
+| A | Slot 1 empty | G0 = key 1, rows A |
+| B | Slot 1 occupied, keys unequal; slot 2 empty | G1 = key 17, rows B |
+| C | Slots 1 and 2 occupied, keys unequal; slot 3 empty | G2 = key 65, rows C |
+| D | Slot 1 full key equals 1 | Append D to G0 |
+
+The initial probe state is slots 1 → G0/tag 0, 2 → G1/tag 1, 3 → G2/tag 0; all others empty. Build payloads are grouped into A, D, B, C so each directory entry can reference a contiguous range. Group metadata logically contains the full key, start and count. The displayed IDs are the decoded ranges; no separate chain accesses are charged in this example.
+
+### Explicit address model
+
+Every region is separately 64-byte aligned; line labels are names, not physical addresses. The bucket array has 16 slots, 8 bytes each: B0 covers slots 0–7; B1 covers slots 8–15. Each packed key header takes 16 bytes (8-byte key, 4-byte start, 4-byte count). G0, G1 and G2 therefore share K0. The wide layout uses 128-byte stride for the same headers; their first lines are K0, K2 and K4. This models an interleaved or padded row-oriented directory containing other cold fields; we hold the separate payload store unchanged to isolate the effect of header stride. Payload positions A, D, B, C each occupy one aligned 64-byte line, P0–P3.
+
+| Region | Packed header address | Wide header address |
+| --- | ---: | ---: |
+| G0 | 0 (K0) | 0 (K0) |
+| G1 | 16 (K0) | 128 (K2) |
+| G2 | 32 (K0) | 256 (K4) |
+
+We model a single fully associative cache with least-recently-used replacement, initially cold at the start of probing. No prefetch, TLB, cache hierarchy, writes, build-phase traffic, probe-key reads or output writes are counted. One access means one bucket, header or payload line read. A miss fetches 64 bytes from the next level of this imaginary cache. It is not necessarily a DRAM access on a real processor.
+
+### Walk Q1 by hand
+
+Predict the result of each lookup before pressing Next. In the default packed layout with tags and four cache lines, Q1 has hash 65, home 1 and tag 0.
+
+| Access | Operation | Line | Result |
+| --- | --- | --- | --- |
+| 1 | Slot 1: tag agrees | B0 | Miss |
+| 2 | G0: key 1 ≠ 65 | K0 | Miss |
+| 3 | Slot 2: tag differs | B0 | Hit |
+| 4 | Slot 3: tag agrees | B0 | Hit |
+| 5 | G2: key 65 = 65 | K0 | Hit |
+| 6 | Gather C | P3 | Miss |
+
+After Q1 the cache, most recent first, is P3, K0, B0. Three misses fetched 192 model bytes. Wide headers instead load K4 at access 5, yielding four misses and 256 bytes. With tags disabled, G1 must also be compared, although its header shares K0 in the packed case.
+
+<CacheLayoutLab />
+
+Q2 has tag 2, rejects all three occupied slots without reading their keys and stops at empty slot 4. Q3 matches G0 and gathers both A and D. Q4 has tag 0, so it compares G0 and G2 despite ultimately finding no match; slot 4 terminates it. Q5 skips probing because ordinary SQL equality with NULL is UNKNOWN. Q6 repeats Q1, but the cache has been warmed and may have evicted earlier lines.
+
+With the default four-line LRU cache, the complete sequence has the following derived counts:
+
+| Probe | Packed + tags | Wide + tags | Output |
+| --- | ---: | ---: | --- |
+| Q1 | 3 | 4 | Q1–C |
+| Q2 | 0 | 0 | none |
+| Q3 | 2 | 2 | Q3–A, Q3–D |
+| Q4 | 0 | 1 | none |
+| Q5 | 0 | 0 | none |
+| Q6 | 1 | 1 | Q6–C |
+| Total | 6 | 8 | four pairs |
+
+| Configuration | Accesses | Full comparisons | Misses |
+| --- | ---: | ---: | ---: |
+| Packed, tags on | 26 | 7 | 6 |
+| Packed, tags off | 32 | 13 | 6 |
+| Wide, tags on | 26 | 7 | 8 |
+| Wide, tags off | 32 | 13 | 13 |
+
+Same output in every layout. The packed tag-free case shows that reducing comparisons does not necessarily reduce misses: a line may already be resident. Conversely, two hits on the same line are still two logical accesses. Change cache capacity to see eviction effects rather than assuming every candidate costs one miss.
+
+The SQL oracle is independent of the layout:
+
+```sql
+WITH b(id,k) AS (VALUES ('A',1),('B',17),('C',65),('D',1)),
+     p(id,k) AS (VALUES ('Q1',65),('Q2',33),('Q3',1),
+                        ('Q4',129),('Q5',CAST(NULL AS INTEGER)),('Q6',65))
+SELECT p.id AS probe, b.id AS build
+FROM p JOIN b ON p.k = b.k
+ORDER BY probe, build;
+```
+
+Expected sorted output: (Q1,C), (Q3,A), (Q3,D), (Q6,C).
+
+## Correctness and edge cases
+
+An insertion and lookup must follow the same home-slot and probing sequence. With no deletions, every key is inserted before the first empty slot on that sequence. Thus stopping at the first empty slot is complete. Tags can skip a candidate only if they differ. Full key equality establishes soundness; enumerating every build position establishes bag completeness. The table must not be mutated during ordinary read-only probing without a concurrency protocol.
+
+- **Duplicates:** keep all build positions. A probe with key 1 must emit A and D, not just the representative. Grouping by a fingerprint alone would incorrectly merge different keys.
+- **NULLs:** omit ordinary NULL equality keys from inner-join lookup; null-safe equality requires hashing and comparing NULLs consistently. Outer joins may retain unmatched NULL build positions for later emission.
+- **Empty build:** the toy table still reads an empty bucket for each non-null probe; an engine can short-circuit the entire inner join.
+- **Full table or deletions:** reserve empty slots, resize before saturation, and bound probing by capacity. Deletion needs tombstones or cluster repair; a newly empty hole can hide a later key. The toy fixed fixture cannot fill 16 slots.
+- **Skew:** a hot key may make the bucket cache-resident but produce millions of pairs. Bound output batches, retain cursor state and preserve multiplicity. Partition skew can also concentrate memory on one worker.
+- **Types and overflow:** hash and equality must agree for decimals after coercion, strings under their applicable comparison rules and engine-specific floating-point semantics. Check capacity arithmetic, row-reference widths, one-based encoding and output count multiplication before allocation.
+- **Residual predicates and outer joins:** a tag hit or equality hit alone may not satisfy ON; mark matched positions only after the complete ON predicate is TRUE. For a left outer join emit a padded row only after all candidates fail. Semi and anti joins may stop after a true match when semantics permit.
+
+<Aside type="caution" title="A fingerprint is a filter, not a key">
+Even a full 64-bit hash match is not proof of equality. Also, a single cache miss counter cannot identify DRAM traffic, and a low miss count does not imply high throughput: dependent hits, branches and output gathers can dominate.
+</Aside>
+
+## In real engines
+
+**DuckDB 1.3.2.** Its [JoinHashTable declaration](https://github.com/duckdb/duckdb/blob/v1.3.2/src/include/duckdb/execution/join_hashtable.hpp) describes a linear-probing pointer table over serialized rows with next pointers. In [join_hashtable.cpp](https://github.com/duckdb/duckdb/blob/v1.3.2/src/execution/join_hashtable.cpp), ProbeForPointersInternal tests the entry salt before AddPointerToCompare; mismatches advance the slot with wraparound. The header sets USE_SALT_THRESHOLD to 8192 entries, so the salt check is capacity-dependent, not mandatory for every probe. Selection vectors organize key comparisons and pointer traversal; row layout holds join keys and payload fields together. The toy model's independent key directory is not DuckDB's exact tuple representation. See the same source for outer-join matched flags and row gathering.
+
+**Apache Spark 3.5.8.** [HashedRelation.scala](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/joins/HashedRelation.scala) implements UnsafeHashedRelation using BytesToBytesMap. Its [BytesToBytesMap.java](https://github.com/apache/spark/blob/v3.5.8/core/src/main/java/org/apache/spark/unsafe/map/BytesToBytesMap.java) stores a pointer at array index 2i and a full 32-bit hash in the next long. The safeLookup path checks the stored hash before resolving the key bytes and checking equality; value records in pages have next pointers for duplicates. Unlike the toy eight-byte tag bucket, this is a 16-byte pair of longs and uses its own probing sequence. UnsafeHashedRelation.get points an UnsafeRow at value bytes and advances via nextValue. The same Scala file also contains a specialized LongToUnsafeRowMap, so not every Spark hash join uses the general byte-key structure.
+
+**Apache DataFusion 50.0.0.** [join_hash_map.rs](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/joins/join_hash_map.rs) stores full u64 hash values mapped to one-based row indices in hashbrown HashTable; duplicate hashes are linked through a separate next Vec of u32 or u64. That chain can contain unequal keys with identical hashes, so the probe must compare real column values. [hash_join/exec.rs](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/joins/hash_join/exec.rs) retains a build RecordBatch alongside the map and chooses index width according to build row count. This separates the hash lookup from the original Arrow buffers and avoids storing a second copy of every payload in each bucket. The build record batch can still be materialized during preparation; avoiding bucket copies does not imply zero-copy end to end. Output selection uses build/probe indices rather than raw pointers into arbitrary process memory.
+
+All three designs separate candidate lookup from equality and value access, but they differ in bucket width, duplicate representation and physical payload layout. Do not infer an engine's cache-miss count from the educational table.
+
+## Costs and trade-offs
+
+Let D be distinct build keys, N total build rows, M probe rows and K output pairs. For a table of C slots, load factor is α = D/C for a full-key-grouping design. Expected linear probing with a good uniform hash and fixed α below one has constant expected lookup work, but worst-case clusters cost O(C) per probe. A full-hash grouping implementation may have a different D. Build requires expected O(N) work and O(C + N) metadata and build storage; probe is expected O(M + K) under bounded average candidate work and constant-time key comparisons. Key width, skew, collisions and residual predicates can invalidate those simplifications.
+
+At a hypothetical α = 0.5 and D = 10 million, C = 20 million slots: 8-byte slots require 160 MB (decimal) versus 320 MB for 16-byte slots, before rounding to supported capacities, allocator overhead, keys or payload. With aligned 64-byte lines that is eight versus four slots per line. A narrower directory can increase cache and TLB reach, but packing/unpacking adds instructions and restricts offset ranges.
+
+For a probe with A bucket accesses, E full-key comparisons and G payload gathers, the toy has A + E + G line accesses. Real keys and payloads may span multiple lines; vectorized metadata scans may amortize a single line over many candidates. The LRU model counts misses by simulating each line access, not multiplying by a fixed miss probability. If m misses occurred, 64m bytes cross the modeled boundary. Actual memory traffic can include prefetch, write allocation, page walks and coherence transfers.
+
+A cache miss on the bucket can delay the address calculation for the key. A key miss can delay the payload address. Interleaving independent probes, batching hash computations and prefetching candidate headers can increase memory-level parallelism, though excessive prefetch wastes bandwidth. SIMD comparisons against contiguous metadata help reject multiple slots quickly. A branchless loop may pay for extra work on predictable inputs; benchmark the actual distribution.
+
+Separated payloads are particularly attractive when most probes miss or only a narrow projection is needed. A compact inline record can win when keys and payload are tiny and most probes hit: an extra indirection may cost more than copying the record. Variable-length strings need another indirection unless small strings are inlined, and long equal prefixes increase comparison cost. Random gathers can dominate when output cardinality is high. Partitioned hash joins can improve locality by fitting partitions into cache; the price is additional partitioning passes, buffering, and in distributed execution potentially network shuffle. NUMA placement and sharing a read-only build table also change latency.
+
+To measure rather than speculate, hold output semantics and key distribution constant, vary payload width, distinct count, hit rate and duplicate skew, and report elapsed time, cycles, instructions and cache-miss events appropriate to the CPU. On Linux, `perf stat -e cycles,instructions,cache-references,cache-misses` is a starting point, subject to permissions and event availability. Separate build and probe timing; consume output so the compiler cannot remove work; record compiler, CPU, cache sizes, thread placement, allocation policy and repetitions. Generic cache-misses may represent a hardware-specific last-level event, not all levels. No hardware benchmark is reported here.
+
+## In Rust
+
+This standalone example implements the same group-based table with a 64-bit tagged bucket word. The upper bits are the tag; lower 48 bits encode group index plus one, so zero is an empty slot. The directory contains full keys and ranges into the gathered payload store. Construction first collects group row IDs and then packs them contiguously; a real engine would budget and allocate the buffers more carefully.
+
+```rust title="tagged_join.rs"
+const N: usize = 16;
+const REF_MASK: u64 = (1u64 << 48) - 1;
+
+fn tag(k: u64) -> u64 { (k / 16) % 4 }
+fn home(k: u64) -> usize { (k % N as u64) as usize }
+fn pack(group: usize, t: u64) -> u64 {
+    let r = u64::try_from(group).unwrap().checked_add(1).unwrap();
+    assert!(r <= REF_MASK && t < (1 << 16));
+    (t << 48) | r
+}
+fn index(word: u64) -> usize {
+    assert_ne!(word & REF_MASK, 0);
+    usize::try_from((word & REF_MASK) - 1).unwrap()
+}
+struct Header { key: u64, start: usize, count: usize }
+struct Table {
+    slots: [u64; N],
+    headers: Vec<Header>,
+    payload: Vec<char>,
+}
+fn build(rows: &[(char, Option<u64>)]) -> Table {
+    let mut slots = [0; N];
+    let mut groups: Vec<(u64, Vec<char>)> = Vec::new();
+    for &(id, key) in rows {
+        let Some(k) = key else { continue };
+        let mut placed = false;
+        for d in 0..N {
+            let s = (home(k) + d) % N;
+            if slots[s] == 0 {
+                slots[s] = pack(groups.len(), tag(k));
+                groups.push((k, vec![id]));
+                placed = true;
+                break;
+            }
+            let g = index(slots[s]);
+            if groups[g].0 == k {
+                groups[g].1.push(id);
+                placed = true;
+                break;
+            }
+        }
+        assert!(placed, "table full; resize in production");
+    }
+    let mut headers = Vec::new();
+    let mut payload = Vec::new();
+    for (key, ids) in groups {
+        headers.push(Header {
+            key, start: payload.len(), count: ids.len()
+        });
+        payload.extend(ids);
+    }
+    Table { slots, headers, payload }
+}
+fn probe(t: &Table, key: Option<u64>, tags: bool) -> &[char] {
+    let Some(k) = key else { return &[] };
+    for d in 0..N {
+        let w = t.slots[(home(k) + d) % N];
+        if w == 0 { return &[]; }
+        if tags && w >> 48 != tag(k) { continue; }
+        let h = &t.headers[index(w)];
+        if h.key == k {
+            return &t.payload[h.start..h.start+h.count];
+        }
+    }
+    &[]
+}
+fn main() {
+    let t = build(&[
+        ('A',Some(1)), ('B',Some(17)),
+        ('C',Some(65)), ('D',Some(1)), ('X',None),
+    ]);
+    assert_eq!(t.slots[1..4].iter().map(|&w| w >> 48)
+        .collect::<Vec<_>>(), vec![0,1,0]);
+    let keys = [Some(65),Some(33),Some(1),Some(129),None,Some(65)];
+    let expected: [&[char]; 6] = [&['C'],&[],&['A','D'],&[],&[],&['C']];
+    for tags in [false,true] {
+        for (k,want) in keys.into_iter().zip(expected) {
+            assert_eq!(probe(&t,k,tags),want);
+        }
+        assert!(probe(&build(&[]),Some(1),tags).is_empty());
+    }
+}
+```
+
+Save as tagged_join.rs and run `rustc --edition=2021 tagged_join.rs && ./tagged_join`. Successful execution has no output; a wrong result panics. This code uses platform-sized header offsets, so it does not promise the simulator's 16-byte header size or alignment. It asserts results, not cache performance. The extra NULL build row is a regression case and contributes no matches. The simulator's independent JavaScript model additionally checks layout and cache variants in the repository's unit tests.
+
+## Check yourself
+
+<details><summary>1. A probe and candidate have the same 16-bit tag. Can the engine emit immediately?</summary>No. The tag only rules out mismatches. Compare the full key and any residual ON condition before emitting.</details>
+<details><summary>2. Why does Q2 perform bucket accesses but zero full comparisons with tags enabled?</summary>Its tag is 2; the occupied slots have tags 0, 1, 0. Slot 4 is empty, so the search ends without reading any directory key.</details>
+<details><summary>3. Why do packed headers have the same total misses with tags on and off in the default example?</summary>All three key headers share K0; the extra comparisons in this sequence use an already resident line. Logical accesses and comparison work still increase.</details>
+<details><summary>4. What breaks if a deleted entry is replaced by empty without repairing its cluster?</summary>A later key may have been displaced past that entry; lookup stops early at the newly empty slot. Use tombstones or repair the cluster.</details>
+<details><summary>5. A join matches one million rows with the same key. Why might a fast bucket lookup not help much?</summary>The lookup can be hot, but enumerating duplicate positions, reading projected payloads and materializing the million outputs remain necessary. Output and memory bandwidth can dominate.</details>
+
+**Summary:** Optimize the path from hash to candidate to actual key to payload. Keep hot metadata dense, reject false candidates cheaply, preserve duplicates and verify equality. Treat cache-line traces as transparent models and real hardware counters as separately measured evidence.
+
+### Further reading
+
+- [DuckDB 1.3.2 join hash table source](https://github.com/duckdb/duckdb/blob/v1.3.2/src/execution/join_hashtable.cpp) and [header](https://github.com/duckdb/duckdb/blob/v1.3.2/src/include/duckdb/execution/join_hashtable.hpp).
+- [Spark 3.5.8 BytesToBytesMap](https://github.com/apache/spark/blob/v3.5.8/core/src/main/java/org/apache/spark/unsafe/map/BytesToBytesMap.java) and [HashedRelation](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/joins/HashedRelation.scala).
+- [DataFusion 50.0.0 JoinHashMap](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/joins/join_hash_map.rs) and [HashJoinExec](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/joins/hash_join/exec.rs).
