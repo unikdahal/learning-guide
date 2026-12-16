@@ -2,15 +2,312 @@
 title: "Normalized keys and row formats for sorting"
 description: "Encoding multi-column keys into byte-comparable strings so comparisons become memcmp."
 level: A
-status: planned
+status: published
 module: "10"
-tableOfContents: false
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
+pagefind: true
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="10" slug="normalized-keys-and-row-formats-for-sorting" />
+<ArticleMeta module="10" slug="normalized-keys-and-row-formats-for-sorting" minutes={15} />
+
+## The question
+
+A query sorts a million rows by several columns. Each comparison may need to check validity bits,
+interpret types, follow string offsets, and reverse the order of a descending field. Can we do that
+work once per row instead of once per comparison?
+
+**Prerequisites:** [row and column layout](../../data-representation/row-vs-column-layout/),
+signed integer representation, and lexicographic ordering (compare from left to right).
+
+A normalized key is an encoded byte string whose unsigned lexicographic order matches the SQL
+sort comparator for a particular schema and set of sort options. It is not a general-purpose
+serialized row and it is not a hash.
+
+## The idea
+
+Make each field order-preserving, then concatenate the fields in sort-priority order. Store a row
+reference separately so the sort can permute the original records without moving every payload
+column on every comparison.
+
+For two non-null signed integers of the same width:
+
+1. Interpret the bits as unsigned and flip the sign bit. This places negative values before zero.
+2. Write the result in big-endian byte order, so the most significant byte is compared first.
+3. For descending order, complement all payload bytes to reverse their order.
+
+For example, signed 8-bit values have the following ascending encodings (hexadecimal).
+
+| Value | Two's complement | Flip sign bit |
+| --- | --- | --- |
+| -128 | 80 | 00 |
+| -1 | FF | 7F |
+| 0 | 00 | 80 |
+| 1 | 01 | 81 |
+| 127 | 7F | FF |
+
+The same transformation works for signed 32-bit and 64-bit integers with the appropriate sign mask.
+Big-endian matters for multi-byte values: 256 is `01 00`, and 255 is `00 FF`, so the correct
+one comes first. A little-endian comparison would reverse this example.
+
+For nullable fields, reserve a leading tag. In our fixed-width example, NULLS LAST uses
+`00` for non-null and `01` for null; NULLS FIRST exchanges the tags. Give nulls a canonical
+payload (all zero bytes). Change the **payload**, not the independently chosen null tag, for DESC.
+
+## Worked example: two sort columns
+
+Consider `ORDER BY region ASC, score DESC NULLS LAST`. Region is a non-null signed 8-bit
+integer. Score is a nullable signed 8-bit integer. Row IDs are payload references, not sort fields.
+The tiny integer widths are for teaching, not a claim about a real engine's binary format.
+
+| Row | Region | Score |
+| --- | ---: | ---: |
+| A | -2 | 5 |
+| B | -2 | 9 |
+| C | -2 | NULL |
+| D | 1 | 127 |
+| E | -2 | -128 |
+| F | -2 | 9 |
+
+### Step 1: encode a row
+
+Row B has region -2 and score 9. Flip region's sign bit: FE becomes 7E.
+The score is valid, so its tag is 00. Flip the score's sign bit: 09 becomes 89.
+Because score is descending, complement 89 to obtain 76.
+
+<Figure caption="Row B becomes three bytes. Blue identifies the primary field; teal identifies the secondary field; violet is the complete key. All labels are hexadecimal.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 188" role="img" aria-label="Region minus two encodes to 7E, valid score nine encodes to tag 00 and descending byte 76. Concatenate to 7E 00 76.">
+    <g class="build">
+      <rect class="qe-batch" x="9" y="8" width="92" height="44" rx="4" />
+      <text x="55" y="25" text-anchor="middle">region −2</text>
+      <text x="55" y="42" text-anchor="middle">FE → 7E</text>
+    </g>
+    <g class="probe">
+      <rect class="qe-batch" x="113" y="8" width="198" height="44" rx="4" />
+      <text x="212" y="25" text-anchor="middle">score 9 (valid)</text>
+      <text x="212" y="42" text-anchor="middle">09 → 89 → 76</text>
+    </g>
+    <path class="qe-edge" d="M55 52 V77 M212 52 V77 M51 72 L55 77 L59 72 M208 72 L212 77 L216 72" />
+    <g class="build">
+      <rect class="qe-batch" x="9" y="80" width="92" height="42" rx="3" />
+      <text x="55" y="97" text-anchor="middle">region</text>
+      <text x="55" y="114" text-anchor="middle">7E</text>
+    </g>
+    <g class="probe">
+      <rect class="qe-batch" x="113" y="80" width="92" height="42" rx="3" />
+      <rect class="qe-batch" x="219" y="80" width="92" height="42" rx="3" />
+      <text x="159" y="97" text-anchor="middle">valid tag</text>
+      <text x="159" y="114" text-anchor="middle">00</text>
+      <text x="265" y="97" text-anchor="middle">DESC</text>
+      <text x="265" y="114" text-anchor="middle">76</text>
+    </g>
+    <path class="qe-edge" d="M55 122 V134 H265 V122 M159 122 V146 M155 141 L159 146 L163 141" />
+    <g class="emit">
+      <rect class="qe-batch" x="87" y="149" width="144" height="32" rx="4" />
+      <text x="159" y="169" text-anchor="middle">7E 00 76</text>
+    </g>
+  </svg>
+</Figure>
+
+### Step 2: encode all rows
+
+| Row | Region byte | NULL tag | DESC score byte |
+| --- | --- | --- | --- |
+| A | 7E | 00 | 7A |
+| B | 7E | 00 | 76 |
+| C | 7E | 01 | 00 |
+| D | 81 | 00 | 00 |
+| E | 7E | 00 | FF |
+| F | 7E | 00 | 76 |
+
+### Step 3: compare bytes from left to right
+
+| Pair | First unequal byte | Result |
+| --- | --- | --- |
+| B vs D | Region: 7E vs 81 | B first |
+| B vs C | Tag: 00 vs 01 | B first |
+| B vs A | Score: 76 vs 7A | B first |
+| E vs C | Tag: 00 vs 01 | E first |
+| B vs F | None | Equal keys |
+
+Notice that D's score of 127 cannot override its region; and E's score byte FF is still before
+C's null because the tag is compared first.
+
+### Step 4: emit the rows
+
+The sorted row IDs are **B, F, A, E, C, D**, assuming a stable sort preserves input order for B and F.
+SQL does not guarantee that tie order unless an additional unique ordering column is specified.
+For an unstable sort B and F may swap, but all other positions must be unchanged.
+
+<Aside type="caution" title="Key equality is comparator equality">
+A normalized key must preserve the ordering relation, including equality, for its declared type
+and options. If a key is only a prefix, an equal prefix is not necessarily an equal value.
+The engine must compare the full remaining fields on a prefix tie.
+</Aside>
+
+## Variable widths, floating point and collation
+
+Fixed-width fields can simply be concatenated because their boundaries are known. Variable-width
+fields require an order-preserving boundary scheme. A length prefix alone is not enough: ordering by
+length would place "z" before "aa", which is wrong for binary lexicographic order. An unescaped zero
+terminator fails for embedded zeros.
+
+One conceptual binary-string encoding maps each input byte to two bytes `01 b` and ends the field
+with `00`. Thus "a" becomes `01 61 00`, "aa" becomes `01 61 01 61 00`, and "z" becomes
+`01 7A 00`. An empty string encodes as `00`; an embedded zero encodes as `01 00`.
+The first unequal byte preserves order and a shorter prefix sorts before its extensions.
+Complement the entire encoded string, including its terminator, to reverse that ordering;
+the separate null tag still controls null placement. This teaching scheme doubles the input size
+plus one byte; production row converters use more compact block encodings.
+
+Floating-point bits need a different transformation: for a chosen IEEE bitwise total order, invert
+all bits for negative values and flip the sign bit for nonnegative values. But this alone is not
+a universal SQL comparator. Signed zero and NaN equivalence/placement differ by engine; canonicalize
+or handle them according to the engine's actual semantics. Likewise, locale-aware or case-insensitive
+text requires compatible collation keys, not raw UTF-8. Decimal scale and temporal units must agree
+before comparing encoded values.
+
+## In real engines
+
+- [Apache Arrow Rust row format](https://docs.rs/arrow-row/latest/arrow_row/): RowConverter converts
+  arrays into comparable rows using per-field SortField options. Its encoding is not the toy format
+  above. Check the actual crate version and supported types in your engine.
+- [DuckDB: Sorting Again](https://duckdb.org/2025/09/24/sorting-again): describes using binary sort
+  keys, compact representations and sorting machinery. The [sort-key implementation](https://github.com/duckdb/duckdb/blob/main/src/function/scalar/create_sort_key.cpp)
+  is a useful source entry point.
+- [Spark UnsafeRow](https://github.com/apache/spark/blob/master/sql/catalyst/src/main/java/org/apache/spark/sql/catalyst/expressions/UnsafeRow.java)
+  is a compact physical row representation, not itself a lexicographically order-preserving SQL
+  sort key. Spark's [UnsafeExternalRowSorter](https://github.com/apache/spark/blob/master/sql/core/src/main/java/org/apache/spark/sql/execution/UnsafeExternalRowSorter.java)
+  combines prefix comparison with a row comparator for ties. Do not confuse compact storage with
+  normalized order.
+
+A comparator can use byte-wise lexicographic comparison (like memcmp for a common length, followed
+by a length comparison if needed), without knowing SQL types. Some implementations use fixed
+prefixes, machine-word comparisons or radix sorting; these are different optimizations of the
+same ordering contract.
+
+## Costs and trade-offs
+
+For n rows and k encoded bytes per row, key construction and storage are roughly O(nk) for
+fixed-width keys, excluding payload and row references. A comparison sort still needs O(n log n)
+comparisons in the worst case for algorithms with that bound; each comparison reads up to k bytes.
+The early-exit position depends on duplicates and common prefixes. Encoding removes repeated
+type dispatch but may add allocations and copies.
+
+For one million rows, our three-byte teaching keys occupy 3 MB before references, allocator
+overhead or scratch space. With 8-byte row references the two arrays require 11 MB. This is
+arithmetic, not a measured benchmark. Wide string keys can increase memory and spill I/O;
+a short prefix plus a fallback comparator may be better. Simple fixed-width single-column
+sorts may gain little from a separate key buffer.
+
+A useful experiment is to compare typed and encoded sorting on the same data, checking identical
+results first. Report encoding time, sorting time, total time, peak memory, key width, cardinality
+and common-prefix distribution separately. No performance measurements are claimed here.
+
+## In Rust
+
+This standalone example uses the standard library only. Save as `keys.rs` and run
+`rustc --edition=2021 --test keys.rs -o keys-test && ./keys-test`. It tests the six-row example
+and every pair of possible nullable score values, plus all signed region values.
+
+```rust
+use std::cmp::Ordering;
+
+fn asc(x: i8) -> u8 {
+    (x as u8) ^ 0x80
+}
+
+fn key(region: i8, score: Option<i8>) -> [u8; 3] {
+    match score {
+        Some(x) => [asc(region), 0, !asc(x)],
+        None => [asc(region), 1, 0],
+    }
+}
+
+fn typed(a: (i8, Option<i8>), b: (i8, Option<i8>)) -> Ordering {
+    a.0.cmp(&b.0).then_with(|| match (a.1, b.1) {
+        (Some(x), Some(y)) => y.cmp(&x),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    })
+}
+
+#[test]
+fn worked_example() {
+    let mut rows = [
+        ('A', -2, Some(5)), ('B', -2, Some(9)),
+        ('C', -2, None), ('D', 1, Some(127)),
+        ('E', -2, Some(-128)), ('F', -2, Some(9)),
+    ];
+    assert_eq!(key(-2, Some(9)), [0x7e, 0, 0x76]);
+    rows.sort_by_key(|r| key(r.1, r.2));
+    assert_eq!(rows.map(|r| r.0), ['B', 'F', 'A', 'E', 'C', 'D']);
+}
+
+#[test]
+fn all_scores_and_regions() {
+    let scores: Vec<_> = std::iter::once(None)
+        .chain((i8::MIN..=i8::MAX).map(Some)).collect();
+    for &a in &scores {
+        for &b in &scores {
+            assert_eq!(key(-2, a).cmp(&key(-2, b)),
+                       typed((-2, a), (-2, b)));
+        }
+    }
+    for a in i8::MIN..=i8::MAX {
+        for b in i8::MIN..=i8::MAX {
+            assert_eq!(key(a, Some(127)).cmp(&key(b, None)),
+                       typed((a, Some(127)), (b, None)));
+        }
+    }
+}
+```
+
+The assertions are a reproducible correctness check, not a timing benchmark. The Rust snippet
+requires a Rust toolchain to execute.
+
+## Check yourself
+
+<details>
+<summary>Why does unsigned comparison of ordinary signed two's-complement bytes fail?</summary>
+
+Negative values have their high bit set, so an unsigned comparator puts them after nonnegative
+values. Flipping the sign bit rotates the domain into the required ascending order.
+</details>
+
+<details>
+<summary>Why is row E before C even though FF is greater than 00?</summary>
+
+The validity tag is more significant than the score payload. E has tag 00 and C has tag 01.
+</details>
+
+<details>
+<summary>Can you implement DESC NULLS FIRST by inverting an entire ASC NULLS FIRST field?</summary>
+
+No. That also inverts null placement. Reverse the value encoding but choose the tag separately
+(or derive an ascending encoding with the opposite null policy before complementing).
+</details>
+
+<details>
+<summary>Why can't a length-prefixed UTF-8 string simply be concatenated into a sort key?</summary>
+
+The length would be compared before its contents, changing binary lexical order. Use an
+order-preserving, unambiguous field encoding that handles embedded zeros and prefixes.
+</details>
+
+<details>
+<summary>What should an engine do if two truncated normalized keys compare equal?</summary>
+
+Fall back to the full sort comparator. Equal prefixes are not evidence of equal full keys.
+If full keys tie, SQL does not specify a deterministic tie order without more ordering fields.
+</details>
+
+## Further reading
+
+- [Arrow row format API and encoding documentation](https://docs.rs/arrow-row/latest/arrow_row/).
+- [DuckDB's binary sort key article](https://duckdb.org/2025/09/24/sorting-again).
+- [Spark's prefix-aware external row sorter source](https://github.com/apache/spark/blob/master/sql/core/src/main/java/org/apache/spark/sql/execution/UnsafeExternalRowSorter.java).
