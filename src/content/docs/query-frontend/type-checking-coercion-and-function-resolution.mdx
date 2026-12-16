@@ -2,15 +2,306 @@
 title: "Type checking, coercion and function resolution"
 description: "Implicit casts, numeric promotion, overload resolution, and the bugs that come from loose coercion."
 level: I
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="type-checking-coercion-and-function-resolution" />
+<ArticleMeta module="04" slug="type-checking-coercion-and-function-resolution" minutes={15} />
+
+## The question
+
+Why does `1 / 2` return zero in some engines, but a fraction in others? Why can a query
+parse successfully and still fail before reading a single row? Syntax alone cannot answer
+either question. Once names are bound to columns, the frontend must determine the types of
+expressions and select implementations of operators and functions.
+
+Prerequisites: SQL expressions, column schemas, NULL and three-valued logic, and name
+binding. This article uses PostgreSQL 18 for concrete SQL behavior and a deliberately small
+Rust model for the planning algorithm. Do not assume its rules apply unchanged to Spark,
+DataFusion or DuckDB.
+
+## The idea: turn an untyped expression into a typed one
+
+The parser knows that `qty + fee` is a binary addition. The binder identifies the two columns
+and their types. Type resolution then selects an operator signature, inserts any permitted
+implicit casts, and records the output type. Some engines combine these phases; the diagram
+shows the conceptual dependencies, not a mandated pass order.
+
+<Figure caption="The bound input types determine a legal operator. An inserted cast is part of the expression, not a change to the stored column.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 245" role="img" aria-label="Integer qty and numeric fee feed an addition operator. Integer qty is implicitly cast to numeric; both numeric operands enter numeric addition, producing a numeric result.">
+    <g class="build">
+      <rect class="qe-node" x="10" y="8" width="142" height="42" rx="5" />
+      <text x="81" y="25" text-anchor="middle">qty</text>
+      <text class="qe-muted" x="81" y="41" text-anchor="middle">integer</text>
+      <rect class="qe-node" x="168" y="8" width="142" height="42" rx="5" />
+      <text x="239" y="25" text-anchor="middle">fee</text>
+      <text class="qe-muted" x="239" y="41" text-anchor="middle">numeric</text>
+    </g>
+    <path class="qe-edge" d="M81 50 V70 M76 64 L81 70 L86 64" />
+    <rect class="qe-node qe-highlight" x="10" y="70" width="142" height="38" rx="5" />
+    <text x="81" y="94" text-anchor="middle">CAST to numeric</text>
+    <path class="qe-edge" d="M81 108 V126 H100 V144 M95 138 L100 144 L105 138 M239 50 V126 H220 V144 M215 138 L220 144 L225 138" />
+    <rect class="qe-node" x="35" y="144" width="250" height="42" rx="5" />
+    <text x="160" y="161" text-anchor="middle">numeric + numeric</text>
+    <text class="qe-muted" x="160" y="177" text-anchor="middle">selected operator</text>
+    <path class="qe-edge emit" d="M160 186 V202 M155 196 L160 202 L165 196" />
+    <g class="emit">
+      <rect class="qe-batch" x="80" y="202" width="160" height="35" rx="5" />
+      <text x="160" y="224" text-anchor="middle">numeric result</text>
+    </g>
+  </svg>
+</Figure>
+
+A signature is a contract: for example, addition over two numeric arguments produces a
+numeric result. A cast is an expression converting a value from one type to another.
+An explicit cast is requested by the user (`CAST(qty AS numeric)`); an implicit cast
+is inserted by the engine according to its dialect's rules. A conversion that is legal
+when explicitly requested need not be allowed automatically.
+
+### Promotion is not a universal ordering
+
+A common rule widens integer operands before arithmetic with a wider integer. Mixing
+an integer with an exact decimal may instead select decimal arithmetic. Mixing an exact
+number with binary floating point may lose precision. The exact common type depends on
+the operator, the operand types, the dialect, and sometimes literal values or configuration.
+
+Decimal precision and scale are also part of the type in engines with fixed-width decimal
+arithmetic. Multiplication, addition and division can have different result-type formulas;
+a precision cap can force rounding or an overflow. Do not implement all operators using
+a single generic "largest type wins" rule.
+
+## Worked example: resolving and running an expression
+
+Use PostgreSQL 18. The input has three rows, a nullable integer quantity, and an exact
+numeric fee. The identifier is unique and the explicit sort fixes output order.
+
+```sql
+WITH items(id, qty, fee) AS (
+  VALUES (1, 2, 0.25::numeric),
+         (2, 5, 1.50::numeric),
+         (3, NULL::integer, 2.00::numeric)
+)
+SELECT id, qty + fee AS total,
+       pg_typeof(qty + fee) AS result_type
+FROM items ORDER BY id;
+```
+
+First bind `qty: integer` and `fee: numeric`. Then select numeric addition and convert the
+integer operand to numeric. Finally, at execution time, the selected operator sees values
+of the types it expects. This is the expected trace (not captured benchmark output):
+
+| id | qty (integer) | fee (numeric) | qty after cast | total (numeric) |
+| --- | --- | --- | --- | --- |
+| 1 | 2 | 0.25 | 2 | 2.25 |
+| 2 | 5 | 1.50 | 5 | 6.50 |
+| 3 | NULL | 2.00 | NULL | NULL |
+
+`pg_typeof` returns `numeric` for all three rows, even for the NULL result. Type and
+nullability are different properties. The cast and addition preserve NULL here because
+these PostgreSQL operations are strict. Functions need not all be strict.
+
+### Overload resolution: choose one implementation
+
+Suppose a toy function registry contains two signatures for `f`:
+
+| Candidate | Input | Output |
+| --- | --- | --- |
+| A | integer | integer |
+| B | numeric | numeric |
+
+The call `f(integer)` is an exact match for A. For `f(numeric)`, B is exact. If A is
+unavailable and integer-to-numeric is an allowed implicit conversion, B is a viable
+candidate for `f(integer)` after conversion.
+
+<Figure caption="A toy overload resolver prefers the exact signature. A permitted widening is a fallback, not a reason to ignore the exact match.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 188" role="img" aria-label="Call f with integer argument; candidate A takes integer exactly, candidate B takes numeric after a cast. Candidate A is selected because it is exact.">
+    <rect class="qe-node" x="75" y="8" width="170" height="34" rx="5" />
+    <text x="160" y="30" text-anchor="middle">f(integer)</text>
+    <path class="qe-edge" d="M160 42 V60 H81 V78 M76 72 L81 78 L86 72 M160 60 H239 V78 M234 72 L239 78 L244 72" />
+    <rect class="qe-node qe-highlight" x="7" y="78" width="148" height="53" rx="5" />
+    <text x="81" y="97" text-anchor="middle">A: f(integer)</text>
+    <text x="81" y="116" text-anchor="middle">Exact match</text>
+    <rect class="qe-node" x="165" y="78" width="148" height="53" rx="5" />
+    <text x="239" y="97" text-anchor="middle">B: f(numeric)</text>
+    <text class="qe-muted" x="239" y="116" text-anchor="middle">Requires cast</text>
+    <path class="qe-edge emit" d="M81 131 V146 M76 140 L81 146 L86 140" />
+    <g class="emit">
+      <rect class="qe-batch" x="7" y="146" width="148" height="34" rx="5" />
+      <text x="81" y="168" text-anchor="middle">Select A</text>
+    </g>
+  </svg>
+</Figure>
+
+A real resolver usually gathers candidates by name and arity, discards incompatible
+ones, then applies dialect-specific ranking and tie-breaking rules. If no signature
+matches, report an error. If multiple best candidates remain indistinguishable, report
+ambiguity rather than selecting one by registration order. In particular, untyped
+literals and NULL can need context; overloaded functions, variadic arguments, defaults
+and polymorphic signatures complicate this process.
+
+## In real engines
+
+- PostgreSQL uses catalog-defined operators, function signatures and casts. Its function
+  resolution algorithm includes exact matches, implicit conversion eligibility, preferred
+  types, and rules for unknown literals. The example below uses its built-in arithmetic.
+- DataFusion works with Arrow types; expression analysis and function signatures constrain
+  valid operands. Inspect the analyzed logical plan with `EXPLAIN VERBOSE` and use
+  `arrow_typeof` to inspect the resulting type. See the coercion and signature source
+  modules linked below; rules evolve with releases.
+- Spark SQL's analyzer resolves expressions and inserts casts. ANSI configuration affects
+  coercion and runtime error behavior. In Spark 4.0, an invalid numeric string cast raises
+  an error under ANSI mode; `try_cast` can return NULL for malformed values instead.
+
+## Costs and trade-offs
+
+A cast can be cheap (a metadata-only compatible conversion) or require materializing a
+new array, allocating memory, parsing strings, or rounding values. A planner may fold
+constant casts but still needs to evaluate casts on nonconstant columns. A cast on a
+filter or join key can also prevent an engine from using an index, predicate pushdown
+or a specialized comparison kernel, unless an equivalent rewrite is proven safe.
+
+<Aside type="caution" title="A cast can change the answer">
+A numeric widening that is exact is not the same as casting a 64-bit integer to a
+64-bit floating-point number. Binary64 represents every integer through 2^53 exactly,
+but not every integer above it. Distinct identifiers can collapse to equal values.
+Likewise, converting text keys such as '001' and '1' to integers erases a distinction
+that might matter to the business.
+</Aside>
+
+Try these independent PostgreSQL 18 queries. The expected results follow from its documented
+numeric and cast rules; they have not been executed against a server for this article.
+
+```sql
+SELECT 1 / 2 AS integer_division,
+       1::numeric / 2 AS numeric_division;
+-- Expected: 0 and 0.5 (display scale may differ)
+
+SELECT 9007199254740992::bigint::double precision =
+       9007199254740993::bigint::double precision AS same_float;
+-- Expected: true
+
+SELECT '001'::text = '1'::text AS text_equal,
+       '001'::integer = '1'::integer AS int_equal;
+-- Expected: false, true under ordinary deterministic collation
+```
+
+Run the following separately: both are expected failures, but for different reasons.
+
+```sql
+SELECT 1 + true;          -- no matching operator (resolution failure)
+SELECT 'oops'::integer;  -- invalid input syntax (conversion failure)
+```
+
+The second cast has a legal type conversion but an invalid value. A constant expression
+may be evaluated during planning, so a conversion failure is not necessarily deferred
+until rows are read. Do not infer the failure phase from the error alone.
+
+## In Rust: a minimal overload resolver
+
+This standalone teaching model handles one argument, two types and a single permitted
+implicit conversion. It has no unknown literals, nullable type metadata, polymorphism,
+or general cast graph. It chooses the least-cost candidate and returns an error on a
+tie. This is an illustrative ranking scheme, not PostgreSQL's actual ranking algorithm.
+
+Save as `resolve.rs` and run `rustc --test resolve.rs -o resolve_tests && ./resolve_tests`.
+The tests assert exact selection, fallback, ambiguity and rejection; no engine dependencies
+are needed. The example is supplied for reproduction, not claimed as an executed test.
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ty { Int, Numeric }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sig { arg: Ty, output: Ty }
+
+#[derive(Debug, PartialEq, Eq)]
+enum Error { NoMatch, Ambiguous }
+
+fn resolve(input: Ty, candidates: &[Sig]) -> Result<(Sig, bool), Error> {
+    let cost = |sig: &Sig| match (input, sig.arg) {
+        (a, b) if a == b => Some(0),
+        (Ty::Int, Ty::Numeric) => Some(1),
+        _ => None,
+    };
+    let best = candidates.iter().filter_map(cost).min()
+        .ok_or(Error::NoMatch)?;
+    let mut matches = candidates.iter().filter(|s| cost(s) == Some(best));
+    let chosen = *matches.next().ok_or(Error::NoMatch)?;
+    if matches.next().is_some() {
+        return Err(Error::Ambiguous);
+    }
+    Ok((chosen, best != 0))
+}
+
+#[test]
+fn resolution() {
+    let a = Sig { arg: Ty::Int, output: Ty::Int };
+    let b = Sig { arg: Ty::Numeric, output: Ty::Numeric };
+    assert_eq!(resolve(Ty::Int, &[b, a]), Ok((a, false)));
+    assert_eq!(resolve(Ty::Numeric, &[a, b]), Ok((b, false)));
+    assert_eq!(resolve(Ty::Int, &[b]), Ok((b, true)));
+    assert_eq!(resolve(Ty::Numeric, &[a]), Err(Error::NoMatch));
+    assert_eq!(resolve(Ty::Int, &[]), Err(Error::NoMatch));
+    let c = Sig { arg: Ty::Int, output: Ty::Numeric };
+    assert_eq!(resolve(Ty::Int, &[a, c]), Err(Error::Ambiguous));
+}
+```
+
+The Boolean returned with the signature means an implicit cast is necessary. A real
+planner would construct the typed cast node and store the selected function identity
+and return type, not just a Boolean flag. Duplicate input signatures with different
+return types are allowed only in this toy registry to exercise tie rejection.
+
+## Check yourself
+
+<details>
+<summary>1. Why is a valid parse tree insufficient to execute qty + fee?</summary>
+
+The syntax identifies addition, not a concrete operator implementation. The bound column
+types, coercion rules and chosen signature determine the typed expression.
+</details>
+
+<details>
+<summary>2. If the second row's qty becomes NULL, what changes?</summary>
+
+Its total becomes NULL. The result type is still numeric; changing a value does not
+change the bound schema.
+</details>
+
+<details>
+<summary>3. Why is implicit numeric-to-integer conversion dangerous?</summary>
+
+It can round or overflow and change comparisons or arithmetic. An exact overload should
+not lose to a lossy conversion merely because the latter is available explicitly.
+</details>
+
+<details>
+<summary>4. Two viable overloads tie. Should the engine choose the first registered one?</summary>
+
+Not without a documented tie-breaker. If ranking leaves a genuine ambiguity, reject the
+call and require more type information, such as an explicit cast.
+</details>
+
+<details>
+<summary>5. Why might casting a column in a filter increase execution cost?</summary>
+
+It may introduce a per-row or per-batch conversion and make the predicate less directly
+usable by indexes or storage pushdown. Whether a rewrite is legal depends on preserving
+the comparison's semantics, including NULLs and conversion failures.
+</details>
+
+## Further reading
+
+- [PostgreSQL 18: type conversion and function resolution](https://www.postgresql.org/docs/18/typeconv-func.html)
+- [PostgreSQL 18: operator type resolution](https://www.postgresql.org/docs/18/typeconv-oper.html)
+- [PostgreSQL 18: CREATE CAST](https://www.postgresql.org/docs/18/sql-createcast.html)
+- [PostgreSQL 18: numeric types](https://www.postgresql.org/docs/18/datatype-numeric.html)
+- [DataFusion expression coercion source](https://github.com/apache/datafusion/tree/main/datafusion/expr-common/src/type_coercion)
+- [DataFusion signature source](https://github.com/apache/datafusion/blob/main/datafusion/expr-common/src/signature.rs)
+- [Spark 4.0 ANSI compliance and coercion](https://spark.apache.org/docs/4.0.0/sql-ref-ansi-compliance.html)
