@@ -117,13 +117,30 @@ The version distinction is important: the [versioning specification](https://lan
 
 [Meta's Nimble](https://github.com/facebookincubator/nimble) is designed for tables that may contain thousands of features or physical streams. Its physical organization uses stripes containing encoded streams; the metadata identifies and locates those streams. Stream boundaries and encodings are separate concerns. A logical nested column can require several streams (for example, lengths, null information and values), so the count of streams is not simply the number of SQL columns.
 
+Nimble's README describes FlatBuffers metadata and block-oriented encoding within streams. A reader can navigate serialized metadata without materializing every descriptor as a separate in-memory object; this does not necessarily mean it transfers only the selected metadata bytes from storage. Blocks bound the decoding working set.
+
+<Figure caption="Conceptual Nimble stripe for the eight-column example. A projection reads the c0 and c1 streams; other streams are skipped. Each stream can itself contain multiple encoded blocks.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 162" role="img" aria-label="Stripe metadata locates eight streams. Streams c0 and c1 are selected, while c2 through c7 are skipped.">
+    <rect class="qe-node" x="8" y="8" width="304" height="34" rx="5"/><text x="160" y="30" text-anchor="middle">Stripe stream directory</text>
+    <path class="qe-edge probe" d="M160 42 V54 H46 V64 M160 54 H122 V64"/>
+    <g class="probe">
+      <rect class="qe-batch" x="10" y="66" width="68" height="33" rx="4"/><rect class="qe-batch" x="86" y="66" width="68" height="33" rx="4"/>
+    </g>
+    <text x="44" y="87" text-anchor="middle">c0 · read</text><text x="120" y="87" text-anchor="middle">c1 · read</text>
+    <rect class="qe-node" x="162" y="66" width="148" height="33" rx="4"/><text x="236" y="87" text-anchor="middle">c2–c7 · skip</text>
+    <path class="qe-edge probe" d="M44 99 V110 H160 V122 M120 99 V110"/>
+    <path class="qe-edge probe" d="M155 116 L160 122 L165 116"/>
+    <g class="emit"><rect class="qe-batch" x="80" y="124" width="160" height="30" rx="4"/><text x="160" y="143" text-anchor="middle">Decode c0 + c1</text></g>
+  </svg>
+</Figure>
+
 The reader of the worked example would need only streams corresponding to c0 and c1 and their required metadata. This is a projection problem before it is a sparse-row problem. For a wide training table, keeping unrelated stream metadata and payload out of the hot path can matter even when most rows are scanned.
 
 Nimble also permits recursive encoding composition. For example, a dictionary can turn repeated strings into integer codes, after which the codes may be bit-packed or run-length encoded if appropriate. This is a conceptual composition, not a guaranteed choice of encoder for a particular Nimble release. The decoder must reconstruct the logical type and validity, not merely return the integer stream.
 
 The upstream [implementation guide](https://github.com/facebookincubator/nimble/blob/main/AGENTS.md) describes stripe and footer I/O, typed encoders and the Velox selective reader. The [selective reader source](https://github.com/facebookincubator/nimble/tree/main/dwio/nimble/velox/selective) is where predicate pushdown and lazy loading meet the file's stream organization. A writer's encoding choice and reader's supported decoding kernels both matter.
 
-Nimble's README discusses exploiting SIMD and GPU parallelism as a design goal. This does not establish that every decoder runs on a GPU or that any particular hardware or engine integration has achieved a given speedup. Check the actual library revision and workload.
+Nimble's README discusses exploiting SIMD and GPU parallelism as a design goal. This does not establish that every decoder runs on a GPU or that any particular hardware or engine integration has achieved a given speedup. The upstream README also explicitly warns that the project is under active development and does not yet promise format stability. Check the actual library revision, compatibility policy and workload before committing stored data to it.
 
 ## Vortex: preserve encoded arrays into execution
 
@@ -133,9 +150,28 @@ A dictionary-encoded array, for instance, may support a predicate by evaluating 
 
 The [file format](https://docs.vortex.dev/concepts/file-format) arranges data into a tree of layouts, backed by byte segments. A documented default layout strategy places column separation near the root, then zones for statistics, chunks, compression, buffering and leaf array serialization. The layout tree guides I/O; the array encoding guides computation on the data returned by I/O. These are distinct levels.
 
+<Figure caption="A simplified Vortex layout tree for the projected columns. Chunk layouts lead to serialized segments, whose encoding tree is a separate structure.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 236" role="img" aria-label="Struct layout branches to c0 and c1 chunked layouts and skipped c2 through c7. Selected chunk layouts read segments and create encoded arrays.">
+    <rect class="qe-node" x="82" y="8" width="156" height="32" rx="5"/><text x="160" y="28" text-anchor="middle">Struct layout</text>
+    <path class="qe-edge" d="M160 40 V54 H54 V64 M160 54 V64 M160 54 H266 V64"/>
+    <g class="probe"><rect class="qe-batch" x="8" y="66" width="92" height="32" rx="4"/><rect class="qe-batch" x="114" y="66" width="92" height="32" rx="4"/></g>
+    <text x="54" y="86" text-anchor="middle">c0 · chunks</text><text x="160" y="86" text-anchor="middle">c1 · chunks</text>
+    <rect class="qe-node" x="220" y="66" width="92" height="32" rx="4"/><text x="266" y="86" text-anchor="middle">c2–c7 skip</text>
+    <path class="qe-edge probe" d="M54 98 V116 M160 98 V116"/>
+    <rect class="qe-node" x="8" y="118" width="92" height="34" rx="4"/><text x="54" y="139" text-anchor="middle">Segments</text>
+    <rect class="qe-node" x="114" y="118" width="92" height="34" rx="4"/><text x="160" y="139" text-anchor="middle">Segments</text>
+    <path class="qe-edge probe" d="M54 152 V168 H107 V178 M160 152 V168 H107"/>
+    <path class="qe-edge probe" d="M102 172 L107 178 L112 172"/>
+    <g class="emit"><rect class="qe-batch" x="8" y="180" width="198" height="46" rx="4"/><text x="107" y="199" text-anchor="middle">Encoded arrays</text><text x="107" y="216" text-anchor="middle">gather or decode</text></g>
+    <text class="qe-muted" x="260" y="139" text-anchor="middle">No read</text>
+  </svg>
+</Figure>
+
+The [serialization design](https://docs.vortex.dev/developer-guide/internals/serialization) stores layout and segment tables in footer metadata. FlatBuffers support direct navigation to a layout node within the serialized buffer; this is distinct from fetching the footer itself. Layout readers bind those segment IDs to byte sources and fetch on demand.
+
 In our gather, a column-selecting layout first eliminates c2 through c7. A chunked layout can intersect a row selection with chunk boundaries and read relevant segments. The requested values may then be gathered using an encoding-specific operation or a decoded representation. Segment sizes and actual execution behavior depend on the writer configuration, layout and encoding.
 
-The [DataFusion integration](https://docs.vortex.dev/developer-guide/integrations/datafusion) registers a file-format factory for discovery and scan planning. Its [VortexSource implementation](https://docs.rs/vortex-datafusion/latest/src/vortex_datafusion/persistent/source.rs.html) is a concrete file-scan entry point. Supported predicates can be evaluated inside the Vortex scan; an unsupported predicate must remain available for evaluation by the engine. Registering a file format does not mean the rest of an engine executes every operator on encoded Vortex arrays.
+The [DataFusion integration](https://docs.vortex.dev/developer-guide/integrations/datafusion) registers a file-format factory for discovery and scan planning. In the documented scan path, DataSourceExec uses a FileScanConfig containing VortexSource; the reader obtains bytes through an object store or VortexReadAt and emits RecordBatches. Its [VortexSource implementation](https://docs.rs/vortex-datafusion/latest/src/vortex_datafusion/persistent/source.rs.html) is a concrete file-scan entry point. Supported predicates can be evaluated inside the Vortex scan; an unsupported predicate must remain available for evaluation by the engine. Registering a file format does not mean the rest of an engine executes every operator on encoded Vortex arrays.
 
 ## In real engines: compare the boundaries
 
@@ -161,7 +197,7 @@ All of these readers need to produce the same logical answer. Different file lay
 
 ## Costs and trade-offs
 
-For N rows, C projected fixed-width columns, b bytes per value and units of U rows, let K be the number of distinct units touched. Assuming equal full units and warm metadata, the simple model reads K × U × C × b bytes. Useful bytes for S distinct requested rows are S × C × b. Read amplification is K × U / S for nonempty selections; it is undefined for zero useful bytes. An incomplete final unit needs its actual length instead of U.
+For N rows, C projected fixed-width columns, b bytes per value and units of U rows, let K be the number of distinct units touched. Assuming equal full units and warm metadata, the simple model reads K × U × C × b bytes. Useful bytes for S distinct requested rows are S × C × b. This measures unique values needed from storage, not the size of an output with duplicated row IDs. Read amplification is K × U / S for nonempty selections; it is undefined for zero useful bytes. An incomplete final unit needs its actual length instead of U.
 
 Mapping a sorted selection to units can be done in linear time in the number of selected row IDs, retaining only the current unit and output plan. An unsorted selection may use a hash set (expected linear time, space proportional to touched units) or sorting (O(S log S)). Metadata and per-unit decode setup can grow as U decreases. More bytes can be cheaper than more requests when each request has a large fixed overhead.
 
