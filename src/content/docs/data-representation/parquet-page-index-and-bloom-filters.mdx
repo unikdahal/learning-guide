@@ -2,15 +2,281 @@
 title: "Parquet page index and bloom filters"
 description: "Column and offset indexes for page-level skipping, and bloom filters for equality predicates."
 level: A
-status: planned
+status: published
 module: "03"
-tableOfContents: false
 sidebar:
   order: 14
-  attrs:
-    data-status: planned
+pagefind: true
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import Stepper from '@components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="03" slug="parquet-page-index-and-bloom-filters" />
+<ArticleMeta module="03" slug="parquet-page-index-and-bloom-filters" minutes={17} lab="m03-representation/tests/parquet_page_pruning.rs" />
+
+## The question
+
+A row group may contain a million rows, but only a handful satisfy your query. Its minimum and maximum might
+overlap the predicate even when almost every page can be ignored. How does a reader find the right pages
+without decoding the others? And what if an equality predicate falls inside every min/max range but the value
+is absent?
+
+Prerequisites: [Parquet file anatomy](../anatomy-of-an-apache-parquet-file/) and
+[row-group statistics](../parquet-row-groups-pages-and-statistics/). We use flat, non-null signed integers
+and one row group of 12 rows for the main example. All row positions are zero-based; intervals of rows
+and bytes are half-open, but value bounds are inclusive. Output is shown in file order for clarity;
+SQL without ORDER BY does not promise that order.
+
+## The idea: two different questions
+
+| Metadata | Granularity | What it can establish |
+| --- | --- | --- |
+| Chunk statistics | Column chunk (one column in one row group) | No value can satisfy a range/equality predicate |
+| ColumnIndex | Data page | No value in this page can satisfy a supported predicate |
+| OffsetIndex | Data page | Where its bytes are and which rows it covers |
+| Bloom filter | Column chunk | A tested equality value is definitely absent, or possibly present |
+
+Think of ColumnIndex as a directory of value bounds and OffsetIndex as a map from row ranges to file
+locations. A Bloom filter is a compact membership test, not a row locator. All three are optional
+metadata; the absence of usable metadata means reading conservatively, not returning an empty result.
+
+ColumnIndex records arrays of lower and upper bounds for each data page, all-null flags, a boundary
+order (ascending, descending or unordered), and optionally null counts. The bounds can be conservative
+rather than exact, for example when long strings are truncated. Use the physical/logical type's
+specified sort order. Ordered bounds enable binary search for suitable predicates; unordered bounds
+can still be checked individually. Dictionary pages are not entries in the data-page index.
+
+OffsetIndex contains a PageLocation for each data page: absolute file byte offset, compressed page
+size (including its header), and first row index relative to the row group. For successive first-row
+indices a and b, the first page covers rows [a,b); the last page ends at the row group's row count.
+When an OffsetIndex is present, indexed data pages start at row boundaries. Do not confuse
+value counts (particularly for repeated fields) with logical row counts.
+
+## Worked example: the pages do not line up
+
+Our query is:
+
+```sql
+SELECT payload FROM orders WHERE price BETWEEN 23 AND 27;
+```
+
+The prices by row are 10, 12, 15, 18, 20, 23, 27, 29, 35, 39, 42, 49. Payload is a separate column
+whose values are labelled R0 through R11. Its variable-width values have produced different page
+boundaries. The following byte offsets and sizes are illustrative, not a measured Parquet file.
+
+| Price page | Row interval | Min / max | Offset | Size |
+| --- | --- | --- | --- | --- |
+| P0 | [0,4) | 10 / 18 | 100 | 40 |
+| P1 | [4,8) | 20 / 29 | 140 | 40 |
+| P2 | [8,12) | 35 / 49 | 180 | 40 |
+
+| Payload page | Row interval | Offset | Size |
+| --- | --- | --- | --- |
+| Q0 | [0,3) | 300 | 60 |
+| Q1 | [3,6) | 360 | 60 |
+| Q2 | [6,9) | 420 | 60 |
+| Q3 | [9,12) | 480 | 60 |
+
+<Figure caption="Each horizontal unit is one row. Price page P1 spans rows 4–7; payload pages Q1 and Q2 both overlap those rows. The shaded boxes show pages to retain, not rows guaranteed to match.">
+  <svg class="qe-diagram" width="344" viewBox="0 0 344 216" role="img" aria-label="Price pages cover rows zero to three, four to seven, eight to eleven. Retained price page P1 overlaps payload Q1 and Q2. Only rows five and six actually match.">
+    <text x="16" y="16">Row position (zero-based)</text>
+    <g class="qe-muted">
+      <text x="40" y="35" text-anchor="middle">0</text><text x="64" y="35" text-anchor="middle">1</text><text x="88" y="35" text-anchor="middle">2</text><text x="112" y="35" text-anchor="middle">3</text><text x="136" y="35" text-anchor="middle">4</text><text x="160" y="35" text-anchor="middle">5</text><text x="184" y="35" text-anchor="middle">6</text><text x="208" y="35" text-anchor="middle">7</text><text x="232" y="35" text-anchor="middle">8</text><text x="256" y="35" text-anchor="middle">9</text><text x="280" y="35" text-anchor="middle">10</text><text x="304" y="35" text-anchor="middle">11</text>
+    </g>
+    <text x="16" y="57">Price pages</text>
+    <rect class="qe-node" x="28" y="64" width="96" height="38" rx="3"/><rect class="qe-node qe-highlight" x="124" y="64" width="96" height="38" rx="3"/><rect class="qe-node" x="220" y="64" width="96" height="38" rx="3"/>
+    <text x="76" y="79" text-anchor="middle">P0 skip</text><text x="76" y="94" text-anchor="middle" class="qe-muted">10–18</text>
+    <text x="172" y="79" text-anchor="middle">P1 keep</text><text x="172" y="94" text-anchor="middle">20–29</text>
+    <text x="268" y="79" text-anchor="middle">P2 skip</text><text x="268" y="94" text-anchor="middle" class="qe-muted">35–49</text>
+    <path class="qe-edge probe" d="M124 102 V124 M220 102 V124" stroke-dasharray="3 3"/>
+    <text x="16" y="121">Payload pages</text>
+    <rect class="qe-node" x="28" y="128" width="72" height="32" rx="3"/><rect class="qe-node qe-highlight" x="100" y="128" width="72" height="32" rx="3"/><rect class="qe-node qe-highlight" x="172" y="128" width="72" height="32" rx="3"/><rect class="qe-node" x="244" y="128" width="72" height="32" rx="3"/>
+    <text x="64" y="148" text-anchor="middle">Q0 skip</text><text x="136" y="148" text-anchor="middle">Q1 keep</text><text x="208" y="148" text-anchor="middle">Q2 keep</text><text x="280" y="148" text-anchor="middle">Q3 skip</text>
+    <text x="16" y="182">Exact matches after filtering</text>
+    <g class="emit"><rect class="qe-batch" x="148" y="190" width="24" height="12" rx="2"/><rect class="qe-batch" x="172" y="190" width="24" height="12" rx="2"/></g>
+    <text x="160" y="214" text-anchor="middle">5</text><text x="184" y="214" text-anchor="middle">6</text>
+  </svg>
+</Figure>
+
+<Stepper caption="Follow the conservative access plan, then the exact filter. The same page candidates can include extra rows.">
+  <div data-step="1. Check row-group statistics">
+    <p>Price bounds are 10–49. The requested range 23–27 overlaps, so keep the row group. No data-page bytes have been read yet.</p>
+  </div>
+  <div data-step="2. Check ColumnIndex">
+    <p>P0 ends at 18 and P2 begins at 35: skip both. P1 overlaps the query, so retain candidate row interval [4,8). Its byte interval is [140,180).</p>
+  </div>
+  <div data-step="3. Map rows through OffsetIndex">
+    <p>Q1 covers [3,6), Q2 covers [6,9). Both overlap [4,8). Q0 and Q3 do not. The conservative payload byte intervals are [360,420) and [420,480), which can be coalesced into [360,480).</p>
+  </div>
+  <div data-step="4. Evaluate the predicate">
+    <p>Decode P1: 20, 23, 27, 29. Only rows 5 and 6 pass. Fetch or decode the needed payload pages and select R5 and R6, not every row in Q1 or Q2. A late-materializing reader may refine row selection before fetching payload.</p>
+  </div>
+</Stepper>
+
+For this simplified plan, the two projected/predicate columns contain 360 bytes of data pages in total.
+The conservative selection is 40 + 120 = 160 bytes, saving 200 bytes (55.6%) of those page bytes.
+This excludes metadata, dictionaries, range-request overhead, prefetch and compression effects.
+It is arithmetic for the fixture, not an observed engine benchmark.
+
+<Aside type="caution" title="Never align different columns by page number">
+Page P1 is not necessarily the same rows as page Q1. Intersect row intervals, not page numbers or
+byte ranges from different chunks. A retained page is a candidate, not proof that all its rows match.
+</Aside>
+
+## Bloom filters: when min/max cannot help
+
+Consider an independent column chunk holding customer IDs 10, 1000 and 2000. The query
+WHERE customer_id = 800 overlaps its min/max range, but 800 is not in the chunk. A Bloom filter may
+prove that absence. If it says possibly present, the reader must still evaluate the predicate.
+
+Parquet uses a split-block Bloom filter (SBBF). Its bitset is divided into 256-bit blocks, each
+made of eight 32-bit words. Hash the value using XXH64 with seed zero, with the format's required
+physical-value bytes (for example little-endian INT32). The upper 32 hash bits select a block
+using multiply-high reduction; the lower 32 bits are multiplied by eight fixed salts with
+32-bit wrapping arithmetic. Each product's top five bits select one position in its word.
+Insert by setting all eight bits; probe by checking that all eight are set in the selected block.
+A header describes the algorithm, hash, compression and bitset size; chunk metadata locates the
+filter. This is chunk-level, not page-level metadata.
+
+<Figure caption="One-block mask example using supplied hash halves, not actual customer IDs. Inserting lower hash half zero sets bit zero in each word. Probing lower half one asks for different positions; every requested bit is unset here.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 252" role="img" aria-label="Eight words have bit zero set. The probe for lower hash half one requests bits 8, 8, 17, 20, 14, 5, 19, 11. All are unset, so definitely absent.">
+    <text x="12" y="18">Word</text><text x="100" y="18">Set bit</text><text x="200" y="18">Probe bit</text>
+    {[8,8,17,20,14,5,19,11].map((bit,i)=><g>
+      <text x="30" y={43+i*24} textAnchor="middle">{i}</text>
+      <rect class="qe-node qe-highlight" x="100" y={27+i*24} width="64" height="21" rx="3"/>
+      <text x="132" y={42+i*24} textAnchor="middle">0</text>
+      <rect class="qe-node" x="200" y={27+i*24} width="96" height="21" rx="3"/>
+      <text x="248" y={42+i*24} textAnchor="middle">{bit} unset</text>
+    </g>)}
+    <text x="12" y="240">Result: definitely absent</text>
+  </svg>
+</Figure>
+
+A different value can hash to the same block and required bits (or find bits already set by
+several inserted values). That is a **false positive**: extra work, but no incorrect query result.
+A correctly built and correctly queried filter has no false negatives for inserted values.
+The hash is not reversible; a positive result provides neither the row number nor the count.
+The figure and Rust lab use synthetic hashes to isolate the bit-level logic; they do not implement
+XXH64 or serialize a Parquet file.
+
+The classic idealized Bloom formula is p ≈ (1 − exp(−kn/m))^k, where m is the bit count,
+n is the number of distinct inserted values and k is the number of probes. This assumes independent
+uniform positions; it is an intuition, not an exact SBBF false-positive model. In practice
+use the writer's expected distinct count / false-positive probability settings, and measure the
+actual filter sizes and pruning effectiveness. Saturated filters tend to answer possibly present.
+
+## Combining the metadata safely
+
+A reader can use multiple conservative tests before decoding. Their order is an implementation
+choice; the result must not depend on that order.
+
+- Equality: skip a chunk if usable bounds exclude the value or a supported Bloom probe says absent.
+- IN: skip only if every non-null candidate is ruled out (under SQL WHERE semantics).
+- Range: use min/max or ColumnIndex; a Bloom filter cannot answer an arbitrary range efficiently.
+- AND: intersect candidate row ranges; one impossible conjunct rules out those rows.
+- OR: union candidate row ranges; both alternatives must be impossible before skipping.
+- NOT, inequalities such as not equal, and unsupported expressions: do not invert a Bloom
+  positive into a pruning decision. Missing or unusable statistics must retain candidates.
+
+SQL NULL is not equal to any value, including NULL. For IS NULL, use trustworthy null metadata;
+an all-null page cannot satisfy an ordinary numeric equality or range. An absent null count is
+not zero. Nested/repeated fields, floating-point NaNs, signed zero, collations, type conversion
+and decimal encodings require the reader's type-aware safety rules; the integer model here
+does not cover those cases. Malformed metadata may cause an explicit read error rather than
+silent incorrect results.
+
+## In real engines
+
+[DataFusion's Parquet scan](https://docs.rs/datafusion/latest/datafusion/datasource/physical_plan/parquet/source/struct.ParquetSource.html)
+documents row-group pruning using statistics and Bloom filters, page pruning using page indexes,
+and optional decoder-time filters. Its [pruning walkthrough](https://datafusion.apache.org/blog/2025/03/20/parquet-pruning/)
+shows how the stages form an access plan. See the [format options](https://datafusion.apache.org/user-guide/sql/format_options.html)
+for read/write settings such as enable_page_index, bloom_filter_on_read and bloom_filter_enabled.
+The lab workspace pins DataFusion 55.2; the small model below deliberately does not depend on
+a reader API. Engine defaults and supported predicates can change by version.
+
+Spark's Parquet reader has filter pushdown, but the existence of an index in a file does not
+guarantee that any particular scan uses it. Native Comet scans have their own documented
+[Parquet pruning behavior](https://datafusion.apache.org/comet/user-guide/latest/parquet.html).
+Inspect the scan implementation, configuration, actual file metadata and metrics before
+attributing an improvement to page indexes or Bloom filters. Iceberg manifest/file metrics are
+a separate, coarser pruning layer; Parquet metadata works inside files that survived that layer.
+
+## Costs and trade-offs
+
+Page indexes cost metadata bytes proportional to page count, but can avoid reading page
+headers and payloads. Smaller pages offer finer pruning and sometimes more requests. Sorted or
+clustered values make range bounds selective; randomly distributed values often produce broad
+overlapping bounds. Bloom filters are useful for selective equality probes on high-cardinality
+columns with weak min/max pruning, but cost space, hashing and metadata I/O.
+
+On object storage, compare bytes, request counts, latency and decoding, not just the number of
+pages skipped. Adjacent ranges may be merged; dictionary-encoded data pages can require the
+dictionary page as well. Fetching an index is a loss when nearly all pages must be read anyway.
+A Bloom filter is not a replacement for clustering or a primary-key index.
+
+## In Rust: executable correctness model
+
+From the repository's lab directory, run:
+
+```sh
+cargo test --locked -p m03-representation --test parquet_page_pruning
+```
+
+The integration test in the Lab code link checks the exact page candidates, projected page
+overlap, returned rows versus an unpruned scan for every small integer interval, and the
+split-block mask's negative, positive and possible-collision cases. It uses deterministic
+fixtures and has no new dependencies. No performance measurements are claimed.
+
+The key predicate for mapping a candidate interval [a,b) to a page interval [c,d) is:
+
+```rust
+fn overlaps(a: usize, b: usize, c: usize, d: usize) -> bool {
+    a < b && c < d && a < d && c < b
+}
+```
+
+Notice that touching endpoints are not overlapping. This distinction prevents fetching the
+next page just because it starts where the candidate interval ends.
+
+## Check yourself
+
+<details>
+<summary>Why do both Q1 and Q2 survive when only P1 survives?</summary>
+
+P1 covers [4,8). Q1 covers [3,6) and Q2 covers [6,9), so both overlap. Page ordinals do not align across columns.
+</details>
+
+<details>
+<summary>Price bounds are 20–29. Does equality to 24 prove a match?</summary>
+
+No. 24 is inside the bounds but absent from P1. Read the candidate page and evaluate the predicate.
+</details>
+
+<details>
+<summary>A Bloom probe returns possibly present. Can the reader emit a row?</summary>
+
+No. It has not located or verified any row. Even all eight matching bits could be a false positive.
+</details>
+
+<details>
+<summary>For A OR B, A's page index excludes rows 0–3, but B has no usable index. Can those rows be skipped?</summary>
+
+No. B might be true on any of them. For AND instead, A's impossibility would suffice.
+</details>
+
+<details>
+<summary>Why might a Bloom filter make a full scan slower?</summary>
+
+The reader pays for metadata and probes without avoiding enough data-page reads. Compare total I/O
+and CPU cost rather than the filter's size alone.
+</details>
+
+## Further reading
+
+- Apache Parquet format: [Page index](https://github.com/apache/parquet-format/blob/master/PageIndex.md),
+  [Bloom filter specification](https://parquet.apache.org/docs/file-format/bloomfilter/) and
+  [Thrift metadata definitions](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift).
+- Apache Arrow: [Querying Parquet with millisecond latency](https://arrow.apache.org/blog/2022/12/26/querying-parquet-with-millisecond-latency/).
+- Apache DataFusion: [Parquet pruning](https://datafusion.apache.org/blog/2025/03/20/parquet-pruning/).
