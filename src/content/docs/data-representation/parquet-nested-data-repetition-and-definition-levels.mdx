@@ -2,15 +2,234 @@
 title: "Parquet nested data: repetition and definition levels"
 description: "The Dremel encoding step by step, with worked examples for optional and repeated fields."
 level: A
-status: planned
+status: published
 module: "03"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import NestedLevels from '@components/visuals/representation/NestedLevels.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="03" slug="parquet-nested-data-repetition-and-definition-levels" />
+<ArticleMeta module="03" slug="parquet-nested-data-repetition-and-definition-levels" minutes={18} lab="m03-representation/examples/parquet_nested_levels.rs" />
+
+## The question
+
+Imagine four orders whose discount lists are respectively null, empty, contain a null followed by two numbers, and contain one number. If we save only the numbers, how can a reader recover the original four orders, including the difference between missing and empty lists?
+
+**Prerequisites:** [Arrow memory layout](../) and [Parquet file anatomy](../anatomy-of-an-apache-parquet-file/). Familiarity with arrays, nullable values and tree paths is enough. No prior Dremel knowledge is assumed.
+
+## The idea: shred the tree, preserve the shape
+
+Parquet stores a separate physical column for each primitive leaf in its schema, not one column of serialized objects. Each leaf has a stream of physical values and, when needed, two streams of integers:
+
+- **Definition level (D):** how many optional or repeated nodes along the path to the leaf actually exist.
+- **Repetition level (R):** which repeated ancestor starts a new occurrence relative to the previous entry in this leaf's stream. Zero starts a new top-level record.
+- **Value:** a physical leaf value is present only at the maximum definition level for that leaf.
+
+A level entry is not necessarily a physical value. Required nodes contribute neither to the maximum D nor to the maximum R; optional nodes contribute one to maximum D; repeated nodes contribute one to both. The root message contributes neither.
+
+| Schema node | Adds to max D | Adds to max R |
+| --- | ---: | ---: |
+| required | 0 | 0 |
+| optional | 1 | 0 |
+| repeated | 1 | 1 |
+
+The maxima come from the schema, not the contents of a row. A missing ancestor stops the definition count even when its descendants are required. Repetition levels are one-based depths among repeated ancestors, not array indexes or counts.
+
+## Warm-up: an optional struct
+
+```text
+message orders {
+  optional group address {
+    optional int32 zip;
+  }
+}
+```
+
+The leaf address.zip has max D = 2 and max R = 0. Consider three records:
+
+| Record | D | Physical value |
+| --- | ---: | --- |
+| address absent | 0 | — |
+| address present, zip null | 1 | — |
+| address present, zip 42 | 2 | 42 |
+
+No repetition stream is needed on disk because every R would be zero. The definition stream is [0, 1, 2]; the physical value stream is [42]. A required zip instead of an optional zip would have max D = 1.
+
+## Worked example: a nullable list of nullable integers
+
+Here is the standard three-level LIST schema. This is the physical Parquet schema, not three levels of logical lists.
+
+```text
+message orders {
+  optional group discounts (LIST) {
+    repeated group list {
+      optional int32 element;
+    }
+  }
+}
+```
+
+Follow the single leaf discounts.list.element. Its maximum D is 3 and maximum R is 1.
+
+| D | Interpretation |
+| ---: | --- |
+| 0 | The outer list is null |
+| 1 | The list exists but is empty |
+| 2 | An element slot exists but is null |
+| 3 | The element is non-null; consume a value |
+
+For the first entry of every record, R = 0. For each subsequent element in that same list, R = 1.
+
+Use the stepper to follow the actual path and watch both the level entries and the dense physical stream grow. The fixture preserves input order, duplicates, and nulls; values are signed INT32.
+
+<NestedLevels />
+
+### Final encoding and reconstruction
+
+| Input row | R | D | Value |
+| --- | ---: | ---: | --- |
+| 1: null | 0 | 0 | — |
+| 2: [] | 0 | 1 | — |
+| 3: [null, 7, 9] | 0 | 2 | — |
+| 3 continued | 1 | 3 | 7 |
+| 3 continued | 1 | 3 | 9 |
+| 4: [4] | 0 | 3 | 4 |
+
+Read R and D together, consuming the next dense value only when D = 3.
+
+1. R = 0, D = 0: create a null list.
+2. R = 0, D = 1: create an empty list.
+3. R = 0, D = 2: create a list with a null element.
+4. R = 1, D = 3 twice: append 7 and 9 to that list.
+5. R = 0, D = 3: start a new list and append 4.
+
+This reconstructs exactly the four original records. Four zeros in R identify four records; six level pairs describe three real values and three structural markers.
+
+<Aside type="caution" title="Never insert null placeholders into the physical value stream">
+The dash in the table is a teaching notation, not a byte written to the physical value stream. Reading a value at D below 3 would shift every later value and corrupt reconstruction. An empty list is not a list containing null.
+</Aside>
+
+## Two repeated ancestors: what R really means
+
+Consider a nested list using the standard LIST representation at both levels. Both lists and their integer elements are required.
+
+```text
+message matrix {
+  required group outer (LIST) {
+    repeated group list {
+      required group element (LIST) {
+        repeated group list {
+          required int32 element;
+        }
+      }
+    }
+  }
+}
+```
+
+The two repeated list groups each add one to max R and max D; both maxima are 2. The required wrappers add nothing.
+
+For record 1 = [[10, 20], [], [30]] and record 2 = [], the leaf stream is:
+
+| Occurrence | R | D | Value |
+| --- | ---: | ---: | --- |
+| First outer element, first inner value | 0 | 2 | 10 |
+| Same outer element, next inner value | 2 | 2 | 20 |
+| Next outer element, empty inner list | 1 | 1 | — |
+| Next outer element, first inner value | 1 | 2 | 30 |
+| New record, empty outer list | 0 | 0 | — |
+
+R = 2 changes the innermost repeated occurrence only; R = 1 changes the outer repeated occurrence (and resets the inner one); R = 0 starts a different record. D = 1 means the outer repeated element exists but its inner list has no elements. D = 0 means even the outer repeated group has no element. Neither required list can be null.
+
+Notice that R can decrease and that two consecutive entries can have identical R. It does not count how many times a value has been repeated.
+
+## From levels to bytes
+
+The tables above describe logical level entries, not serialized pages. Parquet stores levels with the encodings specified for the data page version; modern writers normally use the RLE/bit-packing hybrid. The number of bits required to represent levels from zero through maximum L is the ceiling of log2(L + 1). Thus max R = 1 uses one bit and max D = 3 uses two bits before run encoding and framing. When a maximum is zero the corresponding stream is omitted.
+
+Data page V1 and V2 differ in level framing and compression treatment: consult the format specification rather than assuming the level entries are interleaved with physical values. The values have their own encoding (plain, dictionary, etc.). A page's count of level entries can exceed the number of actual leaf values. Row counts, level counts and leaf-value counts are distinct.
+
+## In real engines
+
+- **parquet-rs / Arrow / DataFusion:** Arrow represents lists with offsets, validity bitmaps and a child array. Parquet readers reconstruct those structures from levels; writers perform the reverse mapping. See the [Arrow reader and writer implementation](https://github.com/apache/arrow-rs/tree/main/parquet/src/arrow) and [DataFusion Parquet datasource](https://github.com/apache/datafusion/tree/main/datafusion/datasource-parquet). The Rust exercise below isolates the format's logical rules, not those engines' exact implementation.
+- **Spark:** Spark maps Parquet nested schemas to structs, arrays and maps. Its reader selection depends on version, schema and configuration; nested vectorization is not guaranteed for every input. See [Spark 3.5 Parquet options](https://spark.apache.org/docs/3.5.8/sql-data-sources-parquet.html).
+- **DuckDB:** Its [Parquet reader](https://github.com/duckdb/duckdb/tree/main/extension/parquet) also maps leaf streams to nested vectors. Projection of a leaf can avoid reading unrelated leaves, subject to the engine's plan and reconstruction needs.
+
+These are implementation entry points, not benchmark claims. Arrow in-memory validity/offset buffers are not Parquet level streams. Different leaves under the same parent can have different numbers of level entries; do not zip their streams by entry position. Reconstruction uses schema and occurrence boundaries.
+
+## Costs and trade-offs
+
+Shredding allows selective reads of primitive leaves rather than deserializing entire nested objects. Repeated data and predictable levels may compress well. However, reconstructing nested containers costs CPU and memory, highly variable list lengths make row counts a poor estimate of decoded size, and repeated leaves require structural metadata even when their value streams are tiny.
+
+The example's counts (four records, six level pairs, three values) are derived, not measured byte sizes. The bit-width calculation is not a file-size estimate: page headers, run encoding, dictionaries, compression and metadata all matter.
+
+## In Rust: reproducible correctness exercise
+
+The lab implements the nullable-list schema above using only the Rust standard library. It encodes the same fixture as the stepper, asserts the exact streams, reconstructs the records, exercises 512 combinations of three small rows plus an empty input, and rejects malformed level streams.
+
+```sh
+cd lab
+cargo run --locked -p m03-representation --example parquet_nested_levels
+cargo test --locked -p m03-representation --example parquet_nested_levels
+```
+
+Or run independently without the workspace dependencies:
+
+```sh
+rustc --edition=2024 --test crates/m03-representation/examples/parquet_nested_levels.rs -o /tmp/nested-levels-test
+/tmp/nested-levels-test
+```
+
+Expected fixture output (derived from the algorithm, not a measurement):
+
+```text
+Levels { r: [0, 0, 0, 1, 1, 0], d: [0, 1, 2, 3, 3, 3], values: [7, 9, 4] }
+```
+
+The lab is a pedagogical encoder/decoder for one schema, not a general-purpose Parquet parser, and does not write a real Parquet file. The tests check logical correctness independently of compression and page layout.
+
+## Check yourself
+
+<details>
+<summary>1. Why are D = 0 and D = 1 different in the nullable-list example?</summary>
+
+D = 0 means the list itself is absent; D = 1 means it exists with no repeated element. Both consume zero physical values.
+
+</details>
+
+<details>
+<summary>2. Encode the records [5, null, 5] and [].</summary>
+
+R = [0, 1, 1, 0], D = [3, 2, 3, 1], physical values = [5, 5]. Duplicates and null element slots are preserved.
+
+</details>
+
+<details>
+<summary>3. What changes if the outer list is required and elements are optional?</summary>
+
+Maximum D becomes 2, maximum R stays 1. D = 0 is empty, D = 1 is a null element and D = 2 is a non-null element. A null list is invalid under that schema.
+
+</details>
+
+<details>
+<summary>4. In the nested-list example, why is the entry for 30 R = 1, not R = 2?</summary>
+
+It belongs to a new outer-list element, so the first repeated ancestor changes. R = 2 would append a value to the same inner list.
+
+</details>
+
+<details>
+<summary>5. A leaf stream has 100 level entries, 60 at maximum D, and 20 entries with R = 0. How many values and records does it describe?</summary>
+
+For a complete valid stream in this model, 60 physical values and 20 top-level records. An arbitrary page or fragment may start within a record; the complete-stream qualification matters.
+
+</details>
+
+## Further reading
+
+- Apache Parquet: [Nested encoding](https://parquet.apache.org/docs/file-format/nestedencoding/), [logical types and LIST](https://parquet.apache.org/docs/file-format/types/logicaltypes/), [encodings](https://parquet.apache.org/docs/file-format/data-pages/encodings/).
+- Apache Parquet format: [page structure and level encoding](https://github.com/apache/parquet-format/blob/master/README.md).
+- Melnik et al., [Dremel: Interactive Analysis of Web-Scale Datasets](https://research.google/pubs/dremel-interactive-analysis-of-web-scale-datasets/), 2010, sections 4.1–4.3.
