@@ -2,15 +2,249 @@
 title: "Decomposable and holistic aggregates"
 description: "Which aggregates can be split into partial states (SUM, COUNT, AVG) and which can't (MEDIAN), and why it matters."
 level: B
-status: planned
+status: published
 module: "09"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="09" slug="decomposable-and-holistic-aggregates" />
+<ArticleMeta module="09" slug="decomposable-and-holistic-aggregates" minutes={15} />
+
+## The question
+
+A query needs the average order amount across many files. Can each worker send one number to a coordinator, rather than every order? For SUM this works. For AVG it is tempting, but sending the average alone loses the number of observations. For exact MEDIAN even a sum, count and local median do not suffice in general.
+
+Prerequisite: [grouping and aggregation semantics](../../relational-model-and-sql/grouping-and-aggregation-semantics/). Here we use nullable integer amounts, preserve duplicates, and ignore input order. MEDIAN means the middle non-NULL value for odd cardinality and the arithmetic mean of the two middle values for even cardinality. The examples use exact integer sums and small enough values for the final division.
+
+## The idea: merge states, not answers
+
+An accumulator is an intermediate representation of an aggregate:
+
+- **Initialize:** create an empty state.
+- **Update:** consume an input row or batch and change the state.
+- **Merge:** combine states from disjoint subsets of the input.
+- **Finalize:** convert the combined state to the SQL result.
+
+Write S(X) for the state after processing a bag X. A valid merge obeys
+
+$$
+S(A \uplus B) = \operatorname{merge}(S(A), S(B)).
+$$
+
+Here the bag union includes duplicate occurrences. For an unordered aggregate, the merge must be associative and commutative at the intended semantic precision; the empty state acts as an identity. The state must also be compatible across workers (same types and aggregate semantics). Finalization is generally not a merge operation.
+
+Gray et al. distinguish three useful categories. In this table, "bounded" means a constant number of scalar fields, independent of the number of rows in a group, under fixed-width engine types.
+
+| Aggregate | Partial state | Merge | Finalize |
+| --- | --- | --- | --- |
+| COUNT(x), distributive | non-NULL count | add counts | count |
+| SUM(x), distributive | sum plus presence | add sums, combine presence | NULL if absent |
+| MIN/MAX, distributive | optional extremum | min/max of present values | NULL if absent |
+| AVG(x), algebraic | sum and non-NULL count | add each field | sum divided by count, or NULL |
+| Exact MEDIAN, holistic | e.g. all non-NULL values | concatenate bags | select middle rank(s) |
+
+Distributive aggregates can combine local results with an aggregate of the same shape, though SQL NULL and empty-input handling still matter. Algebraic aggregates need a fixed-size tuple of intermediate values. The holistic category has no general fixed-size sufficient summary for exact results on arbitrary input domains. Holistic does **not** mean impossible to parallelize: it means that the state or communication may grow, or a more involved distributed algorithm is necessary.
+
+## Worked example
+
+Two partitions of one logical group contain the following amounts (currency units):
+
+| Worker | Input amounts | COUNT(*) | COUNT(x) | SUM(x) | AVG(x) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A | 10, 20, NULL | 3 | 2 | 30 | 15 |
+| B | 90, 90, 90, 90 | 4 | 4 | 360 | 90 |
+
+<Figure caption="Read from top to bottom. Partial workers emit sums and non-NULL counts, not their final averages. The final worker merges both fields before dividing.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 258" role="img" aria-label="Worker A turns 10, 20 and NULL into sum 30 count 2. Worker B turns four 90s into sum 360 count 4. States merge into sum 390 count 6 and finalize to average 65.">
+    <g class="build">
+      <rect class="qe-batch" x="5" y="5" width="158" height="45" rx="5" />
+      <text x="84" y="22" text-anchor="middle">Worker A: 3 rows</text>
+      <text x="84" y="39" text-anchor="middle">10, 20, NULL</text>
+      <rect class="qe-batch" x="177" y="5" width="158" height="45" rx="5" />
+      <text x="256" y="22" text-anchor="middle">Worker B: 4 rows</text>
+      <text x="256" y="39" text-anchor="middle">90, 90, 90, 90</text>
+    </g>
+    <path class="qe-edge" d="M84 50 V75 M256 50 V75" />
+    <path class="qe-edge" d="M79 69 L84 75 L89 69 M251 69 L256 75 L261 69" />
+    <g class="probe">
+      <rect class="qe-batch" x="5" y="75" width="158" height="43" rx="5" />
+      <text x="84" y="92" text-anchor="middle">Partial state A</text>
+      <text x="84" y="109" text-anchor="middle">(sum 30, count 2)</text>
+      <rect class="qe-batch" x="177" y="75" width="158" height="43" rx="5" />
+      <text x="256" y="92" text-anchor="middle">Partial state B</text>
+      <text x="256" y="109" text-anchor="middle">(sum 360, count 4)</text>
+    </g>
+    <path class="qe-edge probe" d="M84 118 V135 H170 M256 118 V135 H170 V153 M165 147 L170 153 L175 147" />
+    <rect class="qe-node" x="81" y="153" width="178" height="43" rx="5" />
+    <text x="170" y="170" text-anchor="middle">Merge states</text>
+    <text x="170" y="187" text-anchor="middle">(sum 390, count 6)</text>
+    <path class="qe-edge emit" d="M170 196 V214 M165 208 L170 214 L175 208" />
+    <g class="emit">
+      <rect class="qe-batch" x="81" y="214" width="178" height="38" rx="5" />
+      <text x="170" y="238" text-anchor="middle">AVG = 390 / 6 = 65</text>
+    </g>
+  </svg>
+</Figure>
+
+1. A starts with sum 0, count 0; after 10 and 20 it has (30, 2). NULL does not update either field.
+2. B processes four occurrences of 90, giving (360, 4).
+3. Add fields independently to obtain (390, 6). COUNT(*) would be 7, not 6.
+4. Finalize AVG as 390 / 6 = 65. SUM is 390 and COUNT(x) is 6.
+
+<Aside type="caution" title="Do not average averages">
+The mean of the two final local averages is (15 + 90) / 2 = 52.5, not 65. Workers have different numbers of non-NULL observations. A weighted mean gives the correct result if both counts are known and the local means have not lost precision, but sending sums and counts avoids that extra rounding.
+</Aside>
+
+For a group consisting only of NULL values, COUNT(x) is zero while SUM and AVG are NULL. A group with non-NULL values summing to zero returns zero, not NULL. SUM therefore needs to distinguish absence from a legitimate zero. With no GROUP BY, an empty input still has a global aggregate result; with GROUP BY, no input means no groups.
+
+### Reproduce the calculation
+
+The following uses ordinary SQL with a floating-point cast to avoid integer division. Expected results are derived from the fixture above, not a captured engine plan.
+
+```sql
+WITH orders(part, x) AS (
+  VALUES ('A', 10), ('A', 20), ('A', NULL),
+         ('B', 90), ('B', 90), ('B', 90), ('B', 90)
+), partials AS (
+  SELECT part, SUM(x) AS s, COUNT(x) AS n
+  FROM orders GROUP BY part
+)
+SELECT SUM(s) AS total, SUM(n) AS n,
+       CAST(SUM(s) AS DOUBLE PRECISION) / NULLIF(SUM(n), 0) AS mean
+FROM partials;
+```
+
+Expected single row: total 390, n 6, mean 65. Compare to `SELECT SUM(x), COUNT(x), AVG(x) FROM orders` using the same orders CTE.
+
+### Why exact median is different
+
+Sort the six non-NULL values: 10, 20, 90, 90, 90, 90. Positions 3 and 4 are both 90; the global median is 90. The local medians are 15 and 90. Neither their average nor their count-weighted average is the global median.
+
+This failure is not merely unequal partition sizes. Consider two inputs with identical local medians and counts:
+
+| Case | Partition A (median 10) | Partition B (median 20) | Global median |
+| --- | --- | --- | ---: |
+| 1 | 0, 10, 11 | 12, 20, 30 | 11.5 |
+| 2 | 0, 10, 19 | 1, 20, 30 | 14.5 |
+
+In both cases the partial summaries (10, 3) and (20, 3) are identical. Any algorithm that only receives those summaries must return the same value for both inputs, so it cannot be correct for both.
+
+This counterexample rules out that particular summary; the more general holistic classification is about the absence of a constant-size exact summary for arbitrary domains. If values come from a small known integer domain, a histogram can instead be merged by adding counts and scanning cumulative counts to find the middle ranks. For unrestricted values, retaining a bag of values, merging sorted runs, or using distributed selection are possible exact strategies. Approximate quantile sketches trade exactness for compact states; their error guarantees depend on the algorithm.
+
+## In real engines
+
+Apache DataFusion's accumulator interface distinguishes batch updates, serialized intermediate state, merging state batches and evaluating the result. See the [advanced UDAF example](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udaf.rs) and [aggregation metrics](https://datafusion.apache.org/user-guide/metrics.html). Spark's [Average implementation](https://github.com/apache/spark/blob/master/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Average.scala) declares sum and count buffer attributes and merges them separately. These are source pointers, not claims about an execution plan measured on a particular release.
+
+For a grouped query, each partial worker holds a state per group key. It sends the key and state through an exchange so all states for the same key reach the same final worker. A worker that never saw a key need not send a state for it. The final worker merges states and emits one row per key. A plan can also aggregate in a single phase when repartitioning or partial aggregation is not beneficial.
+
+## Costs and trade-offs
+
+- With N input rows, P partitions and G groups, partial aggregation emits at most min(N, P × G) state rows for an ordinary grouped aggregate that emits once per local group. If workers flush states repeatedly, the P × G bound no longer applies.
+- Fixed-width states use memory proportional to the number of live groups per worker, plus group keys and hash table overhead. A large exact median state can grow with the number of non-NULL values even for one group.
+- Example model: 1,000,000 non-NULL 64-bit amounts, one group and eight partitions. Raw amount payload is 8,000,000 bytes. Eight partial states of two 64-bit fields need 128 bytes. This excludes keys, validity, serialization, transport and all other overhead; it is arithmetic, not a benchmark or a claim of 62,500× wall-clock speed.
+- When nearly every row has a different key, partial states may cost more bytes than raw values and add hashing work without reducing row count.
+- Floating-point addition is not exactly associative. Different merge trees may change rounding; finite-width integer or decimal accumulators may overflow. Real engines specify type widening, overflow and numerical policies. Do not use bitwise equality as a general floating-point equivalence test.
+
+## In Rust
+
+This standalone example models AVG and SUM with a shared state. It accepts nullable i64 values, uses i128 sums and u64 counts, and assumes the total non-NULL count fits in u64. Within that bound, the sum of i64 values fits in i128. The final average uses f64 and is approximate for large integers. Save as `partial.rs` and run `rustc --edition=2021 partial.rs && ./partial`. The assertions are executable correctness checks; no benchmark is implied.
+
+```rust title="partial.rs"
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct State {
+    sum: i128,
+    count: u64,
+}
+impl State {
+    fn update(&mut self, x: Option<i64>) {
+        if let Some(x) = x {
+            self.count = self.count.checked_add(1).expect("count overflow");
+            self.sum += i128::from(x);
+        }
+    }
+    fn merge(self, other: Self) -> Self {
+        let count = self.count.checked_add(other.count).expect("count overflow");
+        Self { sum: self.sum + other.sum, count }
+    }
+    fn total(self) -> Option<i128> {
+        (self.count != 0).then_some(self.sum)
+    }
+    fn average(self) -> Option<f64> {
+        if self.count == 0 { None }
+        else { Some(self.sum as f64 / self.count as f64) }
+    }
+}
+fn partial(xs: &[Option<i64>]) -> State {
+    let mut s = State::default();
+    for &x in xs { s.update(x); }
+    s
+}
+fn main() {
+    let rows = [Some(10), Some(20), None,
+                Some(90), Some(90), Some(90), Some(90)];
+    let all = partial(&rows);
+    for split in 0..=rows.len() {
+        let a = partial(&rows[..split]);
+        let b = partial(&rows[split..]);
+        assert_eq!(a.merge(b), all);
+        assert_eq!(b.merge(a), all);
+    }
+    let a = partial(&rows[..3]);
+    let b = partial(&rows[3..5]);
+    let c = partial(&rows[5..]);
+    assert_eq!(a.merge(b).merge(c), a.merge(b.merge(c)));
+    assert_eq!(all.total(), Some(390));
+    assert_eq!(all.count, 6);
+    assert_eq!(all.average(), Some(65.0));
+    assert_eq!(partial(&[]).total(), None);
+    assert_eq!(partial(&[None]).average(), None);
+    assert_eq!(partial(&[Some(-3), Some(3)]).total(), Some(0));
+}
+```
+
+The split loop includes empty partitions at either end. The three-way merge checks associativity on the fixture. Duplicates remain in the input, and the NULL and zero-sum cases check that absence is not mistaken for zero. This is a scalar teaching model, not a replacement for an Arrow batch kernel or a production decimal accumulator.
+
+## Check yourself
+
+<details>
+<summary>Worker A has sum 60 and count 3. Worker B has sum 20 and count 1. What is the final AVG?</summary>
+
+Add both fields: sum 80, count 4, average 20. The state is enough without sending individual rows.
+</details>
+
+<details>
+<summary>Why does COUNT(x) merge with SUM rather than counting the partial rows?</summary>
+
+Each partial count represents many non-NULL input rows. Counting the partial rows counts partitions that emitted states, not the original values.
+</details>
+
+<details>
+<summary>Can an empty partial state change the final sum from NULL to zero?</summary>
+
+No. It is an identity and carries no evidence of a present input value. Finalize to NULL if the merged non-NULL count is zero.
+</details>
+
+<details>
+<summary>Can exact COUNT(DISTINCT x) be computed by adding distinct counts from two partitions?</summary>
+
+Not generally. A value present in both partitions would be counted twice. An exact set union can merge states, but the set may grow with cardinality.
+</details>
+
+<details>
+<summary>Why might an engine skip partial aggregation on an almost-unique grouping key?</summary>
+
+Almost no rows collapse into the same group, so the partial phase adds hash and state overhead but sends nearly as many rows as it receives.
+</details>
+
+## Further reading
+
+- Gray et al., [Data Cube: A Relational Aggregation Operator Generalizing Group-By, Cross-Tab, and Sub-Totals](https://arxiv.org/abs/cs/0701155), 1997 journal paper (archived 2007): distributive, algebraic and holistic classification.
+- Apache DataFusion: [advanced UDAF example](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udaf.rs).
+- Apache Spark: [Average.scala](https://github.com/apache/spark/blob/master/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Average.scala).
+- PostgreSQL: [aggregate functions](https://www.postgresql.org/docs/18/functions-aggregate.html) for NULL and empty-input semantics.
+
+Next: [ungrouped aggregation](../ungrouped-aggregation/).
