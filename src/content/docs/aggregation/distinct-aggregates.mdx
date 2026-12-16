@@ -2,15 +2,264 @@
 title: "DISTINCT aggregates"
 description: "COUNT(DISTINCT), multiple distinct aggregates in one query, and rewriting them into two-level aggregation."
 level: A
-status: planned
+status: published
 module: "09"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="09" slug="distinct-aggregates" />
+## The question
+
+Counting rows is cheap: each partition can return a counter, and the engine adds the counters.
+Counting **different** values is harder. If two partitions both see user 1, adding their local distinct
+counts counts that user twice. What information must survive until the partitions meet, and what
+changes when a query counts distinct users and distinct products at the same time?
+
+Prerequisites: SQL GROUP BY, hash aggregation and partial/final aggregation. We use exact counts,
+nullable integer IDs, and a nullable grouping key. Rows may repeat; no output order is assumed.
+Approximate counting, distinct tuples, custom collations and floating-point equality are outside
+the worked example.
+
+## The idea: deduplicate before counting
+
+For each group, COUNT(DISTINCT x) counts the unique non-NULL values of x. A hash set per group
+can implement it directly. In a parallel plan the merge operation is set union, not addition
+of set sizes. Alternatively, an engine can turn the set into rows and use two ordinary groupings:
+first deduplicate (group, x), then count x within each group. Both approaches must preserve
+groups containing only NULLs.
+
+## Worked example
+
+Two workers receive these six rows of events:
+
+| Worker | region | user_id | product_id |
+| --- | --- | ---: | ---: |
+| 0 | A | 1 | 10 |
+| 0 | A | 1 | 20 |
+| 0 | A | 2 | 20 |
+| 1 | A | NULL | 20 |
+| 1 | B | NULL | NULL |
+| 1 | A | 1 | 10 |
+
+For region A, worker 0 sees users 1 and 2, worker 1 sees user 1. Their local counts are 2 and 1,
+but the global answer is 2, not 3.
+
+<Figure caption="Exact distinct on user_id. Local deduplication reduces rows, but only the global deduplication may eliminate the cross-worker duplicate (A, 1). NULL survives as a group marker and contributes zero to COUNT(user_id).">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 380" role="img" aria-label="Worker zero emits A1 and A2. Worker one emits A NULL, B NULL and A1. Both feed global deduplication, which emits A1, A2, A NULL and B NULL. The final count is A2 and B0.">
+    <g class="build">
+      <rect class="qe-node" x="5" y="5" width="155" height="86" rx="5" />
+      <text x="82" y="25" text-anchor="middle">Worker 0</text>
+      <text x="82" y="47" text-anchor="middle">A1, A1, A2</text>
+      <text x="82" y="70" text-anchor="middle">→ A1, A2</text>
+    </g>
+    <g class="probe">
+      <rect class="qe-node" x="180" y="5" width="155" height="86" rx="5" />
+      <text x="257" y="25" text-anchor="middle">Worker 1</text>
+      <text x="257" y="47" text-anchor="middle">A NULL, B NULL, A1</text>
+      <text x="257" y="70" text-anchor="middle">→ same three</text>
+    </g>
+    <path class="qe-edge" d="M82 91 V108 H170 V132 M257 91 V108 H170" fill="none" />
+    <path class="qe-edge" d="M165 126 L170 132 L175 126" fill="none" />
+    <rect class="qe-node" x="26" y="132" width="288" height="82" rx="5" />
+    <text x="170" y="154" text-anchor="middle">Global GROUP BY region, user</text>
+    <text x="170" y="176" text-anchor="middle">A1, A2, A NULL, B NULL</text>
+    <text x="170" y="198" text-anchor="middle">4 distinct pairs</text>
+    <path class="qe-edge" d="M170 214 V250 M165 244 L170 250 L175 244" fill="none" />
+    <rect class="qe-node" x="38" y="250" width="264" height="54" rx="5" />
+    <text x="170" y="272" text-anchor="middle">GROUP BY region</text>
+    <text x="170" y="290" text-anchor="middle">COUNT(user_id)</text>
+    <path class="qe-edge" d="M170 304 V333 M165 327 L170 333 L175 327" fill="none" />
+    <g class="emit">
+      <rect class="qe-batch" x="93" y="333" width="154" height="38" rx="5" />
+      <text x="170" y="357" text-anchor="middle">A: 2     B: 0</text>
+    </g>
+  </svg>
+</Figure>
+
+The global stage needs to bring equal pairs together (for example, by repartitioning on both
+columns). The final stage needs equal regions together, potentially requiring another exchange.
+This is a conceptual plan, not a guarantee about the number of operators in a specific engine.
+
+```sql
+SELECT region, COUNT(DISTINCT user_id)
+FROM events
+GROUP BY region;
+
+-- Equivalent for this single distinct argument:
+SELECT region, COUNT(user_id)
+FROM (
+  SELECT region, user_id
+  FROM events
+  GROUP BY region, user_id
+) AS d
+GROUP BY region;
+```
+
+The inner grouping retains one NULL user per region. The outer COUNT(user_id) ignores it.
+Using COUNT(*) instead would give A: 3 and B: 1. Filtering NULL users before the inner grouping
+would lose B entirely unless the plan separately preserved the original grouping keys.
+
+## Multiple distinct aggregates
+
+Now compute two independent sets:
+
+```sql
+SELECT region, COUNT(DISTINCT user_id), COUNT(DISTINCT product_id)
+FROM events GROUP BY region;
+```
+
+A single grouping on (region, user_id, product_id) is not sufficient: user 1 occurs with
+two products and product 20 occurs with two users. Instead we can expand each input row
+into two tagged rows. Tag 1 means user, tag 2 means product. The two ID domains are
+independent even when their numeric values coincide.
+
+| Stage | Tag 1 (user) | Tag 2 (product) |
+| --- | --- | --- |
+| Expand six rows | A1, A1, A2, A NULL, B NULL, A1 | A10, A20, A20, A20, B NULL, A10 |
+| Deduplicate by region, tag, value | A1, A2, A NULL, B NULL | A10, A20, B NULL |
+| Count non-NULL values per region | A: 2, B: 0 | A: 2, B: 0 |
+
+That is 6 input rows, 12 expanded rows, 7 unique tagged keys, and finally 2 result rows.
+Here is the equivalent two-level grouping; the shared value column is valid because both
+IDs are integers. For heterogeneous types, an engine can instead keep separate typed
+columns, setting unused columns to NULL, with the tag still part of the key.
+
+```sql
+WITH expanded AS (
+  SELECT region, 1 AS tag, user_id AS value FROM events
+  UNION ALL
+  SELECT region, 2 AS tag, product_id AS value FROM events
+), dedup AS (
+  SELECT region, tag, value
+  FROM expanded
+  GROUP BY region, tag, value
+)
+SELECT region,
+       COUNT(CASE WHEN tag = 1 THEN value END) AS users,
+       COUNT(CASE WHEN tag = 2 THEN value END) AS products
+FROM dedup
+GROUP BY region;
+```
+
+| region | users | products |
+| --- | ---: | ---: |
+| A | 2 | 2 |
+| B | 0 | 0 |
+
+<Aside type="caution" title="Ordinary aggregates need their own state">
+Adding SUM(amount) to the original query does not mean summing the expanded rows:
+that would multiply amounts by the number of expansion branches. Deduplication also
+loses multiplicity. A correct rewrite keeps a separate ordinary-aggregate branch that
+consumes every original row and merges its partial states. Aggregates with FILTER
+clauses must likewise respect their own predicates before deduplication.
+</Aside>
+
+## In real engines
+
+- Spark's Catalyst [RewriteDistinctAggregates](https://github.com/apache/spark/blob/v3.5.6/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/RewriteDistinctAggregates.scala)
+  demonstrates the Expand, grouping-ID, and two-aggregate strategy. It includes handling
+  for ordinary aggregates and filtered distinct expressions. The SQL above illustrates
+  the core invariant, not an exact Spark physical plan.
+- DataFusion's [physical aggregate implementations](https://github.com/apache/datafusion/tree/main/datafusion/functions-aggregate/src)
+  provide another approach: distinct accumulators retain distinct state to be merged.
+  Inspect EXPLAIN for the chosen plan rather than assuming every engine expands rows.
+
+## Costs and trade-offs
+
+Let N be input rows, D the number of unique (group, argument) keys, and k the number of
+independent distinct argument sets. A hash-based exact count has expected linear insertion
+work but needs memory proportional to the number and width of retained unique keys.
+High cardinality can turn this into almost one state entry per input row. Local deduplication
+helps only to the extent duplicates occur locally. Global duplicates still need a merge.
+
+Expansion can produce up to kN rows for k independent sets (plus an ordinary-aggregate
+branch when required), increasing CPU and potentially shuffle traffic. Early grouping can
+reduce those rows substantially when IDs repeat. A sort-and-stream deduplication plan
+may be attractive when the input is already ordered by the complete key or hashing exceeds
+its memory budget. Hashing, sorting, exchange and spill costs depend on the actual key
+types and distribution; these are qualitative trade-offs, not measured speedups.
+
+## Reproduce the example
+
+Use SQLite or another SQL engine supporting the queries above. The following fixture includes
+duplicates across workers and an all-NULL group.
+
+```sql
+CREATE TABLE events(region TEXT, user_id INTEGER, product_id INTEGER);
+INSERT INTO events VALUES
+  ('A', 1, 10), ('A', 1, 20), ('A', 2, 20),
+  ('A', NULL, 20), ('B', NULL, NULL), ('A', 1, 10);
+```
+
+Compare the original and rewritten queries as unordered result sets. The expected outputs
+are A: (2, 2) and B: (0, 0). Add (NULL, 3, 30): a NULL region now appears with counts (1, 1).
+Delete all rows: the grouped queries return no rows, while an ungrouped COUNT(DISTINCT user_id)
+returns one row containing zero. These equivalences were checked with SQLite 3.46.1; they
+are correctness checks, not query-engine performance benchmarks.
+
+## In Rust
+
+The simplest exact merge for a single non-NULL integer argument is set union. An empty set
+still represents a group with zero distinct values. This standalone standard-library example
+models region A and the all-NULL region B; it does not implement an engine's memory manager
+or SQL grouping.
+
+```rust
+use std::collections::HashSet;
+
+fn local(values: &[Option<i64>]) -> HashSet<i64> {
+    values.iter().copied().flatten().collect()
+}
+
+fn main() {
+    let mut a = local(&[Some(1), Some(1), Some(2)]);
+    let b = local(&[None, Some(1)]);
+    assert_eq!(a.len() + b.len(), 3); // wrong global count
+    a.extend(b);
+    assert_eq!(a.len(), 2);
+    assert_eq!(local(&[None]).len(), 0);
+}
+```
+
+Save as distinct.rs and run with rustc distinct.rs followed by ./distinct. The assertions
+are the expected results; this snippet was not compiled in the authoring environment.
+
+## Check yourself
+
+<details>
+<summary>Why can't the final operator simply sum per-worker distinct counts?</summary>
+
+The same value can occur in several workers. Union of the sets, or global deduplication of
+their keys, is required unless the distribution guarantees disjoint sets.
+</details>
+
+<details>
+<summary>Why is COUNT(user_id), not COUNT(*), used after the first grouping?</summary>
+
+The first grouping retains a NULL key to preserve all-NULL groups. COUNT(user_id) ignores
+it; COUNT(*) would count it as a distinct value.
+</details>
+
+<details>
+<summary>Why does grouping by both user and product not solve two independent counts?</summary>
+
+Distinct pairs are not distinct individual arguments. One user can occur in multiple pairs.
+Tagging makes each independent argument set its own deduplication domain.
+</details>
+
+<details>
+<summary>When will local deduplication give little reduction in shuffle traffic?</summary>
+
+When almost every key is unique within each worker. In that case the local set is nearly
+as large as the input; it may even increase bytes per row through additional key metadata.
+</details>
+
+## Further reading
+
+- PostgreSQL, [Aggregate expressions](https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-AGGREGATES):
+  DISTINCT and FILTER semantics.
+- Apache Spark, [RewriteDistinctAggregates source](https://github.com/apache/spark/blob/v3.5.6/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/RewriteDistinctAggregates.scala).
+- Apache DataFusion, [aggregate functions source](https://github.com/apache/datafusion/tree/main/datafusion/functions-aggregate/src).
