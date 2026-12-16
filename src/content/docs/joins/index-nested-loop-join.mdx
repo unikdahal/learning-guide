@@ -2,15 +2,317 @@
 title: "Index nested loop join"
 description: "Probing an index per outer row, and why analytical engines rarely do this."
 level: I
-status: planned
+status: published
 module: "08"
-tableOfContents: false
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
+  attrs: {}
+pagefind: true
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import Figure from '@components/Figure.astro';
+import IndexJoin from '@components/visuals/joins/IndexJoin.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="08" slug="index-nested-loop-join" />
+<ArticleMeta module="08" slug="index-nested-loop-join" minutes={18} />
+
+## The question
+
+A user selects five customer IDs and wants their qualifying orders from a table of a hundred million orders.
+A plain nested loop would search the entire orders table five times. A hash join could scan the orders
+once and build or probe a hash table. But what if an ordered index on customer ID already exists?
+We can turn each outer row into a parameterized lookup rather than reading every inner row.
+
+Prerequisites: [join types](../join-types-inner-outer-semi-anti-mark/) and [nested loop join](../nested-loop-join/).
+We use equality on nullable integer keys, an optional residual predicate, and bag semantics (duplicates are not removed).
+
+## The idea: the inner child is a lookup
+
+A nested loop is a control-flow skeleton: fetch an outer row, initialize the inner child for that row,
+consume its matches, repeat. With an index, the inner child receives the outer key as a runtime parameter.
+The index is a persistent access path, not a hash table built anew by the join.
+
+<Figure caption="The outer row supplies a key (teal). The inner index navigates to matching entries (blue); qualified pairs are emitted (violet). The inner relation is not scanned from the start for every key.">
+  <svg class="qe-diagram" width="330" viewBox="0 0 330 225" role="img" aria-label="Outer row key 20 drives an index lookup, finds row IDs I2 and I3, then emits I3 after residual filtering">
+    <g class="probe"><rect class="qe-batch" x="75" y="6" width="180" height="28" rx="4" /><text x="165" y="24" text-anchor="middle">outer O1: key 20</text></g>
+    <path class="qe-edge probe" d="M165 34 V54" /><text class="qe-muted" x="173" y="48">bind</text>
+    <g class="build"><rect class="qe-batch" x="74" y="54" width="182" height="28" rx="4" /><text x="165" y="72" text-anchor="middle">index lookup: 20</text></g>
+    <path class="qe-edge build" d="M165 82 V96 H83 V110 M165 96 H247 V110" />
+    <g class="build"><rect class="qe-batch" x="12" y="110" width="142" height="32" rx="4" /><text x="83" y="130" text-anchor="middle">I2: amount 40</text></g>
+    <g class="build"><rect class="qe-batch" x="176" y="110" width="142" height="32" rx="4" /><text x="247" y="130" text-anchor="middle">I3: amount 70</text></g>
+    <text x="83" y="159" text-anchor="middle">reject: below 50</text><text x="247" y="159" text-anchor="middle">pass: at least 50</text>
+    <path class="qe-edge emit" d="M247 164 V183" />
+    <g class="emit"><rect class="qe-batch" x="176" y="183" width="142" height="32" rx="4" /><text x="247" y="203" text-anchor="middle">emit O1 / I3</text></g>
+  </svg>
+</Figure>
+
+A B-tree organizes sorted keys into pages. Internal pages contain separator keys and child pointers.
+A lookup descends from root to leaf, locates the beginning of the equal-key range, then advances
+through entries (possibly across leaf pages) until the key changes. Leaf entries identify rows or
+contain enough payload to answer a covering query. Duplicate keys can point to multiple rows.
+A real index scan must respect the snapshot, visibility, index operator semantics and any rechecks.
+An index-only scan can avoid many heap fetches, but in PostgreSQL visibility checks can still require
+heap access. A hash index can support equality but does not generally support ordered range scans.
+
+### Operator state and contract
+
+The operator keeps the current outer row, bound key, inner cursor, and whether any candidate has
+satisfied the complete join condition. It does not need to materialize all join pairs. A pull-based
+implementation returns one pair and resumes the cursor next time; a batch implementation can gather
+several matching row IDs and fetch payloads in groups.
+
+1. Pull the next outer row. Bind its key to the inner scan.
+2. Locate the first qualifying index entry. Ordinary equality with a NULL key cannot be TRUE.
+3. Iterate candidates and fetch or reconstruct their inner rows. Apply remaining ON conditions and visibility/rechecks.
+4. Emit every qualifying pair. For a left join, emit one NULL-extended row only if no candidate passed.
+5. Reset the inner cursor and continue with the next outer row. Stop when the outer input is exhausted.
+
+The join predicate is not the same as a post-join filter. Moving an inner-side residual from ON to
+WHERE changes a left join: the synthetic NULL row can be rejected by WHERE.
+
+## Worked example: requests and orders
+
+| request ID | customer key |
+| --- | ---: |
+| O1 | 20 |
+| O2 | 10 |
+| O3 | 30 |
+| O4 | NULL |
+| O5 | 40 |
+
+| order ID | customer key | amount |
+| --- | ---: | ---: |
+| I1 | 10 | 90 |
+| I2 | 20 | 40 |
+| I3 | 20 | 70 |
+| I4 | 40 | 20 |
+| I5 | NULL | 80 |
+
+The query requests all outer rows and matches only orders worth at least 50:
+
+```sql
+CREATE TEMP TABLE requests (rid text, customer_id integer);
+CREATE TEMP TABLE orders (oid text, customer_id integer, amount integer);
+INSERT INTO requests VALUES ('O1',20), ('O2',10), ('O3',30), ('O4',NULL), ('O5',40);
+INSERT INTO orders VALUES ('I1',10,90), ('I2',20,40), ('I3',20,70), ('I4',40,20), ('I5',NULL,80);
+CREATE INDEX orders_customer_idx ON orders(customer_id);
+SELECT r.rid, o.oid
+FROM requests r LEFT JOIN orders o
+  ON r.customer_id = o.customer_id AND o.amount >= 50
+ORDER BY r.rid, o.oid;
+```
+
+The physical teaching index is a flat sorted array (a stand-in for leaf entries), with NULL entries
+omitted because this model only supports ordinary equality. Real B-trees may store NULL keys.
+Slots 0–3 are 10→I1, 20→I2, 20→I3, 40→I4. Initially no outer row or cursor is active.
+
+<IndexJoin />
+
+Advance one comparison or candidate operation at a time. The active outer row and index slot are
+marked with an arrow. The interval is half-open and refers to zero-based array slots, not B-tree page
+numbers. The comparison counter includes lower-bound comparisons and the key comparisons during
+the equal-key scan, but excludes residual comparisons. Candidate counts include rejected matches.
+Change the residual, join kind or fixture to see how the output changes; Reset restarts the selected scenario.
+
+For O1, binary search starts at [0,4). Slot 2 has key 20, so the high bound becomes 2.
+Slot 1 has key 20, so high becomes 1. Slot 0 has key 10, so low becomes 1.
+Both bounds now equal 1: the first possible matching entry. Check slots 1 and 2 in sequence.
+I2 fails the residual, I3 passes. Slot 3 differs and ends the range. Crucially, the first rejection
+does not terminate the search and does not mark the outer row matched.
+
+| Outer | Lower bound | Candidate checks | Output appended |
+| --- | ---: | --- | --- |
+| O1 / 20 | 1 | I2 reject, I3 pass | O1 / I3 |
+| O2 / 10 | 0 | I1 pass | O2 / I1 |
+| O3 / 30 | 3 | key 40 differs | O3 / NULL |
+| O4 / NULL | — | no probe | O4 / NULL |
+| O5 / 40 | 3 | I4 reject | O5 / NULL |
+
+Final output contains five rows in the shown ORDER BY order. There are four non-NULL probes,
+four equal-key candidates, two qualifying pairs, and three synthetic rows.
+The inner join variation returns only O1/I3 and O2/I1.
+With residual threshold zero, O1 emits both I2 and I3, O5 emits I4, and the left result contains six rows.
+The SQL fixture is intended to verify the result, not force the plan: on tiny tables PostgreSQL may
+choose a sequential scan or another join strategy.
+
+### Why this is correct
+
+For each outer row, an exact equality lookup enumerates every visible inner row with the same key.
+Residual evaluation selects precisely the candidates where the full ON expression is TRUE. Therefore
+no qualifying pair is missed, and none is invented. Each outer row is processed separately, even if
+keys repeat. In a left join, absence of a qualifying pair implies exactly one NULL-extended row.
+The concatenation of these per-row multisets is the join result.
+
+<Aside type="caution" title="An index hit is not necessarily a join match">
+The presence of I4 at key 40 does not suppress the NULL-extended row for O5. Only a candidate
+that passes the full ON condition does that. For a semi join, stop after the first qualifying
+match; for an ordinary anti join, return the outer row if none qualifies. NOT IN has additional
+NULL semantics and is not equivalent to that ordinary anti join.
+</Aside>
+
+Other boundaries: an empty outer relation emits nothing. An empty inner relation emits one
+synthetic row per outer row for a left join and none for an inner join. A NULL-safe equality
+operator requires a different lookup policy for NULL keys. Composite indexes require compatible
+leading key constraints, ordering and collation; arbitrary casts or functions can prevent
+an index condition unless the planner can rewrite them or a suitable expression index exists.
+Range joins may use a range scan instead of equality, but must stop at the correct inclusive or
+exclusive boundary. A full outer join also has to emit unmatched inner rows, which this operator
+does not track. Result ordering is unspecified absent ORDER BY.
+
+## In real engines
+
+**PostgreSQL 16.** In [ExecNestLoop](https://github.com/postgres/postgres/blob/REL_16_0/src/backend/executor/nodeNestloop.c),
+the executor copies outer values and NULL flags into PARAM_EXEC slots, marks changed parameters
+and rescans the inner plan. It consumes inner tuples, evaluates join qualifications separately
+from other qualifications, and tracks whether the outer tuple matched. The
+[inner index scan](https://github.com/postgres/postgres/blob/REL_16_0/src/backend/executor/nodeIndexscan.c)
+reevaluates runtime scan keys on rescan and passes them to the index access method. It also checks
+lossy index conditions against retrieved tuples when necessary.
+The [EXPLAIN documentation](https://www.postgresql.org/docs/16/using-explain.html)
+shows a nested loop with an index condition referencing the outer relation. The shape is:
+
+```text
+Nested Loop Left Join
+  -> Scan on requests r
+  -> Index Scan using orders_customer_idx on orders o
+       Index Cond: (customer_id = r.customer_id)
+       Filter: (amount >= 50)
+```
+
+This is a schematic plan, not captured EXPLAIN output. For an actual larger fixture, use
+EXPLAIN (ANALYZE, BUFFERS) to inspect outer actual rows, inner loops, rows removed by filters and
+buffer hits/reads. PostgreSQL can also choose Memoize above a parameterized inner scan, reducing
+repeated lookups when keys recur; eviction and cache size affect the benefit.
+
+**Spark SQL 3.5.8.** The standard [JoinSelection strategy](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala)
+chooses among broadcast/shuffled hash, sort-merge, Cartesian and broadcast nested-loop strategies,
+subject to keys, join kind, hints and size. It does not provide a general per-row persistent B-tree
+lookup join for file-backed tables. A broadcast hash join builds a temporary hash access structure
+once per executor context and probes it, rather than doing persistent index lookups.
+
+**DuckDB.** The [indexing guide](https://duckdb.org/docs/current/guides/performance/indexing)
+describes zone maps and ART indexes, and notes that ART index scans target selective filters;
+dynamic filters from a hash join can reach a scan and enable dynamic index scans. This is not
+the same thing as one parameterized index scan for every outer tuple. Do not infer the join
+algorithm solely from the presence of an index or a scan that uses it.
+
+## Costs and trade-offs
+
+Let M be outer rows after filtering, N inner rows, h index height, K total equal-key candidates
+(including rejected ones), and Q output pairs. With a balanced ordered index already available,
+a rough CPU model is O(M log N + K + Q), rather than O(MN) comparisons for a plain nested loop.
+For pages, the root-to-leaf work is roughly h page visits per non-NULL probe plus extra leaf pages
+and payload fetches. Page visits are not necessarily physical reads; root pages and hot leaves
+are often cached. If there is no usable index, building one has its own time, storage and maintenance costs.
+
+A rough latency model is:
+
+$$
+T_{index} = M(C_{seek}+\bar{k}C_{fetch}) + Q C_{emit}
+$$
+
+Here the average candidates per probe are represented by k-bar, and seek/fetch costs are effective
+averages (including CPU and cache behavior). For a full scan and in-memory hash join, a comparable
+model is N times scan/build cost plus M times probe cost plus output. Either side may be chosen
+for hash build, and spilling or repartitioning changes these costs.
+
+| Hypothetical outer probes | Index at 50 microseconds/probe | Hash at 500 ms startup + 0.1 microseconds/probe |
+| ---: | ---: | ---: |
+| 100 | 5 ms | 500.01 ms |
+| 10,000 | 500 ms | 501 ms |
+| 100,000 | 5,000 ms | 510 ms |
+
+These are **assumed model inputs, not measurements**; ignore common output costs for the example.
+The crossover is 500,000 / (50 − 0.1) ≈ 10,020 probes. Changing locality, fanout, index coverage,
+parallelism or cache residency changes it drastically. No universal selectivity threshold exists.
+
+Analytical execution often reads many rows from compressed columnar files. Repeated point accesses
+can cause random I/O, decompress whole pages for a few values, defeat sequential prefetching and
+SIMD-friendly loops, or multiply remote storage requests. A hash or merge join can scan batches
+with better locality, parallelize partitions and amortize network transfer. Conversely, a tiny
+filtered outer input plus a selective covering index on a large inner relation may avoid almost
+all scanning, especially with a hot cache. An index with poor clustering and high fanout can lose
+even when the outer input is small. A hot repeated key may benefit from memoization, but output
+cardinality still grows with duplicate combinations; caching must not deduplicate outer rows.
+Batching/sorting probes improves locality at the expense of buffering and possibly latency.
+Distributed point lookups also need routing and request batching; remote round trips can dominate.
+Persistent indexes occupy storage and impose write/maintenance cost, unlike temporary join state.
+
+## In Rust
+
+This dependency-free implementation models the sorted leaf array. It requires sorted non-NULL
+index entries, handles nullable outer integer keys, and materializes results for testing only.
+A production operator would stream them and fetch payloads by row ID. Use
+`rustc --test index_join.rs -o index_join_tests` and run `./index_join_tests`.
+
+```rust title="index_join.rs"
+type Outer = (&'static str, Option<i32>);
+type Entry = (i32, &'static str, i32);
+type Pair = (&'static str, Option<&'static str>);
+
+fn join(outer: &[Outer], index: &[Entry], min: i32, left: bool) -> Vec<Pair> {
+    assert!(index.windows(2).all(|w| w[0].0 <= w[1].0));
+    let mut out = Vec::new();
+    for &(rid, key) in outer {
+        let mut matched = false;
+        if let Some(key) = key {
+            let start = index.partition_point(|e| e.0 < key);
+            for &(k, oid, amount) in &index[start..] {
+                if k != key { break; }
+                if amount >= min {
+                    out.push((rid, Some(oid)));
+                    matched = true;
+                }
+            }
+        }
+        if left && !matched { out.push((rid, None)); }
+    }
+    out
+}
+
+#[test]
+fn fixture_and_boundaries() {
+    let outer = [
+        ("O1",Some(20)), ("O2",Some(10)), ("O3",Some(30)),
+        ("O4",None), ("O5",Some(40)),
+    ];
+    let index = [(10,"I1",90),(20,"I2",40),(20,"I3",70),(40,"I4",20)];
+    assert_eq!(join(&outer,&index,50,true), vec![
+        ("O1",Some("I3")),("O2",Some("I1")),("O3",None),
+        ("O4",None),("O5",None)
+    ]);
+    assert_eq!(join(&outer,&index,50,false),
+        vec![("O1",Some("I3")),("O2",Some("I1"))]);
+    assert_eq!(join(&outer,&index,0,true).len(),6);
+    assert_eq!(join(&outer,&[],50,true).len(),5);
+    assert!(join(&outer,&[],50,false).is_empty());
+    assert!(join(&[],&index,50,true).is_empty());
+    assert_eq!(join(&[("A",Some(20)),("B",Some(20))],&index,50,false),
+        vec![("A",Some("I3")),("B",Some("I3"))]);
+    assert!(join(&outer,&index,100,false).is_empty());
+}
+```
+
+The sortedness assertion is a one-time O(N) validation in this teaching function, not necessary
+on every production lookup. The candidate loop is deliberately separate from lower_bound; returning
+only one equal entry would fail with duplicate keys. No arithmetic on keys is used, so integer
+minimum and maximum values do not introduce overflow in comparisons.
+
+## Check yourself
+
+1. **Why use lower bound instead of arbitrary binary search?** To start at the first equal entry and enumerate all duplicates.
+2. **Why does O5 emit a NULL row despite an index hit?** Its only candidate fails the ON residual; the left join found no qualifying match.
+3. **Would caching key 20 let the operator skip O6 with the same key?** No. It can reuse lookup results but must emit the appropriate pairs with O6's identity.
+4. **If 90% of a large columnar table is needed, should an index always win?** No. Sequential batch scanning plus hash/merge can be cheaper than scattered seeks and payload fetches.
+5. **Can the same lookup handle IS NOT DISTINCT FROM without changes?** No. The equality-only model skips NULL keys; null-safe equality must find matching NULL inner keys.
+
+Remember: index nested loop is nested-loop control flow with a parameterized access path.
+Its correctness depends on enumerating all candidates and testing the full predicate; its performance
+depends on how cheap each lookup is relative to scanning and building another access structure.
+
+### Further reading
+
+- [PostgreSQL 16 B-tree implementation](https://www.postgresql.org/docs/16/btree-implementation.html) and [index-only scans](https://www.postgresql.org/docs/16/indexes-index-only-scans.html).
+- [PostgreSQL 16 EXPLAIN](https://www.postgresql.org/docs/16/using-explain.html) and [nested loop executor](https://github.com/postgres/postgres/blob/REL_16_0/src/backend/executor/nodeNestloop.c).
+- [Spark 3.5.8 join planning source](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala).
+- [DuckDB index behavior](https://duckdb.org/docs/current/guides/performance/indexing).
