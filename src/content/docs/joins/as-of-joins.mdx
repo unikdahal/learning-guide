@@ -2,15 +2,224 @@
 title: "As-of joins"
 description: "Matching each row to the most recent row on the other side, used in time series analytics."
 level: A
-status: planned
+status: published
 module: "08"
 tableOfContents: false
+pagefind: true
 sidebar:
   order: 19
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="08" slug="as-of-joins" />
+## The question
+
+A trade arrives at minute 4, but the last recorded quote arrived at minute 2. An equality join on time finds nothing. An inequality join finds every earlier quote, even though the trade needs only the latest one.
+
+An **as-of join** finds the closest qualifying row in an ordered relation, usually a history of prices, configuration changes, sensor readings or dimension versions. Prerequisites: equality and inequality joins, lexicographic ordering, and binary search. This article uses non-null integer minute timestamps, exact symbol equality and a backward, inclusive, left-preserving join unless stated otherwise.
+
+## The idea
+
+For each event with symbol and time, consider only quotes of the same symbol whose timestamp is at most the event time. Choose the maximum such timestamp. If there is no candidate, emit the event with null right-side columns. A native inner as-of join instead drops unmatched events.
+
+In a deterministic model, if two quotes share a timestamp, choose the larger sequence number (assume it is unique within the symbol and time). Native engine syntax does not necessarily offer that tie rule: deduplicate the right input explicitly before joining.
+
+<Figure caption="Only the latest eligible quote supplies a value. Future quotes and older eligible quotes are not emitted. The exact match at minute 5 is allowed.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 204" role="img" aria-label="For symbol A, quotes at minutes 2, 5 and 8; event at 4 matches 2, event at 5 matches 5, event at 9 matches 8; event at 1 has no match.">
+    <text x="8" y="14">A: quote history</text>
+    <path class="qe-edge" d="M35 54 H315" />
+    <g class="build">
+      <rect class="qe-batch" x="66" y="39" width="46" height="30" rx="4" />
+      <text x="89" y="50" text-anchor="middle">2</text><text x="89" y="64" text-anchor="middle">100</text>
+      <rect class="qe-batch" x="153" y="39" width="46" height="30" rx="4" />
+      <text x="176" y="50" text-anchor="middle">5</text><text x="176" y="64" text-anchor="middle">105</text>
+      <rect class="qe-batch" x="240" y="39" width="46" height="30" rx="4" />
+      <text x="263" y="50" text-anchor="middle">8</text><text x="263" y="64" text-anchor="middle">103</text>
+    </g>
+    <path class="qe-edge probe" d="M147 112 L89 74 M176 112 V74 M292 112 L263 74" />
+    <path class="qe-edge probe" d="M84 83 L89 74 L99 76 M171 82 L176 74 L181 82 M263 84 L263 74 L273 78" />
+    <g class="probe">
+      <circle class="qe-batch" cx="60" cy="120" r="7" />
+      <circle class="qe-batch" cx="147" cy="120" r="7" />
+      <circle class="qe-batch" cx="176" cy="120" r="7" />
+      <circle class="qe-batch" cx="292" cy="120" r="7" />
+    </g>
+    <text x="60" y="143" text-anchor="middle">1</text><text x="147" y="143" text-anchor="middle">4</text>
+    <text x="176" y="143" text-anchor="middle">5</text><text x="292" y="143" text-anchor="middle">9</text>
+    <text x="8" y="161">event time</text>
+    <g class="emit">
+      <rect class="qe-batch" x="35" y="171" width="50" height="24" rx="4" />
+      <rect class="qe-batch" x="123" y="171" width="48" height="24" rx="4" />
+      <rect class="qe-batch" x="174" y="171" width="48" height="24" rx="4" />
+      <rect class="qe-batch" x="268" y="171" width="48" height="24" rx="4" />
+    </g>
+    <text x="60" y="187" text-anchor="middle">NULL</text><text x="147" y="187" text-anchor="middle">100</text>
+    <text x="198" y="187" text-anchor="middle">105</text><text x="292" y="187" text-anchor="middle">103</text>
+  </svg>
+</Figure>
+
+The arrows point from event to selected quote (lookup direction), not the direction of physical tuple flow. The first event has no preceding quote. The result row count is exactly the number of left rows for the left-preserving variant; repeated left rows are not deduplicated.
+
+## Worked example
+
+Right input, ordered by symbol and timestamp:
+
+| Symbol | Minute | Price |
+| --- | ---: | ---: |
+| A | 2 | 100 |
+| A | 5 | 105 |
+| A | 8 | 103 |
+| B | 3 | 200 |
+
+Sweep each group independently. Keep a cursor into its sorted quote list and a remembered latest eligible quote. Advance while the next quote time is at most the event time. The cursor never moves backward when events are sorted. Start a fresh cursor and empty state for each symbol.
+
+| Event ID | Symbol | Time | Cursor action | Output price |
+| ---: | --- | ---: | --- | ---: |
+| 1 | A | 1 | No eligible quote | NULL |
+| 2 | A | 4 | Consume A:2 | 100 |
+| 3 | A | 5 | Consume A:5 | 105 |
+| 4 | A | 9 | Consume A:8 | 103 |
+| 5 | B | 4 | Reset; consume B:3 | 200 |
+| 6 | C | 9 | Reset; no quotes | NULL |
+| 7 | A | NULL | No ordered comparison | NULL |
+
+The table lists non-null events in sweep order and handles the null timestamp separately. In general the engine can sort or partition the input; SQL result order is not guaranteed without an outer ORDER BY.
+
+At A:4 the next quote (A:5) is too new. At A:5 it becomes eligible. At A:9 both A:2 and A:5 remain eligible but A:8 supersedes them. An ordinary inequality join would emit one, two and three matching rows respectively for these last three A events. The as-of join emits just one each.
+
+<Aside type="caution" title="Boundary conditions">
+  Backward inclusive uses right time ≤ left time; strict backward uses right time &lt; left time. Forward uses the earliest qualifying future quote, and nearest may choose either side. Do not use nearest when future information would leak into a historical prediction. A tolerance of one minute rejects A:4 → A:2, but accepts A:9 → A:8. Treat a rejected match as unmatched, not as a removed left row. Null equality keys and null timestamps do not match in the ordinary SQL equality/inequality model.
+</Aside>
+
+## In real engines
+
+DuckDB documents a native ASOF LEFT JOIN with one ordering inequality and optional equality keys. For the unique-time fixture above:
+
+~~~sql
+WITH events(id, symbol, t) AS (
+  VALUES (1,'A',1),(2,'A',4),(3,'A',5),(4,'A',9),
+         (5,'B',4),(6,'C',9),(7,'A',NULL)
+), quotes(symbol, t, price) AS (
+  VALUES ('A',2,100),('A',5,105),('A',8,103),('B',3,200)
+)
+SELECT e.id, e.symbol, e.t, q.t AS quote_t, q.price
+FROM events e
+ASOF LEFT JOIN quotes q
+ON e.symbol = q.symbol AND e.t >= q.t
+ORDER BY e.id;
+~~~
+
+Expected quote times: NULL, 2, 5, 8, 3, NULL, NULL. Expected prices: NULL, 100, 105, 103, 200, NULL, NULL. The inequality is oriented with the event on the left. The SQL is DuckDB syntax; other engines may not support it.
+
+DuckDB's [implementation discussion](https://duckdb.org/2023/09/15/asof-joins-fuzzy-temporal-lookups) describes sorting and matching with a tailored merge-style algorithm rather than emitting all candidate pairs. Polars exposes [join_asof](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join_asof.html) with backward, forward and nearest strategies, grouping keys, exact-match control and tolerance; its ordered keys must be sorted as documented. These are documentation-based descriptions, not measurements of a particular release.
+
+In engines without native syntax, a correlated ordered lookup or a left inequality join followed by ROW_NUMBER partitioned by a unique event ID can express the same semantics. Rank by quote timestamp descending and sequence descending, then keep rank 1. Do not partition only by symbol and time: two distinct events at the same instant would collapse. An interval representation is another alternative: deduplicate quote times, compute LEAD(time) per symbol, then match within half-open intervals [time, next time), treating the final interval as open-ended.
+
+## Costs and trade-offs
+
+For L events and R quotes, a naïve candidate enumeration can produce O(LR) pairs in the worst case. Sorting by symbol and timestamp costs O(L log L + R log R) comparisons; a subsequent sweep is O(L + R), excluding output materialization and grouping overhead. Already sorted inputs avoid the sorting work. Indexed lookup or a per-group binary search instead costs O(log Rg) comparisons per event after the group of Rg quotes is located, and can be useful when events arrive out of order.
+
+The sweep needs only the current candidate and cursor per active group, but obtaining sorted input may require materialization, memory or external sorting. A very large group can dominate one partition. Parallel processing by symbol is natural; splitting a single symbol by time requires carrying the last quote from the preceding partition across the boundary, or the first event after the boundary may get a wrong null. These are algorithmic bounds, not benchmark results.
+
+## In Rust
+
+This standalone standard-library example shows the merge cursor for one symbol. Compile with stable Rust using rustc --test asof.rs -o asof-test, then run ./asof-test. The right slice must be sorted by (timestamp, sequence); duplicate times are resolved by the last entry, i.e. the largest sequence. Left times must be sorted. Both inputs are non-null integers; the caller handles groups and nulls. Output retains the selected row, so a future extension can distinguish a missing match from a matched row with a null payload.
+
+~~~rust title="asof.rs"
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Quote {
+    time: i64,
+    seq: u64,
+    price: i64,
+}
+
+fn backward(
+    events: &[i64],
+    quotes: &[Quote],
+    inclusive: bool,
+    tolerance: Option<u64>,
+) -> Vec<Option<Quote>> {
+    assert!(events.windows(2).all(|w| w[0] <= w[1]));
+    assert!(quotes.windows(2).all(|w|
+        (w[0].time, w[0].seq) < (w[1].time, w[1].seq)));
+    let mut next = 0;
+    events.iter().map(|&t| {
+        while next < quotes.len()
+            && (quotes[next].time < t
+                || (inclusive && quotes[next].time == t))
+        {
+            next += 1;
+        }
+        next.checked_sub(1).map(|i| quotes[i]).filter(|q|
+            tolerance.is_none_or(|max| t.abs_diff(q.time) <= max))
+    }).collect()
+}
+
+#[test]
+fn sweep_boundaries() {
+    let q = [
+        Quote { time: 2, seq: 1, price: 100 },
+        Quote { time: 5, seq: 2, price: 105 },
+        Quote { time: 8, seq: 3, price: 103 },
+    ];
+    let prices = |xs: Vec<Option<Quote>>| {
+        xs.into_iter().map(|x| x.map(|v| v.price)).collect::<Vec<_>>()
+    };
+    assert_eq!(prices(backward(&[1, 4, 5, 9], &q, true, None)),
+        vec![None, Some(100), Some(105), Some(103)]);
+    assert_eq!(prices(backward(&[5], &q, false, None)), vec![Some(100)]);
+    assert_eq!(prices(backward(&[4, 9], &q, true, Some(1))),
+        vec![None, Some(103)]);
+    assert_eq!(backward(&[1], &[], true, None), vec![None]);
+    assert!(backward(&[], &q, true, None).is_empty());
+    let ties = [q[1], Quote { time: 5, seq: 4, price: 106 }];
+    assert_eq!(prices(backward(&[5, 5], &ties, true, None)),
+        vec![Some(106), Some(106)]);
+}
+~~~
+
+The invariant after consuming eligible quotes is that every quote before the cursor qualifies, and every quote after or at it is too new. Thus the preceding entry is the maximum qualifying pair. Applying tolerance afterward is safe for backward matching: any older candidate is at least as far away. The tests check empty inputs, repeated events, exact and strict boundaries, tolerance and ties.
+
+### Independent correctness check
+
+The following uses SQLite's ordered scalar subquery as a small reference oracle, not as an implementation or performance benchmark for DuckDB. Run with Python 3. The base, tie, strict and tolerance assertions were executed against SQLite 3.46.1; the Rust and native DuckDB snippets are provided for reproduction, not claimed as executed.
+
+~~~python
+import sqlite3
+c = sqlite3.connect(":memory:")
+c.executescript("""
+CREATE TABLE events(id INT, symbol TEXT, t INT);
+CREATE TABLE quotes(symbol TEXT, t INT, price INT, seq INT);
+INSERT INTO events VALUES
+ (1,'A',1),(2,'A',4),(3,'A',5),(4,'A',9),
+ (5,'B',4),(6,'C',9),(7,'A',NULL);
+INSERT INTO quotes VALUES
+ ('A',2,100,1),('A',5,105,2),('A',8,103,3),('B',3,200,4);
+""")
+q = """SELECT e.id, (SELECT q.price FROM quotes q
+ WHERE q.symbol=e.symbol AND q.t<=e.t
+ ORDER BY q.t DESC,q.seq DESC LIMIT 1)
+ FROM events e ORDER BY e.id"""
+assert c.execute(q).fetchall() == [
+ (1,None),(2,100),(3,105),(4,103),(5,200),(6,None),(7,None)]
+c.execute("INSERT INTO quotes VALUES ('A',5,106,5)")
+assert c.execute(q).fetchall()[2] == (3,106)
+assert c.execute(q.replace("q.t<=e.t","q.t<e.t")).fetchall()[2] == (3,100)
+tol = q.replace("q.t<=e.t","q.t<=e.t AND e.t-q.t<=1")
+assert c.execute(tol).fetchall() == [
+ (1,None),(2,None),(3,106),(4,103),(5,200),(6,None),(7,None)]
+~~~
+
+## Check yourself
+
+1. **Why not equality on timestamp?** It misses events between quote changes, such as A:4.
+2. **What does strict backward return for A:5?** A:2, price 100, because the equal-time quote is excluded.
+3. **With one-minute tolerance, what happens at A:4?** No match; retain the left event with null right columns.
+4. **What happens if two events have the same symbol and timestamp?** Each event independently selects the same eligible quote. Both event IDs must survive.
+5. **What extra state must cross a time-partition boundary?** The latest preceding quote for each symbol active at the boundary, with its timestamp and deterministic tie-breaker.
+
+## Further reading
+
+- [DuckDB SQL FROM and JOIN clauses](https://duckdb.org/docs/stable/sql/query_syntax/from) — native syntax and cardinality.
+- [DuckDB's AsOf Joins: Fuzzy Temporal Lookups](https://duckdb.org/2023/09/15/asof-joins-fuzzy-temporal-lookups) — interval rewrite and merge implementation.
+- [Polars DataFrame.join_asof API](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join_asof.html) — strategies, grouping and tolerance.
