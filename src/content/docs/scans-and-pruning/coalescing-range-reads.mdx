@@ -10,7 +10,202 @@ sidebar:
   attrs:
     data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import Figure from '@components/Figure.astro';
 
-<ArticlePlan module="07" slug="coalescing-range-reads" />
+## The question
+
+A Parquet scanner may need only a handful of column chunks or pages from a large object. Projection and predicate pruning tell it **which bytes to read**. But issuing a separate remote request for every small range can turn network overhead into the bottleneck. Can the scanner read a few extra bytes to avoid that overhead without changing the answer?
+
+Prerequisites: column chunks and pages, projection pushdown, and asynchronous reads. We assume an immutable byte-addressable object, known length, and a list of ranges from the scan planner. The example is independent of SQL types, NULLs, and row ordering: it changes transport, not decoding or relational semantics.
+
+## The idea
+
+A range is a half-open interval `[start, end)` in the stored object. Its length is `end - start`. Sort the desired intervals by starting offset. Maintain the current merged interval. If the next interval overlaps, touches, or is within a configurable gap of it, extend the end to the maximum of the two ends. Otherwise, finish the current request and start another.
+
+After fetching each merged range, slice the response back into the original requested intervals. The Parquet decoder must receive the same bytes, in the same logical request order, as before coalescing. Extra bytes in gaps are not extra rows to decode.
+
+A merged range is a **single contiguous GET**, not a multipart range request. HTTP represents a half-open interval `100..120` as `Range: bytes=100-119` (inclusive last byte). Empty ranges need no GET.
+
+## Worked example
+
+Suppose four selected page ranges in one object are A = `100..108`, B = `112..120`, C = `132..136` and D = `136..140`. The planner may have discovered these in any order. The useful-byte total is 24; the two gaps have lengths 4 and 12. Set the maximum gap to 4 bytes, deliberately tiny to make the arithmetic visible.
+
+<Figure caption="The same byte axis is used for both rows. Four wanted ranges become two contiguous requests; the amber four-byte gap is fetched but discarded. The twelve-byte gap is not fetched.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 176" role="img" aria-label="Wanted ranges A 100 to 108, B 112 to 120, C 132 to 136 and D 136 to 140. Merged requests 100 to 120 and 132 to 140 include four extra bytes from 108 to 112.">
+    <text x="24" y="16">Wanted: 4 ranges</text>
+    <g class="probe">
+      <rect class="qe-batch" x="24" y="28" width="56" height="26" rx="2" />
+      <rect class="qe-batch" x="108" y="28" width="56" height="26" rx="2" />
+      <rect class="qe-batch" x="248" y="28" width="28" height="26" rx="2" />
+      <rect class="qe-batch" x="276" y="28" width="28" height="26" rx="2" />
+    </g>
+    <text x="52" y="46" text-anchor="middle">A</text>
+    <text x="136" y="46" text-anchor="middle">B</text>
+    <text x="262" y="46" text-anchor="middle">C</text>
+    <text x="290" y="46" text-anchor="middle">D</text>
+    <text class="qe-muted" x="94" y="70" text-anchor="middle">4 B</text>
+    <text class="qe-muted" x="206" y="70" text-anchor="middle">12 B</text>
+    <text x="24" y="92">Fetched: 2 requests</text>
+    <g class="probe">
+      <rect class="qe-batch" x="24" y="102" width="56" height="24" />
+      <rect class="qe-batch" x="108" y="102" width="56" height="24" />
+      <rect class="qe-batch" x="248" y="102" width="56" height="24" />
+    </g>
+    <g class="warn"><rect class="qe-batch" x="80" y="102" width="28" height="24" /></g>
+    <path class="qe-edge" d="M24 130 V136 H164 V130 M248 130 V136 H304 V130" />
+    <text x="94" y="151" text-anchor="middle">100..120</text>
+    <text x="276" y="151" text-anchor="middle">132..140</text>
+    <text class="qe-muted" x="24" y="170">24 useful + 4 extra = 28 bytes</text>
+  </svg>
+</Figure>
+
+| Step | Next interval | Gap | Decision | Current interval |
+| --- | --- | ---: | --- | --- |
+| 1 | A: 100..108 | — | Start | 100..108 |
+| 2 | B: 112..120 | 4 | Merge | 100..120 |
+| 3 | C: 132..136 | 12 | Emit 100..120, start C | 132..136 |
+| 4 | D: 136..140 | 0 | Merge | 132..140 |
+| 5 | End of input | — | Emit 132..140 | — |
+
+The transport now issues GETs for `bytes=100-119` and `bytes=132-139`. Assume their response buffers are named X and Y.
+
+| Original range | Response | Local slice (half-open) | Bytes |
+| --- | --- | --- | ---: |
+| A | X | 0..8 | 8 |
+| B | X | 12..20 | 8 |
+| C | Y | 0..4 | 4 |
+| D | Y | 4..8 | 4 |
+
+The general slice formula for wanted interval `a..b` contained in a merged interval starting at `s` is `(a-s)..(b-s)`. Keep the mapping to original request indices; sorting ranges or asynchronous completion must not reorder the decoder inputs. X's bytes 8..12 are unused. If the object contains the byte value equal to its offset (for offsets 0 to 199), the result for B is exactly the eight values 112 through 119.
+
+## In real engines
+
+- Apache Arrow's Rust [object_store 0.14.2 coalesce_ranges](https://docs.rs/object_store/0.14.2/object_store/fn.coalesce_ranges.html) provides a range-coalescing helper. Its [implementation](https://docs.rs/object_store/0.14.2/src/object_store/util.rs.html) is a useful source-level comparison with the teaching algorithm below. Check the dependency version and backend overrides before assuming a particular threshold.
+- The [Parquet format](https://parquet.apache.org/docs/file-format/) places column chunk location metadata in the footer. Page indexes, where present, can provide finer byte offsets. The metadata reads themselves can have a different access pattern from the selected data reads.
+- Amazon S3's [GetObject API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html) does not accept several disjoint ranges in a single GET. Coalescing makes a legal contiguous request. HTTP range semantics more generally are specified in [RFC 9110, section 14](https://www.rfc-editor.org/rfc/rfc9110.html#section-14).
+
+A scanner using these building blocks might first prune row groups, select projected columns, then schedule coalesced reads per object. Do not assume every Spark, DuckDB or DataFusion version uses the same scheduling algorithm: buffering, filesystem adapters, page indexes and reader configuration vary.
+
+Correctness also requires checking the response: verify the expected offset and length, handle short reads and range errors, and pin all reads to the same object version (for example a version ID or conditional GET using the expected ETag where supported). HTTP servers can ignore the Range header and return a full response; do not interpret it as though it began at the requested offset. Never merge across different objects or versions.
+
+## Costs and trade-offs
+
+The same example demonstrates the policy:
+
+| Gap threshold | Requests | Fetched bytes | Extra bytes |
+| ---: | ---: | ---: | ---: |
+| Separate original reads | 4 | 24 | 0 |
+| 0 | 3 | 24 | 0 |
+| 4 | 2 | 28 | 4 |
+| 12 | 1 | 40 | 16 |
+
+For overlapping or duplicate input ranges, define useful bytes as the size of the union, not the sum of original lengths. Coalescing can then remove duplicate transfers as well as requests.
+
+For a simple serial cost model, let L be the fixed seconds per request, B the effective transfer rate in bytes per second, and g the gap in bytes. Two separate requests cost approximately `2L + useful/B`; one merged request costs `L + (useful+g)/B`. The predicted time saved is `L - g/B`. Under these assumptions, a gap smaller than `L*B` is worth merging.
+
+For example, at a hypothetical 5 ms fixed cost and 100 MiB/s transfer rate, the break-even gap is about 512 KiB. This is a model, **not a measured threshold**. Concurrent requests can hide latency and increase throughput, so a serial model may exaggerate the benefit. Conversely, per-GET charges and request throttling can reward fewer requests even if time savings are small.
+
+A per-gap limit alone is insufficient: a long chain of small gaps can make one enormous merged buffer. Production schedulers often also limit total request size, concurrent bytes, and in-flight requests, and consider deadlines and cancellation. Avoid merging across different priority classes if it delays a small critical read. Slicing shared buffers can keep the entire allocation alive until the last consumer releases it.
+
+Measure the request count, useful/fetched bytes, retries, end-to-end scan latency, and peak in-flight memory at a fixed concurrency. Sweep the gap limit with the same object, projection and filters. Separate cold and warm runs, report the storage backend and network, and verify identical decoded results before comparing performance.
+
+## In Rust
+
+This self-contained standard-library example models planning and slicing, not network timing. It validates bounds, discards empty requests, sorts an independent copy, and handles nested and overlapping ranges without shrinking the current interval. It deliberately omits a merged-span cap and real I/O; the object fits in memory and is immutable.
+
+Save as `coalesce.rs` and run `rustc --edition=2021 --test coalesce.rs -o coalesce-test && ./coalesce-test`.
+
+~~~rust
+use std::ops::Range;
+
+fn coalesce(
+    input: &[Range<usize>],
+    gap: usize,
+    len: usize,
+) -> Result<Vec<Range<usize>>, &'static str> {
+    if input.iter().any(|r| r.start > r.end || r.end > len) {
+        return Err("invalid range");
+    }
+    let mut sorted: Vec<_> = input.iter()
+        .filter(|r| !r.is_empty()).cloned().collect();
+    sorted.sort_unstable_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for r in sorted {
+        if let Some(last) = merged.last_mut() {
+            if r.start.saturating_sub(last.end) <= gap {
+                last.end = last.end.max(r.end);
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    Ok(merged)
+}
+
+fn read(
+    object: &[u8],
+    input: &[Range<usize>],
+    gap: usize,
+) -> Result<Vec<Vec<u8>>, &'static str> {
+    let plan = coalesce(input, gap, object.len())?;
+    let buffers: Vec<_> = plan.iter()
+        .map(|r| object[r.clone()].to_vec()).collect();
+    input.iter().map(|r| {
+        if r.is_empty() {
+            return Ok(Vec::new());
+        }
+        let i = plan.iter()
+            .position(|p| p.start <= r.start && r.end <= p.end)
+            .ok_or("missing coverage")?;
+        let s = plan[i].start;
+        Ok(buffers[i][r.start-s..r.end-s].to_vec())
+    }).collect()
+}
+
+#[test]
+fn worked_example() {
+    let object: Vec<u8> = (0..200).collect();
+    let wanted = [132..136, 100..108, 136..140, 112..120];
+    for (gap, expected) in [
+        (0, vec![100..108, 112..120, 132..140]),
+        (4, vec![100..120, 132..140]),
+        (12, vec![100..140]),
+    ] {
+        assert_eq!(coalesce(&wanted, gap, object.len()).unwrap(), expected);
+        let direct: Vec<_> = wanted.iter()
+            .map(|r| object[r.clone()].to_vec()).collect();
+        assert_eq!(read(&object, &wanted, gap).unwrap(), direct);
+    }
+}
+
+#[test]
+fn edge_cases() {
+    let object: Vec<u8> = (0..16).collect();
+    let wanted = [8..12, 2..10, 4..6, 2..10, 16..16];
+    assert_eq!(coalesce(&wanted, 0, 16).unwrap(), vec![2..12]);
+    let direct: Vec<_> = wanted.iter()
+        .map(|r| object[r.clone()].to_vec()).collect();
+    assert_eq!(read(&object, &wanted, 0).unwrap(), direct);
+    assert!(read(&object, &[15..17], 0).is_err());
+    assert!(read(&object, &[Range { start: 9, end: 3 }], 0).is_err());
+    assert!(read(&object, &[], 0).unwrap().is_empty());
+    assert_eq!(read(&object, &[16..16], 0).unwrap(), vec![Vec::<u8>::new()]);
+}
+~~~
+
+The planning sort costs O(n log n) and the merge pass O(n). The example's linear search for each original range is intentionally simple; an indexed mapping or binary search avoids quadratic reconstruction in a production implementation.
+
+## Check yourself
+
+1. **Why not fetch the whole file?**  
+   Because avoided requests must be balanced against unnecessary transferred bytes, memory and lost concurrency. Pruning still matters.
+2. **With threshold 3, what happens to the example?**  
+   A and B remain separate; C and D merge. There are three GETs, 24 fetched bytes and no extra bytes.
+3. **What is the HTTP header for 132..140?**  
+   `Range: bytes=132-139`. A last offset of 140 would request an unwanted ninth byte.
+4. **What goes wrong if a nested range replaces the current end?**  
+   For 2..10 followed by 4..6, shrinking to 2..6 loses bytes 6..10. Extend with the maximum end instead.
+5. **If a merged response completes before an earlier logical request, may its pages be passed to the decoder first?**  
+   Only if the decoder's own scheduling contract permits it. The coalescer must preserve the mapping from every logical request to its bytes regardless of completion order.
+
+Further reading: the primary specifications and Rust implementation linked above, especially the range conversion and response validation rules in RFC 9110.
