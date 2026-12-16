@@ -2,15 +2,182 @@
 title: "Ungrouped aggregation"
 description: "Aggregating a whole input into one row, vectorized and in parallel."
 level: B
-status: planned
+status: published
 module: "09"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="09" slug="ungrouped-aggregation" />
+## The question
+
+How can a query compute the total, average and count of a billion values without storing a billion rows? An aggregate with no grouping keys has one logical group: the entire input. The operator maintains a small state instead of a hash table of groups, then emits one row after consuming its input.
+
+Prerequisites: understand record batches, validity bitmaps and SQL NULL. This article uses nullable signed integers, bag semantics (duplicates count), no DISTINCT, no ordering requirement, and exact integer sums that fit the accumulator. Ordered, distinct and holistic aggregates may require much larger states.
+
+## The idea
+
+For each batch, evaluate the aggregate arguments and update accumulators. COUNT(*) counts rows, COUNT(v) counts valid values, and SUM(v) accumulates only valid values. AVG(v) needs both sum and non-null count, not the average of each batch. Finalization converts the internal state into SQL values.
+
+<Figure caption="Two independent workers consume batches. Only their fixed-size partial states cross the merge boundary. The final state is finalized once.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 298" role="img" aria-label="Batch A values 8 null 4 produces rows 3, valid 2, sum 12; batch B values 18 null produces rows 2, valid 1, sum 18; merge produces 5 rows, 3 valid, sum 30; final average 10">
+    <g class="build"><rect class="qe-batch" x="6" y="8" width="154" height="44" rx="5" /><text x="83" y="25" text-anchor="middle">Batch A</text><text x="83" y="42" text-anchor="middle">8, NULL, 4</text></g>
+    <g class="build"><rect class="qe-batch" x="180" y="8" width="154" height="44" rx="5" /><text x="257" y="25" text-anchor="middle">Batch B</text><text x="257" y="42" text-anchor="middle">18, NULL</text></g>
+    <path class="qe-edge build" d="M83 52 V76 M78 71 L83 76 L88 71 M257 52 V76 M252 71 L257 76 L262 71" />
+    <g class="probe"><rect class="qe-batch" x="6" y="78" width="154" height="65" rx="5" /><text x="83" y="98" text-anchor="middle">Partial A</text><text x="83" y="116" text-anchor="middle">rows 3 · valid 2</text><text x="83" y="133" text-anchor="middle">sum 12</text></g>
+    <g class="probe"><rect class="qe-batch" x="180" y="78" width="154" height="65" rx="5" /><text x="257" y="98" text-anchor="middle">Partial B</text><text x="257" y="116" text-anchor="middle">rows 2 · valid 1</text><text x="257" y="133" text-anchor="middle">sum 18</text></g>
+    <path class="qe-edge probe" d="M83 143 V156 H170 V176 M257 143 V156 H170 M165 171 L170 176 L175 171" />
+    <rect class="qe-node qe-highlight" x="76" y="178" width="188" height="54" rx="5" /><text x="170" y="198" text-anchor="middle">Merge: component-wise +</text><text x="170" y="218" text-anchor="middle">rows 5 · valid 3 · sum 30</text>
+    <path class="qe-edge emit" d="M170 232 V251 M165 246 L170 251 L175 246" />
+    <g class="emit"><rect class="qe-batch" x="35" y="253" width="270" height="38" rx="5" /><text x="170" y="268" text-anchor="middle">One output row</text><text x="170" y="284" text-anchor="middle">COUNTs 5, 3 · SUM 30 · AVG 10</text></g>
+  </svg>
+</Figure>
+
+## Worked example
+
+Consider this SQL query over five rows in two input batches. Batch IDs describe execution boundaries, not a grouping key.
+
+```sql
+WITH t(batch_id, v) AS (
+  VALUES (0, 8), (0, NULL), (0, 4), (1, 18), (1, NULL)
+)
+SELECT COUNT(*), COUNT(v), SUM(v), AVG(v) FROM t;
+```
+
+The state starts at (rows=0, valid=0, sum=0). A NULL advances the row count but leaves the other fields unchanged.
+
+| Worker | Input | State after row (rows, valid, sum) |
+| --- | --- | --- |
+| A | 8 | (1, 1, 8) |
+| A | NULL | (2, 1, 8) |
+| A | 4 | (3, 2, 12) |
+| B | 18 | (1, 1, 18) |
+| B | NULL | (2, 1, 18) |
+
+The second worker starts from its own zero state. Merge the two final states: (3+2, 2+1, 12+18) = (5, 3, 30). Finalize exactly once: AVG = 30/3 = 10. The result does not depend on the partition boundary for these exact integer inputs.
+
+| COUNT(*) | COUNT(v) | SUM(v) | AVG(v) |
+| ---: | ---: | ---: | ---: |
+| 5 | 3 | 30 | 10 |
+
+<Aside type="caution" title="Don't average the averages">
+  The local averages are 6 and 18. Their unweighted mean is 12, which is incorrect. Preserve the count of valid observations as a weight, or simply merge sums and counts before dividing.
+</Aside>
+
+### Empty inputs and NULLs
+
+Even if a filter removes every row, an aggregate without GROUP BY emits one row (unless an outer filter or HAVING removes that result). A grouped aggregate with ordinary nonempty grouping keys instead emits no groups for an empty input. SQL SUM and AVG return NULL when no valid values exist, not zero.
+
+| Input values | COUNT(*) | COUNT(v) | SUM(v) | AVG(v) |
+| --- | ---: | ---: | ---: | ---: |
+| No rows | 0 | 0 | NULL | NULL |
+| NULL, NULL | 2 | 0 | NULL | NULL |
+| 0 | 1 | 1 | 0 | 0 |
+| 8, 8 | 2 | 2 | 16 | 8 |
+
+## In real engines
+
+A typical parallel physical plan is Scan → Partial Aggregate → exchange or partition coalescing → Final Aggregate. The final operator has one logical group, but scans and partial updates can use many workers. A single partition may use a one-phase aggregate instead. Actual operator names and choices depend on engine version, settings and available partitioning.
+
+- DataFusion exposes partial and final modes in [AggregateMode](https://docs.rs/datafusion/latest/datafusion/physical_plan/aggregates/enum.AggregateMode.html), and its [Accumulator](https://docs.rs/datafusion/latest/datafusion/logical_expr/trait.Accumulator.html) interface separates batch updates, state serialization, merging and evaluation.
+- Spark's [HashAggregateExec](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/HashAggregateExec.scala) and [SQL NULL semantics](https://spark.apache.org/docs/3.5.8/sql-ref-null-semantics.html) illustrate partial/final aggregation and NULL handling. Inspect EXPLAIN to see the chosen plan; the empty grouping-key list is the important property.
+- DuckDB's [aggregate documentation](https://duckdb.org/docs/stable/sql/functions/aggregates.html) documents NULL treatment and order-sensitive aggregates.
+
+### Batch updates, not per-row calls
+
+For an Arrow Int64 array, the values buffer contains fixed-width integers and a validity bitmap marks NULL slots. A kernel can count valid bits, sum valid lanes, and update the scalar state once per batch. COUNT(*) can use the array length if there is no remaining selection filter. The physical contents of invalid slots must never contribute to SUM. An all-valid fast path can avoid per-element validity tests; sparse validity may favor different kernels. A selection vector or FILTER clause changes which rows contribute to each accumulator.
+
+## Costs and trade-offs
+
+For N input rows, P nonempty workers and a fixed number of fixed-size accumulators, the scan/update work is O(N), state per worker is O(1), and the merge consumes O(P) states. The exchange carries partial states rather than N raw rows. This does not make scanning free: column decoding, argument evaluation, memory bandwidth, null masks and scheduling can dominate. Extra workers may not help tiny inputs; one final merge is still necessary. DISTINCT, exact median and order-sensitive aggregates may have nonconstant state or additional merge requirements.
+
+Floating-point addition is not associative; different merge orders may change the last bits. Overflow, decimal precision, NaN and output type rules depend on the engine. This model uses a widened integer accumulator and does not model engine-specific overflow or decimal semantics. No throughput or speedup is claimed.
+
+## In Rust
+
+The standalone model below uses nullable integer slices rather than Arrow buffers. It is runnable with the repository Rust toolchain using rustc aggregate.rs and then the resulting executable. It illustrates state, batch updates and merge semantics, not an optimized SIMD implementation. Inputs are small enough that counts and sums fit; floating-point conversion happens only during finalization.
+
+```rust title="aggregate.rs"
+#[derive(Default, Debug, PartialEq, Eq)]
+struct State {
+    rows: u64,
+    valid: u64,
+    sum: i128,
+}
+
+impl State {
+    fn update(&mut self, batch: &[Option<i64>]) {
+        self.rows += batch.len() as u64;
+        for v in batch.iter().flatten() {
+            self.valid += 1;
+            self.sum += i128::from(*v);
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.rows += other.rows;
+        self.valid += other.valid;
+        self.sum += other.sum;
+    }
+
+    fn finish(&self) -> (u64, u64, Option<i128>, Option<f64>) {
+        if self.valid == 0 {
+            (self.rows, 0, None, None)
+        } else {
+            (self.rows, self.valid, Some(self.sum),
+             Some(self.sum as f64 / self.valid as f64))
+        }
+    }
+}
+
+fn main() {
+    let input = [Some(8), None, Some(4), Some(18), None];
+    let expected = (5, 3, Some(30), Some(10.0));
+    for split in 0..=input.len() {
+        let (mut a, mut b) = (State::default(), State::default());
+        a.update(&input[..split]);
+        b.update(&input[split..]);
+        a.merge(&b);
+        assert_eq!(a.finish(), expected);
+    }
+    let mut empty = State::default();
+    assert_eq!(empty.finish(), (0, 0, None, None));
+    empty.update(&[None, None]);
+    assert_eq!(empty.finish(), (2, 0, None, None));
+    empty.update(&[Some(0), Some(0)]);
+    assert_eq!(empty.finish(), (4, 2, Some(0), Some(0.0)));
+}
+```
+
+The assertions cover all six two-part splits of the fixture, including empty partitions, plus empty, all-NULL, zero and duplicate inputs. The SQL result above is also directly reproducible in SQLite with the CTE. These are correctness checks, not benchmarks.
+
+## Check yourself
+
+<details><summary>Why does an ungrouped SUM not need a group hash table?</summary>
+There is one logical group. A single accumulator (plus validity information) suffices for SUM.
+</details>
+
+<details><summary>What is the difference between COUNT(*) and COUNT(v) for [NULL, 3, NULL]?</summary>
+COUNT(*) is 3, while COUNT(v) is 1. SUM(v) and AVG(v) both return 3.
+</details>
+
+<details><summary>Worker A sees [2, 4] and worker B sees [9]. What is the final average?</summary>
+Merge (sum=6, count=2) and (sum=9, count=1). The answer is 15/3 = 5, not the mean of 3 and 9.
+</details>
+
+<details><summary>Why must an accumulator remember whether it saw any valid values?</summary>
+A numeric sum of zero cannot distinguish an empty or all-NULL input from values that sum to zero. SQL requires NULL for the former and zero for the latter.
+</details>
+
+<details><summary>Will parallel floating-point SUM always equal serial SUM bit for bit?</summary>
+No. Floating-point rounding makes addition order-sensitive. Engines may use different merge orders or more accurate summation schemes.
+</details>
+
+## Further reading
+
+- [Arrow columnar format: validity bitmaps](https://arrow.apache.org/docs/format/Columnar.html#validity-bitmaps)
+- [DataFusion aggregate implementation](https://github.com/apache/datafusion/tree/main/datafusion/physical-plan/src/aggregates)
+- [PostgreSQL aggregate function reference](https://www.postgresql.org/docs/current/functions-aggregate.html)
+- [Spark SQL aggregate NULL semantics](https://spark.apache.org/docs/3.5.8/sql-ref-null-semantics.html#builtin-aggregate-expressions)
