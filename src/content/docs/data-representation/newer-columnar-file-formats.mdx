@@ -2,15 +2,303 @@
 title: "Newer columnar file formats"
 description: "What formats such as Lance, Nimble and Vortex change about random access, encodings and wide schemas, and what remains unproven."
 level: A
-status: planned
+status: published
 module: "03"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 16
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ReadGranularity from '@components/visuals/representation/ReadGranularity.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="03" slug="newer-columnar-file-formats" />
+<ArticleMeta module="03" slug="newer-columnar-file-formats" minutes={22} />
+
+## The question
+
+A columnar file can be excellent at reading a billion consecutive values and still be inefficient at fetching five scattered rows. A machine-learning trainer can need a few features from a table with thousands of columns, or a vector search may identify a handful of row IDs before fetching their associated text. Neither workload looks quite like a traditional analytical scan.
+
+Can a file format improve these workloads without giving up the compression and throughput that make columnar storage attractive? Lance, Nimble and Vortex offer different answers. They are not interchangeable: the boundary between physical layout, encoding, and execution differs in each.
+
+**Prerequisites:** [row versus column layout](../row-vs-column-layout/), [lightweight encodings](../lightweight-encodings/), [Arrow physical layout](../arrow-physical-layout/) and [Parquet file anatomy](../anatomy-of-an-apache-parquet-file/). This article compares file-level mechanisms, not table transactions, vector search algorithms, or a particular engine's benchmark ranking.
+
+## The idea: three independent design decisions
+
+A reader has to answer three questions before it can return values.
+
+1. **Locate:** Which bytes contain the requested rows and columns? Can it load just the metadata for those columns?
+2. **Decode:** What is the smallest unit that can be independently decoded? Can the codec operate directly on a selected row or must it reconstruct a larger block?
+3. **Execute:** Does the engine need a canonical Arrow-like array immediately, or can it filter, gather or aggregate an encoded representation?
+
+<Figure caption="The same query can have different costs at each boundary. A file-format feature only helps if the reader and execution engine exploit it.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 242" role="img" aria-label="Requested row IDs and projected columns pass through metadata lookup, byte-range fetch, decoding and output arrays.">
+    <g class="build"><rect class="qe-batch" x="40" y="8" width="240" height="32" rx="5"/><text x="160" y="28" text-anchor="middle">Row IDs + projected columns</text></g>
+    <path class="qe-edge" d="M160 40 V56"/><path class="qe-edge" d="M155 50 L160 56 L165 50"/>
+    <rect class="qe-node" x="40" y="58" width="240" height="32" rx="5"/><text x="160" y="78" text-anchor="middle">Locate: metadata / index</text>
+    <path class="qe-edge" d="M160 90 V106"/><path class="qe-edge" d="M155 100 L160 106 L165 100"/>
+    <g class="probe"><rect class="qe-batch" x="40" y="108" width="240" height="32" rx="5"/><text x="160" y="128" text-anchor="middle">Fetch: physical byte ranges</text></g>
+    <path class="qe-edge" d="M160 140 V156"/><path class="qe-edge" d="M155 150 L160 156 L165 150"/>
+    <rect class="qe-node" x="40" y="158" width="240" height="32" rx="5"/><text x="160" y="178" text-anchor="middle">Decode / encoded kernels</text>
+    <path class="qe-edge" d="M160 190 V206"/><path class="qe-edge" d="M155 200 L160 206 L165 200"/>
+    <g class="emit"><rect class="qe-batch" x="40" y="208" width="240" height="30" rx="5"/><text x="160" y="227" text-anchor="middle">Selected values</text></g>
+  </svg>
+</Figure>
+
+Parquet is a useful baseline rather than a straw man. Its row groups contain column chunks, and their pages carry encoded and optionally compressed values. With an optional offset index a reader can locate pages by row position; column indexes and statistics also help predicate pruning. A projected scan can skip entire columns. However, a reader normally decodes at least the relevant compressed region, and dictionaries or nested level streams can create additional dependencies. A direct lookup is not necessarily a direct byte offset into the uncompressed value array.
+
+Metadata matters too. A simplified row-group-by-leaf-column directory has on the order of G × C entries for G groups and C leaf columns. At 64 groups and 2,048 leaf columns that is 131,072 entries, before page-level information. This is a count of potential descriptors, **not** a measured footer size. Readers may cache metadata, avoid unnecessary index reads, and use compact representations. Nonetheless, serializing, parsing and retaining metadata for columns never requested is work that newer designs attempt to reduce.
+
+## Worked example: a sparse gather
+
+Imagine a file with 64 rows, row IDs 0 through 63, and eight required Int32 feature columns. Value in column c at row r is 10 × r + c. An upstream operator supplies the row IDs [2, 3, 18, 49]; it needs only c0 and c1, in that order. The requested logical output is:
+
+| Row ID | c0 | c1 |
+| --- | ---: | ---: |
+| 2 | 20 | 21 |
+| 3 | 30 | 31 |
+| 18 | 180 | 181 |
+| 49 | 490 | 491 |
+
+Compare two **hypothetical** independent decoding units: 16 rows (64 bytes per column) and 4 rows (16 bytes per column). Metadata is warm, values are uncompressed, and the reader requests each touched unit once per projected column. No dictionaries, validity buffers, indexes, padding, coalescing or read-ahead are charged. This deliberately isolates granularity; the units do not represent exact pages in any named format.
+
+For the larger units, the row IDs map by integer division to unit IDs [0, 0, 1, 3]. Deduplicate the physical work to units 0, 1 and 3. For each column, read rows 0–15, 16–31 and 48–63, then gather offsets 2, 3, 2 and 1 within the appropriate units.
+
+For the smaller units, the IDs map to [0, 0, 4, 12]. Read rows 0–3, 16–19 and 48–51 and gather the same offsets. Both plans preserve all four output rows. Only the amount of surplus work changes.
+
+<ReadGranularity />
+
+| Metric | 16-row units | 4-row units |
+| --- | ---: | ---: |
+| Unique units per column | 3 | 3 |
+| Logical range requests (2 columns) | 6 | 6 |
+| Data bytes read | 384 | 96 |
+| Useful value bytes | 32 | 32 |
+| Read amplification | 12× | 3× |
+
+Try a contiguous selection, then a full scan. The same eight-column file has 2,048 logical value bytes, but a projection of two columns scans only 512. With all 64 rows selected, both layouts move 512 bytes, while the 4-row layout has 32 logical range requests compared with 8. Smaller units reduce sparse-read amplification but can increase per-unit work during a dense scan.
+
+<Aside type="note" title="A range request is not necessarily a storage operation">
+The model counts each selected column/unit pair independently. Real readers may merge adjacent requests, split large ranges, prefetch, execute asynchronously, and cache the result. The storage request count and compressed byte count must be measured separately. A range request in the visual is not a prediction of object-store latency.
+</Aside>
+
+## Lance: optimize the path from row position to bytes
+
+The [Lance file container](https://github.com/lance-format/lance/blob/main/docs/src/format/file/index.md) removes Parquet-style row groups. Columns can have independently sized pages. A directory of column metadata lets the reader discover where a selected column's pages and buffers live without treating every row group as a separate lookup boundary. This is especially useful when a small scalar and a large vector have very different sizes.
+
+The [version 2.1 encoding design](https://lance.org/format/file/encoding/) separates structural encoding (how independently decodable units, validity and nesting are represented) from compression of values. Consider two structural layouts in that version:
+
+- **Mini-block:** a page contains small independently readable compressed blocks. Block metadata describes lengths and counts. The reader consults it, identifies the block covering the desired row, reads and decodes that block, and takes the requested value. Nested paths may also require repetition-index information. Smaller units localize excess work; they cost metadata and alignment overhead.
+- **Full zip:** for larger values, structure information and value bytes are arranged to permit direct access to a value or range. Fixed-width vectors can have computable positions; variable-width values need offset information. This can avoid reading a large region of unrelated values, at the expense of compression opportunities across rows and sometimes an extra metadata read.
+
+<Figure caption="Lance 2.1 conceptual lookup paths: the mini-block path decodes a group of values; the full-zip path locates a larger value or its range. Not a literal byte diagram.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 214" role="img" aria-label="Two lookup paths: block metadata to mini-block to selected value, or width and offsets to selected value.">
+    <text x="83" y="15" text-anchor="middle">Mini-block</text><text x="257" y="15" text-anchor="middle">Full zip</text>
+    <rect class="qe-node" x="8" y="26" width="150" height="36" rx="5"/><text x="83" y="48" text-anchor="middle">Block directory</text>
+    <rect class="qe-node" x="182" y="26" width="150" height="36" rx="5"/><text x="257" y="48" text-anchor="middle">Width / offsets</text>
+    <path class="qe-edge" d="M83 62 V87 M257 62 V87"/>
+    <path class="qe-edge" d="M78 81 L83 87 L88 81 M252 81 L257 87 L262 81"/>
+    <g class="probe"><rect class="qe-batch" x="8" y="89" width="150" height="48" rx="4"/><rect class="qe-batch" x="182" y="89" width="150" height="48" rx="4"/></g>
+    <text x="83" y="109" text-anchor="middle">Read block</text><text x="83" y="125" text-anchor="middle">then decode</text>
+    <text x="257" y="109" text-anchor="middle">Read value</text><text x="257" y="125" text-anchor="middle">or range</text>
+    <path class="qe-edge" d="M83 137 V164 M257 137 V164"/><path class="qe-edge" d="M78 158 L83 164 L88 158 M252 158 L257 164 L262 158"/>
+    <g class="emit"><rect class="qe-batch" x="8" y="166" width="150" height="36" rx="5"/><rect class="qe-batch" x="182" y="166" width="150" height="36" rx="5"/></g>
+    <text x="83" y="188" text-anchor="middle">Selected value</text><text x="257" y="188" text-anchor="middle">Selected value</text>
+  </svg>
+</Figure>
+
+In the worked example a mini-block-style strategy corresponds conceptually to making independent reads finer, although real blocks contain variable numbers of values and bytes. The Lance reader's search cache amortizes loading metadata across repeated takes; a cold lookup may therefore cost more than a warm one. It is possible to scan without loading all random-access search metadata.
+
+The file container and the Lance table format are separate layers. A vector index may supply candidate row IDs, but retrieving their associated features is still a file read. Likewise, row IDs at the table layer may need mapping to fragment and file positions. This is not a promise of constant-latency lookup, and a compressed variable-width value is not generally addressable as row × type width.
+
+The version distinction is important: the [versioning specification](https://lance.org/format/file/versioning/) describes separate format revisions, and the encoding specification includes a later planar layout. Do not apply the 2.1 mini-block/full-zip metadata grammar to every Lance file.
+
+## Nimble: streams for wide feature tables
+
+[Meta's Nimble](https://github.com/facebookincubator/nimble) is designed for tables that may contain thousands of features or physical streams. Its physical organization uses stripes containing encoded streams; the metadata identifies and locates those streams. Stream boundaries and encodings are separate concerns. A logical nested column can require several streams (for example, lengths, null information and values), so the count of streams is not simply the number of SQL columns.
+
+Nimble's README describes FlatBuffers metadata and block-oriented encoding within streams. A reader can navigate serialized metadata without materializing every descriptor as a separate in-memory object; this does not necessarily mean it transfers only the selected metadata bytes from storage. Blocks bound the decoding working set.
+
+<Figure caption="Conceptual Nimble stripe for the eight-column example. A projection reads the c0 and c1 streams; other streams are skipped. Each stream can itself contain multiple encoded blocks.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 162" role="img" aria-label="Stripe metadata locates eight streams. Streams c0 and c1 are selected, while c2 through c7 are skipped.">
+    <rect class="qe-node" x="8" y="8" width="304" height="34" rx="5"/><text x="160" y="30" text-anchor="middle">Stripe stream directory</text>
+    <path class="qe-edge probe" d="M160 42 V54 H46 V64 M160 54 H122 V64"/>
+    <g class="probe">
+      <rect class="qe-batch" x="10" y="66" width="68" height="33" rx="4"/><rect class="qe-batch" x="86" y="66" width="68" height="33" rx="4"/>
+    </g>
+    <text x="44" y="87" text-anchor="middle">c0 · read</text><text x="120" y="87" text-anchor="middle">c1 · read</text>
+    <rect class="qe-node" x="162" y="66" width="148" height="33" rx="4"/><text x="236" y="87" text-anchor="middle">c2–c7 · skip</text>
+    <path class="qe-edge probe" d="M44 99 V110 H160 V122 M120 99 V110"/>
+    <path class="qe-edge probe" d="M155 116 L160 122 L165 116"/>
+    <g class="emit"><rect class="qe-batch" x="80" y="124" width="160" height="30" rx="4"/><text x="160" y="143" text-anchor="middle">Decode c0 + c1</text></g>
+  </svg>
+</Figure>
+
+The reader of the worked example would need only streams corresponding to c0 and c1 and their required metadata. This is a projection problem before it is a sparse-row problem. For a wide training table, keeping unrelated stream metadata and payload out of the hot path can matter even when most rows are scanned.
+
+Nimble also permits recursive encoding composition. For example, a dictionary can turn repeated strings into integer codes, after which the codes may be bit-packed or run-length encoded if appropriate. This is a conceptual composition, not a guaranteed choice of encoder for a particular Nimble release. The decoder must reconstruct the logical type and validity, not merely return the integer stream.
+
+The upstream [implementation guide](https://github.com/facebookincubator/nimble/blob/main/AGENTS.md) describes stripe and footer I/O, typed encoders and the Velox selective reader. The [selective reader source](https://github.com/facebookincubator/nimble/tree/main/dwio/nimble/velox/selective) is where predicate pushdown and lazy loading meet the file's stream organization. A writer's encoding choice and reader's supported decoding kernels both matter.
+
+Nimble's README discusses exploiting SIMD and GPU parallelism as a design goal. This does not establish that every decoder runs on a GPU or that any particular hardware or engine integration has achieved a given speedup. The upstream README also explicitly warns that the project is under active development and does not yet promise format stability. Check the actual library revision, compatibility policy and workload before committing stored data to it.
+
+## Vortex: preserve encoded arrays into execution
+
+[Vortex](https://docs.vortex.dev/concepts/arrays) treats a compressed array as a typed object with a logical type, an encoding, buffers and possibly child arrays. A canonical representation exists for each logical type; encoding-specific kernels can sometimes perform operations without first reconstructing that canonical representation.
+
+A dictionary-encoded array, for instance, may support a predicate by evaluating the dictionary and looking up the result for codes. A run-end encoded array may allow a sum to be computed from run lengths and values. These opportunities require a compatible operation, null semantics and an implementation that knows the encoding. If no suitable kernel exists, decoding or conversion is needed.
+
+The [file format](https://docs.vortex.dev/concepts/file-format) arranges data into a tree of layouts, backed by byte segments. A documented default layout strategy places column separation near the root, then zones for statistics, chunks, compression, buffering and leaf array serialization. The layout tree guides I/O; the array encoding guides computation on the data returned by I/O. These are distinct levels.
+
+<Figure caption="A simplified Vortex layout tree for the projected columns. Chunk layouts lead to serialized segments, whose encoding tree is a separate structure.">
+  <svg class="qe-diagram" width="320" viewBox="0 0 320 236" role="img" aria-label="Struct layout branches to c0 and c1 chunked layouts and skipped c2 through c7. Selected chunk layouts read segments and create encoded arrays.">
+    <rect class="qe-node" x="82" y="8" width="156" height="32" rx="5"/><text x="160" y="28" text-anchor="middle">Struct layout</text>
+    <path class="qe-edge" d="M160 40 V54 H54 V64 M160 54 V64 M160 54 H266 V64"/>
+    <g class="probe"><rect class="qe-batch" x="8" y="66" width="92" height="32" rx="4"/><rect class="qe-batch" x="114" y="66" width="92" height="32" rx="4"/></g>
+    <text x="54" y="86" text-anchor="middle">c0 · chunks</text><text x="160" y="86" text-anchor="middle">c1 · chunks</text>
+    <rect class="qe-node" x="220" y="66" width="92" height="32" rx="4"/><text x="266" y="86" text-anchor="middle">c2–c7 skip</text>
+    <path class="qe-edge probe" d="M54 98 V116 M160 98 V116"/>
+    <rect class="qe-node" x="8" y="118" width="92" height="34" rx="4"/><text x="54" y="139" text-anchor="middle">Segments</text>
+    <rect class="qe-node" x="114" y="118" width="92" height="34" rx="4"/><text x="160" y="139" text-anchor="middle">Segments</text>
+    <path class="qe-edge probe" d="M54 152 V168 H107 V178 M160 152 V168 H107"/>
+    <path class="qe-edge probe" d="M102 172 L107 178 L112 172"/>
+    <g class="emit"><rect class="qe-batch" x="8" y="180" width="198" height="46" rx="4"/><text x="107" y="199" text-anchor="middle">Encoded arrays</text><text x="107" y="216" text-anchor="middle">gather or decode</text></g>
+    <text class="qe-muted" x="260" y="139" text-anchor="middle">No read</text>
+  </svg>
+</Figure>
+
+The [serialization design](https://docs.vortex.dev/developer-guide/internals/serialization) stores layout and segment tables in footer metadata. FlatBuffers support direct navigation to a layout node within the serialized buffer; this is distinct from fetching the footer itself. Layout readers bind those segment IDs to byte sources and fetch on demand.
+
+In our gather, a column-selecting layout first eliminates c2 through c7. A chunked layout can intersect a row selection with chunk boundaries and read relevant segments. The requested values may then be gathered using an encoding-specific operation or a decoded representation. Segment sizes and actual execution behavior depend on the writer configuration, layout and encoding.
+
+The [DataFusion integration](https://docs.vortex.dev/developer-guide/integrations/datafusion) registers a file-format factory for discovery and scan planning. In the documented scan path, DataSourceExec uses a FileScanConfig containing VortexSource; the reader obtains bytes through an object store or VortexReadAt and emits RecordBatches. Its [VortexSource implementation](https://docs.rs/vortex-datafusion/latest/src/vortex_datafusion/persistent/source.rs.html) is a concrete file-scan entry point. Supported predicates can be evaluated inside the Vortex scan; an unsupported predicate must remain available for evaluation by the engine. Registering a file format does not mean the rest of an engine executes every operator on encoded Vortex arrays.
+
+## In real engines: compare the boundaries
+
+| Design | Layout and access | Encoding emphasis |
+| --- | --- | --- |
+| Parquet | Row group, column chunk, page; optional page index | Standard page encodings and compression |
+| Lance 2.1 | Independent column pages; mini-block or full-zip structure | Separate structural and compressive encodings |
+| Nimble | Stripes and independently encoded streams; wide metadata | Extensible recursive stream encodings |
+| Vortex | Layout tree and byte segments | Typed, composable encoded arrays with optional specialized compute |
+
+Spark or DataFusion's existing Parquet scan path cannot be assumed to read another format without an appropriate integration. DuckDB's internal compressed representations do not imply that every external compressed file is executable in place. Velox's Nimble support and Vortex's DataFusion support are examples of dedicated reader integration, not universal interoperability guarantees.
+
+All of these readers need to produce the same logical answer. Different file layouts may change the work, but not the semantics of projection, filters or the gather operation.
+
+## Correctness and edge cases
+
+- **Duplicates and ordering:** a gather of row IDs [49, 2, 49] returns three values in that order if the gather API promises input order. Deduplicate physical reads, not the logical row requests. SQL output without an ORDER BY has no guaranteed order.
+- **Empty selection:** no value ranges need to be fetched for an empty gather; metadata and schema may still be needed. The result has zero rows, not a row containing NULL.
+- **Nullable and nested columns:** a row position is not necessarily a leaf-value position. Empty lists, null lists, null elements and valid lists must remain distinguishable. Parent validity and length or level streams can require additional I/O.
+- **Variable width:** adjacent logical rows can span very different byte ranges. An offset index, lengths, or a structural decoder is necessary; multiplying by average value size is incorrect.
+- **Dictionaries:** a data unit may reference a shared dictionary. Accounting only for code bytes understates a cold read and skipping the dictionary produces meaningless codes.
+- **Invalid requests and corruption:** validate row bounds and byte-range arithmetic, declared lengths, encoding identifiers and relevant metadata before indexing buffers. An unsupported codec must fail clearly, not silently reinterpret bytes.
+
+## Costs and trade-offs
+
+For N rows, C projected fixed-width columns, b bytes per value and units of U rows, let K be the number of distinct units touched. Assuming equal full units and warm metadata, the simple model reads K × U × C × b bytes. Useful bytes for S distinct requested rows are S × C × b. This measures unique values needed from storage, not the size of an output with duplicated row IDs. Read amplification is K × U / S for nonempty selections; it is undefined for zero useful bytes. An incomplete final unit needs its actual length instead of U.
+
+Mapping a sorted selection to units can be done in linear time in the number of selected row IDs, retaining only the current unit and output plan. An unsorted selection may use a hash set (expected linear time, space proportional to touched units) or sorting (O(S log S)). Metadata and per-unit decode setup can grow as U decreases. More bytes can be cheaper than more requests when each request has a large fixed overhead.
+
+A rough serial cost model is:
+
+~~~text
+time ≈ metadata latency + request count × per-request latency
+       + compressed bytes / bandwidth + decode time + gather time
+~~~
+
+Concurrent I/O and decoding overlap, so this sum is not a universal latency predictor. Network scheduling, cache misses, decompression throughput, allocations and memory bandwidth can dominate. A smaller unit is not automatically a smaller compressed file: larger blocks may capture more redundancy. Recursive encodings may save bandwidth while introducing indirection or branches. A specialized encoded kernel may reduce allocations and memory traffic, or it may be slower than canonical vectorized execution on a particular CPU.
+
+**What remains unproven for a new deployment:** compare equal schemas and equivalent answers with pinned writer and reader revisions. Measure cold and warm metadata, compressed bytes, storage requests, write time, scan throughput, sparse gather latency percentiles, CPU time and peak memory. Sweep row locality, column count, projection width, null density, nesting and cardinality. Include actual object storage separately from local SSD, and compare against an indexed, tuned Parquet baseline. Include operational costs such as engine support, backward compatibility, catalog integration, compaction and migration. No benchmark results are claimed in this article.
+
+## In Rust: map rows to physical units, then gather
+
+This dependency-free model uses an uncompressed, fixed-width, non-nullable schema, the same 64-row input and two unit sizes as the visual. It validates bounds, deduplicates reads but not output rows, and handles the partial final unit. It is not a reader for a real format.
+
+~~~rust title="read_granularity.rs"
+use std::collections::BTreeSet;
+
+fn plan(n: usize, unit: usize, rows: &[usize]) -> Option<Vec<(usize, usize)>> {
+    if unit == 0 || rows.iter().any(|&r| r >= n) {
+        return None;
+    }
+    let ids: BTreeSet<_> = rows.iter().map(|r| r / unit).collect();
+    Some(ids.into_iter().map(|id| {
+        let start = id * unit;
+        (start, start + unit.min(n - start))
+    }).collect())
+}
+
+fn main() {
+    let rows = [2, 3, 18, 49];
+    let columns = [0, 1];
+    let expected = vec![(2, 20, 21), (3, 30, 31),
+                        (18, 180, 181), (49, 490, 491)];
+    for (unit, expected_bytes) in [(16, 384), (4, 96)] {
+        let ranges = plan(64, unit, &rows).unwrap();
+        let bytes: usize = ranges.iter().map(|(a, b)| (b - a) * 2 * 4).sum();
+        assert_eq!(bytes, expected_bytes);
+
+        let mut cache = [[None; 64]; 2];
+        for (a, b) in ranges {
+            for c in columns {
+                for r in a..b {
+                    cache[c][r] = Some(10 * r + c);
+                }
+            }
+        }
+        let result: Vec<_> = rows.iter().map(|&r|
+            (r, cache[0][r].unwrap(), cache[1][r].unwrap())
+        ).collect();
+        assert_eq!(result, expected);
+    }
+    assert_eq!(plan(65, 16, &[64]), Some(vec![(64, 65)]));
+    assert_eq!(plan(64, 4, &[3, 3]), Some(vec![(0, 4)]));
+    assert_eq!(plan(64, 4, &[]), Some(vec![]));
+    assert_eq!(plan(64, 4, &[64]), None);
+}
+~~~
+
+Save as `read_granularity.rs`, compile with `rustc read_granularity.rs` and run `./read_granularity`. Successful execution is silent; a failed assertion panics. These are expected assertions, not a reported compilation run. The BTreeSet approach takes O(S log K) time and O(K) space for the range plan.
+
+## Check yourself
+
+<details>
+<summary>Why does a page offset index not necessarily allow Parquet to fetch just four bytes for one Int32?</summary>
+
+The offset identifies a page, not necessarily the value's byte offset. The page may be compressed or encoded, may require a dictionary, and nullable or nested data may require level processing.
+</details>
+
+<details>
+<summary>For the worked example, what happens if only c0 is projected?</summary>
+
+Both plans still touch three units, but range requests and bytes are halved: 3 requests and 192 versus 48 bytes. Useful bytes fall to 16, so amplification stays 12× versus 3×.
+</details>
+
+<details>
+<summary>Why might a 4-row unit lose to a 16-row unit on a full scan?</summary>
+
+Both move the same raw bytes in the model, but smaller units require four times as many logical range requests and decoding setups. Real compression and coalescing can change the outcome further.
+</details>
+
+<details>
+<summary>What is the difference between a Vortex layout and an array encoding?</summary>
+
+A layout locates and schedules stored segments, including column and row partitions. The encoding describes the representation and supported operations on a logical array. A layout need not dictate a single encoding.
+</details>
+
+<details>
+<summary>A trainer reads five columns out of 5,000. What should you measure before concluding that Nimble wins?</summary>
+
+Cold and warm metadata costs, actual streams requested including nested dependencies, bytes, request count, decode CPU, and end-to-end throughput against a tuned equivalent baseline. Also check the engine integration and format revisions.
+</details>
+
+## Further reading
+
+- Apache Parquet, [file layout](https://parquet.apache.org/docs/file-format/) and [PageIndex specification](https://github.com/apache/parquet-format/blob/master/PageIndex.md).
+- Lance, [file container](https://github.com/lance-format/lance/blob/main/docs/src/format/file/index.md), [encoding strategy](https://lance.org/format/file/encoding/) and [versioning](https://lance.org/format/file/versioning/).
+- Meta, [Nimble repository and design principles](https://github.com/facebookincubator/nimble) and [composable data management at Meta](https://engineering.fb.com/2024/05/22/data-infrastructure/composable-data-management-at-meta/).
+- Vortex, [arrays](https://docs.vortex.dev/concepts/arrays), [file format](https://docs.vortex.dev/specs/file-format), [layout strategy](https://docs.vortex.dev/concepts/file-format) and [DataFusion integration](https://docs.vortex.dev/developer-guide/integrations/datafusion).
+
+The important distinction is not old versus new: it is what a format lets the reader locate, how much must be decoded, and whether the engine can exploit the representation without changing the result.
