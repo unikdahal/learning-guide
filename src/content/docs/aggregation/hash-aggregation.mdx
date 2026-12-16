@@ -1,16 +1,254 @@
 ---
 title: "Hash aggregation"
-description: "Group keys into a hash table of accumulator states, update per batch, emit at the end."
+description: "Group unsorted rows into hash-table accumulator states, update them across batches and finalize one result per group."
 level: I
-status: planned
+status: published
 module: "09"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import HashAggregation from '@components/visuals/HashAggregation.astro';
+import Figure from '@components/Figure.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="09" slug="hash-aggregation" />
+## The question
+
+A billion sales arrive in arbitrary order. You want one total per store, not a billion sorted sales. How can the engine remember just the information needed for each store, even when rows for the same store occur in different batches?
+
+Hash aggregation answers this question by building a dictionary from grouping keys to aggregate **states**. It looks up each incoming key, creates a state on the first encounter and updates that same state on later encounters. It does not need to retain each input row for fixed-size aggregates such as integer SUM and COUNT.
+
+**Prerequisites:** [Grouping and aggregation semantics](/relational-model-and-sql/grouping-and-aggregation-semantics/), [NULL and three-valued logic](/relational-model-and-sql/null-and-three-valued-logic/) and the idea of a hash table. A record batch is a set of equal-length column arrays; its boundary is not a group boundary.
+
+## The idea
+
+Suppose the input has nullable integer columns `store` and `amount`. The query is:
+
+```sql
+SELECT store, SUM(amount), COUNT(amount), COUNT(*)
+FROM sales
+GROUP BY store;
+```
+
+The SQL meaning is to partition the input bag by grouping-key equality, then reduce each group. Hash aggregation is one physical implementation. A sort-based aggregate could return the same relation. Neither SQL nor the hash algorithm guarantees result order; add ORDER BY if order matters.
+
+<Figure caption="A blocking final hash aggregate retains states rather than complete rows. The input is consumed before final rows are produced.">
+  <svg class="qe-diagram" width="350" viewBox="0 0 350 254" role="img" aria-label="Two input batches flow into hash and key comparison, then persistent group states, then final output">
+    <g class="build"><rect class="qe-batch" x="15" y="8" width="148" height="36" rx="5" /><text x="89" y="30" text-anchor="middle">Batch 1</text><rect class="qe-batch" x="187" y="8" width="148" height="36" rx="5" /><text x="261" y="30" text-anchor="middle">Batch 2</text></g>
+    <path class="qe-edge build" d="M89 44 V54 H175 V72 M261 44 V54 H175" />
+    <path class="qe-edge build" d="M169 66 L175 72 L181 66" />
+    <rect class="qe-node" x="45" y="73" width="260" height="35" rx="5"/><text x="175" y="95" text-anchor="middle">Hash key → compare keys</text>
+    <path class="qe-edge probe" d="M175 108 V128 M169 122 L175 128 L181 122"/>
+    <g class="probe"><rect class="qe-batch" x="45" y="130" width="260" height="45" rx="5"/><text x="175" y="149" text-anchor="middle">Persistent group states</text><text x="175" y="165" text-anchor="middle">sum · valid count · row count</text></g>
+    <path class="qe-edge emit" d="M175 175 V210 M169 204 L175 210 L181 204"/>
+    <text class="qe-muted" x="185" y="195">End of input</text>
+    <g class="emit"><rect class="qe-batch" x="75" y="212" width="200" height="34" rx="5"/><text x="175" y="233" text-anchor="middle">One row per group</text></g>
+  </svg>
+</Figure>
+
+### Key lookup is not aggregation
+
+The hash function narrows the search; full key equality decides whether two rows belong to the same group. If two unequal keys hash to the same bucket, the table must keep separate entries. A hash collision must never merge different stores.
+
+A production table often maps a key to a dense group index and stores accumulators separately. With an array of sums, an array of counts and an array of validity information, a group index identifies the corresponding position in each array. Other layouts keep the states next to the keys. Both implement the same logical mapping.
+
+A group state for this example is the triple (sum, valid count, row count):
+
+| Operation | Sum state | Valid count | Row count |
+| --- | ---: | ---: | ---: |
+| Create group | 0 | 0 | 0 |
+| Non-NULL value v | add v | +1 | +1 |
+| NULL value | unchanged | unchanged | +1 |
+
+Finalization returns NULL for SUM when valid count is zero. Otherwise it returns the sum. A zero numeric sum is not the same as an absent sum. AVG would use the same sum and valid count, divide only when valid count is positive, and follow the engine's result type and rounding rules.
+
+### The invariant
+
+After processing any prefix of the input, exactly one state exists for every grouping key seen in that prefix. Its row count is the number of occurrences, its valid count is the number of non-NULL amounts and its sum is the sum of those amounts (zero internally when none exist).
+
+Initially the prefix is empty and the invariant holds trivially. A new key creates exactly one state; an existing key changes only its own state. A NULL amount still counts as an occurrence. Thus every update preserves the invariant. At end of input, finalization produces exactly the required grouped relation.
+
+## Worked example
+
+Use two batches with the following rows. The row ID is for tracing, not a grouping column.
+
+| Batch | Row | Store | Amount |
+| --- | --- | ---: | ---: |
+| 1 | r1 | 1 | 10 |
+| 1 | r2 | 5 | 7 |
+| 1 | r3 | 1 | NULL |
+| 2 | r4 | 5 | 3 |
+| 2 | r5 | NULL | 4 |
+| 2 | r6 | NULL | NULL |
+| 2 | r7 | 2 | NULL |
+
+For teaching only, use four buckets, hash a non-NULL integer with its nonnegative remainder modulo four, and send NULL keys to bucket zero. Resolve collisions by searching the chain for the full grouping key. In this model two NULL grouping keys match even though ordinary SQL equality between NULLs is UNKNOWN.
+
+Predict what happens at r2 before stepping forward. Then watch r3 and r4 update existing states, rather than allocate new groups. Switch scenarios to examine duplicates, a zero sum and empty input.
+
+<HashAggregation />
+
+The following trace records only the state changed by each operation. Every other state persists.
+
+| Row | Bucket | Action | Updated state (sum, valid, rows) |
+| --- | ---: | --- | --- |
+| r1 | 1 | insert key 1 | (10, 1, 1) |
+| r2 | 1 | collision; insert key 5 | (7, 1, 1) |
+| r3 | 1 | match key 1 | (10, 1, 2) |
+| r4 | 1 | match key 5 | (10, 2, 2) |
+| r5 | 0 | insert NULL key | (4, 1, 1) |
+| r6 | 0 | match NULL key | (4, 1, 2) |
+| r7 | 2 | insert key 2 | (0, 0, 1) |
+
+At the batch boundary after r3, only keys 1 and 5 exist. The second batch reuses those states and introduces two more. The final output, arranged here by key for readability, is:
+
+| Store | SUM(amount) | COUNT(amount) | COUNT(*) |
+| --- | ---: | ---: | ---: |
+| 1 | 10 | 1 | 2 |
+| 2 | NULL | 0 | 1 |
+| 5 | 10 | 2 | 2 |
+| NULL | 4 | 1 | 2 |
+
+The row counts add up to seven, valid counts to four, and non-NULL group sums to 24. These conservation checks are useful but insufficient alone: swapping two groups might preserve the totals while corrupting the result. Check each group as well.
+
+### From rows to vectorized batches
+
+The example exposes one row at a time so the state transitions are visible. A batch-oriented implementation can divide the same work into loops:
+
+1. Evaluate grouping expressions and hash the keys for the batch.
+2. Resolve hash-table lookups, allocating new group indexes as needed.
+3. Produce a group-index vector. For our first batch, assuming insertion-order indexes, it is [0, 1, 0].
+4. Evaluate aggregate arguments and update the accumulator arrays at those indexes.
+5. Reuse the table and arrays for the next batch. The second batch maps to [1, 2, 2, 3].
+
+<Figure caption="Three rows map to two dense group indexes. The same index can appear multiple times in a batch.">
+  <svg class="qe-diagram" width="340" viewBox="0 0 340 198" role="img" aria-label="Rows r1, r2 and r3 map to group indexes 0, 1 and 0, then update states for keys 1 and 5">
+    <g class="build"><rect class="qe-batch" x="9" y="8" width="100" height="32" rx="4"/><text x="59" y="28" text-anchor="middle">r1: 1, 10</text><rect class="qe-batch" x="120" y="8" width="100" height="32" rx="4"/><text x="170" y="28" text-anchor="middle">r2: 5, 7</text><rect class="qe-batch" x="231" y="8" width="100" height="32" rx="4"/><text x="281" y="28" text-anchor="middle">r3: 1, NULL</text></g>
+    <path class="qe-edge build" d="M59 40 V64 M170 40 V64 M281 40 V64"/>
+    <rect class="qe-node" x="9" y="65" width="322" height="34" rx="4"/><text x="59" y="86" text-anchor="middle">index 0</text><text x="170" y="86" text-anchor="middle">index 1</text><text x="281" y="86" text-anchor="middle">index 0</text>
+    <path class="qe-edge probe" d="M59 99 V125 H87 V143 M281 99 V116 H87 V143 M170 99 V133 H253 V143"/>
+    <path class="qe-edge probe" d="M81 137 L87 143 L93 137 M247 137 L253 143 L259 137"/>
+    <g class="probe"><rect class="qe-batch" x="9" y="144" width="156" height="46" rx="4"/><text x="87" y="162" text-anchor="middle">0 · key 1</text><text x="87" y="179" text-anchor="middle">(10, 1, 2)</text><rect class="qe-batch" x="175" y="144" width="156" height="46" rx="4"/><text x="253" y="162" text-anchor="middle">1 · key 5</text><text x="253" y="179" text-anchor="middle">(7, 1, 1)</text></g>
+  </svg>
+</Figure>
+
+Repeated indexes require repeated updates. A naive vector scatter that writes each lane's independently computed sum to the same destination can lose contributions. Engines must account for conflicts between lanes, for instance by sequential indexed updates or by combining contributions before writing.
+
+## Correctness and boundaries
+
+<Aside type="caution" title="A hash is not a key, and zero is not NULL">
+Two distinct keys can hash identically. An all-NULL group still exists, but its SUM is NULL, not zero. Never use the sum itself as a validity flag.
+</Aside>
+
+- **Duplicate rows:** Every occurrence counts under bag semantics. DISTINCT aggregates require different state.
+- **NULL grouping keys:** NULLs belong to the same group for a single key. For composite keys, each corresponding field must be not distinct under the grouping semantics, including NULL positions. Equality and hashing must agree.
+- **Empty input:** A grouped query emits no groups. An ungrouped aggregate without GROUP BY instead emits a single row with COUNT zero and SUM NULL. GROUPING SETS can add other cases.
+- **Numeric limits:** Choose accumulator widths and overflow handling according to the SQL engine's type rules. Floating-point addition is not associative, so changes in update or merge order may affect rounding.
+- **Ordering:** Hash-table iteration and parallel scheduling may change output order. Order-sensitive aggregate functions need the appropriate ordering semantics.
+- **Large or skewed input:** A frequent key can concentrate work; many distinct keys grow the table. Resizing must preserve every group and state. Spilling requires retaining or merging all contributions, never discarding states.
+- **Variable-width and composite keys:** Store or reference stable key bytes, not transient buffers from a batch that will be reused. Type-specific comparison and canonicalization are necessary for collations and floating-point keys.
+
+## In real engines
+
+The following are dated implementation descriptions, not claims that every present release has an identical layout.
+
+**DataFusion 28.0.0.** The maintainers' [2023 implementation write-up](https://datafusion.apache.org/blog/2023/08/05/datafusion_fast_grouping/) describes the transition to group indexes and specialized state storage, removing per-group accumulator-object overhead for supported aggregates. Batch lookup and grouped updates are separated. Partial aggregation on independent streams is followed by hash repartitioning and final aggregation, allowing each destination to merge states for its assigned keys.
+
+**DuckDB, March 2022 design.** Its [parallel grouped aggregation article](https://duckdb.org/2022/03/07/aggregate-hashtable) explains a linear-probing table with an index array separate from payload blocks. Resizing rebuilds the lookup structure without moving all the key/state payloads. Stored hashes avoid repeatedly hashing expensive keys during resize. The four-bucket chained visual above deliberately does not model that physical layout.
+
+**Parallelism.** With the two example batches processed by separate workers, key 5 has partial states (7, 1, 1) and (3, 1, 1). Repartition by grouping key, then merge componentwise to obtain (10, 2, 2). Do not average partial averages without weighting by their valid counts. A final aggregate consumes state records rather than ordinary input amounts. In contrast, a single final hash aggregate consumes raw rows directly.
+
+These techniques are physical choices, not SQL semantics. A planner may choose a sorted, perfect-hash, spilling or adaptive implementation depending on its supported types, data properties and estimates.
+
+## Costs and trade-offs
+
+Let N be the number of input rows, G the number of distinct groups, K the average stored key bytes, A the bytes of fixed-size aggregate state and alpha the table load factor.
+
+With a suitable hash function and bounded load, expected lookup/update work is O(N) for fixed-width keys and constant-cost states, with O(G) finalization. Long keys add hash and comparison work; resizing is amortized but can cause latency spikes. In a pathological collision chain, a lookup can require O(G) comparisons and total work can reach O(NG).
+
+Memory for fixed-size states is O(G), not O(N). An illustrative separated layout needs about G times (K + A) payload bytes plus roughly (G / alpha) times the bucket-entry size. For G = 1,000,000, K = 8, A = 24, alpha = 0.75 and an 8-byte bucket entry, this is about 42.7 MB in decimal units before validity, allocation overhead, capacity rounding and scratch buffers. It is a model, not a measurement or an engine-specific estimate.
+
+| Input property | Likely effect |
+| --- | --- |
+| Few recurring groups | Small hot state; strong reduction |
+| Nearly unique keys | Many allocations or resizes; little row reduction |
+| Wide strings | Hashing, comparison and key storage cost grow |
+| Already grouped order | A streaming sorted aggregate may need only one group state |
+| State larger than memory budget | Partition/spill or another strategy is required |
+
+Random table access can be cache-miss dominated at high cardinality. Batch hashing amortizes dispatch, while dense group indexes may make accumulator storage more compact. Local partial aggregation reduces exchange bytes when repeated keys are common, but if every row is unique it may add CPU and state metadata without reducing row count. These are theoretical expectations, not measured speedups.
+
+## In Rust
+
+This standalone standard-library example models nullable signed 64-bit values and integer grouping keys. The standard HashMap handles collisions; unlike the visual, its bucket placement is unspecified. Checked i128 accumulation and checked u64 counts are explicit teaching policies, not a promise of any SQL dialect's overflow behavior.
+
+```rust title="hash_aggregation.rs"
+use std::collections::HashMap;
+
+type Row = (Option<i64>, Option<i64>);
+
+#[derive(Default, Clone, Copy)]
+struct State {
+    sum: i128,
+    valid: u64,
+    rows: u64,
+}
+
+fn aggregate(batches: &[&[Row]])
+    -> HashMap<Option<i64>, (Option<i128>, u64, u64)>
+{
+    let mut groups = HashMap::<Option<i64>, State>::new();
+    for batch in batches {
+        for &(key, amount) in *batch {
+            let s = groups.entry(key).or_default();
+            s.rows = s.rows.checked_add(1).expect("row overflow");
+            if let Some(v) = amount {
+                s.sum = s.sum.checked_add(i128::from(v))
+                    .expect("sum overflow");
+                s.valid = s.valid.checked_add(1)
+                    .expect("count overflow");
+            }
+        }
+    }
+    groups.into_iter().map(|(key, s)| {
+        (key, ((s.valid != 0).then_some(s.sum), s.valid, s.rows))
+    }).collect()
+}
+
+fn main() {
+    let b1 = [(Some(1), Some(10)), (Some(5), Some(7)),
+              (Some(1), None)];
+    let b2 = [(Some(5), Some(3)), (None, Some(4)),
+              (None, None), (Some(2), None)];
+    let actual = aggregate(&[&b1, &b2]);
+    assert_eq!(actual, HashMap::from([
+        (Some(1), (Some(10), 1, 2)),
+        (Some(5), (Some(10), 2, 2)),
+        (None, (Some(4), 1, 2)),
+        (Some(2), (None, 0, 1)),
+    ]));
+    assert_eq!(aggregate(&[&b1, &b2]), aggregate(&[&b2, &b1]));
+    assert!(aggregate(&[]).is_empty());
+    let zero = [(Some(1), Some(2)), (Some(1), Some(2)),
+                (Some(1), None), (Some(1), Some(-4))];
+    assert_eq!(aggregate(&[&zero])[&Some(1)], (Some(0), 3, 4));
+}
+```
+
+Save as hash_aggregation.rs and run `rustc --edition=2021 hash_aggregation.rs` followed by `./hash_aggregation`. Expected result: successful exit with no output; a failed assertion or checked overflow panics. The example is reviewed against the trace, not presented as a compiled benchmark.
+
+## Check yourself
+
+1. **Why are keys 1 and 5 separate despite both hashing to bucket 1?** Because the hash selects candidates and full grouping-key comparison decides membership.
+2. **If r7 changes to amount zero, what changes?** Its row count stays one; valid count becomes one and SUM becomes zero instead of NULL.
+3. **Why not clear the table after batch 1?** Key 5 occurs again in batch 2. Clearing would lose its previous contribution unless the engine emits a partial state and later merges it.
+4. **Which algorithm would you consider for sorted input with millions of distinct keys?** Streaming sort-based aggregation can avoid a large hash table if the ordering satisfies the grouping requirements.
+5. **If a worker reports AVG 10 over one value and another AVG 5 over two values, is the final AVG 7.5?** No. Merge sum and count: (10 + 10) / 3 = 20/3, subject to numeric type rules.
+
+**Takeaway:** Separate grouping lookup, state updates and finalization. Keep state across batches, compare full keys after hashing, and preserve aggregate validity. Performance depends as much on group cardinality and memory access as on the number of rows.
+
+### Further reading
+
+- Apache DataFusion maintainers, [Aggregating Millions of Groups Fast in Apache Arrow DataFusion 28.0.0](https://datafusion.apache.org/blog/2023/08/05/datafusion_fast_grouping/) (2023).
+- DuckDB maintainers, [Parallel Grouped Aggregation in DuckDB](https://duckdb.org/2022/03/07/aggregate-hashtable) (2022).
+- Graefe, [Query Evaluation Techniques for Large Databases](https://doi.org/10.1145/152610.152611) (1993), classic survey of physical query execution.
