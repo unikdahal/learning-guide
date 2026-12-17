@@ -2,15 +2,98 @@
 title: "Skipping partial aggregation adaptively"
 description: "Detecting when partial aggregation isn't reducing rows and passing data through."
 level: A
-status: planned
 module: "09"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 15
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="09" slug="skipping-partial-aggregation-adaptively" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import AdaptiveSkipPartialLab from '@components/visuals/aggregation/AdaptiveSkipPartialLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="09"
+  readTime="10 min"
+  lab="m09-aggregation/src/lib.rs"
+/>
+
+Two-phase aggregation (**Partial** → **Hash Shuffle** → **Final**) is the standard parallel plan for `GROUP BY`. When 10 million rows collapse into 500 countries, Partial shrinks shuffle traffic by **20,000×**.
+
+But what happens when a user runs `SELECT event_uuid, SUM(bytes) FROM logs GROUP BY event_uuid` where 95% of `event_uuid`s are unique? Without adaptation, the Partial operator:
+1. Hashes 10M UUIDs into a giant hash table that overflows L3 cache into DRAM.
+2. Allocates hundreds of megabytes of string keys and accumulators.
+3. Emits **9.5 million** partial rows anyway — achieving only a **1.05× reduction** — right before Final hashes all 9.5 million rows **all over again**!
+
+**Adaptive partial-aggregation skipping** (DataFusion's `SkipAggregationProbe`, Velox's `abandonPartialAggregation`, Trino's `PartialAggregationController`) detects this pathology at runtime and turns Partial into a **zero-overhead pass-through**!
+
+## The runtime state machine
+
+Every partial aggregation worker runs a tiny online monitor (`SkipAggregationProbe`) over two counters:
+- `input_rows`: total rows ingested into Partial so far.
+- `output_groups`: distinct groups currently in the partial hash table.
+
+The probe transitions cleanly through three states:
+
+1. **Warm-up (`input_rows < min_probe_rows`, e.g., 65,536 rows)**: Always hash normally so you don't make a premature decision from a single small batch (for example, a sorted batch whose first 2,048 rows happen to be unique before duplicates appear).
+2. **Evaluate reduction ratio**: Once `input_rows >= min_probe_rows`, compute:
+   $$\text{cardinality\_ratio} = \frac{\text{output\_groups}}{\text{input\_rows}}$$
+   - If `cardinality_ratio < skip_threshold` (typically `0.75`–`0.85`): Partial is genuinely reducing rows! Stay in normal hashing mode.
+   - If `cardinality_ratio >= skip_threshold`: Partial is wasting CPU and RAM! **Flush** the existing partial hash table downstream, **drop** the hash table memory back to 0 bytes, and enter **Bypass Mode**.
+3. **Bypass Mode**: Every subsequent input batch is wrapped into trivial 1-row partial states (e.g., `(key, sum=val, count=1)`) with **zero hashing and zero table lookups**, streaming straight into the hash-partitioned Final operator!
+
+## Interactive lab: watch the bypass threshold trigger
+
+Slide the distinct group count on 5M rows below to see where the distinct/input ratio crosses `0.75` and how many millions of redundant hash insertions adaptive bypass eliminates.
+
+<AdaptiveSkipPartialLab />
+
+## Avoiding the "sorted-input false alarm"
+
+What if the input table is sorted by `user_id`, and each user has 50 rows, *except* the first 100,000 rows happen to be bot traffic with 1 row per `user_id`? If Partial permanently abandons hashing at row 65,536, it misses the 50× reduction on the remaining 9.9M rows!
+
+Sophisticated engines (Trino and Velox) prevent permanent false alarms with **periodic re-probing** (or memory-flush backoff): after bypassing `N` batches (say, 1M rows), re-enable Partial briefly for 64K rows to test if the cardinality distribution shifted; if it's still near-unique, double the bypass window exponentially!
+
+## Check your understanding
+
+<details>
+<summary>1. Why does two-phase aggregation waste CPU when `distinct_groups / input_rows` is close to `1.0`?</summary>
+
+Partial hashes, allocates, and inserts nearly every input row into a large DRAM-resident hash table, only to emit almost the same number of rows to Final — which must hash and insert them all a second time.
+
+</details>
+
+<details>
+<summary>2. What must the Partial operator output in Bypass Mode so the downstream Final operator stays 100% unchanged?</summary>
+
+It converts each raw input row directly into a valid 1-row **intermediate aggregate state** (e.g., `AVG` emits `(val, 1)` for non-null values and `(0, 0)` for `NULL`), preserving the exact schema expected by Final's `merge()` phase.
+
+</details>
+
+<details>
+<summary>3. Why does the monitor wait for a warm-up window (e.g., 64K rows) before deciding to bypass?</summary>
+
+A tiny first batch (1K–2K rows) often has artificially high uniqueness even when the overall dataset has only 10K distinct groups. Waiting for ~64K rows gives a statistically reliable estimate of true local reduction.
+
+</details>
+
+<details>
+<summary>4. How does bypassing Partial also protect against OOM crashes?</summary>
+
+High-cardinality partial hash tables are one of the most common causes of worker memory pressure. Flushing and dropping the partial hash table immediately frees 100% of Partial's RAM and delegates spilling cleanly to the partitioned Final operator.
+
+</details>
+
+<details>
+<summary>5. Why is the skip threshold usually set around `0.75–0.85` rather than `0.99`?</summary>
+
+Even at `0.80` (a 1.25× reduction), the CPU cost of maintaining a DRAM-thrashing hash table in Partial usually outweighs the 20% reduction in Final/shuffle work — especially on fast local networks or single-node multi-core execution.
+
+</details>
+
+## Further reading
+
+- [Apache DataFusion `SkipAggregationProbe` Implementation](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/aggregates/struct.AggregateExec.html)
+- [Trino Blog: Adaptive Partial Aggregation](https://trino.io/blog/2020/10/20/adaptive-partial-aggregation.html)
+- [Meta Velox `abandonPartialAggregation` Design](https://facebookincubator.github.io/velox/develop/operators.html)

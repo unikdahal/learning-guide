@@ -2,15 +2,73 @@
 title: "Pushing predicates through joins"
 description: "Which predicates can move past inner and outer joins, and the outer-join cases where they can't."
 level: I
-status: planned
 module: "12"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="12" slug="pushing-predicates-through-joins" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import PredPushdownJoinLab from '@components/visuals/optimizer/PredPushdownJoinLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="12"
+  readTime="13 min"
+  lab="m12-logical-opt/src/lib.rs"
+/>
+
+Predicate pushdown is the highest-leverage rule in any query optimizer, yet pushing predicates past **outer joins** is also one of the most notorious sources of subtle wrong-result bugs in SQL engines.
+
+Before pushing a conjunct $P$ past a join $L \bowtie R$, the optimizer splits $P$ into three buckets based on referenced columns:
+- $P_L$: references only columns of $L$.
+- $P_R$: references only columns of $R$.
+- $P_{LR}$: references columns of both $L$ and $R$ (stays as a join filter).
+
+## The exact pushdown truth table
+
+1. **INNER JOIN (`L ⋈ R`)**:
+   - Both `WHERE` and `ON` predicates on $L$ push to $L$; both `WHERE` and `ON` predicates on $R$ push to $R$. Inner joins are completely symmetric.
+2. **LEFT OUTER JOIN (`L ⟕ R`)**:
+   - **`WHERE` predicate on $L$ (`P_L`)**: **SAFE** to push to $L$. Filtering out a left row before the join removes it from the output either way.
+   - **`ON` predicate on $R$ (`P_R`)**: **SAFE** to push to $R$. Removing non-matching right rows before the join still lets unmatched left rows appear with NULLs on the right.
+   - **`WHERE` predicate on $R$ (`P_R`)**: **UNSAFE** to push directly under `LEFT JOIN`! Suppose `l1` matched `r1` with `r1.status = 'CLOSED'`, and the query has `WHERE r.status = 'OPEN'`. If you wrongly pushed `r.status = 'OPEN'` to $R$ while keeping `LEFT JOIN`, `r1` disappears before the join, so `l1` now fails to match and **wrongly reappears as `(l1, NULL)`**! (Instead, if `P_R` is null-rejecting, the optimizer must first simplify `LEFT JOIN → INNER JOIN`, and *then* push `P_R` down!)
+   - **`ON` predicate on $L$ (`P_L`)**: **UNSAFE** to push to $L$! In `LEFT JOIN ... ON l.id = r.id AND l.tier = 'VIP'`, non-VIP left rows must *still* appear in the output with NULLs for $R$. Pushing `l.tier = 'VIP'` to $L$ would delete non-VIP rows completely!
+3. **FULL OUTER JOIN (`L ⟗ R`)**:
+   - Neither `ON` nor `WHERE` predicates can push directly without first simplifying the join type (if a `WHERE` predicate rejects NULLs on one or both sides).
+
+<PredPushdownJoinLab />
+
+## Check your understanding
+
+<details>
+<summary>1. Why is pushing a `WHERE` filter on the right table directly below a `LEFT OUTER JOIN` a wrong-result bug?</summary>
+If you filter out a right-side row before a `LEFT JOIN`, a left row that originally matched that right row (and would have been discarded by `WHERE`) instead becomes unmatched and wrongly reappears with `NULL`s on the right side.
+</details>
+
+<details>
+<summary>2. Why IS it safe to push a right-table predicate written in the `ON` clause of a `LEFT OUTER JOIN`?</summary>
+Because the `ON` clause only decides which right rows are eligible to match a left row; unmatched left rows are supposed to be emitted with `NULL`s either way, so filtering ineligible right rows early preserves exact semantics.
+</details>
+
+<details>
+<summary>3. Why can't a left-table predicate in the `ON` clause of a `LEFT OUTER JOIN` be pushed to the left table scan?</summary>
+Because left rows that fail the `ON` condition are still preserved by `LEFT OUTER JOIN` (padded with `NULL`s for the right side). Pushing that predicate to the left scan would drop those rows entirely.
+</details>
+
+<details>
+<summary>4. How does the optimizer eventually push a null-rejecting `WHERE r.amount > 100` past a `LEFT OUTER JOIN`?</summary>
+In two steps: first, outer-join simplification proves `r.amount > 100` rejects NULL-padded rows and converts `LEFT OUTER JOIN` into `INNER JOIN`; second, standard inner-join pushdown safely pushes `r.amount > 100` down to the right scan.
+</details>
+
+<details>
+<summary>5. What happens to a predicate like `l.price + r.tax > 100` that references both sides of a join?</summary>
+It cannot push below either individual scan because it needs columns from both sides; it remains attached to the join (or as a post-join filter) until both inputs meet.
+</details>
+
+## Further reading
+
+- César Galindo-Legaria and Arnon Rosenthal, *Outerjoin Simplification and Reordering for Query Optimization* (ACM TODS, 1997).
+- Apache DataFusion, `PushDownFilter` rule (`datafusion-optimizer/src/push_down_filter.rs`).
+- PostgreSQL Planner, `distribute_qual_to_rels` (`src/backend/optimizer/plan/initsplan.c`).

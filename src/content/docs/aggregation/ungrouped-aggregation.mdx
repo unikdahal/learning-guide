@@ -2,15 +2,112 @@
 title: "Ungrouped aggregation"
 description: "Aggregating a whole input into one row, vectorized and in parallel."
 level: B
-status: planned
 module: "09"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="09" slug="ungrouped-aggregation" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import UngroupedAggLab from '@components/visuals/aggregation/UngroupedAggLab.astro';
+
+<ArticleMeta
+  level="B"
+  module="09"
+  readTime="10 min"
+  lab="m09-aggregation/src/lib.rs"
+/>
+
+When a query has **no `GROUP BY` clause** — such as `SELECT COUNT(*), SUM(amount), MIN(ts), MAX(ts) FROM orders WHERE status = 'PAID'` — the entire table collapses into **a single output row**.
+
+Because there is no grouping key, an ungrouped aggregation needs **zero hash table**, **zero hashing**, and **zero random memory access**. It should run at pure L1/DRAM sequential scan bandwidth (20–50 GB/s per socket). Yet two subtle issues routinely make naive implementations 10× slower or subtly wrong: **loop-carried dependency stalls** and **empty-input SQL semantics**.
+
+## Vectorizing ungrouped reductions (breaking dependency chains)
+
+Look at a naive scalar sum loop:
+```rust
+let mut acc: i64 = 0;
+for &x in values {
+    acc += x;
+}
+```
+Every iteration depends on the previous iteration's `acc`. Even if an `ADD` instruction has 1-cycle latency, modern CPUs can retire **3–4 additions per cycle** — and with AVX2 (`256-bit`, four `i64` lanes) or AVX-512 (`512-bit`, eight `i64` lanes), they can retire **16–32 additions per cycle**!
+
+To saturate the CPU's execution ports:
+1. **SIMD lane accumulators**: Maintain 4 (or 8) parallel SIMD vector accumulators (`v0, v1, v2, v3`) so independent additions overlap across execution ports.
+2. **Branchless null handling**: For nullable Arrow arrays, avoid `if is_valid(i)` inside the inner loop! Either:
+   - Fast-path when `null_count == 0`: skip the validity bitmap completely and run raw SIMD `vpaddq` / `vaddpd`.
+   - When `null_count > 0`: multiply or bitwise-AND each lane with a validity mask (`val & mask` for `SUM`, `popcnt(validity_word)` for `COUNT(col)`).
+3. **Horizontal combine once per batch**: Only after the loop finishes do you horizontally sum the SIMD lanes into a single scalar `AggState`.
+
+## Parallel execution with zero lock contention
+
+With $T$ worker threads scanning morsels of the input:
+- Each thread allocates its own **thread-local `AggState`** (padded to a 64-byte cache line to avoid false sharing!).
+- Workers run at full SIMD speed with **zero atomics and zero locks** during the entire scan.
+- At EOF, a single combine step merges the $T$ thread-local states (`for s in locals { final_state.merge(s); }`) in under a microsecond.
+
+## Interactive lab: SIMD lanes × thread-local parallel scaling
+
+Adjust worker thread count and SIMD lane width on 10M rows below to see how cleanly ungrouped aggregation scales when lock contention and hash-table lookups are eliminated.
+
+<UngroupedAggLab />
+
+## The empty-input SQL edge case (`0 rows` → `1 row`!)
+
+Here is the #1 correctness bug in hand-rolled ungrouped aggregators: **What must `SELECT COUNT(*), SUM(x) FROM empty_table` return?**
+
+- **With `GROUP BY k`**: An empty input produces **0 output rows** (no groups were observed).
+- **Without `GROUP BY`**: An empty input **MUST still emit 1 output row**: `(0, NULL)`!
+  - `COUNT(*)` and `COUNT(x)` return `0`.
+  - `SUM(x)`, `AVG(x)`, `MIN(x)`, `MAX(x)` return `NULL`.
+
+Even trickier: `SELECT SUM(x) FROM t WHERE 1 = 0 HAVING COUNT(*) > 0` starts by generating that 1 row `(NULL, count=0)`, and then the `HAVING` filter removes it, yielding 0 rows!
+
+## Floating-point associativity note
+
+For integers (`i64`/`i128`), addition is strictly associative, so SIMD + multi-threaded reduction produces the **exact bit-identical** sum every time. For `f64`, `(a + b) + c` can differ in the last ULP from `a + (b + c)`. Analytical engines intentionally accept parallel `f64` reduction for speed (or use fixed-point `DECIMAL(38, s)` backed by `i128` whenever exact financial reproducibility is required).
+
+## Check your understanding
+
+<details>
+<summary>1. What must `SELECT COUNT(*), SUM(amount) FROM orders WHERE 1 = 0` return in SQL?</summary>
+
+It must return **exactly 1 row**: `(0, NULL)`. Unlike a `GROUP BY` query (which emits 0 rows on empty input), an ungrouped aggregate always produces 1 row initialized to each aggregate's empty state.
+
+</details>
+
+<details>
+<summary>2. Why does unrolling into 4 independent SIMD vector accumulators run faster than a single scalar accumulator?</summary>
+
+A single accumulator creates a loop-carried dependency chain where each addition waits for the previous one to complete. Multiple SIMD accumulators expose instruction-level and data-level parallelism across all CPU vector ALU ports.
+
+</details>
+
+<details>
+<summary>3. How can an engine compute `COUNT(col)` on a nullable Arrow column without branching per row?</summary>
+
+An Arrow column stores validity in a packed 1-bit-per-row bitmap. Computing `COUNT(col)` over 64 rows at a time is literally a single hardware `POPCNT` instruction on each `u64` word of the validity bitmap!
+
+</details>
+
+<details>
+<summary>4. Why should per-thread `AggState` structs be aligned/padded to 64 bytes in a parallel ungrouped scan?</summary>
+
+If Thread 0's `AggState` and Thread 1's `AggState` sit adjacent on the same 64-byte cache line, every update by Thread 0 invalidates Thread 1's L1 cache line ("false sharing"), destroying multi-core scaling.
+
+</details>
+
+<details>
+<summary>5. Why do financial queries prefer `DECIMAL(p, s)` (backed by `i128`) over `FLOAT64` for parallel `SUM`?</summary>
+
+Integer `i128` addition is exact and strictly associative, guaranteeing identical penny-exact totals regardless of SIMD lane order or thread scheduling, whereas `f64` rounding can vary by a few ULPs across parallel merge orders.
+
+</details>
+
+## Further reading
+
+- [Arrow-rs `compute::kernels::aggregate` SIMD Reductions](https://docs.rs/arrow-arith/latest/arrow_arith/aggregate/index.html)
+- [DuckDB: Ungrouped Vectorized Aggregates](https://duckdb.org/docs/sql/aggregates.html)
+- [Intel Intrinsics Guide: `_mm256_add_epi64` and `POPCNT`](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html)

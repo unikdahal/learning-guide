@@ -2,15 +2,100 @@
 title: "K-way merge with tournament trees"
 description: "Loser trees for merging many runs with fewer comparisons."
 level: A
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="k-way-merge-with-tournament-trees" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TournamentTreeLab from '@components/visuals/sorting/TournamentTreeLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="10"
+  readTime="11 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+During Phase 2 of external merge sort (or when merging $K$ pre-sorted Parquet files / sorted partitions), the engine must repeatedly pick the smallest next row among $K$ sorted streams.
+
+Most first implementations reach for a standard **binary min-heap** (`std::collections::BinaryHeap`). It works — and it is **2× slower than necessary**! Every time you pop the minimum element and push the next element from that same run, a binary heap sifts down from the root, performing **2 comparisons per level** (first comparing the left child vs. right child, then comparing the smaller child against the new element) for **$2 \log_2 K$ comparisons per output row**.
+
+A **Tournament Tree of Losers (Loser Tree)** cuts that comparison count strictly in half — to **exactly $\log_2 K$ comparisons per output row** — with simpler bottom-up traversal and better branch prediction!
+
+## How a Loser Tree works
+
+A loser tree for $K$ sorted runs (rounded up to a power of two) is a complete binary tree stored in a tiny flat array `tree[0..K]`:
+- `tree[0]` holds the **overall winner** (the run index with the smallest current key).
+- Every internal node `tree[1..K]` holds the **loser** (the *larger* key) of the match played at that node!
+
+### Advancing the winner in $\log_2 K$ comparisons
+
+When you emit the current smallest row from run `w = tree[0]` and pull the next row from run `w`:
+1. Start at `w`'s parent node `p = (K + w) / 2`.
+2. Walk straight up to the root (`while p > 0`):
+   - Compare `winner` (currently `w`) against the stored loser `tree[p]` — **only 1 comparison per level!**
+   - If `key[tree[p]] < key[winner]`, swap them (`std::mem::swap(&mut winner, &mut tree[p])`): the old loser advances as the new winner, and our old winner stays behind as the new loser!
+   - Move to `p /= 2`.
+3. Store the final surviving champion in `tree[0] = winner`.
+
+Notice why this beats a **winner tree** and a **binary heap**:
+- In a **winner tree**, advancing up the tree requires looking up your *sibling* node (`p ^ 1`) at every level.
+- In a **loser tree**, the opponent you need to compare against is **already sitting right inside your parent node `tree[p]`**! You never touch a sibling, and you perform **exactly 1 comparison per tree level**.
+
+## Interactive lab: binary heap vs. loser tree comparisons
+
+Scale the number of sorted runs $K$ below to see how many millions of key comparisons a loser tree eliminates per million merged rows.
+
+<TournamentTreeLab />
+
+## Prefix-key caching inside the loser tree
+
+When sort keys are variable-length strings or multi-column normalized keys, even $\log_2 K$ full `memcmp` calls can be expensive. Production loser trees (like Goetz Graefe's *Offset-Value Coding* or DataFusion's `SortPreservingMergeStream`) store an **8-byte key prefix** directly inside each node alongside the run index:
+- 95%+ of tree-node comparisons resolve in a single **1-cycle 64-bit integer compare** without dereferencing the full string or Arrow batch!
+- Only when two 8-byte prefixes tie does the engine fall back to comparing the full normalized key.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does a standard binary min-heap perform $2 \log_2 K$ comparisons per merged row whereas a loser tree performs $\log_2 K$?</summary>
+
+When sifting a replacement element down from the root of a binary heap, each level requires 1 comparison to find the smaller of the two children and a 2nd comparison to check whether the sifting element is smaller than that child. A loser tree walks bottom-up from the replaced leaf and compares against only the single opponent stored at each parent node.
+
+</details>
+
+<details>
+<summary>2. Why is a *loser* tree preferred over a *winner* tree in query engines?</summary>
+
+In a winner tree, climbing from a leaf to the root requires fetching the sibling node at each level (`idx ^ 1`) to find the opponent. In a loser tree, the opponent is already stored directly in the parent node `tree[p]`, halving index arithmetic and cache-line touches.
+
+</details>
+
+<details>
+<summary>3. How does a loser tree handle a run that hits EOF (exhausted stream)?</summary>
+
+An exhausted run is assigned a sentinel key $+\infty$ (larger than any real key). As it plays up the tree, it automatically loses every comparison and settles permanently into an internal node without shrinking or reallocating the tree.
+
+</details>
+
+<details>
+<summary>4. What is the total memory footprint of a loser tree merging $K = 64$ runs?</summary>
+
+Just `64` run indices (256 bytes) plus 64 cached 8-byte key prefixes (512 bytes) — less than **1 KB total**, fitting completely inside the CPU's L1 data cache!
+
+</details>
+
+<details>
+<summary>5. What happens when two runs have equal keys during a loser-tree merge — is tie-breaking deterministic?</summary>
+
+Yes: if you break equal-key ties by smaller `run_id`, the merge is strictly deterministic (and stable across runs generated in input order).
+
+</details>
+
+## Further reading
+
+- [Donald E. Knuth, *TAOCP Vol. 3*, §5.4.1 (Trees of Losers)](https://www-cs-faculty.stanford.edu/~knuth/taocp.html)
+- [Apache DataFusion `SortPreservingMergeStream` Loser Tree](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/sorts/sort_preserving_merge/struct.SortPreservingMergeExec.html)
+- [Goetz Graefe, *Offset-Value Coding for Fast Merging* (SIGMOD 2006)](https://dl.acm.org/doi/10.1145/1132960.1132964)

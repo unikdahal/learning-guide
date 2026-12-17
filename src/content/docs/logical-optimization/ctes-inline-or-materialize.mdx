@@ -2,15 +2,71 @@
 title: "CTEs: inline or materialize"
 description: "When to inline a CTE and when to compute it once and reuse it."
 level: A
-status: planned
 module: "12"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="12" slug="ctes-inline-or-materialize" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import CteMaterializeLab from '@components/visuals/optimizer/CteMaterializeLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="12"
+  readTime="11 min"
+  lab="m12-logical-opt/src/lib.rs"
+/>
+
+Common Table Expressions (`WITH cte AS (...) SELECT ...`) make complex analytical SQL readable, but they pose a classic optimizer dilemma: should the engine **inline** the CTE (copy-paste its subplan into every reference like a macro) or **materialize** it (compute it once into a temporary buffer/spool and read it multiple times)?
+
+Neither choice is universally better. PostgreSQL famously defaulted to *always materializing* CTEs for over a decade—making `WITH` an accidental "optimization fence" that blocked predicate pushdown and ruined query plans—until PostgreSQL 12 switched to **inlining single-use non-recursive CTEs by default** while adding explicit `MATERIALIZED` / `NOT MATERIALIZED` hints.
+
+## The fundamental trade-off
+
+1. **When Inlining Wins**:
+   - **Single-reference CTEs (`refCount = 1`)**: Almost always inline! Materializing adds write+read overhead with zero reuse, *and* blocks `PushDownFilter`, `OptimizeProjections`, and join reordering from crossing the CTE boundary.
+   - **Multi-reference CTEs with selective per-consumer filters**: Suppose `cte` scans 100M rows, Consumer 1 filters `WHERE region = 'APAC'` (2% of rows), and Consumer 2 filters `WHERE region = 'EMEA'` (3% of rows). Inlining pushes both filters into Parquet zone maps, scanning 5% total instead of materializing 100% of the table!
+2. **When Materializing Wins**:
+   - **Expensive multi-reference CTEs**: If a CTE runs a 5-way join + window function + heavy aggregation and is referenced 4 times with no selective pushdown filters, inlining executes that expensive pipeline 4 separate times! Materializing computes it once and serves all 4 consumers from RAM or a local spill spool.
+   - **Non-deterministic / volatile CTEs**: If a CTE calls `RANDOM()` or `NOW()`, inlining would produce *different* random values in each reference—violating SQL's single-evaluation semantics! Volatile CTEs **must** be materialized.
+
+<CteMaterializeLab />
+
+## DAG plans vs. tree plans
+
+Most logical optimizers represent plans as **trees**, which makes inlining trivial (just clone the subtree) and materialization awkward (requiring a `Spool` / `Exchange` / `CTEScan` node referencing a shared `CTEDef` ID). Engines that support **DAG (Directed Acyclic Graph) physical plans** (Spark's `ReusedExchangeExec`, DuckDB's `CTE` materialization buffer, Snowflake's shared scan/spool) can decide cost-based CTE materialization *after* seeing whether per-consumer predicates actually shrink the scan.
+
+## Check your understanding
+
+<details>
+<summary>1. Why did PostgreSQL's pre-v12 "always materialize CTEs" rule frequently hurt performance?</summary>
+Because materialization acted as an optimization fence: outer `WHERE` filters, `LIMIT`s, and column pruning could not be pushed inside the CTE, forcing the engine to compute and buffer millions of unneeded rows.
+</details>
+
+<details>
+<summary>2. When can inlining a CTE referenced 3 times STILL be faster than materializing it once?</summary>
+When each of the 3 consumers applies a highly selective filter (or prunes different columns) that pushes down into Parquet row-group pruning or index lookups, making 3 tiny scans far cheaper than materializing the entire unfiltered CTE.
+</details>
+
+<details>
+<summary>3. Why MUST a CTE containing `RANDOM()` or side-effecting writes be materialized when referenced multiple times?</summary>
+Inlining would re-execute `RANDOM()` separately for each consumer, causing self-joins or multi-branch queries to observe inconsistent values that violate SQL's semantics.
+</details>
+
+<details>
+<summary>4. What is the main cost of materializing a large CTE?</summary>
+It breaks pipelining (acting as a full pipeline breaker), allocates memory (or spills to disk) for the entire intermediate result, and prevents downstream operators from pushing filters or projections across it.
+</details>
+
+<details>
+<summary>5. How do modern engines like PostgreSQL 12+ and DuckDB let engineers override the optimizer's CTE heuristic?</summary>
+Via explicit SQL syntax (`WITH cte AS MATERIALIZED (...)` or `WITH cte AS NOT MATERIALIZED (...)`) when the engineer knows a CTE is expensive to recompute or benefits from pushdown.
+</details>
+
+## Further reading
+
+- PostgreSQL 12 Release Notes & Planner Docs, *CTE Inlining (`MATERIALIZED` / `NOT MATERIALIZED`)*.
+- DuckDB Engineering Blog, *Materializing vs. Inlining CTEs in DuckDB*.
+- Ahmed El-Helw et al., *Optimization of Common Table Expressions in MPP Database Systems* (VLDB, 2015).

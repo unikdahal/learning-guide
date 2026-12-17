@@ -2,15 +2,78 @@
 title: "Memory-adaptive operators"
 description: "Operators that change strategy when memory is short instead of failing."
 level: A
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="memory-adaptive-operators" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import MemoryAdaptiveOpLab from '@components/visuals/memory/MemoryAdaptiveOpLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="11"
+  readTime="12 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+A naive query operator assumes one of two extremes: either the input always fits in RAM (fast, until it OOMs) or the input never fits in RAM (always writes temporary files to disk, paying a 10× I/O penalty even on tiny 5 MB inputs).
+
+**Memory-adaptive operators** get the best of both worlds: they start on the fastest in-memory path and **dynamically transition** to a spilling or external algorithm the moment a `MemoryReservation::try_grow` call fails.
+
+## The state machine of a memory-adaptive operator
+
+Consider the three classic pipeline breakers—hash join, hash aggregate, and sort—and how each adapts mid-execution without discarding work already done:
+
+1. **Adaptive Hash Join (Hybrid / Grace transition)**:
+   - Starts building an in-memory partitioned hash table (say, 16 or 32 logical partitions).
+   - If the entire build side fits inside `MemoryPool`, probe runs 100% in RAM with zero disk writes.
+   - The first time `try_grow` fails, the operator marks the largest resident partition(s) as **spilled**, flushes their buffered build batches to disk, calls `reservation.shrink(freed)`, and continues ingesting. During probe, rows hashing to resident partitions match immediately; rows hashing to spilled partitions append to per-partition probe spill files for Phase 2 replay.
+2. **Adaptive Hash Aggregate (In-Memory → Sort-Merge Spill)**:
+   - Maintains a vectorized `GroupValues` hash table and accumulator arrays in RAM.
+   - When `try_grow` fails, sorts the current partial aggregate states by group key, writes a sorted partial-aggregate run to disk, clears the hash table, and reclaims memory.
+   - After input finishes, a streaming K-way sort-merge combines the spilled runs with the final in-memory state using `merge_batch`.
+3. **Adaptive External Sort**:
+   - Buffers unsorted batches in RAM. If input ends before hitting the budget, sorts in memory in a single pass.
+   - If `try_grow` fails, sorts the buffered batches, writes one sorted run file to disk, clears the buffer, and finishes with a tournament-tree K-way merge.
+
+<MemoryAdaptiveOpLab />
+
+## Why mid-flight adaptation beats optimizer-only choices
+
+Query optimizers routinely misestimate cardinalities after two or three joins by **10× to 1,000×**. Relying on the planner to pick "in-memory hash join" vs. "external sort-merge join" ahead of time is brittle: an underestimate crashes the query, while a conservative overestimate forces unnecessary disk I/O. Runtime memory adaptation makes the operator **self-healing** regardless of how wrong the planner's row estimate was.
+
+## Check your understanding
+
+<details>
+<summary>1. Why is an always-external operator a poor default even though it never OOMs?</summary>
+Because most analytical sub-queries and filtered intermediate results fit comfortably in RAM. Unconditionally serializing and reading back spill files burns disk bandwidth and CPU compression cycles on queries that could finish in milliseconds in memory.
+</details>
+
+<details>
+<summary>2. How does a hybrid hash join avoid throwing away work when memory runs out mid-build?</summary>
+By partitioning incoming build rows by hash from the start. When the memory cap is hit, it spills only a subset of partitions to disk and keeps the remaining partitions resident in RAM so their probe phase still executes without touching disk.
+</details>
+
+<details>
+<summary>3. Why does a spilling hash aggregate sort its partial states before writing them to disk?</summary>
+Sorting each spilled chunk by group key allows the final phase to perform a single streaming K-way merge across all spill files, combining duplicate keys with $O(K)$ memory instead of needing another giant hash table.
+</details>
+
+<details>
+<summary>4. What happens if a single spilled hash-join partition is still larger than the memory budget during replay?</summary>
+The operator must trigger **recursive partitioning** using a second independent hash seed (or fall back to sort-merge / block nested loop for extreme single-key skew where all rows share the exact same join key).
+</details>
+
+<details>
+<summary>5. Why can't the query optimizer alone eliminate the need for memory-adaptive operators?</summary>
+Cardinality estimates degrade exponentially across joins and correlated predicates. Even a well-tuned cost-based optimizer can underestimate intermediate memory by 100×, so runtime operators must adapt dynamically when actual bytes diverge from estimates.
+</details>
+
+## Further reading
+
+- Goetz Graefe, *Query Evaluation Techniques for Large Databases* (ACM Computing Surveys, 1993) — Hybrid Hash Join and dynamic destaging.
+- Apache DataFusion, *Spillable `GroupedHashAggregateStream` and `ExternalSorter` implementations*.
+- DuckDB Blog, *Out-of-Core Hash Aggregation and Hash Joins in DuckDB*.

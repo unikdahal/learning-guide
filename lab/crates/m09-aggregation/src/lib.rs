@@ -1,4 +1,5 @@
-//! Module 09 executable models: hash, partial/final, vectorized aggregation, HyperLogLog, and quantile compaction.
+//! Module 09 executable models: hash, partial/final, sort-based, vectorized aggregation,
+//! ROLLUP grouping-set expansion, HyperLogLog, and quantile compaction.
 
 use std::collections::HashMap;
 
@@ -59,6 +60,43 @@ pub fn vectorized_sum_count(
         states[gid].add_row(val);
     }
     unique_keys.into_iter().zip(states).collect()
+}
+
+/// Streaming O(1)-memory sort-based aggregation over a pre-sorted `(key, value)` slice.
+pub fn sort_based_sum_sorted(rows: &[(i64, Option<i64>)]) -> Vec<(i64, AggState)> {
+    let mut out = Vec::new();
+    let mut current: Option<(i64, AggState)> = None;
+    for &(k, v) in rows {
+        match &mut current {
+            Some((ck, st)) if *ck == k => st.add_row(v),
+            Some(_) => {
+                if let Some(done) = current.take() {
+                    out.push(done);
+                }
+                let mut st = AggState::default();
+                st.add_row(v);
+                current = Some((k, st));
+            }
+            None => {
+                let mut st = AggState::default();
+                st.add_row(v);
+                current = Some((k, st));
+            }
+        }
+    }
+    if let Some(done) = current {
+        out.push(done);
+    }
+    out
+}
+
+/// Expand a 2-column row `(a, b)` into `ROLLUP(a, b)` keys with `(key_a, key_b, grouping_id)`.
+pub fn expand_rollup_keys(a: Option<i64>, b: Option<i64>) -> [(Option<i64>, Option<i64>, u8); 3] {
+    [
+        (a, b, 0b00),       // detail (a, b)
+        (a, None, 0b01),    // subtotal (a)
+        (None, None, 0b11), // grand total ()
+    ]
 }
 
 /// 16-register HyperLogLog sketch with idempotent parallel merge (`max`) and Linear Counting correction.
@@ -138,6 +176,24 @@ mod tests {
         assert_eq!(res[0].1.finalize_sum(), Some(0)); // key 1: 10 + (-10) = 0 (NOT NULL)
         assert_eq!(res[1].1.finalize_sum(), None); // key 2: all NULL
         assert_eq!(res[2].1.finalize_sum(), Some(5)); // NULL key
+    }
+
+    #[test]
+    fn sort_based_streaming_agg_matches_grouped_sums() {
+        let sorted = [(1, Some(10)), (1, Some(5)), (2, None), (3, Some(7))];
+        let res = sort_based_sum_sorted(&sorted);
+        assert_eq!(res.len(), 3);
+        assert_eq!(res[0].1.finalize_sum(), Some(15));
+        assert_eq!(res[1].1.finalize_sum(), None);
+        assert_eq!(res[2].1.finalize_sum(), Some(7));
+    }
+
+    #[test]
+    fn rollup_expansion_disambiguates_real_nulls_with_grouping_id() {
+        let expanded = expand_rollup_keys(None, None);
+        assert_eq!(expanded[0], (None, None, 0)); // real NULL data
+        assert_eq!(expanded[1], (None, None, 1)); // subtotal
+        assert_eq!(expanded[2], (None, None, 3)); // grand total
     }
 
     #[test]

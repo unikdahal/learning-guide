@@ -2,15 +2,95 @@
 title: "External merge sort"
 description: "Generating sorted runs, spilling them, and merging back."
 level: I
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="external-merge-sort" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ExternalMergeSortLab from '@components/visuals/sorting/ExternalMergeSortLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="10"
+  readTime="11 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+When `ORDER BY` must sort a 20 GB dataset under a 256 MB memory limit, you cannot hold all rows in RAM at once. **External merge sort** solves out-of-core sorting in two cleanly separated phases: **run generation** (producing sorted chunks on disk) and **K-way merging** (streaming those sorted runs back in global order).
+
+Unlike hash-join spilling, external merge sort has **zero hash-skew cliffs** — every run has a strictly bounded size $\le M$, and merging runs is pure sequential disk I/O!
+
+## Phase 1: Sorted run generation
+
+1. Ingest incoming batches into an in-memory buffer until `MemoryPool` hits budget $M$ (e.g., 256 MB).
+2. Sort the buffered rows in memory (using normalized keys + MSB radix sort or `pdqsort`).
+3. Write the sorted run sequentially to a compressed temporary file `run_0.ipc` (LZ4/Zstd Arrow IPC or compact row blocks) and **free the in-memory buffer**.
+4. Repeat until EOF, producing $R = \lceil \text{InputSize} / M \rceil$ individually sorted runs on disk.
+
+*(Classic optimization: **Replacement Selection** using a min-heap can generate runs averaging $2M$ bytes on random data — and even larger on partially sorted data — though modern vectorized engines prefer simple sort-and-flush because batch radix sort runs 5–10× faster on CPU than per-row heap updates.)*
+
+## Phase 2: K-way merge
+
+Now you have $R$ sorted files `run_0 .. run_{R-1}` on disk and memory budget $M$:
+- Allocate one sequential read buffer of size $B$ (e.g., 256 KB–1 MB) per run, plus one output write buffer.
+- The maximum merge **fan-in** is $K = \lfloor M / B \rfloor - 1$. With $M = 256\text{ MB}$ and $B = 1\text{ MB}$, you can merge up to **255 runs in a single pass** — sorting up to **$256\text{ MB} \times 255 \approx 65\text{ GB}$** in just **1 merge pass**!
+- If $R > K$, merge $K$ runs at a time into larger intermediate runs, taking $\lceil \log_K R \rceil$ merge passes total.
+- As the final merge pass emits sorted batches directly to the parent operator, delete each run file as soon as its stream hits EOF.
+
+## Interactive lab: calculate runs, merge passes, and disk I/O
+
+Adjust input size and memory budget below to observe how run count, merge passes, and total sequential disk I/O scale.
+
+<ExternalMergeSortLab />
+
+## Why external sort stays fast on modern NVMe SSDs
+
+- **100% sequential I/O**: Writing 256 MB runs and reading 1 MB chunks sequentially hits 3–7 GB/s on modern NVMe SSDs (versus <100 MB/s for random 4 KB page faults).
+- **Double-buffering / async prefetch**: While the CPU merges the current 1 MB buffer from `run_i`, an async I/O worker prefetches the next 1 MB block of `run_i` in the background, overlapping CPU merge and SSD read latency completely.
+- **LZ4 compression**: Compressing each run with LZ4 typically halves SSD write and read volume while costing <5% CPU.
+
+## Check your understanding
+
+<details>
+<summary>1. With a 256 MB memory budget and 1 MB per-run read buffers, how large a dataset can external merge sort handle in a single merge pass?</summary>
+
+Each run holds ~256 MB, and 256 MB of RAM supports a fan-in of $K \approx 250$ simultaneous runs (leaving room for output buffers and heap metadata), allowing $250 \times 256\text{ MB} \approx \mathbf{64\text{ GB}}$ in a single merge pass!
+
+</details>
+
+<details>
+<summary>2. Why do modern vectorized engines usually prefer batch sort-and-flush over classic Replacement Selection during Phase 1?</summary>
+
+Replacement Selection generates ~2× longer runs on random inputs, but it runs one row at a time through a pointer-heavy priority queue. On modern CPUs and NVMe SSDs, vectorized MSB radix sort over a 256 MB batch is 5–10× faster and already keeps merge passes at 1 for multi-gigabyte datasets.
+
+</details>
+
+<details>
+<summary>3. Why is external merge sort completely immune to key skew compared to spilling hash joins?</summary>
+
+Run sizes are bounded strictly by raw memory bytes ($M$), not by hash-bucket distribution. Even if 90% of rows have the exact same sort key, every run is still $\le M$ bytes and merges smoothly in $O(K)$ memory.
+
+</details>
+
+<details>
+<summary>4. What happens to the final merge pass's output I/O when feeding a downstream operator?</summary>
+
+The final merge pass does **not** write back to disk — it streams sorted batches straight into the parent operator (e.g., `LIMIT`, `Window`, or `SortMergeJoin`), saving an entire write+read pass.
+
+</details>
+
+<details>
+<summary>5. Why is choosing too small a read buffer $B$ (e.g., 4 KB) harmful even though it increases merge fan-in $K$?</summary>
+
+Tiny 4 KB reads turn sequential SSD scans into random IOPS-bound reads with high syscall overhead, collapsing SSD throughput from several GB/s down to tens of MB/s. Choosing $B = 256\text{ KB}\text{--}1\text{ MB}$ keeps fan-in high while saturating sequential NVMe bandwidth.
+
+</details>
+
+## Further reading
+
+- [Donald E. Knuth, *The Art of Computer Programming, Vol. 3: Sorting and Searching* (§5.4 External Sorting)](https://www-cs-faculty.stanford.edu/~knuth/taocp.html)
+- [Apache DataFusion `ExternalSorter` Architecture](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/sorts/sort/struct.SortExec.html)
+- [DuckDB Blog: *External Sorting in DuckDB*](https://duckdb.org/2021/08/27/external-sorting.html)

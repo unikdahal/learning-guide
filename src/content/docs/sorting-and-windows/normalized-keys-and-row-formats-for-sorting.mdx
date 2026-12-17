@@ -2,15 +2,100 @@
 title: "Normalized keys and row formats for sorting"
 description: "Encoding multi-column keys into byte-comparable strings so comparisons become memcmp."
 level: A
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="normalized-keys-and-row-formats-for-sorting" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import NormalizedKeyLab from '@components/visuals/sorting/NormalizedKeyLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="10"
+  readTime="12 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+Sorting a columnar `RecordBatch` by `ORDER BY country ASC NULLS FIRST, revenue DESC, created_at ASC` directly over Arrow arrays is painfully slow: every single comparison inside quicksort must index three separate arrays, check three validity bitmaps, branch on `ASC`/`DESC`, and call type-specific comparators — easily costing **40–80 cycles per comparison**.
+
+Production engines (Apache Arrow's `arrow-row::RowConverter`, DuckDB's `SortingState`, Velox, ClickHouse) eliminate that entire interpretive overhead by converting multi-column sort keys into **byte-comparable normalized keys** once in a single vectorized pass before sorting. Once encoded, comparing *any* multi-column tuple — regardless of how many columns, types, `NULL`s, or `ASC`/`DESC` flags it has — becomes a single **unsigned `memcmp`** (and directly unlocks **MSB radix sort**!).
+
+## Encoding rules that preserve order under unsigned `memcmp`
+
+To make unsigned lexicographic byte comparison (`a.cmp(b)` on `&[u8]`) match exact SQL sort order:
+
+1. **Null sentinel prefix byte**: Every nullable column starts with 1 byte:
+   - `NULLS FIRST`: `0x00` for `NULL`, `0x01` for non-null.
+   - `NULLS LAST`: `0x01` for non-null, `0x02` for `NULL` (or `0x00` non-null, `0xFF` null).
+   - If the value is `NULL`, emit zero payload bytes (or fixed zeros for fixed-width rows) — `memcmp` immediately resolves `NULL` vs. non-null on byte 0!
+2. **Signed integers (`i32`, `i64`)**:
+   - Flip the sign bit (`(x as u64) ^ (1 << 63)`), then write in **big-endian** byte order (`to_be_bytes()`).
+   - Why? In two's complement, `-1` is `0xFFFF...FFFF` (larger as unsigned than `0`!). Flipping the MSB maps `i64::MIN` → `0x0000...0000`, `0` → `0x8000...0000`, and `i64::MAX` → `0xFFFF...FFFF` — strictly monotonic!
+3. **IEEE 754 floats (`f32`, `f64`)**:
+   - Positive floats (sign bit `0`): flip only the sign bit (`bits ^ (1 << 63)`).
+   - Negative floats (sign bit `1`): flip **all** 64 bits (`!bits`) because IEEE 754 is sign-magnitude, so more-negative floats have *larger* mantissas!
+   - Canonicalize `-0.0` to `+0.0` and all `NaN`s to one canonical quiet `NaN` before encoding.
+4. **Variable-length strings (`Utf8`)**:
+   - You **cannot** just concatenate raw string bytes — otherwise `("a", "bc")` and `("ab", "c")` both produce `"abc"`!
+   - Instead, encode strings in fixed-size chunks (e.g., 32 bytes in Arrow `RowConverter`) with a continuation byte (`0xFF` = more blocks follow, `len` = final block) or escape `0x00` bytes (`0x00` → `0x00 0x01`, terminator `0x00 0x00`).
+5. **`DESC` (descending order)**:
+   - Simply **bitwise-invert (`!b` / `b ^ 0xFF`) every encoded byte** of that column! Unsigned `memcmp` immediately reverses the order with zero branching!
+
+## Interactive lab: inspect normalized `i64` bytes under `ASC` and `DESC`
+
+Slide through negative and positive signed integers and toggle `DESC` below to see how sign-bit flipping and bitwise inversion produce `memcmp`-comparable big-endian hex keys.
+
+<NormalizedKeyLab />
+
+## Fixed-width prefix + payload pointer trick
+
+In a query like `SELECT * FROM events ORDER BY ts DESC, user_id ASC`, the `events` table may have 30 columns (500 bytes/row), while the normalized sort key is only 16 bytes! Never drag all 500 bytes around during swaps:
+- Build a compact array of `(normalized_key_bytes, row_index: u32)` (20 bytes/entry).
+- Sort that compact array at L2/L3 cache speed via radix sort or `pdqsort` with `memcmp`.
+- At the very end, materialize the sorted `RecordBatch` in one sequential pass using Arrow `take(batch, &sorted_row_indices)`.
+
+## Check your understanding
+
+<details>
+<summary>1. Why must signed integers flip their most-significant (sign) bit before big-endian encoding for unsigned `memcmp`?</summary>
+
+In two's complement, negative integers have MSB `1` (e.g., `-1` = `0xFFFF...FFFF`), which unsigned `memcmp` would wrongly sort *after* positive integers (`+1` = `0x0000...0001`). Flipping the sign bit maps `i64::MIN` to `0x0000...0000` and `i64::MAX` to `0xFFFF...FFFF`.
+
+</details>
+
+<details>
+<summary>2. Why do negative IEEE 754 floats flip *all* bits while positive floats flip only the sign bit?</summary>
+
+IEEE 754 floats use sign-magnitude representation, not two's complement: `-10.0` has a *larger* exponent/mantissa bit pattern than `-1.0`. Flipping all bits reverses the order among negative numbers while placing all of them below `0.0`.
+
+</details>
+
+<details>
+<summary>3. How does a normalized-key encoder support `DESC` on one column without changing the sort comparator?</summary>
+
+It bitwise-inverts (`byte ^ 0xFF`) every encoded byte of that column's key. Unsigned `memcmp` then sorts that column in exact descending order with zero runtime branches.
+
+</details>
+
+<details>
+<summary>4. Why can't you simply concatenate two variable-length string columns without a delimiter or block framing?</summary>
+
+Without framing, `("a", "bc")` and `("ab", "c")` produce the identical byte string `"abc"`, and `"a"` vs `"aa"` can compare incorrectly against the next column's prefix byte. Null-escaped terminators or Arrow's 32-byte continuation blocks preserve exact lexicographic order.
+
+</details>
+
+<details>
+<summary>5. Why is sorting `(normalized_key, row_id)` followed by a single `take()` pass much faster than sorting full 500-byte rows in place?</summary>
+
+Packing only the 16-byte key + 4-byte `row_id` fits 25× more entries in L2/L3 cache and moves 25× fewer bytes on every swap during the $O(N \log N)$ sort, touching the wide payload columns only once at the end.
+
+</details>
+
+## Further reading
+
+- [Apache Arrow Rust `arrow-row::RowConverter` Design Blog](https://arrow.apache.org/blog/2022/11/07/multi-column-sorts-in-arrow-rust-part-1/)
+- [Goetz Graefe, *Implementing Sorting in Database Systems* (ACM Computing Surveys, 2006)](https://dl.acm.org/doi/10.1145/1132960.1132964)
+- [DuckDB: Binary Comparable Radix Sort Key Layout](https://duckdb.org/2021/08/27/external-sorting.html)

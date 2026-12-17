@@ -2,15 +2,96 @@
 title: "Top-K with heaps"
 description: "ORDER BY with LIMIT using a bounded heap instead of a full sort."
 level: I
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="top-k-with-heaps" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TopKHeapLab from '@components/visuals/sorting/TopKHeapLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="10"
+  readTime="10 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+One of the most common queries in analytics and dashboards is **`SELECT * FROM events ORDER BY latency_ms DESC LIMIT 100`**. If an engine executes `Sort` followed by `Limit` naively, it buffers and sorts all **100 million rows** (costing gigabytes of RAM, disk spilling, and $O(N \log N)$ comparisons) only to throw away 99,999,900 rows at the very end!
+
+Fusing `Sort + Limit K` into a **Top-K bounded heap** drops memory from **$O(N)$ to $O(K)$** (a few kilobytes, permanently inside L1 cache!) and cuts CPU work from $O(N \log N)$ to **$O(N + K \log K \ln(N/K))$** — often **20×–100× faster** with zero spilling.
+
+## Max-heap for `ASC`, Min-heap for `DESC`!
+
+The #1 bug when writing a Top-K heap is picking the wrong heap polarity:
+- For **`ORDER BY x DESC LIMIT K`** (keep the $K$ **largest** values): maintain a **MIN-heap** of size $K$! Why? The root of the min-heap is the **smallest** of your current top-$K$ winners — the exact "cutoff threshold" to beat.
+  - For each incoming row `v`: if `heap.len() == K` and `v <= heap.peek()` (the cutoff), **immediately discard `v` in 1 comparison!**
+  - Only if `v > heap.peek()` do you replace the root (`replace_root` — sift-down once, avoiding separate `pop` + `push`!) in $O(\log K)$ time.
+- For **`ORDER BY x ASC LIMIT K`** (keep the $K$ **smallest** values): maintain a **MAX-heap** of size $K$, so the root is the largest of your current $K$ smallest winners.
+
+## Why expected heap work is almost $O(N)$, not $O(N \log K)$
+
+On uniformly shuffled input of $N = 10{,}000{,}000$ rows and $K = 100$:
+- Row #101 has probability $100 / 101$ of entering the heap.
+- Row #$i$ has probability only $K / i$ of beating the current $K$-th best element!
+- Summing across all $N$ rows, the **expected number of heap insertions** is:
+
+$$\sum_{i=K+1}^{N} \frac{K}{i} \approx K \ln\left(\frac{N}{K}\right) \approx 100 \times \ln(100{,}000) \approx \mathbf{1{,}151 \text{ insertions out of 10,000,000 rows!}}$$
+
+**99.988% of rows are rejected at the root in 1 single comparison** — which can even be vectorized with SIMD (`values[i] > cutoff`) to scan 10M rows at pure memory bandwidth!
+
+## Interactive lab: Top-K bounded heap vs. full sort
+
+Vary `LIMIT K` on 10M rows below to compare comparison counts and memory savings between a bounded heap and a full sort.
+
+<TopKHeapLab />
+
+## Handling `OFFSET` and high-`K` crossover
+
+- **`LIMIT K OFFSET O`**: Simply run Top-$(K + O)$ with a bounded heap of size $K + O$, sort the final $K + O$ winners, and slice `[O..O+K]`.
+- **When does Top-K heap lose to full sort?** When $K$ is huge (e.g., `LIMIT 5_000_000` on 10M rows), $K$ no longer fits in L1/L2 cache and heap replacements happen constantly — at that point, a radix sort + slice beats a heap. Engines switch from `TopK` to `Sort` when $K$ exceeds a threshold (e.g., $K > 100{,}000$ or $K > 0.1 N$).
+
+## Check your understanding
+
+<details>
+<summary>1. Why does `ORDER BY score DESC LIMIT 10` use a **min-heap** rather than a max-heap?</summary>
+
+You need $O(1)$ access to the *weakest* of the current top-10 winners so you can immediately reject any incoming row smaller than it and evict it whenever a stronger row arrives. A min-heap puts that exact cutoff element at the root.
+
+</details>
+
+<details>
+<summary>2. Why does a Top-100 heap over 10M random rows perform only ~1,150 heap sift-downs instead of 10M?</summary>
+
+After the first few thousand rows, the root cutoff is already near the 99.99th percentile. Row $i$ beats the cutoff with probability $K / i$, so total expected replacements sum to $K \ln(N/K) \approx 1{,}151$.
+
+</details>
+
+<details>
+<summary>3. How do columnar engines vectorize Top-K over a 2,048-row Arrow batch once the heap is full?</summary>
+
+They broadcast the current root cutoff into a SIMD register and run a branchless vectorized filter (`col > cutoff`) over the batch. In 99%+ of batches, zero rows pass the filter and the heap is never touched at all!
+
+</details>
+
+<details>
+<summary>4. How does Top-K parallelize across $T$ worker threads?</summary>
+
+Each worker maintains its own private thread-local Top-K heap of size $K$ (zero contention!), then a tiny final merge combines the $T \times K$ local winners into the global Top-K in microseconds.
+
+</details>
+
+<details>
+<summary>5. How must a Top-K operator handle `ORDER BY ts DESC LIMIT 10 OFFSET 50`?</summary>
+
+It must maintain a bounded heap of size $K + O = 60$, sort those 60 winners at EOF, and drop the first 50 before emitting the final 10 rows.
+
+</details>
+
+## Further reading
+
+- [Apache DataFusion `TopK` Physical Operator](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/topk/struct.TopK.html)
+- [DuckDB Blog: *Top-N Optimization with Bounded Heaps*](https://duckdb.org/2021/08/27/external-sorting.html)
+- [Meta Velox `TopN` Operator Implementation](https://facebookincubator.github.io/velox/develop/operators.html)

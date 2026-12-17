@@ -2,15 +2,114 @@
 title: "Null-aware anti join"
 description: "Why NOT IN with NULLs needs special handling, and how engines implement it correctly."
 level: A
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="null-aware-anti-join" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import NullAwareAntiLab from '@components/visuals/joins/NullAwareAntiLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="08"
+  readTime="11 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+Few SQL constructs have caused more silent correctness bugs in query engines than `WHERE x NOT IN (SELECT y FROM R)`. At first glance, `NOT IN` looks identical to `NOT EXISTS (SELECT 1 FROM R WHERE R.y = L.x)` — so naive optimizers lower both to a standard `LEFT ANTI` hash join. That lowering is **wrong** whenever either `L.x` or `R.y` can be `NULL`.
+
+To execute `NOT IN` both **correctly** and in **$O(|L| + |R|)$** time (instead of falling back to an $O(|L| \times |R|)$ nested-loop join), modern engines (Oracle, DuckDB, Spark, Velox, DataFusion) implement a dedicated physical operator: the **Null-Aware Anti Join (NAAJ)**.
+
+## The three-valued logic trap
+
+By the SQL standard, `x NOT IN (y1, y2, ..., yn)` is defined as:
+
+$$\neg(x = y_1 \lor x = y_2 \lor \dots \lor x = y_n) \;\equiv\; (x \neq y_1) \land (x \neq y_2) \land \dots \land (x \neq y_n)$$
+
+Now evaluate all four `NULL` edge cases under SQL's three-valued logic (`TRUE`, `FALSE`, `UNKNOWN`):
+
+| Case | `R` (build side) | Probe value `L.x` | Result of `L.x NOT IN R` |
+| --- | --- | --- | --- |
+| **1. Empty build** | `{}` (0 rows) | `1` or `NULL` | **`TRUE`** (vacuously true — **even when `L.x IS NULL`**!) |
+| **2. Build has `NULL`** | `{2, NULL}` | `1`, `2`, or `NULL` | **`UNKNOWN` or `FALSE`** → **0 rows emitted for the entire query** |
+| **3. Probe is `NULL`, build non-empty** | `{2, 4}` | `NULL` | `NULL != 2 AND NULL != 4` → **`UNKNOWN`** → probe row dropped |
+| **4. Neither is `NULL`** | `{2, 4}` | `1` | `1 != 2 AND 1 != 4` → **`TRUE`** → probe row emitted |
+
+Look closely at **Case 1** vs **Case 3**: a `NULL` probe row *survives* if `R` is empty, and is *dropped* if `R` has even one non-null row. A standard `LEFT ANTI` join drops neither (it treats `NULL` as unmatched), so it fails Cases 2 and 3.
+
+## Interactive lab: compare `NOT IN` vs. `NOT EXISTS` under NULLs
+
+Toggle between `NOT IN` (Null-Aware Anti) and `NOT EXISTS` (Standard Anti) across three build-side states (`[2, NULL]`, `[2, 4]`, and `[]`) to observe short-circuiting and `NULL`-probe suppression.
+
+<NullAwareAntiLab />
+
+## How engines implement single-column NAAJ in $O(|L| + |R|)$
+
+During the **build phase** (consuming `R`), the NAAJ hash join tracks two tiny boolean flags alongside the hash table:
+- `build_is_empty: bool` (true iff 0 rows arrived from `R`)
+- `build_has_null: bool` (true iff any row in `R` had `R.y IS NULL`)
+
+Then, before probing a single row of `L`:
+1. **If `build_is_empty`**: short-circuit and pass **all** rows of `L` straight through (including `NULL`s) — zero hashing!
+2. **If `build_has_null`**: short-circuit and immediately return **0 rows** — you don't even need to scan `L`!
+3. **Otherwise** (`R` is non-empty and contains no `NULL`s): for each probe row `L.x`:
+   - If `L.x IS NULL`: drop it immediately (Case 3).
+   - Else: probe the hash table; emit `L` iff `L.x` is not found (Case 4).
+
+## Multi-column `NOT IN`: `(a, b) NOT IN (SELECT c, d FROM R)`
+
+Multi-column `NOT IN` is dramatically subtler! Consider `(1, NULL) NOT IN ((2, 3))`:
+- `(1 = 2) AND (NULL = 3)` evaluates to `FALSE AND UNKNOWN` = **`FALSE`**.
+- Therefore `NOT ((1, NULL) = (2, 3))` is **`TRUE`** — so `(1, NULL)` **matches nothing and must be emitted**!
+- By contrast, `(2, NULL) NOT IN ((2, 3))` evaluates `(2 = 2) AND (NULL = 3)` = `UNKNOWN`, so it must be **dropped**!
+
+Because a partial `NULL` tuple like `(2, NULL)` can be poisoned by `(2, 3)` (matching on column 1 while column 2 is `NULL`), you can no longer simply short-circuit on "any `NULL` in build." Production engines handle multi-column NAAJ by:
+- Separating build rows into **all-non-null** rows (stored in the hash table) and **has-some-null** rows (stored in a tiny side list).
+- Short-circuiting only if a build row is **all-`NULL`** (e.g., `(NULL, NULL)`).
+- Falling back to scanning the small **has-some-null** side list only for probe rows that didn't already match the main hash table (or when the probe row itself contains a `NULL`).
+
+## Check your understanding
+
+<details>
+<summary>1. Why does `SELECT * FROM L WHERE L.k NOT IN (SELECT R.k FROM R)` return zero rows if `R.k` contains a single `NULL`?</summary>
+
+`L.k NOT IN R` expands to a conjunction of inequalities `L.k != r1 AND L.k != r2 AND ... AND L.k != NULL`. Since `L.k != NULL` is always `UNKNOWN`, the `AND` chain can never evaluate to `TRUE`, so no row of `L` passes the `WHERE` filter.
+
+</details>
+
+<details>
+<summary>2. What must `L.k NOT IN (SELECT R.k FROM R)` return when `R` is completely empty and `L.k` is `NULL`?</summary>
+
+It must emit the `NULL` row from `L`! The empty conjunction is vacuously `TRUE` regardless of whether `L.k` is `NULL`. That is why NAAJ explicitly checks `build_is_empty` before dropping `NULL` probe keys.
+
+</details>
+
+<details>
+<summary>3. Why can a single-column NAAJ avoid scanning the entire probe table `L` when `build_has_null` is true?</summary>
+
+Because the build phase completes before probing begins. The moment the build phase observes any `NULL` key in `R`, the operator knows the final output is provably empty and can short-circuit to EOF without pulling a single batch from `L`.
+
+</details>
+
+<details>
+<summary>4. Why does `(1, NULL) NOT IN ((2, 3))` evaluate to `TRUE` while `(2, NULL) NOT IN ((2, 3))` evaluates to `UNKNOWN`?</summary>
+
+For `(1, NULL)` vs `(2, 3)`, the first column comparison `1 = 2` is already `FALSE`, and `FALSE AND UNKNOWN` is `FALSE`, whose negation is `TRUE`. For `(2, NULL)` vs `(2, 3)`, `2 = 2` is `TRUE`, so `TRUE AND UNKNOWN` is `UNKNOWN`, whose negation stays `UNKNOWN`.
+
+</details>
+
+<details>
+<summary>5. When can the optimizer safely skip NAAJ and use a cheaper standard `LEFT ANTI` join for `NOT IN`?</summary>
+
+When schema metadata or `IS NOT NULL` filters prove that both `L.k` and `R.k` are non-nullable (`NOT NULL` constraints). With zero `NULL`s possible on either side, `NOT IN` and `NOT EXISTS` are semantically identical.
+
+</details>
+
+## Further reading
+
+- [Apache Spark SQL: `NullAwareAntiJoin` (SPARK-32290) Design](https://issues.apache.org/jira/browse/SPARK-32290)
+- [Meta Velox: Null-Aware Anti Join Semantics](https://facebookincubator.github.io/velox/develop/anti-join.html)
+- [DuckDB: `ANTI` and `MARK` Join Null Handling](https://duckdb.org/docs/sql/expressions/subqueries.html)

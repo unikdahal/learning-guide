@@ -2,15 +2,122 @@
 title: "Memory pools and reservations"
 description: "Reserving before allocating, pools per query, and DataFusion's memory pool as a worked example."
 level: I
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="memory-pools-and-reservations" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import MemoryPoolLab from '@components/visuals/memory/MemoryPoolLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="11"
+  readTime="12 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+Knowing *why* an engine must manage its own memory is step one. Step two is designing the API that every memory-hungry operator (`HashJoinExec`, `AggregateExec`, `SortExec`, `WindowAggExec`) calls before touching a single megabyte of RAM.
+
+Apache DataFusion's **`MemoryPool` + `MemoryReservation`** design is an exceptionally clean, battle-tested blueprint: lightweight, lock-free on the fast path, RAII-safe via Rust's `Drop` trait, and flexible enough to support both greedy and fair-spill policies.
+
+## The golden rule: reserve *before* allocating
+
+Every large buffer growth in an operator follows a strict two-step protocol:
+
+```rust
+// 1. Ask the pool FIRST — before allocating!
+if reservation.try_grow(incoming_batch_bytes).is_err() {
+    // 2. Spill existing in-memory state to disk, freeing `freed` bytes
+    let freed = self.spill_to_disk()?;
+    reservation.shrink(freed);
+    // 3. Retry reservation now that headroom is reclaimed
+    reservation.try_grow(incoming_batch_bytes)?;
+}
+// 4. Only now allocate / push the batch into memory
+self.batches.push(batch);
+```
+
+And because `MemoryReservation` implements `Drop`:
+```rust
+impl Drop for MemoryReservation {
+    fn drop(&mut self) {
+        self.pool.release(self.size);
+    }
+}
+```
+Even if a query is **cancelled mid-flight** or an operator returns an early `Err(...)`, Rust's `Drop` automatically releases 100% of its reserved bytes back to the pool — making memory-accounting leaks structurally impossible!
+
+## `GreedyMemoryPool` vs. `FairSpillPool`
+
+DataFusion ships two built-in `MemoryPool` policies that illustrate the core trade-off in multi-operator arbitration:
+
+1. **`GreedyMemoryPool(limit)`**:
+   - Uses a single `AtomicUsize` tracking total reserved bytes across the pool.
+   - Grants every `try_grow(n)` on a first-come, first-served basis until `used + n > limit`.
+   - **Trap**: Suppose a query has a `HashJoin` (Op A) and an `ExternalSort` (Op B) sharing a 512 MB pool. If Op A grabs 500 MB first, Op B gets only 12 MB and thrashes disk with tiny 12 MB sort runs — or fails completely if Op B is non-spillable!
+2. **`FairSpillPool(limit)`**:
+   - Tracks two separate counters: `unspillable_used` and `spillable_consumers` (the count of currently active spillable operators).
+   - Reserves an equal fair share of the remaining spillable pool for each active spillable operator:
+     $$\text{max\_share} = \frac{\text{limit} - \text{unspillable\_used}}{\text{num\_spillable\_consumers}}$$
+   - Now Op A and Op B each get **256 MB** and both make smooth, balanced progress without starving each other!
+
+## Interactive lab: compare `GreedyMemoryPool` vs. `FairSpillPool`
+
+Switch pool policies and adjust the total pool limit below to see how `FairSpillPool` prevents one operator from starving a concurrent operator.
+
+<MemoryPoolLab />
+
+## Pool hierarchies (Node → Query → Operator)
+
+In multi-tenant clusters (Trino, Velox, Spark, DataFusion enterprise deployments), pools form a **tree**:
+- **Root / Node pool**: Hard cap at 80% of container RAM.
+- **Query pool**: Caps any single query (e.g., at 50% of node RAM) so one heavy query cannot monopolize the node.
+- **Operator reservation**: Individual `MemoryReservation` handles registered per physical operator (tagged with `can_spill: bool`).
+
+When a child reservation fails, an advanced **Memory Arbitrator** (like Velox's `SharedArbitrator`) can even ask *another* spillable operator (or another lower-priority query) to reclaim memory synchronously before failing the request!
+
+## Check your understanding
+
+<details>
+<summary>1. Why must operators call `reservation.try_grow(bytes)` *before* allocating a new buffer rather than after?</summary>
+
+Reserving *after* allocating means the physical memory spike has already happened — potentially triggering an OS OOM kill before the pool ever gets a chance to reject the request and trigger spilling.
+
+</details>
+
+<details>
+<summary>2. How does Rust's `Drop` trait prevent memory-pool accounting leaks when a query errors out or is cancelled?</summary>
+
+Every `MemoryReservation` tracks its own `size` and releases `self.size` back to its parent `MemoryPool` inside `Drop::drop`. Whenever an operator is dropped on error, cancellation, or normal completion, its reserved bytes are guaranteed to be returned.
+
+</details>
+
+<details>
+<summary>3. What starvation bug occurs under `GreedyMemoryPool` when two spillable operators run concurrently in the same query?</summary>
+
+The first operator to consume input can grab 95% of the pool before the second operator starts, leaving the second operator with a tiny budget that causes excessive tiny spill runs or immediate failure. `FairSpillPool` prevents this by dividing available spillable memory evenly across active spillable consumers.
+
+</details>
+
+<details>
+<summary>4. Why does `FairSpillPool` distinguish between `spillable` and `unspillable` consumers?</summary>
+
+An unspillable consumer (such as a small metadata buffer or non-spillable operator) cannot free memory on demand and must fail the query if denied, whereas spillable consumers can gracefully flush to disk when capped at their fair share.
+
+</details>
+
+<details>
+<summary>5. Why shouldn't an operator call `reservation.try_grow(16)` on every single 16-byte row?</summary>
+
+Atomic/mutex pool updates on every row would add massive CPU contention across threads. Operators batch reservations in coarse chunks (e.g., per `RecordBatch` or 1 MB–4 MB slabs), keeping pool overhead below 0.1% of query time.
+
+</details>
+
+## Further reading
+
+- [Apache DataFusion `MemoryPool` & `FairSpillPool` Rustdocs](https://docs.rs/datafusion-execution/latest/datafusion_execution/memory_pool/struct.FairSpillPool.html)
+- [Meta Velox: `MemoryPool` Hierarchy and `MemoryArbitrator`](https://facebookincubator.github.io/velox/develop/memory.html)
+- [Apache Spark `UnifiedMemoryManager` Design](https://spark.apache.org/docs/latest/tuning.html#memory-management-overview)

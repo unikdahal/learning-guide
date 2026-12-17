@@ -2,15 +2,94 @@
 title: "Comparison sorts vs radix sort"
 description: "Quicksort, pdqsort and radix sort, and which wins for which key types."
 level: I
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="comparison-sorts-vs-radix-sort" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ComparisonVsRadixLab from '@components/visuals/sorting/ComparisonVsRadixLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="10"
+  readTime="12 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+Computer science textbooks teach that sorting takes $\Omega(N \log N)$ comparisons. That lower bound applies **only to comparison-based sorts**. Inside a query engine, keys are fixed-width integers, timestamps, floats, or normalized byte strings — which means **non-comparison radix sort** runs in **$O(N \cdot k)$** time with **zero data-dependent branches**!
+
+Yet no production engine uses *only* radix sort, and no top-tier engine uses *only* quicksort. Understanding the exact hardware crossover between **pdqsort** (Pattern-Defeating Quicksort) and **MSB/LSB radix sort** explains why DuckDB, Velox, and ClickHouse combine both.
+
+## Comparison sorts: why `pdqsort` beats textbook quicksort
+
+Modern Rust (`slice::sort_unstable`) and C++ analytical engines use **pdqsort** (Orson Peters, 2015) or **vqsort** (SIMD-vectorized quicksort):
+- **Adaptive to existing order**: Detects already-sorted, reverse-sorted, or few-unique-key inputs in $O(N)$ time (common in time-series logs and dictionary columns!).
+- **Branchless partitioning (`BlockQuicksort`)**: Buffers swap indices in small 64-element L1-resident arrays so the inner partition loop has **zero unpredictable branches** — cutting branch-misprediction stalls by 3–4×!
+- **Worst-case $O(N \log N)$ guarantee**: Falls back to heapsort if pivot selection ever degrades.
+
+## Radix sort: zero branches, pure memory bandwidth
+
+An 8-bit **radix sort** sorts $N$ fixed-width keys of $k$ bytes in $k$ passes (e.g., 4 passes for `i32`, 8 passes for `i64`):
+- **LSB (Least-Significant-Byte) radix sort**: Starts at byte 0 and works up to byte $k-1$. Simple, stable, and skips any byte position where all $N$ keys share the same byte value (e.g., timestamps within the same week share the top 4 bytes → only **4 passes** instead of 8!).
+- **MSB (Most-Significant-Byte) radix sort** (e.g., DuckDB's `RadixSort` / `ska_sort`): Starts at the most significant byte, partitions into 256 buckets, and recurses on each bucket. Once a bucket shrinks below ~24–64 elements, it switches immediately to **insertion sort / pdqsort** — so it often finishes after inspecting only **2–3 bytes** of a 16-byte normalized key!
+
+## Interactive lab: find the key-width crossover
+
+Adjust key width (4 to 32 bytes) and row count below to compare `pdqsort` against radix sort and watch where wide keys flip the winner.
+
+<ComparisonVsRadixLab />
+
+## Which algorithm wins for which key type?
+
+| Key shape | Winner | Why |
+| --- | --- | --- |
+| **Fixed 4–8 byte keys (`i32`, `i64`, `Timestamp`, `f64`)**, $N > 100\text{K}$ | **MSB/LSB Radix Sort** (2–4× faster) | Zero branches; skips common high bytes; linear $O(N \cdot k)$ passes. |
+| **Normalized multi-column keys (`<= 16` bytes)** | **MSB Radix + Insertion/pdqsort hybrid** | Leading 2–3 bytes partition data into L1-sized buckets immediately. |
+| **Long variable-length strings (`VARCHAR`)** | **pdqsort / 3-way string quicksort** | Radix sort would require copying/inspecting too many byte passes; prefix-cached comparison sort wins. |
+| **Small batches (`N < 4,096`) or nearly sorted data** | **pdqsort / TimSort** | Histogram overhead (256 buckets) outweighs radix gains on tiny arrays; pdqsort detects pre-sorted runs in $O(N)$. |
+
+## Check your understanding
+
+<details>
+<summary>1. Why does textbook quicksort suffer heavily on modern CPUs even when pivot choices are balanced?</summary>
+
+Comparing random keys against a pivot has a ~50% branch-taken rate — the worst possible case for the CPU's branch predictor, causing a ~15-cycle pipeline flush on every second element. Branchless `BlockQuicksort` (used inside `pdqsort`) eliminates those mispredictions.
+
+</details>
+
+<details>
+<summary>2. How can LSB radix sort sort 64-bit timestamps covering a single day in only 4 passes instead of 8?</summary>
+
+During the initial histogram pass (which computes all 8 byte histograms in a single scan of the data), the engine notices that the top 4 bytes are identical across all rows (one bucket has count $N$) and skips those 4 scatter passes completely!
+
+</details>
+
+<details>
+<summary>3. Why does DuckDB prefer **MSB** radix sort with a small-bucket `pdqsort` fallback for multi-column normalized keys?</summary>
+
+MSB radix sort splits on the most significant bytes first, rapidly shrinking buckets into L1-cache-sized pieces; once a bucket has fewer than ~24 rows, insertion sort finishes it immediately without ever inspecting the remaining trailing bytes of the key.
+
+</details>
+
+<details>
+<summary>4. When does `pdqsort` beat radix sort on an integer column?</summary>
+
+On small arrays ($N < 2{,}048$, where 256-bucket histogram setup dominates) or on nearly-sorted / already-sorted inputs where `pdqsort` detects the run in a single linear pass ($O(N)$) without allocating a scratch buffer.
+
+</details>
+
+<details>
+<summary>5. Why does radix sort require an $O(N)$ auxiliary output buffer (for LSB) whereas `pdqsort` sorts in-place?</summary>
+
+LSB radix sort scatters elements from input into destination bucket offsets computed by prefix sums, requiring a ping-pong scratch buffer of size $N$. In-place MSB radix sort (`ska_sort` / American Flag Sort) avoids the extra buffer at the cost of slightly more complex cycle-swapping.
+
+</details>
+
+## Further reading
+
+- [Orson Peters, *Pattern-Defeating Quicksort (pdqsort)*](https://arxiv.org/abs/2106.05123)
+- [DuckDB Blog: *Fast Sorting in DuckDB* (MSB Radix Sort)](https://duckdb.org/2021/08/27/external-sorting.html)
+- [Malte Skarupke, *I Wrote a Faster Sorting Algorithm (`ska_sort`)*](https://probablydance.com/2016/12/27/i-wrote-a-faster-sorting-algorithm/)

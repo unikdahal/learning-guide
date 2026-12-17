@@ -2,15 +2,72 @@
 title: "Buffer pools in disk-based systems"
 description: "Page caching, eviction policies, and how disk-oriented databases manage memory."
 level: I
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="buffer-pools-in-disk-based-systems" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import BufferPoolEvictionLab from '@components/visuals/memory/BufferPoolEvictionLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="11"
+  readTime="12 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+In disk-oriented databases (PostgreSQL, MySQL/InnoDB, SQLite, DuckDB's storage engine, LeanStore), the **buffer pool** is the single largest consumer of RAM. Rather than relying solely on the OS page cache, the database manages a fixed array of **frames** (commonly 8 KB, 16 KB, or 256 KB pages) so it can enforce write-ahead logging (WAL) flush ordering, pin pages while operators read them, and choose eviction policies tailored to query access patterns.
+
+## Anatomy of a buffer pool manager
+
+Every buffer pool consists of three core structures:
+1. **Frame array**: Contiguous memory slots holding raw page bytes.
+2. **Page table**: Maps `PageId → FrameId` (usually a concurrent hash map or swizzled direct pointers in modern engines like Umbra/LeanStore).
+3. **Frame metadata**: Per-frame `pin_count` (active readers/writers—a pinned frame can **never** be evicted), `dirty` bit (must flush to disk before eviction), and eviction policy metadata (reference bits or recency timestamps).
+
+## Why classic LRU fails on analytical scans
+
+Under pure **LRU (Least Recently Used)**, a single sequential full-table scan over a 10 GB table touches every page once, pushes it to the MRU head, and **flushes 100% of hot B-tree root/internal index pages out of the buffer pool**—a phenomenon called **sequential flooding** (or cache pollution).
+
+Real databases prevent sequential flooding using scan-resistant policies:
+- **PostgreSQL Ring Buffer + Clock-Sweep**: Regular queries use a lock-friendly Clock algorithm; sequential scans larger than 25% of `shared_buffers` are restricted to a tiny **256 KB private ring buffer**, so they only evict their own pages.
+- **LRU-K (O'Neil et al.) / 2Q / InnoDB midpoint insertion**: Newly read pages enter a **probationary (midpoint)** list rather than the MRU head. Only pages accessed a *second* time within a correlation window are promoted to the hot list, keeping one-hit sequential scans from evicting hot index pages.
+- **Pointer swizzling (LeanStore / Umbra)**: Eliminates page-table hash-lookup overhead on every B-tree traversal by replacing `PageId` with direct 64-bit memory pointers while a page is resident, unswizzling only on eviction.
+
+<BufferPoolEvictionLab />
+
+## Check your understanding
+
+<details>
+<summary>1. Why can't a buffer pool evict a frame whose `pin_count > 0`?</summary>
+Because an active query thread holds a live pointer or latch into that frame's memory. Evicting it would overwrite bytes mid-read or cause use-after-free corruption.
+</details>
+
+<details>
+<summary>2. What is sequential flooding in a classic LRU buffer pool?</summary>
+A one-pass sequential scan reads thousands of cold pages once, inserting each at the MRU head and pushing out frequently accessed hot pages (like B-tree index roots), collapsing hit rates for concurrent point queries.
+</details>
+
+<details>
+<summary>3. How does InnoDB's midpoint insertion (or LRU-K) prevent sequential flooding?</summary>
+Newly fetched pages are inserted into a cold/probationary sublist instead of the hot MRU head. A page only promotes to the hot list if it is referenced again, so single-use scan pages are quickly recycled without touching the hot working set.
+</details>
+
+<details>
+<summary>4. Why do databases manage their own buffer pool instead of relying exclusively on the OS page cache?</summary>
+The database must enforce WAL ordering (never flushing a dirty data page before its log record hits disk), pin pages safely, run scan-resistant eviction policies, and avoid double-copying or unpredictable OS eviction stalls.
+</details>
+
+<details>
+<summary>5. What bottleneck does pointer swizzling solve in modern buffer pools like LeanStore?</summary>
+Traditional buffer pools perform a synchronized hash-table lookup (`PageId → FrameId`) on every B-tree node traversal, which becomes a major CPU bottleneck on fast NVMe and large RAM. Pointer swizzling replaces `PageId` with a direct memory pointer while resident.
+</details>
+
+## Further reading
+
+- Elizabeth J. O'Neil, Patrick E. O'Neil, and Gerhard Weikum, *The LRU-K Page Replacement Algorithm for Database Disk Buffering* (SIGMOD, 1993).
+- Viktor Leis et al., *LeanStore: In-Memory Data Management Beyond Main Memory* (ICDE, 2018).
+- PostgreSQL Internals, *Buffer Management and Ring Buffers* (`src/backend/storage/buffer/README`).

@@ -2,15 +2,73 @@
 title: "Spill policies"
 description: "Which operator spills, how much, and when, and fairness across operators."
 level: A
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="spill-policies" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SpillPolicyLab from '@components/visuals/memory/SpillPolicyLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="11"
+  readTime="11 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+When a single query runs a `HashJoin`, a `GroupedHashAggregate`, and an `ExternalSort` inside the same 512 MB memory pool, hitting the limit raises an immediate scheduling question: **which operator should spill, how much should it spill, and when?**
+
+A bad spill policy causes **spill thrashing**—an operator spills 4 MB, immediately allocates 4 MB, spills 4 MB again, and generates hundreds of tiny spill files that turn K-way merge into random I/O.
+
+## Comparing victim-selection policies
+
+1. **Largest consumer first**: Always forces the operator holding the most reserved bytes to spill. Maximizes reclaimed headroom per spill trigger and avoids starving small operators, though it can penalize a hash join that is 95% done building.
+2. **Fair-share cap (`FairSpillPool`)**: Divides the pool evenly across $N$ active spillable consumers ($\text{cap} = \text{limit} / N$). No operator can starve another, and every operator knows its exact ceiling locally without global coordination—at the cost of spilling even when another consumer hasn't yet filled its share.
+3. **Youngest / downstream-first**: Protects upstream operators that are nearly finished and forces newly started downstream operators to spill first, shortening the lifetime of upstream state so it can free 100% of its memory quickly.
+4. **Spill-cost-aware (Velox / DuckDB style)**: Prefers spilling operators whose spill cost per freed byte is lowest (for example, spilling a clean sort run or hash-aggregate partition before spilling an unpartitioned hash join that requires re-probing).
+
+<SpillPolicyLab />
+
+## How much to spill: hysteresis prevents thrashing
+
+Never spill just the exact deficit (e.g., 1 MB to satisfy a 1 MB `try_grow`). Production engines use **hysteresis** (high/low watermarks):
+
+- **Spill quantum**: When an operator spills, reclaim at least **25%–50%** of its current reservation (or flush an entire partition / sorted run of $\ge 16\text{–}64\text{ MB}$).
+- **Minimum run size**: Ensures every spill file is large enough for sequential NVMe throughput and keeps the final K-way merge fan-in small (e.g., 8–32 runs rather than 2,000 tiny runs).
+- **Non-spillable reservation isolation**: Operators that cannot spill (like tiny broadcast tables or metadata buffers) should be granted from a reserved slice or allowed to trigger *other* spillable operators to shrink first, rather than failing with OOM while 400 MB sits in a spillable sort buffer.
+
+## Check your understanding
+
+<details>
+<summary>1. What is spill thrashing and how does hysteresis prevent it?</summary>
+Spill thrashing happens when an operator spills only the tiny deficit needed for the next batch, immediately hits the cap again, and creates hundreds of tiny spill files. Reclaiming a larger quantum (e.g., 25%–50% of the operator's memory or a full partition) amortizes disk I/O and keeps merge fan-in small.
+</details>
+
+<details>
+<summary>2. What is the main drawback of a pure greedy (first-come, first-served) memory pool?</summary>
+An early operator can consume 95% of the pool, starving concurrent operators in the same query so they either thrash disk with tiny buffers or fail immediately if they are non-spillable.
+</details>
+
+<details>
+<summary>3. Why can fair-share caps sometimes under-utilize RAM?</summary>
+If two operators register on a 512 MB pool, each is capped at 256 MB. If Operator B only needs 40 MB, Operator A may still be forced to spill at 256 MB even though 216 MB of the pool is idle—unless the pool supports dynamic unused-share borrowing with revocation.
+</details>
+
+<details>
+<summary>4. Why should a memory pool distinguish between spillable and non-spillable consumers?</summary>
+Because if a non-spillable consumer hits the limit, the query fails outright; whereas if the pool can revoke memory from a spillable consumer (like a sort or hash aggregate) first, the query completes cleanly.
+</details>
+
+<details>
+<summary>5. How does Velox's `MemoryArbitrator` improve on static per-operator caps?</summary>
+It lets operators grow dynamically into unused pool space while tracking reclaimable memory, and when global pressure arrives, it invokes `reclaim()` callbacks on the best victim operator to spill and release pages back to the shared pool.
+</details>
+
+## Further reading
+
+- Meta Velox Documentation, *Memory Management and `MemoryArbitrator` Reclamation*.
+- Apache DataFusion, `FairSpillPool` vs. `GreedyMemoryPool` design docs.
+- DuckDB Architecture, *Buffer Manager and Temporary Disk Eviction Policy*.

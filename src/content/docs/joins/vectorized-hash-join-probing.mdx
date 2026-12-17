@@ -2,15 +2,97 @@
 title: "Vectorized hash join probing"
 description: "Probing a batch at a time, separating hash, lookup and compare phases, and gathering payloads."
 level: A
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="vectorized-hash-join-probing" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import VectorizedProbeLab from '@components/visuals/joins/VectorizedProbeLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="08"
+  readTime="13 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+A textbook hash join probes one row at a time: hash the row, index the bucket, walk the chain, compare the key, and copy the payload into the output buffer. When the build hash table exceeds L3 cache (anything larger than ~32 MB), that single-row loop executes **one dependent DRAM load per iteration** (~65–80 ns), stalling the CPU's out-of-order engine and leaving 85% of execution ports idle.
+
+Vectorized engines (MonetDB/X100, DuckDB, Velox, DataFusion) turn hash-table probing into a **staged, batch-oriented state machine** over 1,024–4,096 rows at a time. By separating hashing, directory lookup, key comparison, chain traversal, and payload gathering into tight loops, they unlock **memory-level parallelism (MLP)** and slash per-row probe cost by 4–6×.
+
+## The five tight loops of a vectorized probe
+
+Instead of a single deeply nested loop per row, a vectorized probe processes an input batch `probe_batch` of `N` rows (e.g., `N = 2048`) through five flat passes:
+
+1. **Batch hash (`hashes[0..N]`)**: Compute 64-bit hashes for all non-null probe keys into a stack-resident `u64` buffer. Zero branches, full SIMD throughput.
+2. **Prefetched bucket lookup (`candidates[0..N]`)**: Look up `bucket = hashes[i] & mask` and load `head[bucket]`. To hide DRAM latency, issue a software prefetch `_mm_prefetch(&head[hashes[i + D] & mask])` `D` rows ahead (typically `D = 8..16`), keeping 8–16 independent memory requests in flight simultaneously in the CPU's Line Fill Buffers (LFBs).
+3. **Active-list compaction (`active_idx[]`)**: Drop every probe row whose bucket was empty (`head == 0`) or whose 16-bit hash tag mismatched. On selective joins (where 80–95% of probe rows miss), this shrinks the working set dramatically before touching build-side keys.
+4. **Vectorized key compare & chain step**: Compare probe keys at `active_idx[k]` against build keys at `candidate[k]`.
+   - Matching pairs append `(probe_row, build_row)` into two small `u32` output index buffers (`probe_sel`, `build_sel`).
+   - Rows whose build chain has a `next[candidate[k]] != 0` stay in `active_idx` with `candidate[k] = next[candidate[k]]` for the next round of the loop.
+   - Because duplicate chains can produce more rows than `BATCH_SIZE`, the probe maintains a tiny **cursor state** so it can emit a full output batch and resume mid-chain on the next `poll()` / `next_batch()`.
+5. **Late payload gather**: Only once `probe_sel` and `build_sel` are finalized (for example, 2,048 matched pairs) does the operator invoke Arrow `take()` / `gather()` to materialize output columns from the probe batch and build container.
+
+## Interactive lab: software prefetching and match selectivity
+
+Adjust the software prefetch distance `D` and join match rate below to see how memory-level parallelism collapses DRAM stall latency and why late payload gathering dominates when selectivity is low.
+
+<VectorizedProbeLab />
+
+## Why staged loops beat fused per-row loops
+
+A common intuition is that "doing everything in one loop keeps data in registers." That holds when the hash table fits in L1 cache — and fails completely when probing a 500 MB DRAM table:
+
+- **Branch predictor relief**: In a fused loop, the `if (bucket_empty)` and `if (key == build_key)` branches alternate unpredictably on every row, causing ~15-cycle pipeline flushes. Compacting into `active_idx[]` isolates branchy compaction into one tiny loop while keeping hashing, key comparison, and payload gather branch-free.
+- **LFB saturation (MLP)**: Modern x86/ARM cores have 10–16 Line Fill Buffers per core. A tight loop that only does `candidates[i] = head[hashes[i] & mask]` lets the CPU's reorder buffer (ROB, 300–500 instructions deep) overlap 10+ independent cache misses automatically, even before explicit software prefetching.
+- **Zero wasted payload copies**: If 10% of probe rows match, gathering wide `VARCHAR` or `DECIMAL(38, 10)` columns at step 5 touches only 10% of the batch instead of fetching payload cache lines during comparison.
+
+## Tuning the prefetch distance `D`
+
+If `D` is too small (`D = 1..2`), the prefetched cache line hasn't arrived from DRAM by the time iteration `i + D` reads it. If `D` is too large (`D = 64+`), the prefetched line may be evicted from L1 before it is used, or you exhaust the hardware prefetch queues. In practice, `D = 8..16` (roughly `DRAM_latency / cycles_per_loop_iter`) hits the sweet spot across Intel, AMD, and Apple Silicon cores.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does a tuple-at-a-time probe loop fail to saturate memory bandwidth on a DRAM-resident hash table?</summary>
+
+Each row's hash lookup, key comparison, and payload copy form a long dependency chain that fills the CPU's reorder buffer with work for only 1–2 rows at a time, exposing the full ~65–80 ns DRAM round-trip sequentially instead of overlapping 10+ independent misses.
+
+</details>
+
+<details>
+<summary>2. What does the `active_idx[]` compaction step accomplish between bucket lookup and key comparison?</summary>
+
+It filters out probe rows that hit an empty bucket (or failed a 16-bit hash-tag check), so the subsequent key-comparison and chain-walking loops only touch genuine candidates — dramatically reducing random memory loads into the build-side key buffer.
+
+</details>
+
+<details>
+<summary>3. Why must a vectorized probe operator save a mid-chain cursor when emitting output batches?</summary>
+
+A single batch of 2,048 probe rows can match 50,000 build rows if keys have duplicates. To keep downstream batches bounded at `BATCH_SIZE` (preserving L1/L2 cache residency), the probe pauses mid-batch/mid-chain once `probe_sel` hits `BATCH_SIZE`, emits the batch, and resumes from the saved cursor on the next pull.
+
+</details>
+
+<details>
+<summary>4. How does software prefetching (`_mm_prefetch`) interact with `hashes[i + D] & mask`?</summary>
+
+While the CPU is resolving bucket `i`, it issues a non-blocking memory load for the cache line of bucket `i + D`. By the time the loop advances `D` iterations, that cache line has already arrived in L1/L2 cache, turning a 70 ns DRAM stall into a ~4-cycle cache hit.
+
+</details>
+
+<details>
+<summary>5. Why are payload columns gathered at the very end of the probe instead of alongside key comparison?</summary>
+
+In analytical joins, non-key payload columns (names, descriptions, timestamps, amounts) are often 5–10× wider than the join key. Gathering them only for the surviving `(probe_sel, build_sel)` index pairs avoids loading and copying payload cache lines for non-matching rows.
+
+</details>
+
+## Further reading
+
+- [S. Chen et al., *Improving Hash Join Performance through Prefetching* (ACM TODS 2007)](https://dl.acm.org/doi/10.1145/1272743.1272747)
+- [DuckDB Vectorized Hash Join Implementation](https://duckdb.org/2023/07/07/join-order-optimizer.html)
+- [Meta Velox `HashProbe` Operator Design](https://facebookincubator.github.io/velox/develop/operators.html)

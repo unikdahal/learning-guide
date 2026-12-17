@@ -2,15 +2,103 @@
 title: "Join ordering basics"
 description: "Why join order changes cost by orders of magnitude, left-deep vs bushy trees, with a pointer to the optimizer module."
 level: I
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 17
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="join-ordering-basics" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import JoinOrderingLab from '@components/visuals/joins/JoinOrderingLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="08"
+  readTime="11 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+You can spend months optimizing a hash join with AVX-512 hashing, 16-bit hash tags, and software prefetching to gain a **2× speedup**. Picking the wrong join order on a 5-table query can easily make the exact same query **100× to 10,000× slower**.
+
+Because inner joins are both **commutative** ($A \bowtie B = B \bowtie A$) and **associative** ($(A \bowtie B) \bowtie C = A \bowtie (B \bowtie C)$), the execution engine can evaluate a multi-table join in many semantically identical parenthesizations — and the total work is dominated by the **sum of intermediate result sizes** materialized between joins.
+
+## Why intermediate cardinality dominates cost
+
+Consider joining three tables:
+- `A` (`lineitem`, 1,000,000 rows)
+- `B` (`orders`, 100,000 rows)
+- `C` (`customer WHERE nation = 'JP'`, 1,000 rows)
+
+Compare two plans for `A ⋈ B ⋈ C`:
+1. **Bad order `(A ⋈ B) ⋈ C`**: Joins 1M `lineitem` rows with 100K `orders` rows first, producing **500,000–1,000,000 intermediate rows**, only to throw 99% of them away when finally joining with the 1,000 Japanese customers!
+2. **Good order `(C ⋈ B) ⋈ A`**: Joins the 1,000 Japanese customers with `orders` first, producing only **~1,000 intermediate rows**, then probes that tiny 1,000-row build table with `lineitem` (even better: pushing a runtime Bloom filter from `C ⋈ B` straight down into the scan of `A`!).
+
+## Interactive lab: compare intermediate cardinalities across join orders
+
+Adjust the selectivities of `A ⋈ B` and `B ⋈ C` below to see how drastically the intermediate row count and total join work swing between `(A ⋈ B) ⋈ C` and `(C ⋈ B) ⋈ A`.
+
+<JoinOrderingLab />
+
+## Left-deep, right-deep, and bushy join trees
+
+Join trees fall into three structural shapes:
+
+| Tree shape | Structure | Pros | Cons |
+| --- | --- | --- | --- |
+| **Left-deep** | `(((T1 ⋈ T2) ⋈ T3) ⋈ T4)` | One continuous streaming probe pipeline; small search space ($n!$ orders). | Forces every intermediate result to probe sequentially; misses parallel sub-joins. |
+| **Right-deep** | `(T1 ⋈ (T2 ⋈ (T3 ⋈ T4)))` | Builds all dimension hash tables in parallel, then streams one big fact probe (`T1`) through all of them without materializing intermediates! | All build tables (`T2, T3, T4`) must fit in memory simultaneously. |
+| **Bushy** | `(T1 ⋈ T2) ⋈ (T3 ⋈ T4)` | Unlocks the lowest possible intermediate sizes on snowflake/chain schemas and executes independent subtrees in parallel. | Largest search space ($\frac{(2n-2)!}{(n-1)!}$ trees) — requires dynamic programming (`DPccp`) or Cascades memoization. |
+
+In star schemas (one giant fact table `F` joined to 4 small dimension tables `D1..D4`), a **right-deep** (or left-deep with `F` as the outermost probe) plan is ideal: build 4 tiny hash tables on `D1..D4` in parallel, then stream `F` straight through all 4 probes in a single pipeline without ever writing an intermediate table!
+
+## Two golden rules before you reach the optimizer
+
+Even before studying full cost-based join enumeration (`DPsub`, `DPccp`, and Cascades in **Module 13: Query Optimization**), two simple rules prevent 90% of catastrophic join plans:
+1. **Never introduce an accidental Cartesian product** unless no connected join edge exists (always follow edges of the join graph).
+2. **Filter early and build small**: push every single-table predicate down below the join first, and always place the smaller relation on the **build** side of each hash join.
+
+> **Pointer to Module 13 (Query Optimization)**: Finding the globally optimal bushy join tree requires accurate cardinality estimation (histograms, sketches, correlation handling) and dynamic programming over connected subgraphs (`DPccp`). We build that optimizer in full in Module 13.
+
+## Check your understanding
+
+<details>
+<summary>1. Why can two semantically identical join orders differ in runtime by 1,000×?</summary>
+
+Every join operator's CPU and memory cost scales with its input and output cardinalities. A poor order joins two large, unselective tables first — materializing millions of intermediate rows that a selective third table immediately discards — whereas a good order applies the most selective join first to shrink intermediates early.
+
+</details>
+
+<details>
+<summary>2. Why are outer joins (`LEFT JOIN`) *not* freely reorderable like `INNER JOIN`s?</summary>
+
+`LEFT OUTER JOIN` is neither commutative nor freely associative with `INNER JOIN` or other `LEFT JOIN`s — reordering them can drop `NULL`-padded rows or turn `NULL`-padded rows into spurious matches unless specific null-rejection identities hold.
+
+</details>
+
+<details>
+<summary>3. When does a bushy tree `(A ⋈ B) ⋈ (C ⋈ D)` beat every possible left-deep tree?</summary>
+
+In snowflake or chain schemas where `A ⋈ B` is tiny and `C ⋈ D` is tiny, while joining `(A ⋈ B)` directly with `C` (or `D`) alone would produce a huge intermediate or a Cartesian product. A bushy plan shrinks both halves independently before joining them.
+
+</details>
+
+<details>
+<summary>4. What is the main memory trade-off of a right-deep hash join tree on a star schema?</summary>
+
+A right-deep tree lets the giant fact table stream through all dimension hash tables in one pipeline with zero intermediate materialization, but all dimension build hash tables must reside in RAM at the same time.
+
+</details>
+
+<details>
+<summary>5. Why is the search space of bushy join trees so much larger than left-deep trees?</summary>
+
+For $n$ tables, there are $n!$ left-deep trees, whereas bushy trees allow arbitrary binary parenthesizations — growing as $\frac{(2n-2)!}{(n-1)!}$ (for $n = 6$, $6! = 720$ left-deep plans vs. $665{,}280$ bushy plans), which is why optimizers use dynamic programming (`DPccp`) and restrict to connected subgraphs without cross products.
+
+</details>
+
+## Further reading
+
+- [Guido Moerkotte & Thomas Neumann, *Analysis of Two Existing and One New Dynamic Programming Algorithm for the Generation of Optimal Bushy Join Trees without Cross Products* (VLDB 2006)](https://www.vldb.org/conf/2006/p930-moerkotte.pdf)
+- [Viktor Leis et al., *How Good Are Query Optimizers, Really?* (VLDB 2015 — Join Order Benchmark)](https://www.vldb.org/pvldb/vol9/p204-leis.pdf)
+- [DuckDB Blog: Join Order Optimization](https://duckdb.org/2023/07/07/join-order-optimizer.html)

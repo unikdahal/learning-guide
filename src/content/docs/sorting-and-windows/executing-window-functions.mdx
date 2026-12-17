@@ -2,15 +2,112 @@
 title: "Executing window functions"
 description: "Partition, sort, then evaluate per row, and how engines share the sort with ORDER BY."
 level: I
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="executing-window-functions" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import WindowSortShareLab from '@components/visuals/sorting/WindowSortShareLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="10"
+  readTime="11 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+Unlike `GROUP BY` — which collapses many rows into one summary row per group — a **window function** (`SUM(amt) OVER (PARTITION BY dept ORDER BY ts)`) **preserves every single input row** and appends a newly computed column derived from a sliding window of neighboring rows in the same partition.
+
+At the physical execution level, evaluating a window function breaks cleanly into three stages: **partition**, **sort**, and **frame evaluation** — and the single biggest optimization in real SQL queries is **coalescing sorts across multiple `OVER(...)` clauses and the final `ORDER BY`**.
+
+## The three stages of `WindowAggExec`
+
+1. **Partitioning (`PARTITION BY p1, p2`)**:
+   - Rows with different partition keys never interact.
+   - Engines either **hash-partition** across worker threads by `hash(p1, p2)` (giving perfect multi-core parallelism across partitions!) or **sort** by `(p1, p2, o1, o2)` so every partition lands in a contiguous run.
+2. **Intra-partition sorting (`ORDER BY o1, o2`)**:
+   - Within each partition, sort rows on the window's `ORDER BY` keys (skipping this step if the input stream already satisfies that exact sort order!).
+   - Note: if a window has `PARTITION BY dept` with **no `ORDER BY`**, you don't need to sort within `dept` at all — you can even compute `SUM(amt) OVER (PARTITION BY dept)` with a hash table!
+3. **Partition-slice evaluation**:
+   - Identify partition boundaries (`p[i] != p[i - 1]`) and peer boundaries (`o[i] != o[i - 1]`).
+   - Run the specialized evaluator (running counter for `ROW_NUMBER`/`RANK`, prefix sum for `UNBOUNDED PRECEDING`, two-pointer sliding window for invertible `SUM`/`AVG`, or segment tree for arbitrary `MIN`/`MAX`) to produce the output column array, then attach it to the input batch.
+
+## Sharing sorts across multiple window functions & `ORDER BY`
+
+Real analytical queries routinely compute 3–5 window expressions in one `SELECT`:
+
+```sql
+SELECT
+  dept, emp_id, salary,
+  RANK()       OVER (PARTITION BY dept ORDER BY salary DESC) AS dept_rank,
+  SUM(salary)  OVER (PARTITION BY dept)                      AS dept_total,
+  AVG(salary)  OVER (PARTITION BY dept ORDER BY salary DESC, emp_id ASC) AS running_avg
+FROM employees
+ORDER BY dept, salary DESC;
+```
+
+Look closely at the sort requirements:
+- Window 1 needs `(dept, salary DESC)`.
+- Window 2 needs only `(dept)` (any intra-partition order is valid!).
+- Window 3 needs `(dept, salary DESC, emp_id ASC)`.
+- The final `ORDER BY` needs `(dept, salary DESC)`.
+
+Notice that **a single sort on `(dept ASC, salary DESC, emp_id ASC)` satisfies ALL FOUR requirements simultaneously!** Modern optimizers (PostgreSQL, DuckDB, DataFusion, Spark) order window operators by their longest common `(PARTITION BY, ORDER BY)` prefix so the entire query executes **1 sort instead of 4**.
+
+## Interactive lab: see how sort coalescing eliminates redundant sorts
+
+Adjust the number of window clauses and toggle sort-prefix compatibility below to see how many full sorts the planner saves.
+
+<WindowSortShareLab />
+
+## Handling `PARTITION BY` skew
+
+If a query has `OVER (ORDER BY ts)` with **no `PARTITION BY`**, the entire table is **one giant partition** — so hash-partitioning across threads is impossible. Modern engines (DuckDB's parallel window executor) still parallelize single-partition windows by:
+- Running **parallel sample sort** across all cores first.
+- Splitting the sorted partition into $T$ chunks: each thread evaluates its chunk's frames in parallel (for running sums, each thread computes its chunk's local sum, then a tiny prefix-sum across the $T$ chunks adds the offset to each chunk's outputs!).
+
+## Check your understanding
+
+<details>
+<summary>1. Why does sorting by `(dept, salary DESC, emp_id ASC)` satisfy both `OVER (PARTITION BY dept)` and `OVER (PARTITION BY dept ORDER BY salary DESC)`?</summary>
+
+Any stream sorted by `(dept, salary DESC, emp_id ASC)` already groups all equal `dept` rows contiguously (satisfying `PARTITION BY dept`) and orders them by `salary DESC` within each `dept` (satisfying the prefix order).
+
+</details>
+
+<details>
+<summary>2. How does a query engine parallelize `SUM(x) OVER (PARTITION BY user_id ORDER BY ts)` across 16 cores?</summary>
+
+It hash-partitions the input by `hash(user_id)` across 16 independent pipelines so each core receives a disjoint subset of users, sorts its local partitions, and evaluates windows with zero cross-thread coordination.
+
+</details>
+
+<details>
+<summary>3. Why can `SUM(x) OVER (PARTITION BY dept)` (with no `ORDER BY`) be evaluated without sorting within each department?</summary>
+
+Without an `ORDER BY`, every row in the department sees the exact same whole-partition frame (`UNBOUNDED PRECEDING TO UNBOUNDED FOLLOWING`). The engine only needs to group rows by `dept` (or hash-aggregate `dept → sum` and probe back).
+
+</details>
+
+<details>
+<summary>4. What is the difference between a partition boundary and a peer boundary inside a sorted window stream?</summary>
+
+A **partition boundary** occurs when any `PARTITION BY` column changes (resetting all window state completely). A **peer boundary** occurs within the same partition when any `ORDER BY` column changes (used by `RANK`, `DENSE_RANK`, `RANGE`, and `GROUPS` frames).
+
+</details>
+
+<details>
+<summary>5. How can an engine parallelize `SUM(x) OVER (ORDER BY ts)` when there is no `PARTITION BY` clause?</summary>
+
+After parallel sorting by `ts`, it splits the sorted array into $T$ contiguous chunks, computes local prefix sums on each thread in parallel, computes a $T$-element prefix sum of chunk totals, and adds each chunk's base offset in a final parallel SIMD pass.
+
+</details>
+
+## Further reading
+
+- [Viktor Leis et al., *Efficient Processing of Window Functions in Analytical SQL Queries* (VLDB 2015)](https://www.vldb.org/pvldb/vol8/p1058-leis.pdf)
+- [DuckDB Blog: *Windowing in DuckDB*](https://duckdb.org/2021/10/13/windowing.html)
+- [Apache DataFusion `WindowAggExec` & `BoundedWindowAggExec`](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/windows/struct.WindowAggExec.html)

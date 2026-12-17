@@ -2,15 +2,92 @@
 title: "Streaming vs batch windows"
 description: "Running windows incrementally on unbounded input vs all-at-once on bounded input."
 level: A
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 14
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="streaming-vs-batch-windows" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import StreamingWindowLab from '@components/visuals/sorting/StreamingWindowLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="10"
+  readTime="11 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+A textbook window operator (`WindowAggExec`) buffers an **entire partition** in memory before emitting a single output row. On a 50-million-row IoT table with `SUM(val) OVER (ORDER BY ts ROWS BETWEEN 100 PRECEDING AND CURRENT ROW)` (no `PARTITION BY`!), buffering the entire partition tries to hold **50 million rows in RAM** — even though row `i` only ever looks back 100 rows!
+
+Modern engines (Apache DataFusion's `BoundedWindowAggExec`, DuckDB's streaming window fast-path, RisingWave/Flink streaming SQL) separate **bounded/streaming windows** from **unbounded-ahead batch windows**. Whenever a window can be evaluated incrementally, memory drops from **$O(N)$ to $O(\text{frame\_width})$** and the operator even works on **infinite streams**!
+
+## When can a window run incrementally (streaming)?
+
+A window function can stream in bounded memory if and only if **three conditions hold**:
+
+1. **Input already satisfies the window's `(PARTITION BY, ORDER BY)`**: No full sort pipeline breaker is needed upstream (e.g., Kafka/Parquet stream arriving ordered by `event_ts`).
+2. **Upper frame bound is finite (not `UNBOUNDED FOLLOWING`)**:
+   - `ROWS BETWEEN 100 PRECEDING AND CURRENT ROW` → **Streaming!** Emits row `i` immediately; only keeps the last 100 rows in a ring buffer.
+   - `ROWS BETWEEN 10 PRECEDING AND 5 FOLLOWING` → **Streaming!** Buffers just 5 rows of lookahead before emitting row `i`, holding 16 rows total.
+   - `RANGE BETWEEN INTERVAL '5 min' PRECEDING AND CURRENT ROW` → **Streaming!** Holds only rows within the last 5 minutes (plus current peer tie group); evicts older rows as `ts` advances.
+   - `UNBOUNDED FOLLOWING`, `NTILE(k)`, `PERCENT_RANK()`, `CUME_DIST()` → **Batch only!** Cannot emit row #0 until the entire partition hits EOF!
+3. **Partition pruning**: As soon as the partition key changes (in a sorted stream), the old partition's ring buffer is dropped immediately.
+
+## Interactive lab: compare streaming ring-buffer memory vs. batch buffering
+
+Toggle whether the upper frame bound is bounded vs. `UNBOUNDED FOLLOWING` and vary frame width on 1M rows below to compare buffered row count.
+
+<StreamingWindowLab />
+
+## Ring buffers and monotonic eviction
+
+DataFusion's `BoundedWindowAggExec` implements streaming windows with a clean **sliding batch queue (`VecDeque<RecordBatch>`)**:
+1. Push each incoming sorted batch onto the back of the queue.
+2. Advance the `last_evaluated_row` cursor as far as the lookahead bound allows (e.g., for `5 FOLLOWING`, stop 5 rows before the tail; for `RANGE ... CURRENT ROW`, stop before the final incomplete peer group because the next batch might contain more peers with the same timestamp!).
+3. Update incremental window evaluators (or retract departing rows from the left edge of the frame) and emit the newly completed output batch immediately downstream.
+4. **Prune dead history**: Once the oldest `frame_start` across all window expressions passes the end of the front `RecordBatch` in the queue, `pop_front()` and free that batch's memory!
+
+## Check your understanding
+
+<details>
+<summary>1. Why can't `SUM(x) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)` run in streaming $O(1)$ memory?</summary>
+
+Row #0 needs the sum of all rows up to the very last row of the partition (`UNBOUNDED FOLLOWING`). The operator cannot emit row #0 until the entire partition has been consumed and buffered.
+
+</details>
+
+<details>
+<summary>2. Why must a streaming `RANGE BETWEEN 5 PRECEDING AND CURRENT ROW` pause before emitting the very last timestamp in a batch?</summary>
+
+Under `RANGE`, `CURRENT ROW` includes *all peers* with the same timestamp. The next arriving batch might begin with additional rows sharing that exact timestamp, so the operator must wait until a strictly larger timestamp (or EOF) arrives to finalize that peer group.
+
+</details>
+
+<details>
+<summary>3. How much memory does `AVG(x) OVER (ORDER BY ts ROWS BETWEEN 1000 PRECEDING AND 10 FOLLOWING)` need on an infinite stream?</summary>
+
+Only $O(1011)$ rows (a sliding ring buffer covering the 1,000 preceding rows, current row, and 10 following lookahead rows) — completely independent of total stream length!
+
+</details>
+
+<details>
+<summary>4. What happens if `SUM(x) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)` runs in streaming mode — does it need to keep all preceding rows in memory?</summary>
+
+No! Even though the lower bound is `UNBOUNDED PRECEDING`, `SUM` is an invertible/running decomposable aggregate: it only needs **1 running scalar accumulator** (`running_sum += x[i]`) and can discard every past row immediately after accumulating it ($O(1)$ memory!).
+
+</details>
+
+<details>
+<summary>5. Why do streaming SQL engines (Flink, RisingWave) require watermarks to evaluate `RANGE` windows over event time?</summary>
+
+In real-world event streams, events can arrive slightly out of order. A **watermark** `W` asserts that no future event will arrive with `event_ts <= W`, telling the streaming window operator that it is safe to close peer groups up to `W`, emit results, and evict older buffered state.
+
+</details>
+
+## Further reading
+
+- [Apache DataFusion `BoundedWindowAggExec` Streaming Window Engine](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/windows/struct.BoundedWindowAggExec.html)
+- [Apache DataFusion Blog: *Streaming Window Functions in DataFusion*](https://datafusion.apache.org/blog/2023/03/28/window-functions/)
+- [Tyler Akidau et al., *Streaming Systems* (Watermarks & Windowing)](https://www.oreilly.com/library/view/streaming-systems/9781491983867/)

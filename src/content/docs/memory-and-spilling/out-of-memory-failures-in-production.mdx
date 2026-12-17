@@ -2,15 +2,77 @@
 title: "Out-of-memory failures in production"
 description: "Common OOM causes such as skew, unbounded state and estimation errors, and how to diagnose each."
 level: A
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="out-of-memory-failures-in-production" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import OomDiagnoserLab from '@components/visuals/memory/OomDiagnoserLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="11"
+  readTime="13 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+Throwing more RAM at an Out-of-Memory crash is the most expensive—and least reliable—way to fix it. In production query engines, almost every OOM failure falls into **four distinct root causes**, and each leaves a completely different telemetry fingerprint. Learning to read the fingerprint lets you fix the actual bug in minutes instead of doubling cluster costs.
+
+## The four production OOM archetypes
+
+1. **Partition / Key Skew**:
+   - *Fingerprint*: 199 out of 200 tasks finish in 5 seconds using 100 MB each; Task #47 stalls at 99% and explodes to 12 GB because `customer_id IS NULL` or a single `"UNKNOWN"` key accounts for 40% of the dataset.
+   - *Fix*: Filter or salt skewed keys before the join/aggregate, enable Adaptive Query Execution (AQE) skew-join splitting, or ensure the operator can fall back from hash-partitioning to sort-merge on a single hot key.
+2. **Cardinality Underestimation (Catastrophic Broadcast)**:
+   - *Fingerprint*: The optimizer estimates a filtered table will emit 10,000 rows (2 MB) and picks a **Broadcast Hash Join**, copying the entire build side into every worker's RAM. In reality, stale stats or correlated predicates yield 20 million rows (4 GB), killing every executor simultaneously.
+   - *Fix*: Refresh table statistics/histograms, lower the auto-broadcast threshold, or enforce a hard runtime broadcast size abort that falls back to a shuffle hash join.
+3. **Unbounded Stateful Operators**:
+   - *Fingerprint*: Memory climbs linearly with input volume or wall-clock time—common in streaming joins without event-time watermarks/TTLs, `ARRAY_AGG`/`STRING_AGG` over massive groups, or high-cardinality `COUNT(DISTINCT)` without spilling.
+   - *Fix*: Bound state with watermarks/TTLs, spill partial aggregates, or use approximate sketches (HyperLogLog) when exact distinctness isn't required.
+4. **Untracked Native / Cgroup OOM (Exit Code 137)**:
+   - *Fingerprint*: The engine's own `MemoryPool` reports 60%–75% usage right before Kubernetes terminates the pod with `OOMKilled` (`SIGKILL`, exit 137).
+   - *Fix*: Audit untracked buffers (Parquet page decoders, Zstd decompression contexts, JNI/Arrow buffers, allocator fragmentation via `jemalloc` heap profiles) and widen the headroom between `MemoryPool` cap and `cgroup.memory.max`.
+
+<OomDiagnoserLab />
+
+## A 60-second production OOM triage checklist
+
+1. **Check the exit signal**: Graceful engine error (`ResourcesExhausted` / `SparkOutOfMemoryError`) means enforcement worked; Linux `SIGKILL` (exit 137) means actual RSS outran accounting.
+2. **Check task skew**: Compare `max` vs. `median` task input bytes and peak memory. A >5× ratio points straight to key skew.
+3. **Inspect the physical plan**: Look for `BroadcastHashJoin`, `SortMergeJoin` buffer explosions (many-to-many join fan-out), or non-spillable `Window`/`Collect` operators.
+
+## Check your understanding
+
+<details>
+<summary>1. What telemetry signature immediately distinguishes key skew from a bad broadcast join?</summary>
+In key skew, one or two straggler tasks blow up in memory while all sibling tasks finish quickly with low memory. In a bad broadcast join, *every* executor receives the oversized build table and spikes in memory simultaneously.
+</details>
+
+<details>
+<summary>2. What does Kubernetes exit code 137 (`OOMKilled`) tell you about the engine's memory enforcement?</summary>
+It means the process's real OS RSS exceeded the container's cgroup memory limit before the engine's internal `MemoryPool` rejected the allocation—pointing to untracked native buffers, allocator fragmentation, or an overly tight pool-to-cgroup ratio.
+</details>
+
+<details>
+<summary>3. Why can a many-to-many join trigger an OOM even inside a Sort-Merge Join?</summary>
+When thousands of rows on both sides share the exact same join key (e.g., `NULL` or a default key), the merge join must buffer the entire duplicate key group on one side to produce the Cartesian product of matches.
+</details>
+
+<details>
+<summary>4. Why doesn't doubling executor RAM permanently fix an unbounded streaming join?</summary>
+Because state grows monotonically with every arriving event; doubling RAM only delays the crash by 2× unless you add event-time watermarks/TTL eviction or move state to a disk-backed store like RocksDB.
+</details>
+
+<details>
+<summary>5. How can stale statistics cause an OOM even when the query itself is small?</summary>
+Stale row counts or ignored predicate correlations can fool the optimizer into choosing an in-memory broadcast join or placing the much larger table on the hash-join build side, exhausting executor memory.
+</details>
+
+## Further reading
+
+- Apache Spark Documentation, *Adaptive Query Execution (AQE) — Dynamically Optimizing Skew Joins*.
+- Linux Kernel Documentation, *Out Of Memory Management (`oom_kill_process` and `dmesg` analysis)*.
+- Brendan Gregg, *Systems Performance*, Chapter 7 (Memory & Allocator Profiling).

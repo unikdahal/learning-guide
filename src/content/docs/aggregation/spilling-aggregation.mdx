@@ -2,15 +2,99 @@
 title: "Spilling aggregation"
 description: "Partitioning groups to disk, merging spilled states, and sort-based fallback."
 level: A
-status: planned
 module: "09"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="09" slug="spilling-aggregation" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SpillingAggLab from '@components/visuals/aggregation/SpillingAggLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="09"
+  readTime="12 min"
+  lab="m09-aggregation/src/lib.rs"
+/>
+
+Grouping 100 million rows by `session_id` can easily generate 40 million distinct groups × 48 bytes/group = **~2 GB of aggregate state** — well beyond a 64 MB or 256 MB per-operator memory budget. Unlike a filter or projection, an aggregation cannot simply discard rows; every group's partial state must survive to the end of the stream.
+
+Production engines handle out-of-core `GROUP BY` with two proven architectures: **sort-based partial-state spilling** (used by DataFusion, Spark, and Velox) and **radix-partitioned hash spilling** (used by DuckDB and PostgreSQL). Both rely on the same fundamental property: **decomposable aggregate states can be flushed to disk mid-stream and merged later**.
+
+## Strategy 1: Sort-flush + K-way merge (DataFusion / Spark / Velox)
+
+This is the cleanest and most skew-resistant spilling aggregation architecture:
+
+1. **Accumulate in memory**: Run a normal vectorized hash aggregation until `MemoryPool` signals memory pressure (e.g., hash table reaches 64 MB).
+2. **Sort & spill partial states**: Extract all `(group_key, partial_state)` entries currently in the hash table, sort them in memory by `group_key`, write the sorted run to a compressed temp file `spill_run_k`, and **clear the hash table** to 0 bytes!
+3. **Continue scanning**: Keep accumulating new incoming batches into the fresh hash table, spilling additional sorted runs `spill_run_0, spill_run_1, ..., spill_run_R` whenever memory fills again.
+4. **Streaming K-way merge-aggregate**: At EOF, open a streaming min-heap (K-way merge) across all `R` sorted spill files plus the final in-memory run. Because all runs are sorted by `group_key`, every duplicate partial state for the same key arrives **consecutively** — so the merge calls `state.merge(next_state)` in **$O(1)$ memory per key** and emits finalized rows immediately!
+
+Why engines love sort-flush spilling:
+- **Completely immune to hash skew**: Even if 10M keys collide or a single group has 50M rows, every run merges cleanly in $O(R)$ memory without recursive re-partitioning!
+- **Pre-aggregates before spilling**: Each flush already collapses duplicate keys seen within that 64 MB window, shrinking disk spill volume dramatically whenever data has temporal or spatial locality.
+
+## Strategy 2: Radix-partitioned hash spilling (DuckDB)
+
+DuckDB partitions incoming rows by the top bits of their hash into $P$ radix partitions (e.g., $P = 16$ or $64$):
+- While memory allows, partitions stay resident in memory.
+- Under memory pressure, partitions spill their accumulated partial states to disk.
+- At EOF, each spilled partition `p` is read back one at a time into a fresh in-memory hash table, merging all partial states belonging to partition `p` and emitting finalized groups before moving to `p + 1`.
+- Advantage: **zero sorting cost** during spills and merges. Trade-off: requires recursive partitioning if a single partition still exceeds RAM.
+
+## Interactive lab: simulate flush cycles and partition merge fit
+
+Adjust distinct group count and operator memory cap below to see total group-state footprint, flush frequency, spill disk volume, and per-partition merge size.
+
+<SpillingAggLab />
+
+## Why holistic aggregates complicate spilling
+
+Notice that both spilling architectures depend on `merge(partial_a, partial_b)`.
+- For **decomposable aggregates** (`SUM`, `COUNT`, `AVG`, `MIN`, `MAX`, `STDDEV`, `HLL`), flushing partial states shrinks disk I/O proportionally to local reduction.
+- For **holistic aggregates** (`MEDIAN`, `ARRAY_AGG`, `STRING_AGG`), you cannot collapse rows into an $O(1)$ state before spilling — the operator must spill the raw `(group_key, value)` pairs sorted by `group_key` so the final K-way merge sees all raw values for each group contiguously.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does sort-flush spilling clear the hash table after writing each sorted run?</summary>
+
+Clearing the hash table immediately reclaims nearly 100% of the operator's memory budget so ingestion can continue, while each spilled run already holds pre-aggregated partial states for its window that will be combined during the final K-way merge.
+
+</details>
+
+<details>
+<summary>2. How much memory does the final K-way merge phase need across $R$ spilled sorted runs?</summary>
+
+Only one read buffer per run ($R \times B$, e.g., $16 \times 64\text{ KB} = 1\text{ MB}$) plus $O(1)$ state for the single active `group_key` being merged — completely independent of total group cardinality.
+
+</details>
+
+<details>
+<summary>3. Why is sort-flush spilling more resilient to extreme key skew than radix-partitioned hash spilling?</summary>
+
+In radix-partitioned spilling, a skewed partition can still exceed RAM on reload and require recursive re-partitioning. In sort-flush spilling, every run is sorted by key and merged in a streaming pass that only holds 1 key at a time, so skew never causes OOM.
+
+</details>
+
+<details>
+<summary>4. What happens if `AVG(x)` spills partial states to disk — what exact columns must be written to the spill file?</summary>
+
+It must serialize the intermediate algebraic state `(sum, valid_count)` — **not** the finalized average `sum / valid_count` — so the final merge can sum both `sum` and `valid_count` accurately across runs before dividing once at the end.
+
+</details>
+
+<details>
+<summary>5. Why does temporal locality in input data dramatically shrink disk I/O during sort-flush spilling?</summary>
+
+If rows for the same `user_id` or `session_id` arrive close together in time, they collapse into a single partial state *before* the hash table fills and flushes — writing 1 partial state row to disk instead of 100 raw rows.
+
+</details>
+
+## Further reading
+
+- [DuckDB Blog: *External Aggregation in DuckDB* (March 2024)](https://duckdb.org/2024/03/29/external-aggregation.html)
+- [Apache DataFusion `GroupedHashAggregateStream` Spill-to-Disk Design](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/aggregates/struct.AggregateExec.html)
+- [Meta Velox: Spilling Hash Aggregation](https://facebookincubator.github.io/velox/develop/spilling.html)

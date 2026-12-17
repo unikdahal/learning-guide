@@ -2,15 +2,99 @@
 title: "Low vs high cardinality grouping"
 description: "Perfect hashing for small domains, cache effects of large tables, and adaptive strategies."
 level: A
-status: planned
 module: "09"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="09" slug="low-vs-high-cardinality-grouping" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import CardinalityAdaptiveLab from '@components/visuals/aggregation/CardinalityAdaptiveLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="09"
+  readTime="12 min"
+  lab="m09-aggregation/src/lib.rs"
+/>
+
+Not all `GROUP BY` queries look alike. Grouping 50 million sales rows by `region` (5 distinct values) is a completely different hardware problem from grouping those same 50 million rows by `user_id` (40 million distinct values). A single static hash-aggregation plan performs poorly at one end or the other:
+- At **low cardinality** (10–4,096 groups), hashing and probing a general-purpose hash table wastes 80% of CPU cycles on hash computation and collision checks you never needed.
+- At **high cardinality** (millions of groups), a thread-local partial hash table overflows L3 cache, suffers DRAM misses on every row, and achieves almost **zero reduction** before shuffling everything anyway!
+
+Modern analytical engines (DuckDB, ClickHouse, Velox, DataFusion) therefore run **adaptive cardinality-aware aggregation**, dynamically switching data structures at runtime based on observed key domain and reduction ratio.
+
+## Regime 1: Low cardinality → Perfect Hashing (Direct-Indexed Array)
+
+Suppose the grouping key is `status_code` (`INT16`, min `0`, max `599`), or a dictionary-encoded `country` column with 200 dictionary codes, or `(year, month)` whose bit-packed range spans only `20 * 12 = 240` values.
+
+When the optimizer (or Parquet/dictionary metadata) knows `max_key - min_key <= 65_536`:
+- Allocate a flat array `states[domain_span + 1]` (the extra slot holds `NULL`).
+- Map every key directly via **`slot = (key - min_key) as usize`** — **zero hashing, zero collision checks, zero key comparisons!**
+- On 50M rows with 100 groups, `states[100]` sits permanently inside **L1 cache (4 KB)** and runs at ~1–2 ns/row (nearly the speed of an ungrouped `SUM`!).
+
+DuckDB's `PerfectHashAggregate` automatically activates this path whenever the bit-width of the combined integer/dictionary grouping keys is $\le 16$ bits (up to 65,536 slots, easily fitting inside L2 cache).
+
+## Regime 2: Medium cardinality (4K – 200K groups) → L3-Resident Hash Table
+
+Here the hash table no longer fits in L1/L2, or keys are arbitrary strings, but the full table (2–24 MB) still fits comfortably inside shared L3 cache. Standard open-addressed hashing with thread-local partial aggregation achieves a **10×–1,000× reduction ratio** (`rows_in / groups_out`), making two-phase partial → final aggregation a huge win.
+
+## Regime 3: High cardinality (millions of groups) → Partial-Agg Bypass & Partitioning
+
+What happens if `GROUP BY request_id` has 45 million distinct values across 50 million rows (reduction ratio `1.1×`)?
+- **Naive two-phase hash aggregation**: Every worker hashes 50M rows into a giant DRAM-thrashing partial hash table, emits 45M partial rows, shuffles them, and then hashes all 45M rows **a second time** in the final aggregation — doing **2× the work** for almost zero reduction!
+- **Adaptive partial-agg bypass** (DataFusion `skip_partial`, Velox `abandonPartialAggregation`, Trino): After processing the first ~100K rows, each partial worker measures `reduction_ratio = rows_in / distinct_groups`. If `reduction_ratio < 1.5` (or `distinct_groups > partial_cap`), the worker **abandons partial hashing** and streams raw `(key, value)` batches straight into the hash-partitioned final aggregation!
+
+## Interactive lab: watch the engine switch strategies across cardinalities
+
+Sweep distinct group counts on 5M input rows below to see the exact transition between direct-indexed perfect hashing, L3-resident hashing, and adaptive partial-aggregation bypass.
+
+<CardinalityAdaptiveLab />
+
+## Handling dictionary-encoded grouping keys
+
+Columnar formats (Parquet, Arrow) frequently encode string columns like `country`, `browser`, or `device_type` as a **DictionaryArray** (`keys: Int32Array`, `values: StringArray`). Grouping directly on the integer dictionary codes instead of decoding to strings unlocks perfect hashing automatically — and you only map surviving `group_id`s back to string labels once at `finalize()`!
+
+## Check your understanding
+
+<details>
+<summary>1. When can an aggregation operator replace a hash table with a direct-indexed perfect-hash array?</summary>
+
+When the grouping key is an integer, date, or dictionary code (or bit-packed combination of small keys) whose known domain span `max - min + 1` is small enough to fit cleanly in L1/L2 cache (typically $\le 65{,}536$ slots).
+
+</details>
+
+<details>
+<summary>2. Why does partial aggregation become *slower* than direct partitioned aggregation when cardinality is nearly unique (`GROUP BY uuid`)?</summary>
+
+When `rows_in / distinct_groups ≈ 1.0`, the partial hash table barely reduces row count, overflows CPU cache into DRAM random accesses, and forces the engine to hash and insert nearly every row *twice* (once in partial, once in final).
+
+</details>
+
+<details>
+<summary>3. How does runtime adaptive partial-aggregation bypass detect high cardinality without relying on stale table statistics?</summary>
+
+It monitors actual `distinct_groups / rows_processed` over the first few batches (or once partial memory hits a small threshold like 16 MB). If the observed reduction ratio falls below a threshold (e.g., `< 1.5×`), it flushes and switches to streaming pass-through mode.
+
+</details>
+
+<details>
+<summary>4. How does dictionary encoding on a string column accelerate `GROUP BY country`?</summary>
+
+Instead of hashing and comparing variable-length strings for every row, the engine groups directly on the compact integer dictionary indices (often fitting in a direct-indexed array) and resolves dictionary strings only once per unique group at final output.
+
+</details>
+
+<details>
+<summary>5. Why does a 10-group `GROUP BY` still benefit from thread-local accumulators rather than one shared global array?</summary>
+
+Updating a single shared 10-element array from 16 threads would require atomic instructions or locks and cause extreme cache-line ping-pong (false sharing) on every single row. Thread-local arrays run lock-free at full L1 speed and merge 10 elements once at EOF.
+
+</details>
+
+## Further reading
+
+- [DuckDB: `PerfectHashAggregate` Implementation](https://duckdb.org/docs/sql/aggregates.html)
+- [Apache DataFusion: `SkipAggregationProbe` Adaptive Partial Bypass](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/aggregates/struct.AggregateExec.html)
+- [Meta Velox: `abandonPartialAggregation` Adaptive Strategy](https://facebookincubator.github.io/velox/develop/operators.html)

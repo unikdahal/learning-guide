@@ -2,15 +2,113 @@
 title: "Lab: external sort in Rust"
 description: "Build an external merge sort over Arrow batches with a memory limit and normalized keys."
 level: A
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 15
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="lab-external-sort-in-rust" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ExternalSortRustLab from '@components/visuals/sorting/ExternalSortRustLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="10"
+  readTime="15 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+This capstone lab combines every sorting primitive from Module 10 into a clean, testable Rust implementation in `lab/crates/m10-sorting-windows/src/lib.rs`: **byte-comparable normalized key encoding**, **in-memory run sorting**, **Tournament Tree (Loser Tree) K-way merging**, **Top-K bounded heaps**, and **Segment Tree window aggregation**.
+
+## Core building blocks in `m10-sorting-windows/src/lib.rs`
+
+### 1. Byte-comparable normalized keys (`memcmp`-ready)
+
+```rust
+/// Encode a signed `i64` into 8 big-endian bytes whose unsigned `memcmp`
+/// matches SQL `ASC` or `DESC` order.
+pub fn encode_i64_sortable(value: i64, desc: bool) -> [u8; 8] {
+    let flipped = (value as u64) ^ (1_u64 << 63);
+    let ordered = if desc { !flipped } else { flipped };
+    ordered.to_be_bytes()
+}
+```
+
+For multi-column Arrow `RecordBatch` sorting, concatenate `encode_col_0 || encode_col_1 || ...` (prepending a `0x00`/`0x01` null sentinel byte per nullable column) into one flat `Vec<u8>` per row, sort `(normalized_key, row_idx)` pairs via `sort_unstable()`, and materialize sorted columns once via Arrow `take`.
+
+### 2. Loser Tree K-way merge (`loser_tree_merge`)
+
+Once Phase 1 flushes $K$ sorted runs (`Vec<Vec<i64>>` in our unit-testable in-memory harness, or Arrow IPC spill files on disk under a `MemoryPool` cap), Phase 2 merges all $K$ runs in $\log_2 K$ comparisons per element:
+
+- `tree[0]` stores the index of the current winning run.
+- `tree[1..k_pow2]` stores the loser of each internal tournament match.
+- On each pop, emit `runs[winner][pos[winner]]`, advance `pos[winner] += 1`, and replay only the single path from leaf `(k_pow2 + winner) / 2` to root `1`.
+
+### 3. Bounded Top-K & Segment Tree window primitives
+
+The same crate also includes:
+- `top_k_largest(values, k)`: bounded min-heap keeping the $K$ largest values in $O(K)$ memory.
+- `SegmentTreeMax`: $O(N)$ build + $O(\log N)$ arbitrary `[l, r)` range-maximum queries for non-invertible sliding window frames.
+- `compute_rankings(scores)`: single-pass `(row_number, rank, dense_rank)` computation over a sorted partition.
+
+## Interactive lab: benchmark normalized keys & memory caps
+
+Toggle normalized `memcmp` keys vs. dynamic column comparators and adjust the memory limit on 5M rows below to see run counts and speedup.
+
+<ExternalSortRustLab />
+
+## Running and extending the lab locally
+
+Run all unit tests in the new crate:
+```bash
+(cd lab && cargo test -p m10-sorting-windows)
+```
+
+Suggested extension exercises:
+1. **Spill to compressed temp files**: Wrap each sorted run in `lz4_flex::frame::FrameEncoder` (already in workspace `Cargo.toml`!) and stream runs back through `FrameDecoder` into `loser_tree_merge`.
+2. **Add `f64` normalized key encoding**: Canonicalize `-0.0` → `+0.0` and `NaN`, flip sign bit for positive floats, and flip all 64 bits for negative floats.
+3. **Measure L1/L2 cache misses**: Benchmark 1M × 3-column `(i64, i32, &str)` rows sorted via dynamic closure comparator vs. normalized byte keys.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does `encode_i64_sortable(i64::MIN, false)` produce `[0x00; 8]` and `encode_i64_sortable(i64::MAX, false)` produce `[0xFF; 8]`?</summary>
+
+In two's complement, `i64::MIN` is `0x8000_0000_0000_0000` and `i64::MAX` is `0x7FFF_FFFF_FFFF_FFFF`. XORing with `1 << 63` flips only the sign bit, mapping `i64::MIN` to `0x0000...` and `i64::MAX` to `0xFFFF...` so unsigned big-endian `memcmp` matches signed order exactly.
+
+</details>
+
+<details>
+<summary>2. What invariant must hold before calling `loser_tree_merge` on $K$ runs?</summary>
+
+Each individual input run must already be sorted in ascending order. The loser tree only tracks the head element of each run and assumes advancing `pos[w] += 1` yields a key $\ge$ the previously emitted key from run `w`.
+
+</details>
+
+<details>
+<summary>3. Why should Phase 1 spill runs when `MemoryReservation::try_grow` fails rather than counting a fixed number of rows?</summary>
+
+Variable-length string columns can vary 50× in bytes per row across batches. Tracking actual byte allocations via a `MemoryPool` guarantees the sorter respects its memory cap regardless of row width.
+
+</details>
+
+<details>
+<summary>4. How does `SegmentTreeMax` handle an empty query range `l >= r`?</summary>
+
+It returns `None` (SQL `NULL`), matching SQL's rule that `MAX(x)` over an empty window frame evaluates to `NULL`.
+
+</details>
+
+<details>
+<summary>5. Why does `loser_tree_merge` pad $K$ runs up to the next power of two `k_pow2`?</summary>
+
+Power-of-two sizing makes parent index computation a simple right-shift (`p >>= 1`) and gives every leaf the exact same depth, simplifying the tournament replay loop with zero boundary branches (unused dummy leaves simply report exhausted / $+\infty$).
+
+</details>
+
+## Further reading
+
+- [Apache DataFusion `ExternalSorter` Source](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/sorts/sort/struct.SortExec.html)
+- [Apache Arrow `arrow-row` Crate Documentation](https://docs.rs/arrow-row/latest/arrow_row/)
+- [DuckDB: Out-of-Core Sorting Architecture](https://duckdb.org/2021/08/27/external-sorting.html)

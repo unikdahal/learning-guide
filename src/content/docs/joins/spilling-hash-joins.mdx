@@ -2,15 +2,105 @@
 title: "Spilling hash joins"
 description: "Detecting memory pressure, choosing what to spill, and reading partitions back."
 level: A
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 16
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="spilling-hash-joins" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SpillHashJoinLab from '@components/visuals/joins/SpillHashJoinLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="08"
+  readTime="12 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+In textbook diagrams, a hash join knows its exact memory budget and input size ahead of time. In a real multi-tenant query engine running 50 concurrent queries — each with multiple joins, sorts, and aggregations sharing a single memory pool — **memory pressure arrives mid-execution**, often because another operator in the same query just requested 200 MB.
+
+Building a production **spilling hash join** (like Velox's `HashBuild`/`HashProbe`, DuckDB's buffer-managed join, or DataFusion's `MemoryPool` + `DiskManager`) is therefore a systems-engineering problem with three pillars: **memory accounting**, **victim partition selection**, and **safe spill-file serialization and replay**.
+
+## Pillar 1: Memory pools and reservation triggers
+
+Never wait for the OS OOM killer (or `malloc` returning `NULL`) to start spilling! Production engines wrap every large operator allocation in a **MemoryPool** (or **MemoryReservation**):
+
+- Before growing the build row container or hash directory by `delta_bytes`, the operator calls `reservation.try_grow(delta_bytes)`.
+- If the pool has room, execution proceeds at full in-memory speed.
+- If the pool rejects the request (because total query or node memory hit its soft limit, e.g., 75% of RAM), the pool invokes a **spill callback** on spillable operators (choosing the largest spillable consumer first) to reclaim `reclaim_bytes` before retrying.
+
+Crucially, the join must **reserve headroom** for its own spill write buffers (e.g., 16 × 128 KB = 2 MB) *before* memory is completely exhausted — otherwise trying to allocate a spill buffer triggers a deadlock!
+
+## Pillar 2: Choosing what to spill (partition victim selection)
+
+Modern spilling hash joins pre-partition incoming build rows into $P$ logical partitions (typically $P = 16, 32,$ or $64$ using top hash bits) right from the first batch:
+
+1. **Freezing the directory**: While all $P$ partitions fit in RAM, you can build one unified hash table or $P$ small per-partition tables.
+2. **Picking victims**: When memory pressure triggers, pick the **largest currently resident partition(s)** (or highest-index partitions) until freed memory exceeds the target.
+3. **Flushing to disk**: Write each victim partition's build batches to a sequential temporary file (often LZ4/Zstd-compressed Arrow IPC or compact row-format blocks), drop its in-memory buffers, and mark `partition_state[p] = Spilled`.
+4. **Probing with mixed state**: During the probe phase, probe rows targeting `Resident` partitions join immediately; probe rows targeting `Spilled` partitions append to small write buffers and flush to `probe_spill_p`.
+
+## Interactive lab: simulate victim spilling and skew-triggered recursion
+
+Adjust the memory budget and maximum partition skew below to see how many partitions must be evicted and when a skewed partition forces recursive re-spilling on reload.
+
+<SpillHashJoinLab />
+
+## Pillar 3: Reading partitions back cleanly (and avoiding spill traps)
+
+Once the in-memory partitions finish probing and are freed, the operator loops over each spilled partition `p`:
+1. Read `build_spill_p` from disk into a fresh in-memory hash table.
+2. **What if `build_spill_p` itself hits the memory limit while loading?** Trigger **recursive spilling**: partition `build_spill_p` (and subsequently `probe_spill_p`) using the *next* slice of hash bits (e.g., bits `56..60` instead of `60..64`), up to a strict depth cap (typically 3–4 levels).
+3. Stream `probe_spill_p` through the rebuilt hash table and emit output batches.
+4. Immediately **unlink / delete** both spill files to reclaim temp SSD space as soon as partition `p` finishes — never wait until query end to clean up temp files, or disk space peaks at 2× the working set.
+
+### Three subtle production bugs to avoid
+
+- **Forgetting `RIGHT`/`FULL` outer match bits**: If a partition was spilled *after* probing started (mid-probe spill), you must also persist its `matched` bitset or never spill a partition once probing has begun. Most engines forbid spilling during probe by reserving probe-phase memory up front.
+- **Uncompressed spill I/O**: Writing raw Arrow buffers with wide strings wastes SSD bandwidth; wrapping spill streams in **LZ4** (at ~2–4 GB/s per core) typically cuts SSD write volume by 2–3× while costing negligible CPU.
+- **Tiny spill writes**: Flushing 4 KB chunks thrashes NVMe IOPS and syscall overhead; always buffer at least 64 KB–256 KB per partition before calling `write()`.
+
+## Check your understanding
+
+<details>
+<summary>1. Why do query engines use a `MemoryPool` reservation system instead of waiting for OS `malloc` to fail?</summary>
+
+On Linux with memory overcommit, `malloc` rarely returns `NULL` — instead the OS OOM-kills the entire database process abruptly, aborting all concurrent queries. A `MemoryPool` tracks allocations per operator and proactively triggers controlled spilling at a safe threshold (e.g., 75–80% of RAM).
+
+</details>
+
+<details>
+<summary>2. Why should a spilling hash join pre-partition build rows into $P$ logical partitions even before any spill occurs?</summary>
+
+If all rows were dumped into one unpartitioned slab, spilling would require scanning and re-partitioning the entire in-memory table while already out of memory. Pre-partitioning into $P$ logical partitions lets the operator evict whole partitions in $O(1)$ bookkeeping with zero extra memory overhead.
+
+</details>
+
+<details>
+<summary>3. Why must spill files be deleted as each spilled partition completes rather than at query end?</summary>
+
+Deleting `build_spill_p` and `probe_spill_p` immediately frees temp SSD capacity while recursive sub-partitions or downstream operators (like a final `ORDER BY` or `GROUP BY`) may still need scratch disk space.
+
+</details>
+
+<details>
+<summary>4. Why does LZ4 compression on spill files usually *speed up* spilling joins even on fast NVMe SSDs?</summary>
+
+LZ4 compresses at 2–4 GB/s per core (faster than typical per-query SSD write budgets) and typically shrinks analytical row blocks by 2–3×, cutting both disk write and subsequent read wall-clock time in half.
+
+</details>
+
+<details>
+<summary>5. What happens if a spilled partition `build_spill_p` still exceeds the memory budget when read back?</summary>
+
+The operator recursively partitions `build_spill_p` and `probe_spill_p` using a fresh set of hash bits into smaller sub-partitions, repeating up to a maximum depth cap (after which single-key skew falls back to block-nested loop).
+
+</details>
+
+## Further reading
+
+- [Meta Velox: Spilling Architecture & Memory Arbitrator](https://facebookincubator.github.io/velox/develop/spilling.html)
+- [Apache DataFusion `MemoryPool` & Spillable Operators](https://docs.rs/datafusion-execution/latest/datafusion_execution/memory_pool/trait.MemoryPool.html)
+- [DuckDB: Out-of-Core Execution with Buffer Manager](https://duckdb.org/2024/03/29/external-aggregation.html)

@@ -2,15 +2,93 @@
 title: "Parallel sorting and range partitioning"
 description: "Sorting in parallel, sampling for splitters, and merging results."
 level: A
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="parallel-sorting-and-range-partitioning" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ParallelSortLab from '@components/visuals/sorting/ParallelSortLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="10"
+  readTime="11 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+If you give 16 CPU cores a 16-million-row `ORDER BY`, a naive parallel sort has every core sort its own 1M-row slice and then runs a **single-threaded 16-way merge** at the end. By Amdahl's Law, that final serial merge immediately caps total speedup at ~3–4× — leaving 12 cores sitting idle!
+
+To scale sorting linearly across 16–128 cores (and across 100 cluster nodes in Spark/Trino), query engines use **Parallel Sample Sort (Range Partitioning)** or **Parallel Multi-Way Merge**.
+
+## Parallel Sample Sort (Range Partitioning)
+
+Range partitioning flips the order of work: instead of sorting first and merging serially at the end, **partition into $P$ disjoint sorted key ranges first**, then sort all $P$ ranges completely in parallel with **zero merge at the end**!
+
+1. **Sample ($O(P \log P)$)**: Draw a small uniform random sample (e.g., `16 * P` to `16,000` keys) across all input partitions.
+2. **Choose $P - 1$ splitters**: Sort the tiny sample and pick evenly spaced quantile keys $s_1 < s_2 < \dots < s_{P-1}$. These splitters divide the key domain into $P$ approximately equal-sized intervals:
+   $$(-\infty, s_1],\; (s_1, s_2],\; \dots,\; (s_{P-1}, +\infty)$$
+3. **Range-partition in parallel**: Every thread scans its input slice, binary-searches (or branchless Eytzinger-searches) each key against the tiny L1-resident splitter array `s[0..P-1]`, and routes the row into destination partition `0..P-1`.
+4. **Independent parallel sort**: Thread $p$ sorts partition $p$ locally (using MSB radix sort or `pdqsort`) with zero locks and zero cross-thread communication.
+5. **Concatenate**: The globally sorted result is simply `partition_0 || partition_1 || ... || partition_{P-1}` — **zero final merge!**
+
+## Interactive lab: scale worker threads and splitter sampling
+
+Adjust worker thread count on 16M rows below to see sample size, splitter count, per-thread sort load, and parallel speedup.
+
+<ParallelSortLab />
+
+## Parallel Multi-Way Merge (when inputs are already sorted)
+
+What if the $P$ local runs are *already* sorted (e.g., from external sort runs or sorted Parquet files) and you want to merge them using $T$ cores without re-partitioning?
+- **Parallel Merge Path (Green et al. / DuckDB `MergeSortTree`)**: To find the exact boundary where core $t$ should start merging across $K$ sorted arrays, run a tiny $O(K \log N)$ multi-way **rank-selection binary search** to locate the exact `(idx_0, idx_1, ..., idx_{K-1})` offsets whose elements sum to global rank `t * (N / T)`.
+- Once those $T - 1$ cut points are found in microseconds, all $T$ cores run independent K-way loser-tree merges over their disjoint output slices in parallel!
+
+## Handling heavy key skew in splitters
+
+If 30% of rows share the exact same key `k = 0`, multiple splitters will equal `0` (`s_2 = s_3 = s_4 = 0`). Naive binary search (`upper_bound`) routes **all** `k = 0` rows into a single skewed partition! Production range partitioners break ties by pairing each key with its **row index** `(key, row_id)` (or hashing tied keys across the tied splitter range `[2..4]`), keeping every core's partition balanced even on 100% duplicate keys!
+
+## Check your understanding
+
+<details>
+<summary>1. Why does "sort each core's chunk locally, then run one K-way merge" fail to scale to 32 cores?</summary>
+
+The final single-threaded K-way merge must touch all $N$ rows sequentially on 1 core, becoming a serial Amdahl's Law bottleneck that leaves 31 cores idle.
+
+</details>
+
+<details>
+<summary>2. Why does Parallel Sample Sort need zero merging after each core finishes sorting its range partition?</summary>
+
+Because the $P - 1$ splitters guarantee that every key in partition $i$ is strictly $\le$ every key in partition $i + 1$. Concatenating the $P$ sorted partitions in order immediately yields the globally sorted output.
+
+</details>
+
+<details>
+<summary>3. Why is the splitter array `s[0..P-1]` so fast to search during range partitioning?</summary>
+
+For $P = 32$ threads, there are only 31 splitters (~248 bytes!), which fit permanently in **L1 cache** (or a few AVX2 registers) and resolve in 5 branchless comparisons via a small Eytzinger binary search tree.
+
+</details>
+
+<details>
+<summary>4. How does Spark's `RangePartitioner` prevent a single repeated key (e.g., 40% `NULL`s) from overloading one partition?</summary>
+
+By oversampling and either appending a tie-breaking secondary key / row-ID or distributing rows equal to a repeated splitter uniformly across the contiguous range of partitions sharing that splitter value.
+
+</details>
+
+<details>
+<summary>5. How does DuckDB parallelize the final merge of already-sorted runs across all CPU cores?</summary>
+
+It computes exact multi-way split indices (`MergePath` / global rank search) across the sorted runs so each thread independently merges its own disjoint `N / T` slice of the final sorted output in parallel.
+
+</details>
+
+## Further reading
+
+- [DuckDB Blog: *Fast Parallel Sorting in DuckDB*](https://duckdb.org/2021/08/27/external-sorting.html)
+- [Michael Axtmann et al., *Engineering In-Place (Shared-Memory) Sorting Algorithms (IPS4o)* (ACM TOPC 2022)](https://arxiv.org/abs/2009.13569)
+- [Apache Spark `RangePartitioner` Reservoir Sampling](https://spark.apache.org/docs/latest/rdd-programming-guide.html)

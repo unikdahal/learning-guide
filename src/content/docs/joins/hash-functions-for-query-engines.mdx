@@ -2,15 +2,113 @@
 title: "Hash functions for query engines"
 description: "Speed vs quality, hashing multiple columns, and hashing strings."
 level: I
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="hash-functions-for-query-engines" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import HashFunctionsLab from '@components/visuals/joins/HashFunctionsLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="08"
+  readTime="11 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+Every hash join, hash aggregation, and hash shuffle begins by turning an arbitrary tuple of SQL values into a 64-bit integer. Choose a cryptographic hash (like Rust's default `SipHash-1-3` or SHA-256) and hashing alone can consume **30–50% of total query CPU time**. Choose a sloppy hash (like identity hashing `h(x) = x` or unmixed `FNV-1a` on sequential keys) and your power-of-two hash table collapses into catastrophic bucket collisions.
+
+Analytical query engines need a very specific point on the design spectrum: **non-cryptographic, 64-bit, SIMD-friendly, full-avalanche hashes** that run at memory bandwidth (15–30 GB/s per core) while distributing sequential integers, timestamps, and short strings uniformly across both low bits (bucket index) and high bits (hash tags and partition IDs).
+
+## Speed vs. avalanche quality
+
+A hash function for a query engine is judged by three criteria:
+
+1. **Throughput on short fixed keys (4–16 bytes)**: Most join keys are `INT32`, `INT64`, `DATE`, `UUID`, or short dictionary codes. Algorithms like `wyhash`, `ahash`, and `XXH3` hash an 8-byte integer in **3–6 CPU cycles** using a single 128-bit widening multiply (`u64::widening_mul` / `mulx`) and XOR-fold.
+2. **Avalanche across all 64 bits**: Flipping any single input bit must flip each output bit with ~50% probability. Why do *all* 64 bits matter? Because modern engines slice one 64-bit hash into three independent fields:
+   - Top 8–16 bits → **radix partition ID** or **SIMD control tag**
+   - Bottom `log2(cap)` bits → **bucket index** (`hash & mask`)
+   - Remaining bits → **secondary hash** for recursive spilling
+3. **Resilience to structured inputs**: Auto-increment IDs (`1, 2, 3, ...`), aligned pointers, and timestamps with zeroed sub-second bits (`ts % 1000 == 0`) expose weak multiplicative hashes immediately. Hardware `CRC32C` is blazingly fast (~0.18 cycles/byte) but only produces 32 bits and is linear over GF(2) — engines like DuckDB and ClickHouse mix CRC32C with a fast 64-bit finalizer (like MurmurHash3's `fmix64` or `wyhash` mix).
+
+## Interactive lab: benchmark hash functions across key widths
+
+Compare throughput, cycles per key, and avalanche quality across five hash families commonly found in systems code.
+
+<HashFunctionsLab />
+
+## Hashing multiple columns without cancellation bugs
+
+A classic bug when hashing composite keys `(a, b)` is combining column hashes with plain XOR: `h(a) ^ h(b)`. That fails catastrophically in two ways:
+- **Order insensitivity**: `(10, 20)` and `(20, 10)` produce the exact same hash.
+- **Self-cancellation**: Whenever `a == b` (e.g. self-joins or `src_id == dst_id`), `h(a) ^ h(a) == 0` for **every** row, dumping all matching pairs into bucket `0`!
+
+Instead, vectorized engines (DataFusion, DuckDB, Velox) hash column-by-column into a contiguous `hashes: [u64; BATCH_SIZE]` array and combine each subsequent column with an **asymmetric, non-commutative mixer**:
+
+```rust
+// Combine existing row hash `seed` with next column's hash `val`
+#[inline]
+pub fn combine_hashes(seed: u64, val: u64) -> u64 {
+    seed ^ val
+        .wrapping_add(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(seed << 6)
+        .wrapping_add(seed >> 2)
+}
+```
+
+Vectorizing column-at-a-time keeps the inner loop branchless and avoids materializing a row-oriented tuple just to hash it.
+
+## Hashing strings and `NULL` values
+
+Variable-length strings (`Utf8` / `Utf8View`) are tricky because most analytical strings are **short** (4–24 bytes: country codes, URLs, UUIDs, SKUs). Branching per byte (as in FNV-1a) stalls the CPU pipeline. Modern string hashes (`XXH3`, `wyhash`, `ahash`) dispatch by length tier:
+- `0..=3` bytes: load 1–3 bytes into a `u64` with zero loops.
+- `4..=16` bytes: two overlapping 4-byte or 8-byte unaligned loads (`read_unaligned`) from start and end of the slice — zero loops, one multiply-XOR.
+- `>16` bytes: vectorized 32-byte or 64-byte lanes (AVX2/NEON).
+
+For **`NULL` keys** in `GROUP BY` (where all `NULL`s belong to the same group), engines mix a fixed constant sentinel (such as `0x517cc1b727220a95`) rather than leaving the hash unchanged, ensuring `(NULL, 5)` and `(5, NULL)` hash to distinct buckets. For **floats**, `-0.0` must be canonicalized to `+0.0` before hashing (and `NaN` bit patterns canonicalized if grouped) so equal SQL values always hash identically.
+
+## Check your understanding
+
+<details>
+<summary>1. Why do analytical query engines avoid `SipHash` (Rust's default `HashMap` hasher) inside hash joins?</summary>
+
+`SipHash` is designed to resist adversarial HashDoS attacks on public web servers, costing ~3–4 cycles per byte (~30–60 cycles for a short key). Internal query operators hash trusted columnar batches millions of times per second where a fast non-cryptographic hash like `ahash`, `wyhash`, or `XXH3` runs 5–10× faster.
+
+</details>
+
+<details>
+<summary>2. What goes wrong if you combine two column hashes with `h(a) ^ h(b)`?</summary>
+
+Plain XOR is commutative and self-canceling: `(x, y)` collides with `(y, x)`, and every row where `a == b` hashes to `0`, causing severe bucket clustering on self-joins or symmetric columns.
+
+</details>
+
+<details>
+<summary>3. Why must `-0.0` be normalized to `+0.0` before hashing floating-point join keys?</summary>
+
+In IEEE 754, `+0.0` (`0x0000...0000`) and `-0.0` (`0x8000...0000`) have different bit patterns, yet SQL equality treats `-0.0 = +0.0` as `TRUE`. Hashing raw float bytes would route them to different hash buckets and silently drop valid join matches.
+
+</details>
+
+<details>
+<summary>4. Why do modern query engines care about avalanche in the *upper* bits of a 64-bit hash, not just the lower bits?</summary>
+
+Engines reuse a single 64-bit hash for multiple purposes simultaneously: low bits index the local hash table (`hash & mask`), while high bits drive radix partitioning, distributed shuffle routing, and 7-bit/16-bit SIMD hash tags. Weak upper bits cause uneven partitions or poor tag filtering.
+
+</details>
+
+<details>
+<summary>5. How do `wyhash` and `XXH3` hash short strings (4–16 bytes) without a byte-by-byte loop?</summary>
+
+They perform two overlapping fixed-width unaligned loads — one from the start of the string and one from the end (`len - 4` or `len - 8`) — covering every byte in at most two instructions before feeding both words into a 128-bit multiply-XOR mixer.
+
+</details>
+
+## Further reading
+
+- [Yann Collet, *XXH3 Algorithm Design*](https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md)
+- [SMHasher3: Hash Function Quality and Speed Benchmarks](https://gitlab.com/fwojcik/smhasher3)
+- [Apache DataFusion `create_hashes` Vectorized Hasher](https://docs.rs/datafusion-common/latest/datafusion_common/hash_utils/fn.create_hashes.html)

@@ -2,15 +2,78 @@
 title: "Join elimination"
 description: "Removing joins using foreign keys and uniqueness."
 level: A
-status: planned
 module: "12"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="12" slug="join-elimination" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import JoinEliminationLab from '@components/visuals/optimizer/JoinEliminationLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="12"
+  readTime="11 min"
+  lab="m12-logical-opt/src/lib.rs"
+/>
+
+Enterprise data warehouses are full of "denormalized" semantic views—a single view joining `fact_orders` to 12 dimension tables (`customers`, `products`, `stores`, `regions`, `currencies`, ...). When an analyst runs `SELECT order_date, SUM(amount) FROM orders_wide_view GROUP BY order_date`, **11 of those 12 joins contribute zero columns to the query**.
+
+Can the optimizer simply delete those 11 joins? **Only if it can mathematically prove that removing the join changes neither the set of rows nor their multiplicity!**
+
+## When join elimination is legal
+
+Suppose we join `orders o` with `customers c` on `o.cust_id = c.id`, and the outer query references **zero columns** from `c` (neither in `SELECT`, `WHERE`, `GROUP BY`, nor `ORDER BY`):
+
+1. **`LEFT OUTER JOIN` Elimination (Uniqueness only)**:
+   - If `c.id` is proven **UNIQUE** (e.g., `PRIMARY KEY`, `UNIQUE` index, or `GROUP BY c.id`), every row of `o` matches **at most one** row of `c`—and because it's a `LEFT JOIN`, unmatched rows of `o` are preserved once too!
+   - Therefore, every row of `o` appears **exactly once** in the join output. The entire scan and hash join on `c` can be **deleted completely**!
+   - *Trap*: If `c.id` is NOT unique, a left row matching 3 rows in `c` would be duplicated 3×, changing `SUM(o.amount)`—so elimination is illegal!
+2. **`INNER JOIN` Elimination (Uniqueness + Validated NOT NULL Foreign Key)**:
+   - An `INNER JOIN` can drop unmatched rows of `o` (or rows where `o.cust_id IS NULL`).
+   - Elimination is legal only if:
+     1. `c.id` is **UNIQUE**,
+     2. `o.cust_id` has an enforced **`NOT NULL`** constraint, and
+     3. There is a **validated `FOREIGN KEY (o.cust_id) REFERENCES customers(id)`** guaranteeing every `o.cust_id` exists in `c`.
+   - If `o.cust_id` is nullable (even with a foreign key!), an `INNER JOIN` still filters out `o.cust_id IS NULL`—so the optimizer can replace the join with `Filter(orders, o.cust_id IS NOT NULL)` instead of deleting it completely!
+
+<JoinEliminationLab />
+
+## Why data-lake engines struggle with join elimination
+
+In OLTP databases (PostgreSQL, Oracle, SQL Server), `PRIMARY KEY` and `FOREIGN KEY` constraints are enforced on every write, so the optimizer trusts them. In data lakes (Parquet/Iceberg/Delta), constraints are often **unenforced (`RELY` vs. `NORELY`)** or absent—so engines either require explicit `RELY` metadata hints or only eliminate joins whose uniqueness is proved structurally (e.g., joining against a `GROUP BY` or `DISTINCT` subquery).
+
+## Check your understanding
+
+<details>
+<summary>1. Why does eliminating a `LEFT OUTER JOIN` require uniqueness on the right-side join key even if no right columns are selected?</summary>
+Because if a right-side key has duplicates, the join multiplies matching left rows, changing row counts and aggregates like `SUM` or `COUNT`. Uniqueness guarantees each left row appears at most once (and `LEFT JOIN` guarantees at least once, so exactly once).
+</details>
+
+<details>
+<summary>2. Why isn't right-side uniqueness alone enough to eliminate an `INNER JOIN`?</summary>
+Because an `INNER JOIN` also acts as a semi-join filter, dropping left rows whose join key is `NULL` or missing from the right table. You need a validated `FOREIGN KEY` (and `NOT NULL`, or an equivalent `IS NOT NULL` filter) to prove no left rows would be dropped.
+</details>
+
+<details>
+<summary>3. If `o.cust_id` has a valid `FOREIGN KEY` to `c.id` (unique) but `o.cust_id` is nullable, how can the optimizer still eliminate the `INNER JOIN`?</summary>
+By replacing the `INNER JOIN` with `Filter(orders, o.cust_id IS NOT NULL)`—avoiding the scan and join on `customers` while still dropping rows with `NULL` foreign keys.
+</details>
+
+<details>
+<summary>4. Why is join elimination especially valuable for BI semantic-layer views?</summary>
+BI views routinely pre-join a fact table to 10+ dimension tables; join elimination automatically strips every unreferenced dimension join when a dashboard only queries metrics from the fact table.
+</details>
+
+<details>
+<summary>5. Why must a data-lake engine refuse to eliminate a join using an unvalidated `NORELY` foreign key?</summary>
+Because if ETL pipelines inserted orphan keys or duplicate dimension keys without enforcement, eliminating the join would silently return different row counts and wrong aggregates.
+</details>
+
+## Further reading
+
+- Oracle / SQL Server / PostgreSQL Query Optimizer docs, *Redundant Join Elimination (`remove_useless_joins`)*.
+- Snowflake Documentation, *`RELY` Constraint Property for Join Elimination*.
+- DuckDB & Apache Calcite, *`JoinElimination` and Functional Dependencies in Relational Algebra*.

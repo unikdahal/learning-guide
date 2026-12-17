@@ -2,15 +2,87 @@
 title: "Why engines manage their own memory"
 description: "Predictability, isolation between queries, and the failure modes of relying on the allocator alone."
 level: I
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="why-engines-manage-their-own-memory" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import MemoryIsolationLab from '@components/visuals/memory/MemoryIsolationLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="11"
+  readTime="11 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+When developers build their first query engine in Rust, Go, or C++, they let `Vec::push` and `HashMap::insert` call the OS allocator (`malloc` / `jemalloc` / `mimalloc`) freely. On a laptop testing a single 100 MB Parquet file, everything looks great.
+
+Put that exact same engine into production on a 64 GB container serving 12 concurrent users — where one analyst accidentally writes a cross join or a 50M-group `GROUP BY` — and **within 3 seconds the Linux OOM killer (`SIGKILL`) terminates the entire server process**, killing all 11 innocent queries along with the runaway one!
+
+## Four failure modes of relying on the OS allocator alone
+
+1. **Linux memory overcommit & abrupt `SIGKILL`**: Linux rarely returns `ENOMEM` from `malloc`. Instead it hands out virtual pages optimistically and lets the kernel OOM-killer send an uncatchable `SIGKILL` to the largest RSS process when physical RAM (or the Kubernetes cgroup limit) runs out. Your engine gets **zero chance** to spill to disk or return a clean error!
+2. **Zero query isolation ("noisy neighbor")**: Without per-query memory limits, one bad dashboard query consumes 95% of RAM and starves critical latency-sensitive queries running on the same node.
+3. **Swap death spirals**: If swap is enabled, the OS silently pages out active hash-table buckets in 4 KB random pages — turning a 2-second join into a 40-minute disk-thrashing stall (whereas an engine-managed Grace hash join spills sequentially in 1 MB blocks at 500× the speed!).
+4. **Allocator fragmentation & invisible RSS**: General-purpose allocators retain freed pages in thread-local caches (`tcache` / arenas) so process RSS stays high even after a query finishes, making `cgroup` OOMs appear seemingly at random unless the engine manages coarse-grained page slabs or configures aggressive allocator decay (`jemalloc` `dirty_decay_ms`).
+
+## Interactive lab: unmanaged `malloc` vs. engine-managed quotas
+
+Increase concurrent queries and per-query peak memory on an 8 GB node below to see when unmanaged allocation triggers an OS OOM kill versus graceful quota-bounded spilling.
+
+<MemoryIsolationLab />
+
+## What engine-level memory management buys you
+
+Production analytical engines (DuckDB's `BufferManager`, Velox's `MemoryArbitrator`, DataFusion's `MemoryPool`, Snowflake/Trino/Spark `TaskMemoryManager`) interpose an explicit accounting layer between operators and the OS:
+
+- **Hard ceiling below cgroup RAM** (typically 70–85% of container memory, leaving headroom for OS page cache, network buffers, and small untracked structs).
+- **Predictable spilling**: Operators receive a clean `Err(ResourcesExhausted)` or synchronous reclaim callback *before* physical RAM runs out, letting them flush sorted runs or hash partitions sequentially to NVMe SSD.
+- **Clean query cancellation**: If a non-spillable operator (e.g., an unbounded `ARRAY_AGG` or huge `ORDER BY` with disk full) exceeds its quota, the engine fails **only that one query** with an actionable error message while every other query on the node keeps running uninterrupted.
+
+## Check your understanding
+
+<details>
+<summary>1. Why can't a Rust or C++ query engine rely on catching `malloc` returning `NULL` (or `try_reserve` failing) to trigger spilling on Linux?</summary>
+
+By default Linux overcommits virtual memory, so `malloc` succeeds even when physical RAM is exhausted; once pages are faulted in and the cgroup/node limit is breached, the kernel OOM-killer immediately terminates the entire process with uncatchable `SIGKILL`.
+
+</details>
+
+<details>
+<summary>2. Why is engine-controlled spilling to SSD orders of magnitude faster than letting OS virtual-memory swap handle an oversized hash join?</summary>
+
+The OS swapper has no knowledge of relational algorithms and swaps random 4 KB hash-table pages in and out on every probe (random IOPS thrashing). An engine's Grace/Hybrid hash join partitions data into sequential multi-megabyte files, keeping the active partition 100% RAM-resident.
+
+</details>
+
+<details>
+<summary>3. Why do production engines set their internal memory pool cap to ~75–80% of container RAM rather than 100%?</summary>
+
+Because not every byte is tracked by the memory pool: executable code, thread stacks, network/TLS buffers, metadata caches, and allocator fragmentation overhead all consume RSS outside operator reservations. Leaving 20–25% headroom prevents unexpected cgroup OOM kills.
+
+</details>
+
+<details>
+<summary>4. What happens to innocent concurrent queries when an unmanaged engine hits the container memory limit vs. a pool-managed engine?</summary>
+
+In an unmanaged engine, the entire process is OOM-killed, aborting every active query on the node. In a pool-managed engine, only the offending query's reservation fails (or triggers spilling), isolating all other queries cleanly.
+
+</details>
+
+<details>
+<summary>5. Why can allocator fragmentation still cause OOMs even if every operator tracks its logical bytes accurately?</summary>
+
+When many variable-sized allocations are freed across threads, allocators may hold onto partially occupied 2 MB pages in per-thread caches instead of returning them to the OS (`madvise(MADV_DONTNEED)`). Using slab/arena allocators for fixed-size blocks (like DuckDB's 256 KB blocks) or tuning `jemalloc` decay eliminates this gap.
+
+</details>
+
+## Further reading
+
+- [Meta Velox Blog: *Memory Management and Arbitration in Velox*](https://velox-lib.io/blog/memory-management)
+- [DuckDB Architecture: *Out-of-Core Execution & Buffer Manager*](https://duckdb.org/2024/03/29/external-aggregation.html)
+- [Apache DataFusion: Memory Management Guide](https://datafusion.apache.org/user-guide/configs.html#memory-pool)

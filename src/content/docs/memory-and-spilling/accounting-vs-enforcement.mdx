@@ -2,15 +2,74 @@
 title: "Accounting vs enforcement"
 description: "Tracking usage vs refusing allocations, estimation error, and untracked memory."
 level: A
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="accounting-vs-enforcement" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import AccountingEnforcementLab from '@components/visuals/memory/AccountingEnforcementLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="11"
+  readTime="12 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+Adding a `MemoryPool` to a query engine immediately exposes a subtle architectural split: **accounting** (observing how many bytes operators *claim* to use) is not the same thing as **enforcement** (actually preventing the OS cgroup OOM-killer from terminating the process with `SIGKILL` / exit code `137`).
+
+An engine with accurate accounting but weak enforcement logs clean metrics right up until the container dies. Conversely, an engine with strict enforcement built on sloppy accounting spills prematurely or aborts queries that would have fit comfortably in RAM.
+
+## The three gaps between tracked bytes and OS RSS
+
+Even when every major operator calls `reservation.try_grow(n)` before allocating, process Resident Set Size (`VmRSS` in `/proc/self/status` or `memory.current` in cgroups v2) almost always exceeds the sum of tracked reservations:
+
+1. **Allocator metadata and fragmentation (`+10%` to `+35%`)**: `Vec::push` doubles capacity, `HashMap` keeps load factor below 87.5%, and allocators round allocations to size classes and retain freed dirty pages in thread-local caches (`tcache`) before returning them to the OS via `madvise(MADV_DONTNEED)`.
+2. **Untracked scratch and third-party buffers**: Parquet/Zstd decompression windows, TLS/HTTP network buffers for object-store reads, Arrow IPC serialization scratch buffers, and Rust `String` / `Vec` temporaries inside UDFs often bypass `MemoryPool` entirely.
+3. **Estimation error on variable-width state**: Tracking `batch.get_array_memory_size()` counts underlying Arrow buffer capacities, not shared `Arc` slice slices—meaning two sliced `RecordBatch`es sharing one 64 MB backing buffer can either be **double-counted** (128 MB) or **under-counted** if only logical byte length is summed.
+
+<AccountingEnforcementLab />
+
+## Soft limits, hard limits, and the RSS watchdog
+
+Production engines combine cooperative operator accounting with a hard OS-aware safety margin:
+
+- **Pool headroom rule**: Never set `MemoryPool` equal to `cgroup.memory.max`. Reserve **15%–25%** of the container's limit for allocator fragmentation, OS page cache, network I/O buffers, and thread stacks. On a 16 GiB container, cap the operator `MemoryPool` at ~12 GiB.
+- **Cooperative enforcement (`try_grow`)**: Operators ask *before* allocating. A `Result::Err` triggers a spill-and-retry loop rather than a panic.
+- **Global allocator hooks (optional backstop)**: Engines like ClickHouse and DuckDB wrap `malloc`/`free` (or use custom Rust `#[global_allocator]` shims) to track exact allocated bytes per thread-local query context, catching untracked allocations—at the cost of a few nanoseconds per allocation and careful handling of cross-thread frees.
+
+## Check your understanding
+
+<details>
+<summary>1. Why can a container get OOM-killed (exit 137) when the engine's MemoryPool reports only 75% utilization?</summary>
+Because `MemoryPool` only tracks cooperative `try_grow` reservations. Allocator fragmentation, retained dirty pages, third-party decompression/network buffers, and untracked UDF allocations all count toward the Linux cgroup's `memory.current` limit, pushing actual RSS past 100% while tracked bytes still look safe.
+</details>
+
+<details>
+<summary>2. What is the difference between accounting and enforcement?</summary>
+Accounting measures or estimates how much memory each operator or query is consuming. Enforcement is the control mechanism that refuses a reservation (`try_grow` returning `Err`), forces a spill, or cleanly aborts a query before the OS OOM-killer terminates the entire process and all sibling queries.
+</details>
+
+<details>
+<summary>3. How can Arrow zero-copy slicing distort naive memory accounting?</summary>
+Two sliced `RecordBatch`es can reference disjoint slices of the same underlying `Buffer`. Summing full backing buffer capacities double-counts memory (causing premature spills), whereas summing only slice lengths under-counts memory because the entire backing buffer stays pinned in RAM until the last slice drops.
+</details>
+
+<details>
+<summary>4. Why do production engines cap their MemoryPool at 75%–85% of the cgroup memory limit?</summary>
+That 15%–25% headroom absorbs allocator size-class rounding, dirty-page decay lag, thread stacks, Parquet/Zstd scratch buffers, and network I/O buffers so cooperative spilling triggers before the kernel's OOM-killer intervenes.
+</details>
+
+<details>
+<summary>5. What is the main trade-off of tracking memory via a global allocator hook instead of operator-level reservations?</summary>
+A global allocator hook catches every allocation (zero untracked leaks), but cannot easily trigger operator-specific spilling inside `malloc`, adds overhead on every small allocation, and complicates ownership when memory is allocated on one worker thread and freed on another.
+</details>
+
+## Further reading
+
+- Apache DataFusion, *Memory Management & MemoryPool Architecture* (`datafusion-execution/src/memory_pool`).
+- ClickHouse Documentation, *Memory Tracker (`max_memory_usage` and `MemoryTracker`)*.
+- Linux Kernel Documentation, *Control Group v2 — Memory Interface Files (`memory.current`, `memory.high`, `memory.max`)*.

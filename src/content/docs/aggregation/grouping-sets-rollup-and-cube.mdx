@@ -2,15 +2,107 @@
 title: "GROUPING SETS, ROLLUP and CUBE"
 description: "Semantics, the expand-then-aggregate implementation, and grouping IDs."
 level: I
-status: planned
 module: "09"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="09" slug="grouping-sets-rollup-and-cube" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import GroupingSetsLab from '@components/visuals/aggregation/GroupingSetsLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="09"
+  readTime="11 min"
+  lab="m09-aggregation/src/lib.rs"
+/>
+
+BI dashboards and financial reports constantly ask for subtotals and grand totals alongside detailed rows — revenue by `(region, category)`, plus subtotals by `(region)`, plus the overall grand total `()`. Writing that with `UNION ALL` scans and aggregates the fact table three separate times.
+
+SQL's **`GROUPING SETS`**, **`ROLLUP`**, and **`CUBE`** express all of those aggregation levels in a single query, letting the engine scan the input table **once** and compute every requested subtotal simultaneously.
+
+## Semantics: `ROLLUP` and `CUBE` are shorthand for `GROUPING SETS`
+
+Every `ROLLUP` and `CUBE` compiles directly into an explicit list of `GROUPING SETS`:
+
+- **`GROUP BY GROUPING SETS ((a, b), (a), ())`**: Aggregates by `(a, b)`, `(a)`, and the empty set `()` (grand total), setting omitted grouping columns to `NULL` in the output.
+- **`GROUP BY ROLLUP (a, b, c)`**: Hierarchical prefix subtotals — produces **$k + 1$** sets:
+  `(a, b, c)`, `(a, b)`, `(a)`, `()`.
+- **`GROUP BY CUBE (a, b, c)`**: Every subset (power set) of the columns — produces **$2^k$** sets:
+  `(a, b, c)`, `(a, b)`, `(a, c)`, `(b, c)`, `(a)`, `(b)`, `(c)`, `()`.
+
+Watch the exponential growth on `CUBE`: `CUBE(c1, ..., c10)` generates **$2^{10} = 1{,}024$ grouping sets**, multiplying every input row by 1,024×!
+
+## Distinguishing real `NULL`s from subtotal `NULL`s: `GROUPING()` and `GROUPING_ID()`
+
+Suppose `region` is nullable and actually contains rows where `region IS NULL` (unknown region). In `GROUP BY ROLLUP (region, category)`, **two completely different output rows** will show `(NULL, NULL)`:
+1. The detail/subtotal row for the real `NULL` region.
+2. The grand-total row where `region` was **aggregated away**!
+
+SQL solves this ambiguity with **`GROUPING(col)`** and **`GROUPING_ID(c1, c2, ...)`**:
+- `GROUPING(col)` returns **`0`** if `col` is actively grouped in this set (so a `NULL` in `col` is a real data `NULL`), and **`1`** if `col` was rolled up (synthesized `NULL`).
+- `GROUPING_ID(a, b, c)` packs those bits into a single integer bitmask: for `ROLLUP(a, b, c)`, `(a, b, c)` has `gid = 0b000 = 0`, `(a, b)` has `gid = 0b001 = 1`, `(a)` has `gid = 0b011 = 3`, and `()` has `gid = 0b111 = 7`.
+
+Crucially, the execution engine **always includes `grouping_id` as a hidden extra grouping key** inside the hash aggregation! That guarantees `(NULL, NULL, gid=0)` (real NULL data) and `(NULL, NULL, gid=7)` (grand total) **never collide into the same hash bucket**.
+
+## Interactive lab: row expansion and `GROUPING_ID` bitmask width
+
+Switch between `CUBE`, `ROLLUP`, and custom `GROUPING SETS` and vary the column count below to see how many grouping sets and expanded rows are generated.
+
+<GroupingSetsLab />
+
+## Execution: Expand-then-Aggregate vs. Hierarchical Rollup
+
+### 1. Expand-then-Aggregate (Spark, DataFusion, Trino)
+The simplest and most general execution plan inserts a single `Expand` operator right below a standard `HashAggregate`:
+- For each input batch of $N$ rows and $S$ grouping sets, `Expand` emits $S$ projected batches — zeroing out (masking to `NULL`) the omitted columns for set $s$ and attaching constant column `__grouping_id = mask(s)`.
+- The downstream `HashAggregate` groups by `(c1, ..., ck, __grouping_id)` in a single pass!
+- **Optimization**: `Expand` doesn't copy data buffers for kept columns — it reuses the exact same Arrow `ArrayRef` pointers (zero-copy!) and substitutes a cheap `new_null_array` for masked columns.
+
+### 2. Hierarchical Rollup (Decomposable Optimization)
+For `ROLLUP(a, b, c)` with decomposable aggregates (`SUM`, `COUNT`, `AVG`), you don't actually need to expand raw input rows 4×! You can aggregate `(a, b, c)` *once* from the raw 100M rows down to (say) 50K groups, and then roll up `(a, b)` from those 50K partial states, `(a)` from `(a, b)`, and `()` from `(a)` — cutting CPU work by nearly **4×**!
+
+## Check your understanding
+
+<details>
+<summary>1. How many grouping sets are produced by `ROLLUP(a, b, c, d)` vs. `CUBE(a, b, c, d)`?</summary>
+
+`ROLLUP` over $k = 4$ columns produces $k + 1 = \mathbf{5}$ grouping sets (`(a,b,c,d)`, `(a,b,c)`, `(a,b)`, `(a)`, `()`). `CUBE` over $k = 4$ columns produces $2^k = \mathbf{16}$ grouping sets (every subset).
+
+</details>
+
+<details>
+<summary>2. Why must the engine include `__grouping_id` as an internal grouping key during `Expand` + `HashAggregate`?</summary>
+
+Without `__grouping_id`, a real data row whose key is `(NULL, NULL)` would hash to the exact same bucket as the grand-total row `()` (whose masked keys are also `(NULL, NULL)`), silently corrupting both totals!
+
+</details>
+
+<details>
+<summary>3. What does `GROUPING(region) = 1` mean in an output row?</summary>
+
+It means `region` was *not* part of the grouping set for that row — the `NULL` displayed in `region` is a synthetic subtotal/grand-total placeholder rather than a real `NULL` value from the input table.
+
+</details>
+
+<details>
+<summary>4. How does a columnar Arrow engine avoid copying column memory inside an `Expand` operator?</summary>
+
+For each grouping set, `Expand` passes the existing reference-counted `ArrayRef`s for active columns untouched (zero-copy) and swaps in lightweight constant-`NULL` arrays for omitted columns plus a constant `__grouping_id` scalar/array.
+
+</details>
+
+<details>
+<summary>5. Why can't hierarchical rollup (aggregating `(a, b)` from the already-aggregated `(a, b, c)` output) be used for `COUNT(DISTINCT user_id)`?</summary>
+
+Because `COUNT(DISTINCT)` is holistic — summing distinct user counts across categories `c` within `(a, b)` double-counts users who bought from multiple categories. Holistic aggregates must aggregate directly from raw (or `Expand`-ed) input rows.
+
+</details>
+
+## Further reading
+
+- [Jim Gray et al., *Data Cube: A Relational Aggregation Operator Generalizing Group-By, Cross-Tab, and Sub-Totals* (DMKD 1997)](https://www.microsoft.com/en-us/research/publication/data-cube-a-relational-aggregation-operator-generalizing-group-by-cross-tab-and-sub-totals/)
+- [DuckDB: `GROUPING SETS`, `ROLLUP`, and `CUBE` Reference](https://duckdb.org/docs/sql/query_syntax/grouping_sets.html)
+- [Apache DataFusion `GroupingSet` Physical Execution](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/aggregates/struct.PhysicalGroupBy.html)

@@ -2,15 +2,105 @@
 title: "Segment trees for window aggregates"
 description: "Computing arbitrary frame aggregates in logarithmic time per row."
 level: A
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="segment-trees-for-window-aggregates" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SegmentTreeWindowLab from '@components/visuals/sorting/SegmentTreeWindowLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="10"
+  readTime="12 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+Consider a rolling 30-day peak-price query over 100,000 sensor or market events:
+
+```sql
+SELECT ts, MAX(price) OVER (
+  ORDER BY ts RANGE BETWEEN INTERVAL '30 days' PRECEDING AND CURRENT ROW
+)
+FROM ticks;
+```
+
+For `SUM(price)` or `COUNT(*)`, sliding a window `[start, end]` forward takes **$O(1)$ per row**: add the newly entering row (`state += price[end]`) and **subtract** the departing row (`state -= price[start]`).
+
+Now try that with **`MAX(price)`**, **`MIN(price)`**, **`BIT_AND`**, or **`STRING_AGG`**: they are **non-invertible**! When the current maximum value slides off the left edge of the window, you cannot "subtract" it to discover the next-largest value. A naive engine rescans the entire frame `[start..=end]` from scratch for every row — exploding to **$O(N \cdot W) = O(N^2)$**!
+
+Production engines (HyPer, DuckDB, Umbra, DataFusion) solve arbitrary sliding-window aggregates in **$O(N \log N)$** time using a **Segment Tree** (specifically, Viktor Leis et al.'s **Cache-Conscious 64-ary Segment Tree**).
+
+## How a Segment Tree answers any range `[l, r]` in $O(\log N)$
+
+Any **associative** (combinable/decomposable) aggregate (`MIN`, `MAX`, `SUM`, `AVG`, `STDDEV`, `BIT_OR`, `BIT_AND`) can be organized into a bottom-up Segment Tree over the sorted partition of length $N$:
+
+1. **Build ($O(N)$)**:
+   - Place the $N$ leaf values (or leaf `AggState`s) at the bottom level `tree[N .. 2*N]`.
+   - Fill internal nodes bottom-up (`for i in (1..N).rev() { tree[i] = combine(tree[2*i], tree[2*i + 1]); }`).
+   - Total build cost: exactly $N - 1$ `combine` calls and $2N$ contiguous array slots!
+2. **Range query `[l, r)` ($O(\log N)$)**:
+   - Start `l += N`, `r += N` at the leaves and climb toward the root:
+     - Whenever `l` is a right child (`l & 1 == 1`), fold `tree[l]` into `acc` and increment `l += 1`.
+     - Whenever `r` is a right child (`r & 1 == 1`), decrement `r -= 1` and fold `tree[r]` into `acc`.
+     - Shift both up one level (`l >>= 1; r >>= 1;`).
+   - Even for a 1,000,000-row partition and a 500,000-row sliding window, the query performs at most **$2 \log_2(1{,}000{,}000) \approx 40$ `combine` calls** instead of 500,000!
+
+## Interactive lab: naive rescan vs. Segment Tree speedup
+
+Adjust the average sliding-window frame width $W$ on a 100K-row partition below to see the massive $O(N \cdot W)$ vs. $O(N \log N)$ gap.
+
+<SegmentTreeWindowLab />
+
+## DuckDB's 64-ary Segment Tree (cache-line optimization)
+
+A binary (2-ary) segment tree has depth $\log_2(1{,}000{,}000) = 20$ and touches 20 separate cache lines per query. DuckDB follows Leis et al. (VLDB 2015) and uses a **64-ary Segment Tree** (branching factor 64, matching a 64-byte SIMD/cache-line block):
+- Depth for **1,000,000 rows** drops from 20 levels to just **3 levels** ($64^3 = 262{,}144$, $64^4 = 16.7\text{M}$)!
+- Every level fits comfortably inside L1/L2 cache, and combining partial edge leaves uses tight sequential SIMD scans.
+- Even better: for `FLOAT64` `SUM` / `AVG`, subtracting departing floats in a sliding window suffers **catastrophic cancellation** (`1e16 + 1.0 - 1e16 = 0.0`!). A Segment Tree **never subtracts** — it only combines positive sub-ranges, eliminating floating-point drift completely!
+
+## Check your understanding
+
+<details>
+<summary>1. Why can't `MAX(x)` or `MIN(x)` use a simple $O(1)$ add-and-subtract sliding window like integer `SUM(x)`?</summary>
+
+`MAX` and `MIN` are not invertible: once the current maximum value exits the left edge of the window, there is no inverse operation to recover the second-largest value remaining inside the window.
+
+</details>
+
+<details>
+<summary>2. Why do engines often prefer a Segment Tree even for `SUM(f64)` or `AVG(f64)` over floating-point columns?</summary>
+
+Repeatedly adding and subtracting floats in an $O(1)$ sliding window causes catastrophic rounding drift (e.g., adding `1e16` then subtracting `1e16` permanently erases small decimals). A Segment Tree combines sub-ranges strictly without subtraction, preserving numerical accuracy.
+
+</details>
+
+<details>
+<summary>3. What is the build time and query time of a Segment Tree over a partition of $N$ rows?</summary>
+
+Build time is $O(N)$ (one bottom-up pass of $N - 1$ merges), and each arbitrary frame query `[l, r]` takes $O(\log N)$, giving $O(N \log N)$ total time across all $N$ rows regardless of frame width $W$.
+
+</details>
+
+<details>
+<summary>4. Why does DuckDB use a 64-ary Segment Tree instead of a binary (2-ary) Segment Tree?</summary>
+
+A 64-ary tree shrinks height from 20 levels to 3–4 levels for millions of rows, reduces random pointer/index hops across cache lines, and turns intra-node edge scans into sequential SIMD loops.
+
+</details>
+
+<details>
+<summary>5. Can a Segment Tree accelerate holistic window aggregates like `MEDIAN(x) OVER (ROWS BETWEEN 1000 PRECEDING AND CURRENT ROW)`?</summary>
+
+No — a Segment Tree requires an associative `combine(left_state, right_state)` operation over fixed-size states. Holistic aggregates like exact `MEDIAN` cannot merge two sub-range medians and require an order-statistic tree (such as a balanced BST or Fenwick/Wavelet tree) instead.
+
+</details>
+
+## Further reading
+
+- [Viktor Leis et al., *Efficient Processing of Window Functions in Analytical SQL Queries* (VLDB 2015)](https://www.vldb.org/pvldb/vol8/p1058-leis.pdf)
+- [DuckDB Blog: *Windowing in DuckDB — Segment Tree Aggregation*](https://duckdb.org/2021/10/13/windowing.html)
+- [Apache DataFusion `SegmentTree` Window Evaluator](https://docs.rs/datafusion-physical-expr-common/latest/datafusion_physical_expr_common/)

@@ -2,15 +2,107 @@
 title: "Grace hash join"
 description: "Partitioning both sides so each partition's build fits in memory."
 level: I
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="grace-hash-join" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import GraceHashJoinLab from '@components/visuals/joins/GraceHashJoinLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="08"
+  readTime="11 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+An in-memory hash join assumes the entire build relation $R$ fits inside the operator's memory budget $M$. When $R$ is 8 GB and $M$ is 512 MB, building a single hash table either OOMs or thrashes virtual memory swap to a standstill.
+
+**Grace hash join** (named after the 1983 GRACE database machine) solves external hash joins with a classic divide-and-conquer insight: if you hash-partition *both* inputs $R$ and $S$ using the exact same hash function $h_1$ into $P$ disjoint disk partitions $(R_0, S_0), (R_1, S_1), \dots, (R_{P-1}, S_{P-1})$, then a row in $R_i$ can **only** match rows in $S_i$. Each partition pair can then be joined independently in memory using a standard in-memory hash join!
+
+## The two phases of Grace hash join
+
+### Phase 1: Hash partitioning (spill both inputs)
+
+1. Choose the number of partitions $P$ so that each build partition's hash table fits comfortably inside memory budget $M$ (accounting for hash-table overhead fudge factor $F \approx 1.2\text{--}1.4$):
+
+$$P \ge \left\lceil \frac{F \cdot |R|}{M} \right\rceil$$
+
+2. Allocate $P$ output page buffers in RAM (e.g., 64 KB–256 KB each).
+3. Stream $R$ once: for every row, compute $p = h_1(k) \bmod P$ and append to output buffer $p$. Whenever buffer $p$ fills, flush it sequentially to disk file `R_p`.
+4. Flush all remaining $R$ buffers, then stream $S$ with the exact same $h_1$ into disk files `S_0 .. S_{P-1}`.
+
+### Phase 2: Per-partition in-memory build & probe
+
+For each partition $i \in \{0, \dots, P-1\}$:
+1. Read `R_i` from disk and build an in-memory hash table using an **independent second hash function $h_2$** (or independent bits of a 64-bit hash — never reuse the exact same bits as $h_1$, or every key in `R_i` would collide on the same bucket!).
+2. Stream `S_i` from disk, probe the hash table, and emit matching output rows.
+3. Drop the hash table and delete temp files `R_i` and `S_i` before moving to partition $i + 1$.
+
+## Interactive lab: size partitions and calculate spill I/O
+
+Adjust the build size and memory budget below to see how many partitions Grace hash join requires and the total sequential disk I/O across both phases.
+
+<GraceHashJoinLab />
+
+## Memory constraint and the $M \ge \sqrt{F \cdot |R|}$ bound
+
+During Phase 1, you need at least 1 output buffer page per partition in RAM simultaneously, so $P \le M / B$ (where $B$ is the I/O buffer size, e.g., 64 KB). Combining this with $F \cdot |R| / P \le M$ yields the famous external hash-join memory bound:
+
+$$M \ge \sqrt{F \cdot |R| \cdot B}$$
+
+Even with 256 KB write buffers and $F = 1.25$, a **512 MB** memory budget can partition a build relation of up to **~800 GB** in a single pass! If a single partition $R_i$ still exceeds $M$ due to hash skew, Phase 2 simply runs **recursive Grace partitioning** on $(R_i, S_i)$ using a fresh hash seed $h_3$.
+
+## Why Grace is rarely used unmodified
+
+Grace hash join's I/O cost is always exactly:
+- **Phase 1**: Read $(|R| + |S|)$, write $(|R| + |S|)$ to temp disk.
+- **Phase 2**: Read $(|R| + |S|)$ back from temp disk.
+
+Total temp disk I/O is **$2(|R| + |S|)$** — even if $|R|$ is only 10% larger than $M$! That rigid all-or-nothing spilling is what motivates **Hybrid Hash Join** in the very next article.
+
+## Check your understanding
+
+<details>
+<summary>1. Why must Grace hash join use a *different* hash function (or different hash bits) $h_2$ in Phase 2 than $h_1$ in Phase 1?</summary>
+
+Every row in partition $R_i$ already shares the exact same value of $h_1(k) \bmod P$. If Phase 2 indexed a power-of-two hash table with those same low bits, every single row in $R_i$ would collide into the same subset of buckets, destroying $O(1)$ lookup performance.
+
+</details>
+
+<details>
+<summary>2. Why can partition $R_i$ never match any row in $S_j$ for $i \neq j$?</summary>
+
+Because equi-join requires $R.k = S.k$, and $h_1$ is deterministic: equal keys always satisfy $h_1(R.k) = h_1(S.k)$, guaranteeing they land in the exact same partition index $i$.
+
+</details>
+
+<details>
+<summary>3. What is the total temp-disk I/O of Grace hash join on build size $|R|$ and probe size $|S|$?</summary>
+
+Phase 1 writes both full relations ($|R| + |S|$) and Phase 2 reads both full relations back ($|R| + |S|$), for $2(|R| + |S|)$ total spill I/O (or $3(|R| + |S|)$ counting the initial input scan).
+
+</details>
+
+<details>
+<summary>4. What happens if one partition $R_i$ is much larger than $M$ because of hash skew?</summary>
+
+Phase 2 detects that $|R_i|$ exceeds the memory budget and recursively partitions $(R_i, S_i)$ with an independent hash seed $h_3$ into sub-partitions until each fits in RAM (unless a single duplicate key itself exceeds $M$, which requires block-nested-loop fallback).
+
+</details>
+
+<details>
+<summary>5. What role does the fudge factor $F \approx 1.25$ play when sizing $P$?</summary>
+
+An in-memory hash table occupies more memory than the raw tuple bytes of $R_i$ due to bucket directory slots, load-factor slack ($\alpha \le 0.7$), and alignment overhead. Multiplying $|R|$ by $F$ prevents Phase 2 from overflowing RAM right as it builds the partition's hash table.
+
+</details>
+
+## Further reading
+
+- [Masaru Kitsuregawa et al., *Application of Hash to Data Base Machine and Its Architecture* (New Generation Computing, 1983)](https://link.springer.com/article/10.1007/BF03037022)
+- [Leonard D. Shapiro, *Join Processing in Database Systems with Large Main Memories* (ACM TODS, 1986)](https://dl.acm.org/doi/10.1145/6314.6315)
+- [CMU 15-445 Lecture Notes: Grace Hash Join](https://15445.courses.cs.cmu.edu/)

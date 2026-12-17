@@ -2,15 +2,121 @@
 title: "As-of joins"
 description: "Matching each row to the most recent row on the other side, used in time series analytics."
 level: A
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 19
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="as-of-joins" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import AsOfJoinLab from '@components/visuals/joins/AsOfJoinLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="08"
+  readTime="12 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+In financial trading, IoT telemetry, and clickstream analytics, timestamps from two streams almost never match to the exact microsecond. You want to attach **the most recent market quote at or before each trade** (`trades.ts >= quotes.ts`), or **the latest sensor calibration before each reading**.
+
+Writing this in standard SQL requires a correlated subquery or a non-equi join followed by `ROW_NUMBER() OVER (PARTITION BY trade_id ORDER BY quote.ts DESC) = 1`, which explodes to $O(|L| \times |R|)$ intermediate pairs before discarding 99.99% of them! A dedicated **ASOF join** executes the exact same semantics in **$O(|L| + |R|)$** streaming time (after sorting or partitioning by the equality key).
+
+## Formal semantics of an ASOF join
+
+An `ASOF JOIN` combines zero or more **equality keys** (e.g., `symbol`) with exactly one **inequality ("as-of") key** (e.g., `ts`):
+
+```sql
+SELECT t.trade_id, t.symbol, t.ts, q.bid_price
+FROM trades t
+ASOF LEFT JOIN quotes q
+  ON t.symbol = q.symbol
+ AND t.ts >= q.ts;   -- backward as-of (most recent quote at or before trade)
+```
+
+For every row in `trades`:
+- Restrict `quotes` to the same `symbol` (equality key).
+- Among all quotes satisfying the inequality (`q.ts <= t.ts` for backward, or `q.ts >= t.ts` for forward, optionally bounded by a tolerance `t.ts - q.ts <= INTERVAL '5 seconds'`), pick **at most one row** — the one whose `q.ts` is **closest** to `t.ts`.
+- If no such quote exists, an `ASOF LEFT JOIN` emits `(t, NULL)` and an `ASOF INNER JOIN` drops `t`.
+
+## Interactive lab: test backward/forward direction and tolerance
+
+Switch between backward (`quote.ts <= trade.ts`) and forward (`quote.ts >= trade.ts`) ASOF matching and adjust the tolerance window on `Trades=[10, 15, 22]` × `Quotes=[8, 12, 21]`.
+
+<AsOfJoinLab />
+
+## Physical execution: hash-partition + two-pointer merge
+
+How do DuckDB, Polars, ClickHouse, and kdb+ execute an ASOF join at tens of millions of rows per second?
+
+1. **Partition by equality key (`symbol`)**: Hash-partition (or sort by `(symbol, ts)`) both `trades` and `quotes` so each partition holds a single symbol's time series sorted in ascending `ts` order.
+2. **Monotonic two-pointer sweep**: Maintain cursor `j` into `quotes` starting at `0`. For each trade `t` in ascending `t.ts` order:
+   - Advance `j` while `j + 1 < quotes.len() && quotes[j + 1].ts <= t.ts`.
+   - Because `t.ts` is monotonically non-decreasing, **`j` never moves backward**! Every quote is visited at most once across the entire scan.
+   - Check if `quotes[j].ts <= t.ts` (and within optional `tolerance`). If yes, emit `(t, quotes[j])`; else emit `(t, NULL)` (for `ASOF LEFT JOIN`).
+
+```rust
+pub fn asof_join_backward(trades: &[i64], quotes: &[i64], tolerance: i64) -> Vec<Option<usize>> {
+    let mut out = Vec::with_capacity(trades.len());
+    let mut j = 0_usize;
+    for &t in trades {
+        while j + 1 < quotes.len() && quotes[j + 1] <= t {
+            j += 1;
+        }
+        if !quotes.is_empty() && quotes[j] <= t && t - quotes[j] <= tolerance {
+            out.push(Some(j));
+        } else {
+            out.push(None);
+        }
+    }
+    out
+}
+```
+
+### Tie-breaking on duplicate right timestamps
+
+What if `quotes` has **two** rows at the exact same timestamp `q.ts = 12`? Unlike a standard range join, an ASOF join emits **at most 1** right row per left row. Engines document a deterministic tie-breaker (for example, DuckDB and Polars pick the **last** matching quote in input order for backward ASOF, or allow an explicit secondary sort column). Always check whether your right side can contain duplicate `(symbol, ts)` pairs!
+
+## Check your understanding
+
+<details>
+<summary>1. Why is rewriting an ASOF join as a `LEFT JOIN ON t.ts >= q.ts` plus `ROW_NUMBER() = 1` catastrophic on large tables?</summary>
+
+For each trade, `t.ts >= q.ts` matches *every* historical quote that ever occurred earlier in the day — producing $O(|L| \times |R| / 2)$ intermediate rows (billions of pairs for 100K × 100K tables) before the window function throws away all but one per trade.
+
+</details>
+
+<details>
+<summary>2. Why does the right cursor `j` in a sorted backward ASOF join never need to rewind?</summary>
+
+Because the left stream is processed in ascending timestamp order ($t_1 \le t_2 \le \dots$). Any quote strictly older than the best match for $t_1$ can never be closer to $t_2$ than $t_1$'s match already is.
+
+</details>
+
+<details>
+<summary>3. How does an equality key like `ON t.symbol = q.symbol AND t.ts >= q.ts` parallelize across CPU cores?</summary>
+
+Each `symbol` is completely independent: the engine hash-partitions both inputs by `symbol`, sorts each partition by `ts`, and runs independent two-pointer ASOF sweeps across all cores in parallel.
+
+</details>
+
+<details>
+<summary>4. What happens if the input `trades` is sparse (100 rows) and `quotes` is huge (10,000,000 sorted rows)?</summary>
+
+Instead of linearly advancing `j` through millions of quotes between two trades, the operator can use **galloping (exponential) search** or binary search (`partition_point`) on `quotes[j..]`, reducing work from $O(|R|)$ to $O(|L| \log(|R|/|L|))$.
+
+</details>
+
+<details>
+<summary>5. How does a tolerance bound (`t.ts - q.ts <= 5s`) affect the two-pointer algorithm?</summary>
+
+It does not change how `j` advances — `j` still tracks the latest quote with `q.ts <= t.ts` — and adds a single $O(1)$ check `t.ts - quotes[j].ts <= tolerance` before accepting the match (emitting `NULL` or dropping the row if stale).
+
+</details>
+
+## Further reading
+
+- [DuckDB Blog: *ASOF Joins in DuckDB*](https://duckdb.org/2023/09/15/asof-joins-fuzzy-temporal-lookups.html)
+- [Polars `join_asof` Documentation](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join_asof.html)
+- [ClickHouse `ASOF JOIN` Semantics](https://clickhouse.com/docs/en/sql-reference/statements/select/join#asof-join-usage)

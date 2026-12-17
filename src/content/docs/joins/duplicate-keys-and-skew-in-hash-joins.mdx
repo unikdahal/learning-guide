@@ -2,15 +2,104 @@
 title: "Duplicate keys and skew in hash joins"
 description: "Long chains from duplicate keys, output explosion, and probe-side skew."
 level: A
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="duplicate-keys-and-skew-in-hash-joins" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SkewDuplicateJoinLab from '@components/visuals/joins/SkewDuplicateJoinLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="08"
+  readTime="12 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+Benchmarks with uniform random keys make hash joins look effortless: every bucket holds 1–2 rows, every partition has identical size, and every CPU core finishes at the exact same millisecond. Real production tables are rarely uniform. A single sentinel key (`customer_id = 0`, `country = 'US'`, `tenant_id = 'default'`, or an uncleaned `''` string) often accounts for 10–40% of the entire table.
+
+When that hot key appears on both sides of a join, three distinct failure modes hit at once: **hash-table chain collapse**, **quadratic output batch explosion**, and **parallel straggler skew**.
+
+## Failure mode 1: Build-side duplicate chains
+
+Suppose 50,000 build rows share the exact same key `k = 0`.
+- **In naive open addressing**: all 50,000 copies spill linearly across 50,000 consecutive slots, turning unrelated neighboring key lookups into $O(50{,}000)$ linear scans.
+- **In flat-array chaining or hybrid pointer-chaining**: all 50,000 copies live on a single `next[]` chain off one bucket (or a dedicated overflow list attached to the unique key slot). Unrelated keys are unaffected unless they collide on the exact same bucket, and **16-bit hash tags** reject unrelated keys in 1 cycle without walking the 50,000-element chain!
+
+## Failure mode 2: Quadratic output explosion & batch OOM
+
+If 2,000 build rows share `k = 0` and a single probe batch of 2,048 rows contains 500 rows with `k = 0`, that *one* probe batch generates:
+
+$$2{,}000 \times 500 = 1{,}000{,}000 \text{ output rows!}$$
+
+If your probe operator tries to materialize all matches for an input batch into a single output `RecordBatch`, a 2,048-row input suddenly allocates hundreds of megabytes and triggers an immediate Out-Of-Memory (OOM) crash.
+
+Production vectorized engines enforce a **strict output batch cap** (e.g., `max_output_rows = 4096`):
+- Maintain a lightweight probe state `(probe_row_idx, current_build_chain_node)`.
+- Stop emitting as soon as `probe_sel.len() == max_output_rows`, gather and emit that bounded batch, and resume from `(probe_row_idx, next_node)` on the next `next()` call.
+- Memory stays strictly $O(\text{max\_output\_rows})$ even on a 100-million-row Cartesian explosion.
+
+## Interactive lab: measure duplicate amplification and resume pressure
+
+Increase hot-key concentration and adjust the output batch cap below to observe quadratic output blowup and when mid-chain stateful resumption becomes mandatory.
+
+<SkewDuplicateJoinLab />
+
+## Failure mode 3: Probe-side and partition-level skew
+
+In a parallel hash join (both single-node multi-core and distributed Spark/Trino/DataFusion):
+- **Single-node (morsel-driven)**: Because the build table is read-only during probing, probe-side skew is naturally absorbed by **morsel work-stealing** — all cores grab 100K-row chunks of the probe table regardless of key distribution, so no single core gets stuck with all `k = 0` probe rows!
+- **Hash-partitioned / distributed joins**: Partitioning both sides by `hash(k) % P` routes **100% of `k = 0` build and probe rows to the exact same partition `p`**. Core/Node `p` runs 10× slower (or OOMs) while the other `P - 1` workers sit idle.
+
+### Mitigation: Salting / Skew-Split Joins
+
+Distributed engines (Spark AQE Skew Join, Trino) detect oversized partitions at runtime from shuffle statistics and split the skewed partition into $S$ sub-partitions:
+- **Replicate** the smaller side's skewed partition $S$ times (broadcasting it to $S$ tasks).
+- **Split (salt)** the larger side's skewed partition randomly across those $S$ tasks.
+Every task computes the exact same join subset in parallel, eliminating the straggler without changing the query result.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does naive open addressing suffer far worse from build-side duplicates than hybrid unique-key + overflow chaining?</summary>
+
+Naive open addressing inserts all $D$ duplicate copies into $D$ consecutive table slots, creating a massive primary cluster that forces unrelated keys hashing nearby to scan past all $D$ entries. Storing one unique key entry in the hash table with a separate duplicate chain isolates unrelated keys completely.
+
+</details>
+
+<details>
+<summary>2. How can a 2,048-row probe batch cause an OOM crash in a naive vectorized hash join?</summary>
+
+If a hot key has $M$ duplicates on the build side and appears $P$ times in a single probe batch, materializing all $M \times P$ matches at once allocates an unbounded output batch. Capping output batches to a fixed row limit and saving a mid-chain cursor bounds memory to $O(\text{batch\_size})$.
+
+</details>
+
+<details>
+<summary>3. Why does morsel-driven single-node probing handle probe-side skew effortlessly compared to partitioned joins?</summary>
+
+In a shared-memory morsel-driven probe, all threads share the immutable build table and dynamically steal fixed-size slices of the probe input. Even if 50% of probe rows have the same key, those rows are distributed evenly across all cores instead of funneled to one partition owner.
+
+</details>
+
+<details>
+<summary>4. How does Spark AQE's skew-join optimization resolve a skewed shuffle partition?</summary>
+
+It identifies partitions whose size exceeds both a median multiple (e.g., 5×) and an absolute threshold (e.g., 256 MB), splits the skewed side's partition into $S$ smaller chunks, and replicates the matching partition from the other side $S$ times so $S$ parallel tasks process the hot key concurrently.
+
+</details>
+
+<details>
+<summary>5. Why does recursive re-partitioning with a new hash seed fail to fix a single-key skew partition?</summary>
+
+Because all rows sharing the exact same key `k = 0` will still produce the exact same hash under *any* deterministic hash function — they will simply all land together in a different partition! Only splitting/salting (or falling back to a block-nested loop / broadcast on that key) breaks single-key skew.
+
+</details>
+
+## Further reading
+
+- [Apache Spark Adaptive Query Execution (AQE): Optimizing Skew Joins](https://spark.apache.org/docs/latest/sql-performance-tuning.html#optimizing-skew-join)
+- [Viktor Leis et al., *Morsel-Driven Parallelism* (SIGMOD 2014)](https://db.in.tum.de/~leis/papers/morsels.pdf)
+- [Meta Velox `HashProbe` Output Batch Sizing & Overflow Handling](https://facebookincubator.github.io/velox/develop/operators.html)

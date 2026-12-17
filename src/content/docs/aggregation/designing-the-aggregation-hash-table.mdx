@@ -2,15 +2,94 @@
 title: "Designing the aggregation hash table"
 description: "Key storage, fixed vs variable width keys, accumulator layout, and resize cost."
 level: A
-status: planned
 module: "09"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="09" slug="designing-the-aggregation-hash-table" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import AggHashTableLab from '@components/visuals/aggregation/AggHashTableLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="09"
+  readTime="13 min"
+  lab="m09-aggregation/src/lib.rs"
+/>
+
+A join hash table is **build-once, read-many**, and must store duplicate keys. An **aggregation hash table** is the exact opposite: every key is **strictly unique**, every probe can either **insert a brand-new group** or **mutate an existing accumulator in place**, and the table never deletes keys until it flushes or finishes.
+
+Designing that hash table well is one of the highest-leverage engineering wins in an analytical engine. Two architectural choices dominate performance: **how keys are encoded and stored**, and **whether accumulators live row-wise (AoS) or column-wise (SoA)**.
+
+## Separating the hash directory from key/state storage
+
+Never store variable-width keys or wide aggregate states directly inside the open-addressing probe slots! If a slot is 128 bytes wide, a 50%-full table wastes 64 bytes per empty slot, halves the number of slots per cache line, and forces expensive `memcpy`s on every table resize.
+
+Instead, production engines (DataFusion's `GroupValues`, DuckDB's `GroupedAggregateHashTable`, Velox's `HashTable`) split the hash table into **three compact structures**:
+
+1. **Hash directory (`slots[]`)**: An open-addressed array (often SwissTable / `hashbrown` with 1-byte SIMD control tags) storing only `(hash_prefix, group_id: u32)` — 4 to 8 bytes per slot!
+   - When the table doubles in size, you **only rehash the tiny 8-byte directory** (using the stored hash prefix, never re-hashing the keys!) and **never move a single key or accumulator byte**.
+2. **Dense group key store (`keys[group_id]`)**:
+   - **Fixed-width single key (`i32`, `i64`, `Date32`)**: Store directly in a flat `Vec<T>` (`keys[group_id]`) plus a `has_null` sentinel — zero indirection.
+   - **Multi-column or variable-width keys (`(country, url, user_id)`)**: Pack keys into a **normalized row format** (Arrow `RowConverter` or DuckDB/Velox `TupleDataLayout`) or store fixed-width **German strings / `StringView`** (16 bytes: 4B length + 4B inline prefix + 8B inline tail or arena pointer) so 90% of string comparisons resolve inline in 1 register compare!
+3. **Dense accumulator arrays (`GroupsAccumulator`)**:
+   - **Columnar (SoA) layout** (DataFusion): Each aggregate expression owns its own contiguous array indexed by `group_id`: `sums: Vec<i128>`, `counts: Vec<u64>`, `nulls: BitVec`. Updating a batch of 2,048 rows becomes a tight scatter loop `for (gid, val) in group_ids.zip(values) { sums[gid] += val; }` with zero virtual dispatch per row!
+   - **Row-wise (AoS) layout** (DuckDB / Velox): Packs `(key_bytes, agg_0_state, agg_1_state, ...)` into a single fixed-width row inside a 64 KB block. When a query computes 5 aggregates over the same high-cardinality groups, AoS touches **1 cache line per row** instead of 5 separate column cache lines!
+
+## Interactive lab: size directory slots, L3 fit, and resize doublings
+
+Adjust group count and per-group key+accumulator width below to inspect hash-table footprint, L3 cache residency, and how many directory doublings occur when growing dynamically.
+
+<AggHashTableLab />
+
+## Avoiding resize stalls
+
+Growing an open-addressed table from 1,024 slots to 2,097,152 slots triggers **11 doublings**, copying and reinserting millions of directory entries along the way. Three simple tricks eliminate most resize overhead:
+- **Store the 64-bit hash (or top 32 bits)** alongside `group_id` so resizing re-inserts with `stored_hash & new_mask` without ever touching or re-hashing the variable-length string keys.
+- **Seed initial capacity from upstream statistics** (or column dictionary cardinality) when available, avoiding the first 6–8 tiny resizes.
+- **Cap local partial-agg table size** (e.g., 16K–64K slots, fitting inside L2/L3 cache): once a worker's thread-local partial table hits the cap, flush it downstream or switch to partitioned aggregation rather than resizing into DRAM!
+
+## Check your understanding
+
+<details>
+<summary>1. Why do production aggregation hash tables separate the hash directory from the key and accumulator storage?</summary>
+
+Keeping directory slots tiny (4–8 bytes storing only a hash tag and `u32` `group_id`) packs 8–16 slots per 64-byte cache line during probing, wastes minimal memory on empty slots at 50% load factor, and lets the directory resize without copying keys or accumulators.
+
+</details>
+
+<details>
+<summary>2. What is the cache-locality trade-off between columnar (SoA) vs. row-wise (AoS) accumulator storage?</summary>
+
+Columnar (SoA) arrays (`sums[gid]`, `counts[gid]`) enable clean vectorized kernels per aggregate with zero per-row virtual dispatch and work great when groups fit in L2/L3. Row-wise (AoS) layouts co-locate the key and all 5–10 aggregate states on a single cache line, saving DRAM cache misses when group cardinality exceeds L3 cache.
+
+</details>
+
+<details>
+<summary>3. How do 16-byte German strings (`StringView`) accelerate `GROUP BY` on string columns?</summary>
+
+Strings up to 12 bytes live completely inline inside the 16-byte struct (zero heap dereference). Longer strings store a 4-byte length + 4-byte prefix inline, so unequal strings are rejected in a single 64-bit integer comparison without chasing the arena pointer.
+
+</details>
+
+<details>
+<summary>4. Why does storing the hash value in each directory slot speed up hash-table resizing?</summary>
+
+During a resize, the engine only needs `stored_hash & new_mask` to place each existing entry into the doubled directory — completely avoiding expensive re-hashing of multi-column or variable-length string keys.
+
+</details>
+
+<details>
+<summary>5. Why is `std::collections::HashMap<Vec<ScalarValue>, Vec<Box<dyn Accumulator>>>` orders of magnitude slower than a specialized aggregation hash table?</summary>
+
+It performs multiple heap allocations per group (`Vec`, `String`, `Box`), scatters accumulators across random heap addresses (causing DRAM misses), and executes dynamic vtable dispatch on every single input row instead of a tight vectorized loop over dense `group_id` arrays.
+
+</details>
+
+## Further reading
+
+- [Apache DataFusion Blog: *Aggregating Millions of Groups Fast in Apache Arrow DataFusion*](https://datafusion.apache.org/blog/2023/08/05/datafusion_fast_grouping/)
+- [DuckDB: `GroupedAggregateHashTable` & Row Layout Architecture](https://duckdb.org/2024/03/29/external-aggregation.html)
+- [Timo Kersten et al., *Everything You Always Wanted to Know About Compiled and Vectorized Queries But Were Afraid to Ask* (VLDB 2018)](https://www.vldb.org/pvldb/vol11/p2209-kersten.pdf)

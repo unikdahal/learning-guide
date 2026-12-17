@@ -2,15 +2,75 @@
 title: "Allocators"
 description: "jemalloc, mimalloc and arenas, fragmentation, and allocation patterns of query engines."
 level: A
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="allocators" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import AllocatorArenaLab from '@components/visuals/memory/AllocatorArenaLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="11"
+  readTime="12 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+Swap the default system `malloc` (glibc `ptmalloc2`) for **`jemalloc`** or **`mimalloc`** in a multi-threaded Rust or C++ query engine, and it is common to see **15%–40% lower RSS** and **10%–30% higher throughput** without changing a single line of query logic.
+
+Why does a general-purpose allocator matter so much for analytical query engines? Because query execution has an extreme, bursty allocation profile that exposes every weakness of legacy allocators.
+
+## Allocation patterns of a vectorized query engine
+
+1. **High-concurrency bursts**: 32–128 worker threads simultaneously allocate and free Arrow buffers (64 KB–4 MB), hash tables, and variable-length string buffers.
+2. **Cross-thread producer/consumer frees**: In morsel-driven and Tokio async pipelines, Thread A allocates a `RecordBatch` in the Parquet scanner and sends it through a channel to Thread B, which finishes probing and drops it. Under naive allocators, cross-thread frees contend heavily on remote arena mutexes.
+3. **Sawtooth RSS spikes**: A query builds a 2 GB hash table, finishes, and frees it all at once. If the allocator does not promptly return unused pages to the OS via `madvise(MADV_DONTNEED)`, the process RSS stays pinned at the high-water mark and trips Kubernetes cgroup limits on the next query.
+
+<AllocatorArenaLab />
+
+## glibc `ptmalloc2` vs. `jemalloc` vs. `mimalloc`
+
+- **glibc `ptmalloc2`**: Uses per-thread arenas (up to `8 × cores`), suffers from severe **external fragmentation** when mixed-size allocations interleave, and rarely trims freed memory trapped below the top of a heap segment—leaving gigabytes of "ghost" RSS after a query finishes.
+- **`jemalloc`** (used by ClickHouse, DuckDB/Velox deployments, TiKV, and many DataFusion servers): Organizes allocations into strict **size classes** backed by fixed-size slabs/extents, maintains lock-free thread caches (`tcache`), and runs background **dirty-page decay** (`dirty_decay_ms`) to steadily `madvise` unused pages back to Linux. It also exposes built-in heap profiling (`prof:true`) for diagnosing production leaks.
+- **`mimalloc`** (Microsoft Research, popular in Rust via `#[global_allocator]`): Uses thread-local **segments and pages** with sharded free lists designed specifically for fast cross-thread deallocation and eager page purging, yielding ultra-low fragmentation and fast small/medium allocations.
+
+## Engine-level arenas on top of the global allocator
+
+Even with `jemalloc` or `mimalloc`, high-performance engines avoid calling `malloc` per row:
+- **Bump / region arenas**: String interning tables, hash-join build payloads, and expression-evaluation scratch space allocate in contiguous 64 KB–1 MB chunks and drop the entire arena in $O(1)$ when the operator finishes—zero per-item `free()` calls and zero internal fragmentation.
+
+## Check your understanding
+
+<details>
+<summary>1. Why can glibc ptmalloc2 retain high RSS long after a query has freed its hash tables?</summary>
+Because ptmalloc2 can only easily shrink the top of an arena heap; if a single small long-lived allocation sits near the top of a segment, megabytes of freed holes underneath stay mapped in RSS until reused or explicitly trimmed.
+</details>
+
+<details>
+<summary>2. Why do query engines trigger heavy cross-thread free traffic?</summary>
+Pipeline stages run on thread pools (e.g., Tokio or morsel workers): one thread decodes a Parquet `RecordBatch` and passes it across a queue to another thread that aggregates or joins it and drops the buffers.
+</details>
+
+<details>
+<summary>3. How does jemalloc's `dirty_decay_ms` tuning knob affect latency vs. RSS?</summary>
+A shorter decay window returns freed pages to the OS quickly (keeping container RSS low and preventing cgroup OOMs), while a longer decay window keeps pages warm for immediate reuse by the next query (avoiding page-fault overhead).
+</details>
+
+<details>
+<summary>4. Why do engines still use operator-local bump arenas even when linked against jemalloc or mimalloc?</summary>
+Allocating variable-length strings or hash-table payloads per row still costs tens of nanoseconds per call and scatters data across cache lines. A bump arena allocates millions of items with a single pointer increment and frees them all in one shot.
+</details>
+
+<details>
+<summary>5. What operational advantage does jemalloc provide beyond fragmentation reduction?</summary>
+Built-in low-overhead sampling heap profiling (`MALLOC_CONF=prof:true`) and exact allocator stats (`mallctl` active vs. resident bytes), making it far easier to separate true memory leaks from allocator retention in production.
+</details>
+
+## Further reading
+
+- Jason Evans, *A Scalable Concurrent `malloc(3)` Implementation for FreeBSD (jemalloc)*.
+- Daan Leijen et al., *Mimalloc: Free List Sharding in Action* (Microsoft Research, 2019).
+- DataFusion / Rust `tikv-jemallocator` and `mimalloc` crate benchmarks.

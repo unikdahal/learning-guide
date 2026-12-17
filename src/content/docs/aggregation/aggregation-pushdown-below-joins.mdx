@@ -2,15 +2,101 @@
 title: "Aggregation pushdown below joins"
 description: "Eager aggregation, when pre-aggregating before a join is valid, and when it pays."
 level: A
-status: planned
 module: "09"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 14
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="09" slug="aggregation-pushdown-below-joins" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import AggPushdownLab from '@components/visuals/aggregation/AggPushdownLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="09"
+  readTime="12 min"
+  lab="m09-aggregation/src/lib.rs"
+/>
+
+Consider a classic star-schema analytical query:
+
+```sql
+SELECT s.region, SUM(f.revenue)
+FROM fact_sales f
+JOIN dim_store s ON f.store_id = s.id
+GROUP BY s.region;
+```
+
+In a naive plan, the engine joins **100 million** `fact_sales` rows against `dim_store` first, and only *then* aggregates down to 5 regions. Yet `fact_sales` has only 1,000 distinct `store_id`s! If we **push a partial aggregation down below the join** — computing `SUM(f.revenue) GROUP BY f.store_id` first — we collapse 100M fact rows into **1,000 rows** before touching the join at all, slashing join probe work and distributed shuffle volume by **100,000×**!
+
+This optimization, formalized by Yan and Larson (1994/1995), is called **Eager Aggregation** (or **Aggregation Pushdown**).
+
+## When is eager aggregation mathematically valid?
+
+You cannot push `GROUP BY` below an arbitrary join without checking three strict preconditions:
+
+1. **The aggregate must be decomposable (split-able)** (`SUM`, `COUNT`, `MIN`, `MAX`, `AVG` via `(sum, count)`):
+   - Pushing `SUM(f.revenue)` below the join computes `partial_sum = SUM(f.revenue)` per `f.store_id`, joins on `store_id`, and then computes `SUM(partial_sum)` per `s.region`.
+2. **All aggregated columns come from one side (`f`)**, and the pushed-down `GROUP BY` includes **all join keys of `f`** (`f.store_id`) plus any final grouping columns from `f`.
+3. **Multiplicity scaling on the other side (`s`)**:
+   - **PK/FK join (`s.id` is unique)**: Each `f.store_id` matches **at most 1** row of `s`, so `partial_sum` is never multiplied — eager aggregation is immediately valid!
+   - **Many-to-many join (`s.id` has duplicates)**: If `s.id = 7` appears $k = 3$ times in `s`, then in the original query every row of `f` with `store_id = 7` would be counted **3 times**. Pushing `SUM(f.revenue)` down *still* works (since $3 \cdot \sum r_i = \sum 3 r_i$!), and `COUNT(*)` works if you multiply by `s`'s multiplicity — **but `MIN`/`MAX` are unaffected, whereas `COUNT(DISTINCT)` is completely invalid to push down blindly!**
+   - **Outer joins (`LEFT JOIN`)**: Pushing aggregation onto the *preserved* (left) side is valid only if you handle unmatched `NULL`s properly; pushing onto the *null-supplying* (right) side can break `COUNT(*)` (which counts a `NULL`-padded row as `1`, whereas `COUNT(right_col)` counts it as `0`).
+
+## Interactive lab: when does eager pushdown pay off?
+
+Adjust the number of distinct `store_id` groups on a 10M-row fact table below to see where eager aggregation wins massively and where high cardinality makes pushing it down counterproductive.
+
+<AggPushdownLab />
+
+## When eager pushdown actually *hurts*
+
+Never apply eager aggregation unconditionally as a blind heuristic rule!
+- **High-cardinality join key**: If `fact_sales` joins on `order_id` (9.5M distinct values out of 10M rows), pre-aggregating adds a full 9.5M-group hash aggregation *before* the join for only a 1.05× reduction!
+- **Selective join filter**: If `dim_store` has a selective filter `WHERE region = 'APAC'` matching only 1% of stores, joining first (with a runtime Bloom filter pushed into `fact_sales`!) immediately eliminates 99% of fact rows, whereas eager aggregation wastes CPU aggregating 99% of stores that the join immediately throws away.
+
+That is why cost-based optimizers (Oracle, SQL Server, DuckDB, Spark Catalyst) treat eager aggregation as a **costed transformation** — triggering it only when `fact_rows / ndv(join_key)` is large and the join is not highly selective.
+
+## Check your understanding
+
+<details>
+<summary>1. Why must the pushed-down `GROUP BY` include the join key (`f.store_id`) even though the user's query only groups by `s.region`?</summary>
+
+The join operator above the partial aggregate still needs `f.store_id` to match each pre-aggregated row against `dim_store.id` and look up its `s.region`. Dropping `f.store_id` before the join would make the join impossible to evaluate.
+
+</details>
+
+<details>
+<summary>2. What happens to `AVG(f.revenue)` if you push it down below a join?</summary>
+
+You cannot push `AVG` directly — you split it into `SUM(f.revenue)` and `COUNT(f.revenue)` below the join, then merge `SUM(partial_sum) / SUM(partial_count)` above the join.
+
+</details>
+
+<details>
+<summary>3. Why can eager aggregation *hurt* performance when the dimension table has a highly selective filter (`WHERE country = 'JP'`)?</summary>
+
+Joining first (especially with a hash-join runtime Bloom filter) eliminates 99% of fact rows before aggregation. Eagerly aggregating the entire unfiltered fact table first wastes CPU building partial states for 99% of keys that the join immediately discards.
+
+</details>
+
+<details>
+<summary>4. Does eager pushdown of `SUM(f.x)` stay valid if the dimension side `s` has duplicate join keys?</summary>
+
+Yes, by distributivity of multiplication over addition: if a key appears $k$ times in `s`, joining the pre-aggregated `partial_sum` produces $k$ copies whose final sum is $k \cdot \sum x_i = \sum (k \cdot x_i)$, identical to joining first and summing afterward.
+
+</details>
+
+<details>
+<summary>5. Why is eager aggregation especially valuable in distributed engines like Spark and Trino?</summary>
+
+Because a distributed join requires shuffling the fact table across the network. Collapsing 100M fact rows into 10K pre-aggregated rows *before* the shuffle can cut network traffic by 1,000×–10,000× and eliminate join skew simultaneously.
+
+</details>
+
+## Further reading
+
+- [Weipeng P. Yan & Per-Åke Larson, *Eager Aggregation and Lazy Aggregation* (VLDB 1995)](https://www.vldb.org/conf/1995/P345.PDF)
+- [Surajit Chaudhuri & Kyuseok Shim, *Including Group-By in Query Optimization* (VLDB 1994)](https://www.vldb.org/conf/1994/P354.PDF)
+- [SQL Server / CockroachDB Optimizer: Eager Aggregation Pushdown](https://www.cockroachlabs.com/docs/stable/cost-based-optimizer.html)

@@ -2,15 +2,75 @@
 title: "Sharing memory across concurrent queries"
 description: "Admission, per-query limits, and fair sharing."
 level: A
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="sharing-memory-across-concurrent-queries" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ConcurrentMemShareLab from '@components/visuals/memory/ConcurrentMemShareLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="11"
+  readTime="11 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+A single-query `MemoryPool` protects one query from crashing the process. On a multi-tenant analytical cluster—where 20 BI dashboards, 3 ad-hoc analysts, and a heavy nightly ETL job all hit the same node simultaneously—you need a second layer of memory governance: **admission control, per-query caps, and fair sharing**.
+
+Without admission control, letting 16 memory-hungry queries run concurrently on a 64 GB node gives each query only 4 GB. Every single query starts spilling to disk at once, saturating NVMe IOPS and making **all 16 queries 10× slower** than if the engine had run 4 at a time at 16 GB each and queued the other 12!
+
+## The three layers of multi-query memory management
+
+1. **Admission Control (The Gatekeeper)**:
+   - Estimates or assigns a minimum memory reservation before a query starts executing.
+   - If the node lacks headroom, the query waits in a priority/FIFO queue (often with separate **fast-lane** slots for small sub-second BI queries so a giant ETL job cannot block dashboards).
+2. **Per-Query Memory Caps (Blast-Radius Isolation)**:
+   - Even when the cluster is otherwise idle, capping any single query (e.g., `max_query_memory = 30%–50%` of node pool) prevents one runaway cross-join from evicting or starving newly arriving interactive queries.
+3. **Hierarchical Fair Sharing (Resource Groups)**:
+   - Memory pools form a tree: `NodePool → ResourceGroupPool (BI / ETL / AdHoc) → QueryPool → OperatorReservation`.
+   - When total node demand stays below capacity, queries can borrow unused memory dynamically. Under contention, lower-priority groups spill or yield first while interactive SLA groups retain guaranteed headroom.
+
+<ConcurrentMemShareLab />
+
+## Killing vs. spilling vs. queuing
+
+- **Queuing (before start)**: Best for throughput—keeps active queries fast and avoids disk thrashing.
+- **Spilling (during execution)**: Best for reliability on heavy ETL queries that exceed their fair share.
+- **Targeted OOM abort (last resort)**: In Trino/Presto and ClickHouse, when a node hits critical memory pressure and cannot spill fast enough, the **cluster memory killer** terminates the single highest-memory query (or lowest-priority query) so the other 15 queries survive without disruption.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does running 16 large queries concurrently on a 64 GB node often have lower total throughput than running 4 at a time and queuing 12?</summary>
+Dividing 64 GB by 16 shrinks each query's working set to 4 GB, forcing all 16 queries to spill simultaneously and contend on local disk I/O. Running 4 at 16 GB each lets most or all of them finish in RAM at full speed.
+</details>
+
+<details>
+<summary>2. Why do multi-tenant engines use separate resource pools or fast lanes for small interactive queries?</summary>
+To prevent head-of-line blocking: if a 20-minute ETL job occupies the queue or node memory, 50 ms dashboard queries must still have dedicated admission slots and memory headroom to meet latency SLAs.
+</details>
+
+<details>
+<summary>3. What is the role of a hierarchical memory pool tree (`Node → Group → Query → Operator`)?</summary>
+It enforces both tenant-level isolation (preventing one team or workload class from starving another) and per-query fairness while still allowing idle memory to be borrowed when the cluster is lightly loaded.
+</details>
+
+<details>
+<summary>4. When a cluster hits emergency memory pressure and spilling isn't fast enough, which query should the OOM killer abort?</summary>
+Typically the single query consuming the most memory (or the lowest-priority batch query), maximizing reclaimed memory while preserving the maximum number of innocent sibling queries.
+</details>
+
+<details>
+<summary>5. Why is a per-query memory cap useful even when only one query is running?</summary>
+It limits blast radius from accidental Cartesian products or missing filters, ensures headroom remains available for incoming interactive queries, and catches runaway queries early rather than letting them thrash disk for hours.
+</details>
+
+## Further reading
+
+- Trino Documentation, *Resource Groups and `query.max-memory-per-node` / Low Memory Killer*.
+- Snowflake Architecture Paper (SIGMOD 2016), *Multi-Cluster Virtual Warehouses and Workload Isolation*.
+- Apache Impala Documentation, *Admission Control and Query Queuing*.

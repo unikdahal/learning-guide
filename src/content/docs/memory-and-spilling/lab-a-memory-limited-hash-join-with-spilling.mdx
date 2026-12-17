@@ -2,15 +2,93 @@
 title: "Lab: a memory-limited hash join with spilling"
 description: "Extend the lab hash join to respect a memory limit, spill partitions and finish correctly."
 level: E
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="lab-a-memory-limited-hash-join-with-spilling" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SpillingHashJoinRustLab from '@components/visuals/memory/SpillingHashJoinRustLab.astro';
+
+<ArticleMeta
+  level="E"
+  module="11"
+  readTime="18 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+In this capstone lab for Module 11, you extend a hash join in Rust (`lab/crates/m11-memory/src/lib.rs`) so it strictly respects a `FairSpillPool` memory limit, spills excess build and probe partitions cleanly, replays each spilled partition inside the budget, and produces **bit-for-bit identical results** to an unspilled in-memory hash join.
+
+## The 3-phase partitioned spilling protocol
+
+1. **Phase 1 — Partitioned Build with Reserve-Before-Allocate**:
+   - Hash every incoming build row `(key, val)` into one of $P$ partitions (`part_of(key)`).
+   - If partition `p` is already marked spilled, append directly to `spilled_build[p]`.
+   - Otherwise, call `reservation.try_grow(row_bytes)`. If that fails, pick the **largest resident partition** as the spill victim, flush its rows to `spilled_build[victim]`, call `reservation.shrink(freed)`, mark `is_spilled[victim] = true`, and continue!
+2. **Phase 2 — Hybrid Probe**:
+   - Build in-memory hash maps only for the partitions that remained resident.
+   - Stream every probe row `(key, pval)`: if `is_spilled[p]` is `false`, probe immediately and emit matches! If `is_spilled[p]` is `true`, append to `spilled_probe[p]`.
+   - Once the probe stream finishes, drop all resident hash maps and `shrink` their reservations back to `0`.
+3. **Phase 3 — Sequential Partition Replay**:
+   - For each spilled partition `p`, reserve `spilled_build[p].len() * row_bytes`, build its hash map, probe `spilled_probe[p]`, emit matches, drop the map, and `shrink` back to `0`.
+   - When the function returns, `MemoryReservation::drop` guarantees `pool.used() == 0`.
+
+<SpillingHashJoinRustLab />
+
+## Inspecting and running the Rust lab
+
+The full executable implementation and differential equivalence test live in `lab/crates/m11-memory/src/lib.rs`:
+
+```rust
+// Differential test: tight 3,072-byte pool (forces spilling) vs. 65,536-byte pool (in-memory)
+let tight_pool = FairSpillPool::new(3072);
+let (mut spilled_out, stats) = spilling_hash_join(&build, &probe, 8, &tight_pool, 64).unwrap();
+assert!(stats.partitions_spilled > 0);
+assert_eq!(tight_pool.used(), 0); // zero leaked reservations!
+```
+
+Run it locally with:
+
+```bash
+cd lab && cargo test -p m11-memory --locked
+```
+
+### Stretch exercises
+1. **Recursive partitioning**: What happens if a single spilled partition `p` still exceeds the memory pool during Phase 3 (`reservation.try_grow(needed)` returns `Err`)? Add a recursive re-partitioning step with a salted hash seed (`seed + 1`) up to depth 3 before falling back to a block-nested-loop probe.
+2. **Disk-backed Arrow IPC spills**: Replace the in-memory `spilled_build[p]` / `spilled_probe[p]` `Vec`s with temporary files under `std::env::temp_dir()` using buffered `BufWriter`/`BufReader` and RAII cleanup on drop.
+3. **Left Outer Join spilling**: Track a `matched` bitset per resident and replayed build row so unmatched rows are emitted accurately even when partitions spill.
+
+## Check your understanding
+
+<details>
+<summary>1. Why must both the build side AND the probe side use the exact same hash function and partition count `P`?</summary>
+Because matching keys `(k, bval)` and `(k, pval)` must land in the exact same partition `p` so that Phase 3 can replay each spilled partition independently without ever missing a match.
+</details>
+
+<details>
+<summary>2. Why do we drop resident hash maps and call `shrink()` before starting Phase 3 replay?</summary>
+To release 100% of the resident build memory back to the `FairSpillPool` so each spilled partition gets the full memory budget when replayed one at a time.
+</details>
+
+<details>
+<summary>3. Why is the largest resident partition chosen as the spill victim during Phase 1?</summary>
+Spilling the largest partition reclaims the most bytes in a single flush, delaying the next memory-pressure event and keeping as many smaller partitions resident in RAM as possible.
+</details>
+
+<details>
+<summary>4. What guarantees that `pool.used()` returns to `0` even if Phase 3 returns an `Err` early?</summary>
+`MemoryReservation` implements Rust's `Drop` trait, which automatically subtracts `self.size` from the pool and decrements `spillable_consumers` whenever the reservation goes out of scope.
+</details>
+
+<details>
+<summary>5. When does increasing the partition count `P` stop helping during spilling?</summary>
+If a single hot key accounts for more bytes than the entire memory pool (extreme single-key skew), every row with that key hashes to the same partition regardless of `P` or hash seed—requiring a fallback to sort-merge or block-nested-loop probing for that key.
+</details>
+
+## Further reading
+
+- Apache DataFusion, `SymmetricHashJoin` and `HashJoinExec` spilling design (`datafusion-physical-plan/src/joins/hash_join.rs`).
+- Leonard D. Shapiro, *Join Processing in Database Systems with Large Main Memories* (ACM TODS, 1986) — Grace & Hybrid Hash Join.
+- DuckDB Engineering Blog, *External Hash Joins in DuckDB*.

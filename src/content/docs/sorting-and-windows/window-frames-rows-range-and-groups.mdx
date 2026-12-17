@@ -2,15 +2,105 @@
 title: "Window frames: ROWS, RANGE and GROUPS"
 description: "Frame semantics in detail, peers, and frame exclusion."
 level: I
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="window-frames-rows-range-and-groups" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import WindowFramesLab from '@components/visuals/sorting/WindowFramesLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="10"
+  readTime="12 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+Every aggregate or value window function evaluates over a **window frame** — a contiguous slice `[frame_start, frame_end]` of rows inside the current partition relative to the current row `i`. SQL defines **three** distinct frame units — **`ROWS`**, **`RANGE`**, and **`GROUPS`** — and mixing them up on tied keys is one of the most common sources of subtle analytical bugs.
+
+## `ROWS` vs. `RANGE` vs. `GROUPS`
+
+Consider a sorted partition of values **`[10, 20, 20, 30]`** (rows `0, 1, 2, 3`), where rows `1` and `2` are **peers** (identical `ORDER BY` key `20`). Look at what happens at **row `1`** (the first `20`):
+
+| Frame clause | How bounds are computed | Included rows at row `1` (`20`) | `SUM` |
+| --- | --- | --- | --- |
+| **`ROWS BETWEEN 1 PRECEDING AND CURRENT ROW`** | Exact physical row offsets `[i - 1, i]` | `[10, 20]` (rows `0..=1`) | **30** |
+| **`RANGE BETWEEN 10 PRECEDING AND CURRENT ROW`** | Value distance `val >= cur - 10 AND val <= cur` (always includes **all peers** of `CURRENT ROW`!) | `[10, 20, 20]` (rows `0..=2`) | **50** |
+| **`GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW`** | Count of distinct peer groups (`{10}` and `{20}`) | `[10, 20, 20]` (rows `0..=2`) | **50** |
+
+### The sneaky SQL default frame!
+
+Whenever you write `SUM(x) OVER (ORDER BY k)` **without** an explicit frame clause, the SQL standard silently inserts:
+
+```sql
+RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+```
+
+Notice it is **`RANGE`**, **not** `ROWS`! That means on tied `ORDER BY` values `[10, 20, 20, 30]`, a "running sum" `SUM(x) OVER (ORDER BY x)` produces `[10, 50, 50, 80]` — **not** `[10, 30, 50, 80]`! If you want a true row-by-row running total, you must write `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
+
+## Interactive lab: inspect `ROWS`, `RANGE`, and `GROUPS` on tied peers
+
+Switch frame units and move the current row index across `[10, 20, 20, 30]` below to see exactly which peer rows enter the frame.
+
+<WindowFramesLab />
+
+## Frame exclusion (`EXCLUDE`)
+
+SQL:2011 also supports **frame exclusion**, which punches a hole out of the computed `[frame_start, frame_end]` slice before aggregating:
+- `EXCLUDE NO OTHERS` (default): keep the full frame.
+- `EXCLUDE CURRENT ROW`: remove only row `i` (ideal for "average of my neighbors excluding myself").
+- `EXCLUDE GROUP`: remove row `i` and all of its peers.
+- `EXCLUDE TIES`: keep row `i`, but remove all *other* peers of row `i`.
+
+## Computing frame bounds in $O(1)$ amortized time
+
+Because the partition is sorted on the `ORDER BY` key, both `frame_start(i)` and `frame_end(i)` are **monotonically non-decreasing** as `i` advances from `0` to `N - 1`!
+- **`ROWS`**: Direct arithmetic `max(0, i - lo)` and `min(N - 1, i + hi)` in $O(1)$ time.
+- **`RANGE`**: Maintain two monotonic pointers `start_ptr` and `end_ptr` that only move forward (`while key[start_ptr] < key[i] - offset { start_ptr += 1; }`). Across the entire partition of $N$ rows, each pointer moves at most $N$ steps total — **$O(1)$ amortized per row**!
+- **`GROUPS`**: Precompute an array of peer-group boundary indices `group_starts[]` in one linear pass, then index `group_starts[g - lo]` and `group_ends[g + hi]` in $O(1)$ time.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does `SUM(x) OVER (ORDER BY x)` on `[10, 20, 20, 30]` return `50` for *both* `20` rows instead of `30` and `50`?</summary>
+
+Because the SQL default frame when `ORDER BY` is present is `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. Under `RANGE`, `CURRENT ROW` means all **peers** with the same `ORDER BY` value, so both `20`s are included together.
+
+</details>
+
+<details>
+<summary>2. What is the key restriction on `RANGE BETWEEN <offset> PRECEDING AND ...` in SQL?</summary>
+
+Offset-based `RANGE` requires **exactly one** `ORDER BY` expression of a numeric, date, or timestamp/interval type (so `val - offset` is mathematically defined). `ROWS` and `GROUPS` work with any number of `ORDER BY` columns and any data type.
+
+</details>
+
+<details>
+<summary>3. Why can `RANGE` frame bounds be computed in $O(N)$ total time across a partition rather than $O(N \log N)$ binary searches?</summary>
+
+Because the partition is sorted, both the lower bound `cur - lo` and upper bound `cur + hi` move monotonically forward as `i` increases. Two pointers advancing forward never backtrack, visiting each row at most twice total.
+
+</details>
+
+<details>
+<summary>4. How does `EXCLUDE TIES` differ from `EXCLUDE GROUP`?</summary>
+
+`EXCLUDE GROUP` removes the current row *and* all of its peers from the frame; `EXCLUDE TIES` removes all peers of the current row while **keeping** the current row itself inside the frame.
+
+</details>
+
+<details>
+<summary>5. What is the default window frame when an `OVER (PARTITION BY dept)` clause has **no `ORDER BY`**?</summary>
+
+`RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` — every row in the partition sees the entire partition as its frame.
+
+</details>
+
+## Further reading
+
+- [PostgreSQL Documentation: Window Frame Specification (`ROWS`, `RANGE`, `GROUPS`, `EXCLUDE`)](https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-WINDOW-FUNCTIONS)
+- [DuckDB: Window Framing & Peer Groups](https://duckdb.org/docs/sql/functions/window_functions.html)
+- [Viktor Leis et al., *Efficient Processing of Window Functions in Analytical SQL Queries* (VLDB 2015)](https://www.vldb.org/pvldb/vol8/p1058-leis.pdf)

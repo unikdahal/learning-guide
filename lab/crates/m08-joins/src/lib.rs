@@ -1,7 +1,8 @@
 //! Module 08 executable models: block nested loop, index nested loop, sort-merge join,
-//! open-addressing hash join, and range sweep join.
+//! open-addressing hash join, null-aware anti join, ASOF join, and range sweep join.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// Block nested loop equi-join returning `(outer_id, inner_id)` pairs and inner-scan pass count.
 pub fn block_nested_loop_eq(
@@ -133,6 +134,48 @@ pub fn linear_probe_join(
     (out, probes)
 }
 
+/// Single-column Null-Aware Anti Join (`probe.k NOT IN (SELECT build.k)`).
+pub fn null_aware_anti_join(probe: &[Option<i64>], build: &[Option<i64>]) -> Vec<Option<i64>> {
+    if build.is_empty() {
+        return probe.to_vec();
+    }
+    let mut set = HashSet::with_capacity(build.len());
+    for &b in build {
+        match b {
+            None => return Vec::new(), // Any NULL in build short-circuits NOT IN to 0 rows
+            Some(v) => {
+                set.insert(v);
+            }
+        }
+    }
+    probe
+        .iter()
+        .copied()
+        .filter(|p| match p {
+            None => false, // NULL probe key is suppressed when build is non-empty
+            Some(v) => !set.contains(v),
+        })
+        .collect()
+}
+
+/// Backward ASOF join on pre-sorted ascending timestamps: matches each trade to the latest quote
+/// with `quote <= trade` and `trade - quote <= tolerance`.
+pub fn asof_join_backward(trades: &[i64], quotes: &[i64], tolerance: i64) -> Vec<Option<usize>> {
+    let mut out = Vec::with_capacity(trades.len());
+    let mut j = 0_usize;
+    for &t in trades {
+        while j + 1 < quotes.len() && quotes[j + 1] <= t {
+            j += 1;
+        }
+        if !quotes.is_empty() && quotes[j] <= t && t - quotes[j] <= tolerance {
+            out.push(Some(j));
+        } else {
+            out.push(None);
+        }
+    }
+    out
+}
+
 /// Sorted-interval range join: matches point `t` against half-open `[lo, hi)` or closed `[lo, hi]` intervals.
 pub fn range_sweep_join(
     points: &[(&str, Option<i64>)],
@@ -216,6 +259,34 @@ mod tests {
         let (pairs, probes) = linear_probe_join(&build, &probe);
         assert_eq!(pairs, vec![('A', 'X'), ('A', 'Y'), ('C', 'Z')]);
         assert!(probes >= probe.len());
+    }
+
+    #[test]
+    fn null_aware_anti_join_matches_sql_not_in_semantics() {
+        let probe = [Some(1), Some(2), None, Some(3)];
+        assert_eq!(null_aware_anti_join(&probe, &[]), probe.to_vec());
+        assert_eq!(
+            null_aware_anti_join(&probe, &[Some(2), None]),
+            Vec::<Option<i64>>::new()
+        );
+        assert_eq!(
+            null_aware_anti_join(&probe, &[Some(2)]),
+            vec![Some(1), Some(3)]
+        );
+    }
+
+    #[test]
+    fn asof_join_backward_respects_tolerance_and_monotonic_cursor() {
+        let trades = [10, 15, 22];
+        let quotes = [8, 12, 21];
+        assert_eq!(
+            asof_join_backward(&trades, &quotes, 5),
+            vec![Some(0), Some(1), Some(2)]
+        );
+        assert_eq!(
+            asof_join_backward(&trades, &quotes, 1),
+            vec![None, None, Some(2)]
+        );
     }
 
     #[test]

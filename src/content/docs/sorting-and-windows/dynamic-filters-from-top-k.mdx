@@ -2,15 +2,89 @@
 title: "Dynamic filters from top-K"
 description: "Pushing the current K-th value down to the scan to skip data that can't make the cut."
 level: A
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="dynamic-filters-from-top-k" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import DynamicTopKFilterLab from '@components/visuals/sorting/DynamicTopKFilterLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="10"
+  readTime="11 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+A bounded Top-K heap avoids sorting 100 million rows — yet by itself, the scanner still has to **read, decompress, and decode** all 100 million rows from Parquet before the Top-K operator discards 99.99% of them!
+
+**Dynamic Top-K filter pushdown** (pioneered in DataFusion, ClickHouse, and DuckDB) closes that loop: the moment the Top-K heap fills with $K$ rows and learns its live cutoff threshold $T_K$ (e.g., `amount >= 9,850` for `ORDER BY amount DESC LIMIT 50`), it **publishes $T_K$ back down to the Parquet scanner at runtime**! Every subsequent row group and data page whose `max < 9,850` is **pruned completely — zero I/O, zero decompression, zero decoding!**
+
+## How the feedback loop works at runtime
+
+Consider `SELECT * FROM events ORDER BY event_ts DESC LIMIT 20` over 100 Parquet row groups:
+
+1. **Shared atomic/lock-free filter slot**: The planner wires a `DynamicFilterPhysicalExpr` (essentially an `Arc<RwLock<Option<ScalarValue>>>` or atomic `i64`) between the `TopK` operator at the top of the pipeline and the `ParquetExec` scanner at the bottom.
+2. **Warm-up**: The scanner reads the first row group (say, 100K rows). `TopK` fills its 20-element min-heap and updates the shared threshold to `event_ts > 2026-12-01T14:00:00Z`.
+3. **Live tightening**: Before scheduling I/O for row group #2, #3, ..., #100, the Parquet scanner reads the latest threshold and checks each row group's `[min, max]` statistics (and Page Index!).
+   - Whenever `rg.max <= threshold`, the entire row group is **skipped before a single byte is fetched**!
+   - Whenever a surviving row group yields even newer timestamps, `TopK` tightens `threshold` further (e.g., to `2026-12-17T22:00:00Z`), accelerating pruning on all remaining row groups!
+4. **Proactive row-group ordering (bonus trick)**: If the scanner sorts its Parquet row-group schedule by `rg.max DESC` before starting `ORDER BY ts DESC LIMIT 20`, row group #1 immediately contains the global top 20 — and **row groups #2 through #100 are pruned 100%!**
+
+## Interactive lab: watch dynamic Top-K pruning skip Parquet row groups
+
+Vary the data clustering/orderedness across 100 Parquet row groups below to see how much scan I/O dynamic Top-K pushdown eliminates mid-query.
+
+<DynamicTopKFilterLab />
+
+## Correctness subtleties (`ties`, `NULLS`, and multi-column keys)
+
+Dynamic Top-K pushdown must be **conservative** so it never drops a valid winner:
+- **Use strict inequality vs. inclusive**: For `ORDER BY a DESC LIMIT K` with no tie-breaker, a row with `a == threshold` cannot strictly beat the cutoff if the heap is already full — so pushing `a > threshold` is safe! For a **multi-column** sort `ORDER BY a DESC, b ASC LIMIT K`, a row with `a == threshold_a` *can* still win on column `b` — so you **must** push the inclusive bound `a >= threshold_a`!
+- **`NULLS FIRST`**: If the query asks for `ORDER BY a DESC NULLS FIRST LIMIT K`, `NULL` rows beat every non-null value. Until the heap contains $K$ `NULL`s, the dynamic filter must keep `a IS NULL OR a >= threshold`!
+
+## Check your understanding
+
+<details>
+<summary>1. How can `ORDER BY ts DESC LIMIT 20` over 100 Parquet row groups skip 95+ row groups without any `WHERE` clause in the SQL?</summary>
+
+Once `TopK` fills its 20-element heap from the first few row groups, it pushes the live 20th-best timestamp `ts > T_20` back down into the Parquet scanner as a dynamic filter. Any remaining row group whose footer `max(ts) <= T_20` is pruned without reading its data pages.
+
+</details>
+
+<details>
+<summary>2. Why must a multi-column `ORDER BY a DESC, b ASC LIMIT 10` push `a >= threshold_a` instead of `a > threshold_a`?</summary>
+
+A row with `a == threshold_a` can still beat the current 10th-place element if its secondary key `b` is smaller. Pushing strict `a > threshold_a` would wrongly prune valid tie-breaking winners.
+
+</details>
+
+<details>
+<summary>3. Why does scheduling row groups in `rg.max DESC` order supercharge dynamic Top-K pushdown for `ORDER BY x DESC LIMIT K`?</summary>
+
+Reading the row group with the highest `max` first sets the Top-K heap threshold as tight as possible on the very first read, immediately maximizing the number of remaining row groups pruned to zero I/O.
+
+</details>
+
+<details>
+<summary>4. When does dynamic Top-K pushdown fail to prune any row groups?</summary>
+
+When the sort column is completely randomly distributed across all row groups (so every row group's `[min, max]` spans the entire domain) — though even then, pushing `x > threshold` still skips decoding late-materialized payload columns inside each row group!
+
+</details>
+
+<details>
+<summary>5. How must `NULLS FIRST` be handled when pushing a dynamic Top-K threshold down to a scan?</summary>
+
+Until the heap is filled with $K$ `NULL` values, `NULL`s still qualify for the Top-K. The pushed dynamic predicate must allow `col IS NULL OR col >= threshold` so row groups with `null_count > 0` are not wrongly pruned.
+
+</details>
+
+## Further reading
+
+- [Apache DataFusion Blog: *Dynamic Filter Pushdown for TopK & Joins*](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/)
+- [ClickHouse: `ORDER BY ... LIMIT` Granule Pruning](https://clickhouse.com/docs/en/optimize/sparse-primary-indexes)
+- [DuckDB: Dynamic Filter Pushdown](https://duckdb.org/2024/11/14/optimizers.html)

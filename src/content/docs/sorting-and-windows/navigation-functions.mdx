@@ -2,15 +2,108 @@
 title: "Navigation functions"
 description: "LAG, LEAD, FIRST_VALUE, LAST_VALUE and NTH_VALUE, and their interaction with frames."
 level: B
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="navigation-functions" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import NavigationFunctionsLab from '@components/visuals/sorting/NavigationFunctionsLab.astro';
+
+<ArticleMeta
+  level="B"
+  module="10"
+  readTime="10 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+Navigation (value) window functions let a row inspect another row's column value inside the same partition without a self-join. They split into **two sharply different families** with respect to window frames:
+
+1. **Partition-relative (`LAG(col, offset, default)`, `LEAD(col, offset, default)`)**:
+   - Look directly at `row[i - offset]` (`LAG`) or `row[i + offset]` (`LEAD`) inside the **partition**, **completely ignoring any window frame clause**!
+   - If `i - offset < 0` or `i + offset >= N`, return `default` (which defaults to `NULL`).
+   - In a columnar Arrow engine, `LAG(col, 1)` over a single partition is literally a **zero-copy array slice** (`[default] ++ col[0..N-1]`) — no per-row loop needed!
+2. **Frame-relative (`FIRST_VALUE(col)`, `LAST_VALUE(col)`, `NTH_VALUE(col, n)`)**:
+   - Evaluate strictly inside the **current row's window frame `[frame_start, frame_end]`**!
+   - `FIRST_VALUE` returns `col[frame_start]`, `LAST_VALUE` returns `col[frame_end]`, and `NTH_VALUE(col, n)` returns `col[frame_start + n - 1]` (or `NULL` if the frame has fewer than `n` rows).
+
+## The infamous `LAST_VALUE()` default-frame trap
+
+Every SQL engineer hits this bug at least once:
+
+```sql
+-- BUG: returns each row's OWN price (or last peer's price), NOT the partition's last price!
+SELECT ts, price, LAST_VALUE(price) OVER (ORDER BY ts)
+FROM quotes;
+```
+
+Why? Because when `ORDER BY` is present without an explicit frame, the SQL default frame is:
+`RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`!
+So the "last value in the frame" at row `i` is **row `i` itself** (or the last peer tied with row `i`), **never** the end of the partition! To get the partition's final value, you must explicitly extend the upper frame bound:
+
+```sql
+SELECT ts, price,
+       LAST_VALUE(price) OVER (
+         ORDER BY ts
+         ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+       )
+FROM quotes;
+```
+
+## Interactive lab: test `LAG`, `LEAD`, `FIRST_VALUE`, and `LAST_VALUE`
+
+Toggle the window frame on `[10, 20, 30]` at row `20` below to watch `LAST_VALUE` flip from `20` (default frame trap) to `30` (explicit full-partition frame).
+
+<NavigationFunctionsLab />
+
+## `IGNORE NULLS` (forward-fill / backward-fill)
+
+Time-series queries frequently need **last observation carried forward (LOCF)**:
+`LAST_VALUE(price IGNORE NULLS) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`.
+- With `RESPECT NULLS` (default): `LAST_VALUE` is an $O(1)$ array index `col[frame_end]`.
+- With `IGNORE NULLS`: `LAST_VALUE` over `UNBOUNDED PRECEDING AND CURRENT ROW` still runs in **$O(1)$ per row** (just track `last_non_null` as you scan forward!), whereas `NTH_VALUE(col, n IGNORE NULLS)` over arbitrary sliding frames requires scanning or maintaining a compact non-null index list (prefix-sum of valid bits + binary search!).
+
+## Check your understanding
+
+<details>
+<summary>1. Why does `LAST_VALUE(x) OVER (ORDER BY ts)` almost never return the last value of the partition?</summary>
+
+Because `LAST_VALUE` is frame-relative, and the default SQL frame when `ORDER BY` is specified ends at `CURRENT ROW` (`RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`). You must specify `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` to see the end of the partition.
+
+</details>
+
+<details>
+<summary>2. Does adding `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW` change the output of `LAG(x, 5)`?</summary>
+
+No — `LAG` and `LEAD` are strictly partition-relative and ignore window frame clauses completely.
+
+</details>
+
+<details>
+<summary>3. How can a columnar engine compute `LAG(col, 1)` on a contiguous partition in near-zero time?</summary>
+
+By slicing `col[0..N-1]` and prepending one `NULL` (or default scalar), avoiding per-row branching and keeping the data in a contiguous SIMD-friendly buffer.
+
+</details>
+
+<details>
+<summary>4. What does `NTH_VALUE(col, 3)` return on a row whose current frame contains only 2 rows?</summary>
+
+`NULL` — whenever `n` exceeds the current frame length (or `n <= 0`), `NTH_VALUE` returns `NULL`.
+
+</details>
+
+<details>
+<summary>5. Why is `LAST_VALUE(x IGNORE NULLS) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)` so popular in financial time-series SQL?</summary>
+
+It implements forward-filling (LOCF — carrying the last known non-null quote forward across missing timestamps) in a single $O(N)$ linear streaming pass with $O(1)$ state.
+
+</details>
+
+## Further reading
+
+- [PostgreSQL Documentation: Value Window Functions (`LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`)](https://www.postgresql.org/docs/current/functions-window.html)
+- [DuckDB: `IGNORE NULLS` Support in Window Functions](https://duckdb.org/docs/sql/functions/window_functions.html)
+- [Apache DataFusion `Lead` / `Lag` / `FirstValue` Evaluators](https://docs.rs/datafusion-functions-window/latest/datafusion_functions_window/)

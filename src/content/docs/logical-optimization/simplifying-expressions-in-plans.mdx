@@ -2,15 +2,77 @@
 title: "Simplifying expressions in plans"
 description: "Constant folding, boolean simplification, and removing always-true filters."
 level: I
-status: planned
 module: "12"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="12" slug="simplifying-expressions-in-plans" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ExprSimplifyLab from '@components/visuals/optimizer/ExprSimplifyLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="12"
+  readTime="12 min"
+  lab="m12-logical-opt/src/lib.rs"
+/>
+
+BI tools, ORMs, and SQL views generate astonishingly noisy expressions: `WHERE 1 = 1 AND (region = 'APAC' OR FALSE) AND created_at >= DATE '2026-01-01' + INTERVAL '30' DAY`. Evaluating those redundant operations 100 million times per query wastes CPU—and worse, hides clean literal bounds from Parquet zone-map pruning and index lookups!
+
+**Plan-time expression simplification** evaluates constant subtrees once during optimization and applies algebraic identities to shrink predicates before execution ever begins.
+
+## Four core simplification transforms
+
+1. **Constant Folding**: Any deterministic, pure expression with only literal inputs is evaluated once at compile time (`100 * 1.15 → 115.0`, `UPPER('open') → 'OPEN'`, `DATE '2026-01-01' + INTERVAL '30' DAY → DATE '2026-01-31'`). Never fold volatile functions like `RANDOM()`, `NOW()` (unless transaction-scoped), or `UUID()`.
+2. **Boolean Identities & Tautology Removal**:
+   - `x AND TRUE → x`, `x OR FALSE → x`
+   - `x AND FALSE → FALSE` (only if `x` has no side effects/errors like division by zero!)
+   - `Filter(input, TRUE) → input` (eliminates the `Filter` operator entirely!)
+3. **Contradiction & Empty-Relation Elimination**:
+   - `qty > 10 AND qty < 5` or `Filter(input, FALSE)` proves zero rows can ever satisfy the predicate, replacing the entire subtree with a zero-cost `EmptyRelation`—even skipping a 10 TB table scan!
+4. **Canonicalization for Downstream Rules**:
+   - Rewriting `5 < price` to `price > 5`, or `a + 10 > 50` to `a > 40`, exposes bare column comparisons that Parquet min/max pruning and B-tree index range scans can actually match.
+
+<ExprSimplifyLab />
+
+## The three-valued SQL NULL minefield
+
+Boolean algebra over `{TRUE, FALSE}` does **not** hold unchanged over SQL's Kleene three-valued logic `{TRUE, FALSE, NULL}`:
+- `x = x` is **NOT** `TRUE` when `x` is nullable—it evaluates to `NULL` when `x IS NULL`!
+- `x AND NULL` cannot be folded to `FALSE` inside `NOT(x AND NULL)` because `NOT(NULL)` is `NULL` (filtered out by `WHERE`), whereas `NOT(FALSE)` is `TRUE` (kept by `WHERE`)!
+- `x = 1 AND (1 / x) > 0`: short-circuiting or reordering expressions that can **throw runtime errors** (division by zero, invalid cast, integer overflow) can turn a valid query into a crash if the optimizer isn't careful about evaluation order.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does constant folding matter for Parquet row-group pruning, not just CPU savings?</summary>
+Because Parquet zone-map pruning matches simple `col op literal` bounds. Until `created_at >= DATE '2026-01-01' + INTERVAL '30' DAY` is folded to `created_at >= DATE '2026-01-31'`, the scanner cannot compare it directly against column min/max statistics.
+</details>
+
+<details>
+<summary>2. Why is rewriting `x = x` to `TRUE` illegal when `x` is a nullable column?</summary>
+In SQL three-valued logic, `NULL = NULL` evaluates to `NULL` (UNKNOWN), which a `WHERE` clause filters out. Replacing `x = x` with `TRUE` would wrongly keep rows where `x IS NULL`.
+</details>
+
+<details>
+<summary>3. Why can't `x AND NULL` always be simplified to `FALSE`?</summary>
+At the top level of a `WHERE` clause both `NULL` and `FALSE` reject the row, but inside `NOT(...)` or a `SELECT` projection, `NOT(NULL)` is `NULL` whereas `NOT(FALSE)` is `TRUE`—producing different results.
+</details>
+
+<details>
+<summary>4. Which functions must NEVER be constant-folded during logical optimization?</summary>
+Volatile or non-deterministic functions like `RANDOM()`, `GEN_RANDOM_UUID()`, or side-effecting UDFs, because folding them would return the exact same value for every row instead of evaluating per row.
+</details>
+
+<details>
+<summary>5. What happens when expression simplification proves a `WHERE` predicate is a contradiction like `qty > 10 AND qty < 5`?</summary>
+The predicate simplifies to `FALSE`, and the optimizer replaces the `Filter` and its entire input subtree with an `EmptyRelation`, returning 0 rows immediately without scanning any data.
+</details>
+
+## Further reading
+
+- Apache DataFusion, `SimplifyExpressions` (`datafusion-optimizer/src/simplify_expressions/`).
+- Apache Calcite, `RexSimplify` (Three-valued logic and range simplification).
+- Jan Kleene, *Introduction to Metamathematics* (Three-valued truth tables used by ANSI SQL).

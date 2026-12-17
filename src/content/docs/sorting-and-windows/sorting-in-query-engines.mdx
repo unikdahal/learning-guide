@@ -2,15 +2,100 @@
 title: "Sorting in query engines"
 description: "Where sorts appear in plans, multi-column keys, and NULL ordering."
 level: B
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="sorting-in-query-engines" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SortNullOrderLab from '@components/visuals/sorting/SortNullOrderLab.astro';
+
+<ArticleMeta
+  level="B"
+  module="10"
+  readTime="10 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+Sorting is one of the most expensive operators in a query plan — it is a full **pipeline breaker** that must inspect every input row before emitting row #1, costs $O(N \log N)$ CPU work, and often forces disk spilling when inputs exceed RAM.
+
+Yet `SortExec` appears far more often than just user-written `ORDER BY` clauses. Query planners insert sorts to power **four** core operators:
+1. **`ORDER BY` (and `ORDER BY ... LIMIT K`)**: Final presentation order or Top-K selection.
+2. **Window functions (`OVER (PARTITION BY ... ORDER BY ...)`)**: Every window specification requires rows grouped by partition key and ordered by its `ORDER BY` key.
+3. **Sort-merge joins**: Both inputs must arrive sorted on the join key.
+4. **Sort-based aggregation & `DISTINCT` / `MERGE`**: Streaming $O(1)$-memory grouping or sorted deduplication.
+
+## Multi-column keys & lexicographic tie-breaking
+
+A SQL clause like `ORDER BY country ASC, spend DESC NULLS LAST, id ASC` defines a **lexicographic total order** across multiple columns with independent directions and `NULL` placements:
+- Compare column 1 (`country` ascending). Only if `a.country == b.country` do you inspect column 2 (`spend` descending).
+- Only if `a.spend == b.spend` do you inspect column 3 (`id` ascending).
+
+Evaluating that column-by-column inside a comparator closure on every comparison of quicksort causes terrible branch misprediction and columnar cache misses (touching 3 separate column arrays per comparison). That is why production engines encode multi-column keys into **byte-comparable normalized keys** (covered in Article 10.03).
+
+## `NULL` ordering: the cross-engine surprise
+
+SQL allows explicit `NULLS FIRST` or `NULLS LAST` per sort column, because databases famously **disagree on the default** when you omit it:
+
+| Engine | Default for `ASC` | Default for `DESC` |
+| --- | --- | --- |
+| **PostgreSQL / Oracle / DuckDB** | `NULLS LAST` | `NULLS FIRST` |
+| **MySQL / SQLite / SQL Server** | `NULLS FIRST` | `NULLS LAST` |
+| **Apache Spark / DataFusion** | `NULLS FIRST` (configurable) | `NULLS LAST` |
+
+Notice how PostgreSQL treats `NULL` as **larger than every non-null value** (so `ASC` puts `NULL` last and `DESC` puts `NULL` first), while MySQL treats `NULL` as **smaller than every non-null value**! Never assume a default when writing portable queries or implementing a sort operator — always make `nulls_first: bool` an explicit field in every `SortKey` struct.
+
+## Interactive lab: test `ASC`/`DESC` and `NULLS FIRST`/`LAST`
+
+Toggle sort direction and `NULL` placement on `[30, NULL, 10, 20, NULL]` to verify the exact output order.
+
+<SortNullOrderLab />
+
+## Stability and tie-breaking
+
+SQL `ORDER BY` does **not** guarantee stable sorting across ties unless you include a unique tie-breaker column (like `id`). Most analytical engines use **unstable** sorts (`pdqsort`, radix sort) by default because unstable sorts run in-place with zero extra scratch buffer and ~20–30% higher throughput. When deterministic pagination (`ORDER BY created_at LIMIT 20 OFFSET 20`) is required, always append a primary key (`ORDER BY created_at, id`).
+
+## Check your understanding
+
+<details>
+<summary>1. Besides explicit `ORDER BY`, name three internal operators that cause a planner to insert a Sort node.</summary>
+
+Window functions (`OVER (PARTITION BY ... ORDER BY ...)`), sort-merge joins, and sort-based aggregation (as well as `DISTINCT` or `ORDER BY` inside ordered-set aggregates like `PERCENTILE_CONT`).
+
+</details>
+
+<details>
+<summary>2. Why is a full `Sort` operator always a pipeline breaker?</summary>
+
+Even if 99.999% of rows have been read, the very last input row could have the smallest sort key and belong at output position #0. No output row can be emitted until the entire input has been consumed.
+
+</details>
+
+<details>
+<summary>3. Why do PostgreSQL and MySQL return different row orders for `ORDER BY score DESC` when `score` contains `NULL`s?</summary>
+
+PostgreSQL treats `NULL` as larger than all non-null values (defaulting `DESC` to `NULLS FIRST`), whereas MySQL treats `NULL` as smaller than all non-null values (defaulting `DESC` to `NULLS LAST`).
+
+</details>
+
+<details>
+<summary>4. Why do analytical engines prefer unstable sorts (`pdqsort`) over stable sorts (`TimSort` / merge sort) for `ORDER BY`?</summary>
+
+SQL does not require stability on tied keys, and unstable in-place sorts avoid allocating an $O(N)$ auxiliary merge buffer and execute fewer memory writes.
+
+</details>
+
+<details>
+<summary>5. What floating-point edge case must a SQL sort operator define cleanly alongside `NULL`?</summary>
+
+IEEE 754 `NaN` values (`NaN == NaN` is false in raw hardware floats, which breaks strict weak ordering in quicksort and can panic or loop infinitely!). SQL engines (PostgreSQL, DuckDB, Arrow) define a total order (`f64::total_cmp`) placing `NaN` consistently (typically greater than `+Infinity`, right before/after `NULL`).
+
+</details>
+
+## Further reading
+
+- [PostgreSQL Documentation: `ORDER BY` and `NULLS FIRST / LAST`](https://www.postgresql.org/docs/current/queries-order.html)
+- [Apache Arrow `SortOptions` & `lexsort_to_indices`](https://docs.rs/arrow-ord/latest/arrow_ord/sort/struct.SortOptions.html)
+- [Goetz Graefe, *Implementing Sorting in Database Systems* (ACM Computing Surveys, 2006)](https://dl.acm.org/doi/10.1145/1132960.1132964)

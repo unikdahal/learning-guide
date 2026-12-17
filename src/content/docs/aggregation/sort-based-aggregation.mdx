@@ -2,15 +2,91 @@
 title: "Sort-based aggregation"
 description: "Aggregating sorted input with a running group, and when sorted input makes it free."
 level: I
-status: planned
 module: "09"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="09" slug="sort-based-aggregation" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SortBasedAggLab from '@components/visuals/aggregation/SortBasedAggLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="09"
+  readTime="11 min"
+  lab="m09-aggregation/src/lib.rs"
+/>
+
+Hash aggregation is the default workhorse for `GROUP BY`, but **sort-based (streaming) aggregation** has a superpower hash aggregation can never match: when the input is already sorted on the grouping keys, sort-based aggregation runs in **$O(1)$ working memory** and **streams finished groups downstream immediately** without ever allocating a hash table or blocking until EOF!
+
+## How streaming sort-based aggregation works
+
+Because all rows sharing the same grouping key are contiguous in a sorted stream, the operator only ever holds **one active group** `(current_key, current_state)` at a time:
+
+1. Read the next batch of sorted rows.
+2. Compare row `i`'s key against `current_key`:
+   - **Same key**: accumulate row `i` into `current_state`.
+   - **Key changed**: finalize and emit `(current_key, finalize(current_state))` into the output batch, reset `current_state = init()`, set `current_key = row[i].key`, and accumulate row `i`.
+3. At EOF, emit the final active group.
+
+### Vectorizing boundary detection
+
+In a columnar engine, you don't check `if key[i] != key[i - 1]` with a branchy scalar loop. Instead, compute a **group-boundary bitmask** across the entire batch in one SIMD pass (`boundaries[i] = (key[i] != key[i - 1])`), extract the run lengths `[len_0, len_1, ...]`, and run tight inner reductions over each contiguous slice `values[start..end]`. If a single group spans an entire 2,048-row batch (0 boundaries!), the whole batch reduces with an ungrouped SIMD sum!
+
+## Interactive lab: when sort-based beats hash aggregation
+
+Toggle pre-sorted input and sweep distinct group counts on 2M rows below to see when streaming sort-based aggregation dominates hash aggregation in both CPU work and RAM.
+
+<SortBasedAggLab />
+
+## Four scenarios where sort-based aggregation wins
+
+1. **Pre-sorted storage or upstream order**: Data stored sorted by `(tenant_id, event_date)` in Parquet/Iceberg, read from a B-tree index, or produced by an upstream `SortMergeJoin` or `Window` operator makes sorting **free** — turning `GROUP BY` into a pure sequential scan.
+2. **Partially sorted ("lexicographic prefix") input**: Suppose the input is sorted by `region`, and the query asks for `GROUP BY region, product_id`. DataFusion and DuckDB support **partially ordered aggregation**: build a tiny hash table only for the *current* `region`, and flush + clear the entire hash table every time `region` changes! Peak memory drops from `O(#regions × #products)` to `O(#products_per_region)`.
+3. **Downstream `ORDER BY` on the grouping key**: If the query is `SELECT user_id, SUM(spend) FROM events GROUP BY user_id ORDER BY user_id`, hash aggregation produces unordered output and forces a post-aggregation sort, whereas sort-based aggregation satisfies `ORDER BY` for free.
+4. **High-cardinality spilling under tight memory**: External merge sort handles 100M distinct groups with predictable sequential disk runs and zero hash-skew cliffs, which is why Spark and DataFusion frequently use sort-based fallback when hash aggregation runs out of RAM.
+
+## Check your understanding
+
+<details>
+<summary>1. Why is streaming sort-based aggregation *not* a pipeline breaker when its input is already sorted?</summary>
+
+As soon as the grouping key changes from `k1` to `k2`, the operator knows with certainty that no more `k1` rows can ever appear later in the stream, so it can finalize and emit `k1` immediately without waiting for EOF.
+
+</details>
+
+<details>
+<summary>2. How much memory does sort-based aggregation need on a pre-sorted stream of 100 million distinct groups?</summary>
+
+$O(1)$ memory — just a single active group's key and accumulator state plus one output batch buffer — regardless of whether there are 10 groups or 100 million groups.
+
+</details>
+
+<details>
+<summary>3. What is partially ordered aggregation (e.g., input sorted by `a`, query `GROUP BY a, b`)?</summary>
+
+Instead of sorting by `(a, b)` or holding all `(a, b)` groups globally in one huge hash table, the operator maintains a small hash table for `b` within the current value of `a`, and flushes/resets it whenever `a` changes — bounding memory to one `a`-slice at a time.
+
+</details>
+
+<details>
+<summary>4. How do columnar engines vectorize sort-based aggregation over a batch of 2,048 rows?</summary>
+
+They compute a vectorized comparison `key[i] != key[i - 1]` across the batch to find group boundaries, then reduce each contiguous slice with tight branchless SIMD loops (falling back to a full-batch ungrouped SIMD reduction when a batch has zero boundaries).
+
+</details>
+
+<details>
+<summary>5. Why does hash aggregation still win on unsorted inputs with low-to-medium group cardinality?</summary>
+
+Sorting $N$ unsorted rows costs $O(N \log N)$ comparisons and materializes the full input before merging, whereas hash aggregation runs in $O(N)$ time and keeps a small number of groups entirely inside L1/L2/L3 cache.
+
+</details>
+
+## Further reading
+
+- [Apache DataFusion `InputOrderMode` (`Sorted` & `PartiallySorted` Aggregation)](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/aggregates/enum.InputOrderMode.html)
+- [Goetz Graefe, *Query Evaluation Techniques for Large Databases* (ACM Computing Surveys, 1993)](https://dl.acm.org/doi/10.1145/152610.152611)
+- [PostgreSQL `nodeAgg.c`: `AGG_SORTED` vs `AGG_HASHED`](https://github.com/postgres/postgres/blob/master/src/backend/executor/nodeAgg.c)

@@ -2,15 +2,115 @@
 title: "Outer, semi and anti joins in a hash join"
 description: "Tracking matched build rows, emitting unmatched rows, and stopping early for semi joins."
 level: I
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="outer-semi-and-anti-joins-in-a-hash-join" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import HashOuterSemiAntiLab from '@components/visuals/joins/HashOuterSemiAntiLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="08"
+  readTime="11 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+Implementing an `INNER` hash join is straightforward: probe each row, emit every matching `(probe, build)` pair, and stop when the probe stream ends. Extending that exact same hash join engine to support `LEFT OUTER`, `RIGHT OUTER`, `FULL OUTER`, `SEMI`, and `ANTI` joins requires three carefully coordinated mechanisms: **probe-side miss tracking**, **build-side match bitsets**, and **early-exit chain stopping**.
+
+## Probe-side variants (`LEFT OUTER`, `LEFT SEMI`, `LEFT ANTI`)
+
+Assume the **left** relation is the probe side and the **right** relation is the build side. All three probe-side variants require **zero** extra state on the build hash table — every decision is made locally per probe row during the probe pass:
+
+- **`LEFT OUTER`**: Walk the entire collision chain for probe row `p`, emitting `(p, b)` for every match. Track a boolean `matched` per probe row in the current batch; if `matched == false` after the chain finishes, emit `(p, NULL)`.
+- **`LEFT SEMI`**: Walk the chain and **stop immediately on the first match** (even if the build side has 100 duplicate rows with that key!), emitting `p` once. Stopping early avoids both duplicate output rows and wasted chain traversals.
+- **`LEFT ANTI`**: Walk the chain; if *any* match is found, stop early and suppress `p`. If the chain ends with zero matches, emit `p`.
+
+### Watch out for residual (non-equi) join filters!
+
+Suppose the query is:
+```sql
+SELECT * FROM orders o
+LEFT JOIN shipments s
+  ON o.id = s.order_id AND s.shipped_at > o.created_at;
+```
+A key match (`o.id = s.order_id`) is **not** enough to mark `o` as matched or to early-exit a `SEMI`/`ANTI` join! You must evaluate the residual predicate (`s.shipped_at > o.created_at`) *before* setting `matched = true`. If `o.id` matches 3 shipments and all 3 fail `shipped_at > created_at`, a `LEFT OUTER` join must still emit `(o, NULL)`.
+
+## Interactive lab: trace outer, semi, and anti state transitions
+
+Switch between `LEFT OUTER`, `RIGHT OUTER`, `FULL OUTER`, `LEFT SEMI`, and `LEFT ANTI` on the same fixture to see exact emitted rows, early-exit counts, and whether a build-side match bitset is required.
+
+<HashOuterSemiAntiLab />
+
+## Build-side variants (`RIGHT OUTER`, `FULL OUTER`, `RIGHT SEMI`, `RIGHT ANTI`)
+
+When unmatched **build** rows must be emitted (or when the optimizer flips a `LEFT SEMI`/`ANTI` into `RIGHT SEMI`/`ANTI` to build on the smaller table), the engine cannot know which build rows were unmatched until **every** worker thread finishes probing the entire probe stream.
+
+Engines handle this in two stages:
+
+1. **Build-side match tracking**: Allocate a packed bitset `build_matched` with 1 bit per build row (for 10M build rows, that is only 1.25 MB!).
+   - In parallel execution, either use lock-free atomic `fetch_or` on `AtomicU64` words (checking if the bit is already `1` first to avoid dirtying cache lines on hot keys!), or give each worker thread a tiny thread-local bitset and bitwise-`OR` them at the end of the probe phase.
+2. **Post-probe drain phase**: Once all probe partitions hit EOF, run a barrier synchronization across workers, then partition the `build_matched` bitset across threads so each thread scans its slice of build rows:
+   - **`RIGHT OUTER` / `FULL OUTER`**: Emit `(NULL, build[i])` for every `i` where `build_matched[i] == 0`.
+   - **`RIGHT SEMI`**: Emit `build[i]` for every `i` where `build_matched[i] == 1`.
+   - **`RIGHT ANTI`**: Emit `build[i]` for every `i` where `build_matched[i] == 0`.
+
+## Avoid cache-line ping-pong on hot build keys
+
+If 16 CPU cores simultaneously probe a popular build key `k` and unconditionally execute `atomic_or(&build_matched[word], mask)`, every core invalidates the same 64-byte cache line in the other 15 cores' L1 caches — collapsing multi-core scaling. The fix is a two-line **test-and-test-and-set** guard:
+
+```rust
+let bit = 1_u64 << (row_id & 63);
+let slot = &matched_bits[row_id >> 6];
+if (slot.load(Ordering::Relaxed) & bit) == 0 {
+    slot.fetch_or(bit, Ordering::Relaxed);
+}
+```
+
+Once the first probe sets the bit, all subsequent probes take the read-only `Relaxed` load path, keeping the cache line in the Shared (`S`) MESI state across every core.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does `LEFT SEMI` stop traversing the build chain as soon as it finds one match?</summary>
+
+A semi join only asks whether *at least one* matching row exists in the build side. Continuing past the first match would either waste CPU walking duplicate build entries or risk emitting the probe row multiple times.
+
+</details>
+
+<details>
+<summary>2. Why can't `RIGHT OUTER` emit unmatched build rows during the probe phase?</summary>
+
+A build row that has not matched after 99% of the probe stream might still match the very last probe row. The engine must wait for all probe threads to finish (a pipeline barrier) before scanning `build_matched` for zero bits.
+
+</details>
+
+<details>
+<summary>3. Why is checking `if (slot.load(Relaxed) & bit) == 0` before `fetch_or` critical for parallel `RIGHT OUTER` joins?</summary>
+
+An unconditional `fetch_or` acquires exclusive ownership of the cache line on every probe, causing severe MESI cache-line bouncing across cores on hot keys. Checking first turns repeated hits into read-only shared cache hits.
+
+</details>
+
+<details>
+<summary>4. How does a non-equi residual filter (`ON L.k = R.k AND L.x < R.y`) change `LEFT ANTI` execution?</summary>
+
+You cannot suppress a probe row simply because `L.k = R.k` matched in the hash table. The probe must continue walking the chain and evaluating `L.x < R.y`; only a candidate that passes *both* the equality key and the residual filter suppresses the probe row.
+
+</details>
+
+<details>
+<summary>5. Why do optimizers rewrite `L LEFT SEMI R` into `R RIGHT SEMI L` when `|L| << |R|`?</summary>
+
+Hash joins must build on the smaller side to minimize memory and stay cache-resident. By building on the tiny `L` table, marking matched rows in `build_matched` while streaming the huge `R` table, and emitting marked `L` rows at the end, the engine avoids building a massive hash table on `R`.
+
+</details>
+
+## Further reading
+
+- [Apache DataFusion `HashJoinStream` & `VisitedLeftSide` Bitset](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/joins/struct.HashJoinExec.html)
+- [DuckDB `PhysicalHashJoin` Match-Tracking Implementation](https://duckdb.org/docs/sql/query_syntax/from.html#joins)
+- [Meta Velox `HashProbe` Join Types](https://facebookincubator.github.io/velox/develop/operators.html)

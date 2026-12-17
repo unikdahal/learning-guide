@@ -2,15 +2,78 @@
 title: "Spill file formats and I/O"
 description: "Arrow IPC for spill files, compression, and local disk throughput limits."
 level: A
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="spill-file-formats-and-i-o" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SpillFormatIoLab from '@components/visuals/memory/SpillFormatIoLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="11"
+  readTime="11 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+When an operator spills 8 GB of intermediate state to local NVMe, the choice of **spill file format** and **compression codec** determines whether spilling adds 4 seconds or 40 seconds to query latency. Unlike long-term archival formats such as Parquet (optimized for maximum compression ratio and cross-engine interoperability), spill files are **ephemeral**: written once, read once on the same machine, and immediately unlinked.
+
+## Why Arrow IPC beats Parquet for spill files
+
+Parquet requires dictionary building, RLE/bit-packing, page-level statistics, and expensive decoding back into Arrow buffers. For an Arrow-native engine (DataFusion, Velox, Comet), **Arrow IPC Stream format** writes the exact in-memory columnar buffers sequentially with near-zero CPU transformation:
+
+- **Fixed-width columns (`Int64`, `Float64`, `Timestamp`)**: Copied straight from memory buffers to disk with no row-to-column transposition.
+- **Zero schema re-inference**: A single lightweight Flatbuffers message header describes the schema once at the start of the stream, followed by framed `RecordBatch` messages.
+- **Fast streaming read-back**: Reading a spill file yields ready-to-execute `RecordBatch`es directly into the merge or probe pipeline.
+
+## Compression: trading spare CPU for scarce disk bandwidth
+
+On cloud VMs with network-attached SSDs (EBS / Persistent Disk capped at 250–1,000 MB/s) or shared local NVMe, **fast compression is almost always a net win**:
+
+- **Uncompressed Arrow IPC**: Zero CPU cost, but saturates disk bandwidth immediately.
+- **LZ4 frame compression**: Compresses at ~700–1,000 MB/s per core and decompresses at >2,500 MB/s per core while cutting spill volume by ~45%–55%. Almost always faster end-to-end than uncompressed I/O.
+- **Zstd (levels 1–3)**: Achieves ~65%–70% reduction, ideal on slow network-attached disks (300–600 MB/s) or when local scratch disk capacity is tight, though it can become CPU-bound on ultra-fast 4+ GB/s local NVMe arrays.
+
+<SpillFormatIoLab />
+
+## I/O mechanics that silently kill spill throughput
+
+1. **Tiny write batches**: Flushing 4 KB batches triggers thousands of `write()` syscalls and tiny random-looking disk writes. Coalesce spill writes into **1 MB–8 MB** sequential chunks.
+2. **OS page-cache pollution**: Buffered `write()`/`read()` copies spill data into the Linux page cache, which can evict hot Parquet data pages or count against container cgroup memory (`file` cache). High-throughput engines use `O_DIRECT` / `io_uring` or explicitly call `posix_fadvise(..., POSIX_FADV_DONTNEED)` after reading a spill chunk.
+3. **Always unlink on drop**: Open temporary spill files with RAII `TempFile` guards so cancelled or panicked queries never leak gigabytes of orphan files onto `/tmp`.
+
+## Check your understanding
+
+<details>
+<summary>1. Why do Arrow-native engines prefer Arrow IPC over Parquet for temporary spill files?</summary>
+Spill files are written once and read once on the same node. Arrow IPC serializes in-memory columnar buffers directly without Parquet's expensive dictionary encoding, statistics computation, or RLE re-encoding, minimizing CPU overhead on the critical path.
+</details>
+
+<details>
+<summary>2. When can LZ4-compressed spilling actually finish faster than uncompressed spilling?</summary>
+Whenever disk bandwidth is the bottleneck (such as 300–1,500 MB/s cloud SSDs or shared NVMe). LZ4 compresses at ~750+ MB/s per core and halves the bytes hitting disk, so the saved disk I/O time exceeds the tiny CPU compression cost.
+</details>
+
+<details>
+<summary>3. When might Zstd be slower than LZ4 for spilling?</summary>
+On fast local NVMe arrays (3,000+ MB/s) with few available CPU cores, Zstd's higher per-byte compression cost makes the spill pipeline CPU-bound, whereas LZ4 stays fast enough to keep the NVMe queue saturated.
+</details>
+
+<details>
+<summary>4. Why should spill files be written in multi-megabyte sequential chunks rather than small per-batch writes?</summary>
+Coalescing writes into 1–8 MB chunks amortizes syscall overhead, avoids SSD write amplification, and lets the NVMe controller sustain peak sequential bandwidth.
+</details>
+
+<details>
+<summary>5. What happens if a query crashes or is cancelled mid-spill without RAII file cleanup?</summary>
+Orphan spill files accumulate on local scratch disks until the node runs out of disk space (`ENOSPC`), breaking every subsequent query scheduled on that node.
+</details>
+
+## Further reading
+
+- Apache Arrow Specification, *Arrow Columnar Format — IPC Streaming Format*.
+- Apache DataFusion, `DiskManager` and `SpillManager` (`datafusion-execution/src/disk_manager.rs`).
+- Viktor Leis et al., *LeanStore / Umbra: High-Performance Out-of-Core I/O with `io_uring` and `O_DIRECT`*.

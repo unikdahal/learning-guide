@@ -2,15 +2,73 @@
 title: "Off-heap memory in JVM engines"
 description: "Why JVM engines like Spark keep data off-heap, Tungsten memory management, and the native memory boundary in hybrid engines."
 level: I
-status: planned
 module: "11"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="11" slug="off-heap-memory-in-jvm-engines" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import JvmOffHeapLab from '@components/visuals/memory/JvmOffHeapLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="11"
+  readTime="13 min"
+  lab="m11-memory/src/lib.rs"
+/>
+
+Java and Scala dominate big-data orchestration (Apache Spark, Trino/Presto, Apache Flink), yet storing millions of analytical rows as ordinary Java objects on the JVM heap is catastrophic for both memory density and tail latency.
+
+A single 4-byte `Integer` boxed in a `Row` object carries a **12–16 byte JVM object header**, a 4–8 byte reference pointer, and 8-byte alignment padding—often **4× to 8×** larger than the raw data. Worse, putting 50 million live objects in a 32 GB JVM heap forces the garbage collector (G1GC / ParallelGC) to trace tens of millions of pointers, triggering multi-second **stop-the-world GC pauses** that cause heartbeat timeouts and executor loss.
+
+## Project Tungsten: binary pages and off-heap memory
+
+Apache Spark's **Project Tungsten** solved the JVM object tax by treating memory like a C/Rust engine:
+- **`UnsafeRow` binary layout**: Packs null bitset, fixed-width 8-byte fields, and variable-length UTF-8 bytes contiguously in raw byte arrays or off-heap `sun.misc.Unsafe` memory pages—zero per-row Java objects for the GC to trace.
+- **`TaskMemoryManager` & `MemoryConsumer`**: Allocates fixed-size memory pages (`spark.memory.offHeap.size`) and tracks reservations per task, invoking `spill()` callbacks on `UnsafeExternalSorter` or `BytesToBytesMap` when a page allocation fails.
+- **Zero-GC working set**: Because off-heap buffers live outside the JVM heap, a 20 GB hash table adds **zero** objects to the GC's live-set graph.
+
+## The native memory boundary in hybrid engines (Spark + DataFusion Comet / Gluten)
+
+Modern accelerators like **Apache DataFusion Comet** and **Apache Gluten (Velox)** push Spark's physical operators across JNI into native Rust or C++ vectorized engines. This introduces a critical **two-world memory boundary**:
+
+1. **JVM Heap (`-Xmx`)**: Runs Spark's driver/executor coordination, Catalyst planning, shuffle metadata, and any fallback JVM operators.
+2. **Off-Heap / Native Pool**: Hosts Arrow `RecordBatch` buffers, native hash joins, aggregates, and sorts inside DataFusion's `MemoryPool` or Velox's `MemoryManager`.
+3. **Unified arbitration across JNI**: If the native engine uses its own independent cap without talking to Spark's `TaskMemoryManager`, JVM operators and native operators compete blindly and trip the Kubernetes cgroup OOM-killer. Hybrid engines bridge this by wrapping Spark's `MemoryConsumer` behind a JNI callback so native `try_grow` calls reserve directly from Spark's unified off-heap pool—and trigger native spilling when Spark asks for memory back!
+
+<JvmOffHeapLab />
+
+## Check your understanding
+
+<details>
+<summary>1. Why do millions of boxed Java row objects hurt both memory capacity and query latency?</summary>
+Each Java object adds 12–16+ bytes of header and pointer overhead (inflating memory 4×–8×), and every live object must be traced by the garbage collector, causing long stop-the-world GC pauses under high churn.
+</details>
+
+<details>
+<summary>2. How does Spark's `UnsafeRow` eliminate GC pressure for in-memory hash tables and sorts?</summary>
+It packs columns into contiguous raw binary memory pages (on-heap `byte[]` or off-heap `Unsafe` memory) with no per-row Java object references, so the GC sees only a handful of large pages (or zero pages off-heap) instead of millions of individual row objects.
+</details>
+
+<details>
+<summary>3. Why can a hybrid engine like Spark + DataFusion Comet get cgroup OOM-killed if JVM and native memory pools are uncoordinated?</summary>
+Both the JVM heap and native Rust/C++ allocations count toward the same container cgroup limit. Without a unified memory manager coordinating reservations across the JNI boundary, both runtimes can simultaneously expand and exceed the container's physical RAM.
+</details>
+
+<details>
+<summary>4. How do hybrid engines coordinate spilling across the JNI boundary?</summary>
+The native `MemoryPool` delegates `try_grow` / `shrink` calls to Spark's `TaskMemoryManager` (via a `MemoryConsumer` bridge) so Spark can account for native allocations and invoke native spill callbacks under memory pressure.
+</details>
+
+<details>
+<summary>5. Why must a Kubernetes container still reserve 10%–15% OS/overhead headroom even when JVM heap and off-heap caps are set?</summary>
+JVM metaspace, thread stacks, JIT code cache, Netty direct buffers, and native allocator fragmentation all live outside `-Xmx` and `spark.memory.offHeap.size`, yet still count toward the container's cgroup RSS limit.
+</details>
+
+## Further reading
+
+- Databricks Engineering Blog, *Project Tungsten: Bringing Apache Spark Closer to Bare Metal*.
+- Apache DataFusion Comet Documentation, *Unified Memory Management (`CometUnifiedMemoryPool`)*.
+- Apache Arrow, *C Data Interface (Zero-Copy Arrow Exchange Across JNI / FFI)*.

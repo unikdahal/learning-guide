@@ -2,15 +2,98 @@
 title: "Decomposable and holistic aggregates"
 description: "Which aggregates can be split into partial states (SUM, COUNT, AVG) and which can't (MEDIAN), and why it matters."
 level: B
-status: planned
 module: "09"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="09" slug="decomposable-and-holistic-aggregates" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import DecomposableAggLab from '@components/visuals/aggregation/DecomposableAggLab.astro';
+
+<ArticleMeta
+  level="B"
+  module="09"
+  readTime="10 min"
+  lab="m09-aggregation/src/lib.rs"
+/>
+
+When a query aggregates 100 million rows across 16 CPU cores (or 200 cluster nodes), the single most important question an execution engine asks is: **Can I reduce each partition locally into a tiny partial state and merge those states at the end?**
+
+The answer splits every SQL aggregate function into three formal classes (introduced by Jim Gray et al. in the 1997 *Data Cube* paper): **distributive**, **algebraic**, and **holistic**. Getting this taxonomy right is what separates a 50 ms parallel aggregation from a network-saturating full shuffle.
+
+## The three aggregate classes
+
+1. **Distributive (`SUM`, `COUNT`, `MIN`, `MAX`, `BIT_AND`, `BIT_OR`)**:
+   - The partial state has the **exact same type** as the final output (1 scalar, 8–16 bytes).
+   - Merging partial results uses the same associative function: $\text{SUM}(A \cup B) = \text{SUM}(A) + \text{SUM}(B)$ (with one small wrinkle: partial `COUNT` merges with `SUM`, not `COUNT`!).
+2. **Algebraic (`AVG`, `STDDEV`, `VARIANCE`, `COVAR_POP`, `ARG_MIN`)**:
+   - You **cannot** merge final outputs directly — the average of averages is **wrong** whenever partitions have unequal row counts!
+   - Instead, each worker maintains a **fixed-size ($O(1)$) intermediate state** (e.g., `(sum, count)` for `AVG`; `(count, mean, M2)` via Chan's parallel Welford formula for `VARIANCE`/`STDDEV`), merges those $O(1)$ states associatively, and runs a finalizer (`sum / count`) once at the end.
+   - Together, **distributive** and **algebraic** aggregates are called **decomposable**: they support two-phase (partial → final) parallel execution with $O(1)$ state per group!
+3. **Holistic (`MEDIAN`, `PERCENTILE_CONT`, `MODE`, exact `COUNT(DISTINCT)`, `ARRAY_AGG`)**:
+   - There is **no fixed-size state** that can compute the exact answer by merging partitions. Knowing that Partition 1 has median `50` and Partition 2 has median `70` tells you almost nothing about the global median without seeing the raw values.
+   - Exact holistic aggregates require shuffling or collecting **all** values per group to a single worker — which is why analytical engines offer decomposable **approximate sketches** (`APPROX_DISTINCT` via HyperLogLog, `APPROX_QUANTILE` via T-Digest/KLL) that convert holistic functions back into $O(1)$-state algebraic merges!
+
+## Interactive lab: compare shuffle reduction across aggregate classes
+
+Select an aggregate function below across 8 workers × 100K rows to compare per-group state size and how much shuffle traffic partial aggregation eliminates.
+
+<DecomposableAggLab />
+
+## The four-method aggregate interface
+
+Every production query engine (DuckDB, DataFusion, Velox, Spark Catalyst) models every decomposable aggregate as a 4-operation state machine:
+
+| Method | Signature | Example (`AVG`) |
+| --- | --- | --- |
+| `init()` | `() -> State` | `{ sum: 0, count: 0 }` |
+| `update(state, x)` | `(State, Option<T>) -> ()` | if `Some(v)`: `sum += v; count += 1` |
+| `merge(dst, src)` | `(State, State) -> ()` | `dst.sum += src.sum; dst.count += src.count` |
+| `finalize(state)` | `State -> Option<Out>` | `if count == 0 { None } else { Some(sum / count) }` |
+
+Notice `finalize` on an all-`NULL` or empty group: in SQL, `COUNT(*)` returns `0`, while `SUM(x)` and `AVG(x)` return `NULL` (not `0`!). Tracking `valid_count: u64` inside `AggState` guarantees that `SUM` of `[-10, +10]` returns `Some(0)` while `SUM` of `[NULL, NULL]` returns `None` (`NULL`).
+
+## Check your understanding
+
+<details>
+<summary>1. Why is `AVG` algebraic rather than distributive, and what bug happens if you treat it as distributive?</summary>
+
+If Partition 1 has `[10, 20]` (avg `15`, count `2`) and Partition 2 has `[90]` (avg `90`, count `1`), averaging the partial averages gives `(15 + 90) / 2 = 52.5`, whereas the true global average is `(10 + 20 + 90) / 3 = 40`. Tracking the $O(1)$ algebraic state `(sum, count)` fixes this exactly.
+
+</details>
+
+<details>
+<summary>2. What is the difference between `COUNT` in the partial phase vs. the final merge phase?</summary>
+
+In the partial phase, `COUNT(x)` increments by `1` for each non-null row. In the final merge phase, combining partial counts must **SUM** them (`dst.count += src.count`), not count how many partial states arrived!
+
+</details>
+
+<details>
+<summary>3. Why can't exact `MEDIAN` be computed with fixed-size partial states across parallel workers?</summary>
+
+Because the median depends on the global rank order of all values in the group. Two partitions with medians 50 and 70 can produce any global median between 50 and 70 depending on the full distributions and sizes, requiring $\Omega(N)$ state for an exact answer.
+
+</details>
+
+<details>
+<summary>4. How do HyperLogLog (`APPROX_COUNT_DISTINCT`) and T-Digest (`APPROX_PERCENTILE`) unlock parallel partial aggregation?</summary>
+
+They replace exact holistic collection with bounded-size mergeable sketches (a few KB of registers or centroids) whose `merge()` operation is associative and commutative, turning holistic queries back into decomposable partial → final pipelines.
+
+</details>
+
+<details>
+<summary>5. How does `AggState` distinguish a group whose values summed to zero (`[10, -10]`) from a group containing only `NULL`s?</summary>
+
+By tracking `valid_count` (number of non-null inputs seen). For `[10, -10]`, `sum == 0` and `valid_count == 2`, so `finalize_sum()` returns `Some(0)`. For `[NULL, NULL]`, `valid_count == 0`, so `finalize_sum()` returns `None` (`NULL`).
+
+</details>
+
+## Further reading
+
+- [Jim Gray et al., *Data Cube: A Relational Aggregation Operator Generalizing Group-By, Cross-Tab, and Sub-Totals* (DMKD 1997)](https://www.microsoft.com/en-us/research/publication/data-cube-a-relational-aggregation-operator-generalizing-group-by-cross-tab-and-sub-totals/)
+- [Tony F. Chan et al., *Updating Formulae and a Pairwise Algorithm for Computing Sample Variances* (1979)](https://i.stanford.edu/pub/cstr/reports/cs/tr/79/773/CS-TR-79-773.pdf)
+- [Apache DataFusion `Accumulator` & `GroupsAccumulator` Traits](https://docs.rs/datafusion-expr/latest/datafusion_expr/trait.GroupsAccumulator.html)

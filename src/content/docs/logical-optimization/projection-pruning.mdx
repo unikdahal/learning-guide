@@ -2,15 +2,75 @@
 title: "Projection pruning"
 description: "Removing unused columns throughout the plan."
 level: B
-status: planned
 module: "12"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="12" slug="projection-pruning" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ProjectionPruningLab from '@components/visuals/optimizer/ProjectionPruningLab.astro';
+
+<ArticleMeta
+  level="B"
+  module="12"
+  readTime="10 min"
+  lab="m12-logical-opt/src/lib.rs"
+/>
+
+Wide analytical tables routinely have **50 to 500 columns**—timestamps, JSON blobs, long user-agent strings, feature vectors—while a typical query touches only 3 to 6 of them. **Projection pruning** (also called *column pruning* or *projection pushdown*) walks the plan from top to bottom, tracks the exact set of referenced columns at every operator, and strips unused columns all the way down to the storage scan.
+
+## Why projection pruning is a multiplier on columnar storage
+
+On a row-oriented heap table, dropping unused columns still saves hash-table payload bytes, sort buffer memory, and network shuffle traffic—even though disk still reads full rows. On **columnar formats (Parquet, ORC, Lance, Vortex)**, projection pruning is transformative:
+
+- **Disk & object-store I/O**: A Parquet reader literally issues HTTP byte-range `GET` requests *only* for the 4 referenced column chunks, skipping 90%+ of the file completely.
+- **Decompression & decoding CPU**: Unreferenced Zstd/dictionary/RLE columns are never decompressed or converted into Arrow arrays.
+- **In-memory hash tables & spills**: Keeping only needed payload columns shrinks hash-join build tables and sort runs proportionally, often turning a spilling query into an in-memory query!
+
+<ProjectionPruningLab />
+
+## How top-down required-column propagation works
+
+The algorithm is a single clean top-down pass maintaining a `required: HashSet<ColumnId>` set:
+1. At the root `Projection`, initialize `required` with all columns referenced in the output expressions.
+2. At a `Filter(input, pred)`, union `pred.referenced_cols()` into `required` before recursing into `input`.
+3. At a `Join(left, right, on)`, union `on.referenced_cols()` into `required`, then partition `required` into `required_left` and `required_right` and recurse into each child.
+4. At an `Aggregate(input, group_exprs, aggr_exprs)`, replace `required` with the columns referenced by `group_exprs` and `aggr_exprs` (discarding anything above!).
+5. At a `TableScan`, attach `projection = Some(required_col_indices)` directly to the scan node.
+
+**Edge case — `COUNT(*)`**: When `required` becomes empty (as in `SELECT COUNT(*) FROM events`), the scanner must **not** read zero rows—it either reads a single cheap metadata/row-count footer from Parquet (`num_rows`) or projects a zero-width dummy batch with the right `row_count`.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does projection pruning deliver an even bigger speedup on Parquet than on a row-oriented table?</summary>
+Because Parquet stores each column in separate contiguous byte ranges; pruning unused columns lets the reader skip fetching, decompressing, and decoding those column chunks from disk or S3 entirely.
+</details>
+
+<details>
+<summary>2. What happens to the `required` column set when top-down pruning passes through a `Filter` node?</summary>
+Any column referenced by the filter predicate is added (unioned) to the required set before recursing into the child, so the child still produces the columns needed to evaluate the filter.
+</details>
+
+<details>
+<summary>3. Why can projection pruning eliminate spilling even when row count stays identical?</summary>
+Because hash joins, sorts, and window operators buffer payload columns in RAM; dropping 36 unused columns (especially wide strings or JSON blobs) can cut per-row memory footprint by 5×–20×.
+</details>
+
+<details>
+<summary>4. How must a projection-pruning pass handle `SELECT COUNT(*) FROM t` where zero columns are referenced?</summary>
+It must preserve the table's row count rather than producing an empty schema with 0 rows—either answering directly from Parquet file metadata or scanning a single narrow/metadata column to count rows.
+</details>
+
+<details>
+<summary>5. Why is nested struct/field pruning (e.g., `user.address.zip`) harder than top-level column pruning?</summary>
+Because the optimizer must track field paths inside `Struct`/`Map` expressions across projections, joins, and UDFs and push partial sub-column schemas down into the Parquet nested-column reader.
+</details>
+
+## Further reading
+
+- Apache DataFusion, `OptimizeProjections` rule (`datafusion-optimizer/src/optimize_projections/`).
+- Apache Parquet Format Specification, *Column Chunks and Byte-Range Projection Pushdown*.
+- DuckDB Blog, *Columnar Execution and Projection Pushdown*.

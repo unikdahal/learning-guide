@@ -2,15 +2,106 @@
 title: "Ranking functions"
 description: "ROW_NUMBER, RANK, DENSE_RANK, NTILE and PERCENT_RANK, and how they are computed in one pass."
 level: B
-status: planned
 module: "10"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="10" slug="ranking-functions" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import RankingFunctionsLab from '@components/visuals/sorting/RankingFunctionsLab.astro';
+
+<ArticleMeta
+  level="B"
+  module="10"
+  readTime="10 min"
+  lab="m10-sorting-windows/src/lib.rs"
+/>
+
+Ranking functions — **`ROW_NUMBER()`**, **`RANK()`**, **`DENSE_RANK()`**, **`NTILE(k)`**, **`PERCENT_RANK()`**, and **`CUME_DIST()`** — are among the fastest window operators in any SQL engine. Unlike frame aggregates, they **ignore window frame clauses completely** and run in a single linear **$O(N)$** pass over each sorted partition using just a handful of integer counters!
+
+## Exact definitions on tied keys
+
+Suppose a sorted partition has scores **`[100, 90, 90, 80]`** ($N = 4$):
+
+| Row `i` | Score | `ROW_NUMBER()` | `RANK()` | `DENSE_RANK()` | `PERCENT_RANK()` | `CUME_DIST()` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `0` | `100` | `1` | `1` | `1` | `0.00` (`(1-1)/(4-1)`) | `0.25` (`1/4`) |
+| `1` | `90` | `2` | `2` | `2` | `0.33` (`(2-1)/3`) | `0.75` (`3/4`) |
+| `2` | `90` | `3` | `2` | `2` | `0.33` (`(2-1)/3`) | `0.75` (`3/4`) |
+| `3` | `80` | `4` | `4` *(gap!)* | `3` *(no gap)* | `1.00` (`(4-1)/3`) | `1.00` (`4/4`) |
+
+Notice the exact formulas:
+- **`ROW_NUMBER()`**: `i + 1` (strictly unique `1..=N`, never ties).
+- **`RANK()`**: `peer_group_start + 1` (ties share the same rank, leaving gaps after ties).
+- **`DENSE_RANK()`**: count of distinct peer groups seen so far (`1, 2, 2, 3`, zero gaps).
+- **`PERCENT_RANK()`**: `(RANK() - 1) / (N - 1)` (defined as `0.0` when $N = 1$ to avoid division by zero!).
+- **`CUME_DIST()`**: `(peer_group_end + 1) / N` (fraction of rows $\le$ current row's value).
+- **`NTILE(B)`**: Splits $N$ rows as evenly as possible into $B$ buckets (`1..=B`), giving the first `N % B` buckets size `⌊N/B⌋ + 1` and the remaining buckets size `⌊N/B⌋`.
+
+## Interactive lab: compare ranking functions on tied vs. distinct scores
+
+Switch score distributions below to see how ties affect `ROW_NUMBER`, `RANK`, and `DENSE_RANK`.
+
+<RankingFunctionsLab />
+
+## Streaming vs. partition-count functions
+
+Notice a critical execution distinction:
+- **`ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`**: Require **zero** knowledge of partition length $N$! They can stream **immediately** in $O(1)$ memory as sorted batches arrive (you only remember the previous row's key, `row_num`, `rank`, and `dense_rank`).
+- **`NTILE(B)`, `PERCENT_RANK()`, `CUME_DIST()`**: Depend on total partition size $N$ (and `CUME_DIST` also needs the end of the current peer group). The operator must therefore buffer the partition (or know $N$ up front) before emitting row #1.
+
+### Bonus optimizer win: Top-N-per-group (`WHERE rn <= 3`)
+
+When a user writes:
+```sql
+SELECT * FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) AS rn
+  FROM employees
+) WHERE rn <= 3;
+```
+Modern engines (DuckDB, DataFusion, Spark, Trino) recognize the `ROW_NUMBER() <= K` filter above a window and **push a bounded Top-K heap per partition down into the window operator** — eliminating the full sort of each partition completely!
+
+## Check your understanding
+
+<details>
+<summary>1. On `[100, 90, 90, 80]`, why does `80` receive `RANK() = 4` but `DENSE_RANK() = 3`?</summary>
+
+`RANK()` equals the 1-based position of the first row in the peer group (3 rows precede `80`, so it starts at position 4). `DENSE_RANK()` counts distinct peer groups (`{100}`, `{90, 90}`, `{80}`), so `80` is group 3 with no gap.
+
+</details>
+
+<details>
+<summary>2. Why can `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()` stream in $O(1)$ memory while `NTILE(4)` and `PERCENT_RANK()` must wait for the end of the partition?</summary>
+
+`ROW_NUMBER`, `RANK`, and `DENSE_RANK` depend only on rows seen *so far*. `NTILE(4)` and `PERCENT_RANK()` divide by total partition length $N$, which is unknown until the partition boundary is reached.
+
+</details>
+
+<details>
+<summary>3. What must `PERCENT_RANK()` return when a partition has only `1` row (`N = 1`)?</summary>
+
+By the SQL standard, `PERCENT_RANK()` returns **`0.0`** when $N = 1$ (avoiding `0 / 0 = NaN`).
+
+</details>
+
+<details>
+<summary>4. How does `NTILE(3)` assign 10 rows across 3 buckets?</summary>
+
+`10 / 3 = 3` remainder `1`, so the first `1` bucket gets `3 + 1 = 4` rows and the remaining 2 buckets get `3` rows each: `[1, 1, 1, 1, 2, 2, 2, 3, 3, 3]`.
+
+</details>
+
+<details>
+<summary>5. How do modern engines optimize `QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) <= 5`?</summary>
+
+Instead of sorting all rows in every partition, the engine maintains a bounded Top-5 min-heap per partition key `k` — turning an $O(N \log N)$ sort + window into an $O(N)$ hash-partitioned Top-K scan!
+
+</details>
+
+## Further reading
+
+- [PostgreSQL: General-Purpose Window Ranking Functions](https://www.postgresql.org/docs/current/functions-window.html)
+- [DuckDB: `QUALIFY` & Top-N-Per-Group Optimization](https://duckdb.org/docs/sql/query_syntax/qualify.html)
+- [Apache DataFusion `BuiltInWindowFunction` Ranking Evaluators](https://docs.rs/datafusion-functions-window/latest/datafusion_functions_window/)

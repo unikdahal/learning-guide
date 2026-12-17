@@ -2,15 +2,101 @@
 title: "Hybrid hash join"
 description: "Keeping one partition in memory while spilling the others, and recursive partitioning."
 level: A
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 14
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="hybrid-hash-join" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import HybridHashJoinLab from '@components/visuals/joins/HybridHashJoinLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="08"
+  readTime="12 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+Grace hash join has a painful cliff: if your memory budget is 512 MB and your build side is 510 MB, you do **0 MB** of disk spill; if the build side grows to 520 MB, pure Grace spills **100% of both the build and probe tables** to disk — turning a 100 ms join into a multi-second I/O stall.
+
+**Hybrid hash join** (DeWitt et al., 1984) eliminates that cliff completely. Its key idea is to **keep Partition 0 resident in an in-memory hash table** throughout Phase 1, using only the remaining fraction of RAM as output buffers for the spilled partitions $1 \dots P-1$. Any build or probe row that hashes to Partition 0 is joined **immediately in RAM and never touches disk**.
+
+## How Hybrid hash join allocates memory
+
+Suppose your memory budget is $M$, you need $P - 1$ spilled partitions on disk, and each spilled partition needs an output write buffer of size $B$:
+
+1. **Reserve write buffers**: $(P - 1) \cdot B$ bytes of RAM go to the spilled partition output buffers.
+2. **Dedicate the rest to Partition 0**: The remaining $M_0 = M - (P - 1) \cdot B$ bytes hold the live in-memory hash table for Partition 0!
+3. **Partitioning & immediate probing**:
+   - While scanning build input $R$: rows with $h_1(k) = 0$ are inserted straight into the resident hash table; rows with $h_1(k) \in \{1, \dots, P-1\}$ are buffered and flushed to disk files `R_1 .. R_{P-1}`.
+   - While scanning probe input $S$: rows with $h_1(k) = 0$ **probe the resident hash table immediately and emit output rows**! Rows with $h_1(k) > 0$ are written to `S_1 .. S_{P-1}`.
+4. **Spilled partition pass**: Once $S$ finishes, drop Partition 0's hash table (freeing $M_0$) and process each spilled pair $(R_1, S_1), \dots, (R_{P-1}, S_{P-1})$ one by one just like Grace hash join.
+
+## Interactive lab: quantify I/O saved by keeping Partition 0 in RAM
+
+Adjust the build size and memory budget below to see what fraction stays resident in Partition 0 and how many megabytes of disk spill Hybrid avoids compared to pure Grace.
+
+<HybridHashJoinLab />
+
+## Dynamic Hybrid Hash Join (avoiding bad cardinality guesses)
+
+Classical Hybrid hash join relies on the optimizer knowing $|R|$ up front to decide how big Partition 0 should be. When cardinality estimates are off by 10× (an everyday occurrence after complex filters), classical Hybrid either under-allocates Partition 0 or overflows RAM mid-build.
+
+Modern engines (PostgreSQL, DuckDB, DataFusion, SQL Server) use **Dynamic Hybrid Hash Join** (also called **Dynamic Destaging**):
+1. Start with **all** $P$ partitions resident in memory (0% spilled — identical to an in-memory hash join when $R$ fits!).
+2. Whenever total memory hits budget $M$, pick the largest (or highest-index) in-memory partition $p$, **destage (spill)** its already-accumulated build rows to disk file `R_p`, and mark partition $p$ as `SPILLED`.
+3. Future build rows for `SPILLED` partitions go straight to `R_p`; future build rows for still-resident partitions stay in RAM.
+4. During the probe pass, probe rows targeting resident partitions join immediately in RAM, while probe rows targeting `SPILLED` partitions spill to `S_p`.
+
+This adapts gracefully with **zero reliance on upfront cardinality estimates**: if $R$ fits in RAM, zero bytes spill; if $R$ exceeds RAM by 15%, only ~15–20% of partitions spill!
+
+## Recursive partitioning & role reversal
+
+When a spilled partition `R_p` is read back in Phase 2 and turns out to still exceed $M$ (due to hash skew or bad initial fanout):
+- **Role reversal**: If `|S_p| < |R_p|` (even though globally `|R| < |S|`), flip roles for partition `p` and build the hash table on `S_p` instead! (Remember to adjust `LEFT`/`RIGHT` outer semantics when swapping.)
+- **Recursive partitioning**: If both `|R_p|` and `|S_p|` exceed $M$, re-partition `(R_p, S_p)` using a fresh hash seed $h_2$ (limiting recursion depth to 3–4 levels so a single massive duplicate key doesn't loop infinitely before falling back to block-nested loop).
+
+## Check your understanding
+
+<details>
+<summary>1. Why does Hybrid hash join eliminate the performance cliff of Grace hash join when $|R|$ barely exceeds $M$?</summary>
+
+Grace spills 100% of both $R$ and $S$ the moment $|R| > M$. Hybrid keeps as much of $R$ as possible in resident Partition 0, so when $|R|$ exceeds $M$ by only 10%, ~85–90% of both $R$ and $S$ join directly in memory without ever touching disk.
+
+</details>
+
+<details>
+<summary>2. How does Dynamic Hybrid Hash Join work without needing an accurate upfront estimate of $|R|$?</summary>
+
+It begins with all $P$ partitions in memory and lazily spills ("destages") individual partitions to disk only when actual memory usage reaches budget $M$, leaving the remaining partitions resident in RAM.
+
+</details>
+
+<details>
+<summary>3. What is "role reversal" during Phase 2 of a spilled hash join?</summary>
+
+Even when table $R$ is globally smaller than $S$, skew can make a specific partition $S_p$ smaller than $R_p$. Role reversal builds the Phase-2 hash table on whichever of $R_p$ or $S_p$ is smaller on disk, avoiding unnecessary recursive spills.
+
+</details>
+
+<details>
+<summary>4. Why must recursive partitioning enforce a maximum recursion depth?</summary>
+
+If a partition exceeds memory because millions of rows share the exact same key value `k`, rehashing with new seeds will always route all copies of `k` into the same sub-partition. A depth cap stops infinite recursion and switches to a block-nested-loop fallback for that partition.
+
+</details>
+
+<details>
+<summary>5. Can Hybrid hash join emit output rows *before* reading any spilled partitions back from disk?</summary>
+
+Yes! During the Phase-1 probe scan of $S$, every probe row that hashes to a resident partition immediately probes the in-memory hash table and streams matching rows downstream, lowering time-to-first-row.
+
+</details>
+
+## Further reading
+
+- [David J. DeWitt et al., *Implementation Techniques for Main Memory Database Systems* (SIGMOD 1984)](https://dl.acm.org/doi/10.1145/602259.602261)
+- [PostgreSQL `nodeHash.c`: Dynamic Batch Doubling in Hybrid Hash Join](https://github.com/postgres/postgres/blob/master/src/backend/executor/nodeHash.c)
+- [DuckDB: Out-of-Core Dynamic Hash Join](https://duckdb.org/2024/03/29/external-aggregation.html)

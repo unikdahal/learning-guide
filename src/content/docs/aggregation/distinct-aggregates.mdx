@@ -2,15 +2,112 @@
 title: "DISTINCT aggregates"
 description: "COUNT(DISTINCT), multiple distinct aggregates in one query, and rewriting them into two-level aggregation."
 level: A
-status: planned
 module: "09"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="09" slug="distinct-aggregates" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import DistinctAggLab from '@components/visuals/aggregation/DistinctAggLab.astro';
+
+<ArticleMeta
+  level="A"
+  module="09"
+  readTime="12 min"
+  lab="m09-aggregation/src/lib.rs"
+/>
+
+A query like `SELECT country, COUNT(DISTINCT user_id) FROM clicks GROUP BY country` looks innocent — just one extra keyword — yet it quietly breaks standard partial aggregation! You cannot sum partial distinct counts (`COUNT(DISTINCT)` on Worker 1 + `COUNT(DISTINCT)` on Worker 2 double-counts every user who clicked on both workers).
+
+Even harder is a query with **multiple** distinct aggregates on different columns:
+
+```sql
+SELECT country,
+       COUNT(DISTINCT user_id)    AS uniq_users,
+       COUNT(DISTINCT session_id) AS uniq_sessions,
+       SUM(revenue)               AS total_rev
+FROM clicks
+GROUP BY country;
+```
+
+Naive execution collects a giant `HashSet` per `(country, distinct_column)` inside a single non-parallelized reducer — causing severe OOMs and single-core bottlenecks on high-cardinality keys. Production optimizers solve both single and multi-distinct queries with a clean relational rewrite: **two-level (and expand-based) aggregation**.
+
+## Single `COUNT(DISTINCT)`: the two-level rewrite
+
+For a single distinct column `COUNT(DISTINCT x) ... GROUP BY g`:
+
+1. **Level 1 (Deduplicate)**: Run a standard parallel `GROUP BY g, x` (with zero aggregates — pure deduplication!).
+   - Because `(g, x)` is a normal `GROUP BY`, every worker runs partial deduplication locally, shuffles by `hash(g, x)`, and eliminates duplicates across **all cores/nodes** (preventing a hot group like `country = 'US'` from funneling to a single worker!).
+2. **Level 2 (Count)**: Run `SELECT g, COUNT(x) FROM level_1 GROUP BY g`.
+   - Every `(g, x)` pair is now guaranteed unique, so `COUNT(x)` is a trivial decomposable aggregate (note: `COUNT(x)` automatically ignores `NULL` values of `x`, matching SQL `COUNT(DISTINCT x)` semantics!).
+
+## Multiple `COUNT(DISTINCT)` columns: the `EXPAND` rewrite
+
+What if you have **two** distinct columns (`COUNT(DISTINCT user_id)` and `COUNT(DISTINCT session_id)`) plus a non-distinct aggregate (`SUM(revenue)`)? You cannot deduplicate by `(country, user_id, session_id)` because deduplicating pairs would distort `SUM(revenue)` and still leave duplicate `user_id`s across sessions!
+
+Spark SQL, Trino, DataFusion, and Presto use the **Expand-then-Two-Level-Aggregate** rewrite:
+
+1. **Expand**: Duplicate each input row $D + 1$ times (or $D$ times when folding non-distinct aggregates into tag `0`), tagging each copy with a tiny integer `gid`:
+   - `gid = 0`: `(country, user_id, NULL, NULL)` — carries `user_id` for distinct dedup
+   - `gid = 1`: `(country, NULL, session_id, NULL)` — carries `session_id` for distinct dedup
+   - `gid = 2`: `(country, NULL, NULL, revenue)` — carries raw `revenue` (or compute `SUM(revenue)` only on `gid = 0` after Level 1 if combined carefully!)
+2. **Level 1 (`GROUP BY country, gid, user_id, session_id`)**: Deduplicates `user_id` (under `gid = 0`) and `session_id` (under `gid = 1`) in parallel across the entire cluster while keeping `SUM(revenue)` intact under `gid = 2`.
+3. **Level 2 (`GROUP BY country`)**:
+   - `COUNT(user_id) FILTER (WHERE gid = 0)` → exact `COUNT(DISTINCT user_id)`!
+   - `COUNT(session_id) FILTER (WHERE gid = 1)` → exact `COUNT(DISTINCT session_id)`!
+   - `SUM(partial_rev) FILTER (WHERE gid = 2)` → exact `SUM(revenue)`!
+
+## Interactive lab: compare per-group hash sets vs. two-level expand
+
+Adjust the number of distinct columns and distinct values per group below to compare peak memory footprint and row expansion trade-offs.
+
+<DistinctAggLab />
+
+## When per-group hash sets still win
+
+The `EXPAND` rewrite multiplies input rows by $D$ (e.g., 3× for 3 distinct columns). On a single-node engine (like DuckDB) where `ndv_per_group` is small or all data fits easily in RAM, DuckDB's **dedicated per-aggregate distinct hash tables** (sharing a single scan of the input table with zero row expansion) can beat `EXPAND` on CPU. In distributed engines (Spark, Trino) or when a single hot group (`country = 'US'`) has 50 million distinct users, `EXPAND` + two-level aggregation is the only plan that parallelizes the hot group across all workers and avoids OOM!
+
+## Check your understanding
+
+<details>
+<summary>1. Why does rewriting `SELECT g, COUNT(DISTINCT x) FROM t GROUP BY g` into `GROUP BY g, x` followed by `GROUP BY g` fix skew on a hot group like `g = 'US'`?</summary>
+
+Shuffling by `hash(g)` sends 100% of `'US'` rows to one worker. Shuffling Level 1 by `hash(g, x)` spreads all `'US'` rows evenly across every worker in the cluster, deduplicates them in parallel, and sends only tiny partial counts to Level 2.
+
+</details>
+
+<details>
+<summary>2. Why must Level 2 use `COUNT(x)` rather than `COUNT(*)` after Level 1 `GROUP BY g, x`?</summary>
+
+If group `g` contains rows where `x IS NULL`, Level 1 produces a `(g, NULL)` row. In SQL, `COUNT(DISTINCT x)` must **not** count `NULL`; `COUNT(x)` ignores `NULL` while `COUNT(*)` would wrongly count it as `1`!
+
+</details>
+
+<details>
+<summary>3. Why can't you answer `COUNT(DISTINCT a), COUNT(DISTINCT b)` with a single `GROUP BY g, a, b`?</summary>
+
+If `(a=1, b=10)` and `(a=1, b=20)` both appear, `GROUP BY g, a, b` outputs two rows containing `a=1`, so counting `a` in Level 2 would double-count `a=1`! Tagging with `gid` keeps `a`'s deduplication space completely separate from `b`'s.
+
+</details>
+
+<details>
+<summary>4. What happens to `SUM(revenue)` if you naively attach it to `gid = 0` (`user_id` deduplication) in an `EXPAND` rewrite?</summary>
+
+If you compute `SUM(revenue)` in Level 1 while grouping by `(g, gid, user_id)`, every `user_id` sums its own revenue cleanly without duplication — and Level 2 sums those partial sums with `FILTER (WHERE gid = 0)`, saving an extra `gid` copy of the input!
+
+</details>
+
+<details>
+<summary>5. When should a user replace exact `COUNT(DISTINCT x)` with `APPROX_COUNT_DISTINCT(x)` (HyperLogLog)?</summary>
+
+When ~1–2% relative error is acceptable on dashboards or multi-distinct analytical queries over billions of rows. HLL uses a fixed ~12 KB sketch per group, needs zero `EXPAND` row multiplication, and merges in one partial → final pass.
+
+</details>
+
+## Further reading
+
+- [Apache Spark Catalyst `RewriteDistinctAggregates` Optimizer Rule](https://github.com/apache/spark/blob/master/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/RewriteDistinctAggregates.scala)
+- [Trino: `OptimizeMixedDistinctAggregations` & Mark-Distinct Design](https://trino.io/docs/current/optimizer/statistics.html)
+- [DuckDB: Distinct Aggregates Implementation](https://duckdb.org/docs/sql/aggregates.html#distinct-modifier)
