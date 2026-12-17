@@ -2,15 +2,119 @@
 title: "Lexing and parsing SQL"
 description: "Tokens, grammars, recursive descent, and how real SQL parsers handle dialects."
 level: B
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SqlParserLab from '@components/visuals/frontend/SqlParserLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="lexing-and-parsing-sql" />
+<ArticleMeta module="04" slug="lexing-and-parsing-sql" minutes={12} lab="m04-frontend/src/lib.rs" />
+
+Every SQL query begins its life as a flat UTF-8 string. Before an engine can check whether a table exists, infer types, or choose a join order, it has to turn that string into a structured **Abstract Syntax Tree (AST)**. That job splits cleanly into two phases: **lexing** (grouping characters into tokens) and **parsing** (organizing tokens into grammar nodes with exact operator precedence).
+
+## The question
+
+How do SQL engines turn raw SQL text into a syntax tree, why do expressions need precedence climbing, and why are real SQL parsers almost always hand-written?
+
+## Phase 1: Lexing (characters → tokens)
+
+A lexer scans the input string left to right in a single `O(n)` pass, stripping whitespace and comments (`-- line`, `/* block */`) and emitting tagged tokens with `(kind, text, byte_span)`:
+
+- **Keywords**: `SELECT`, `FROM`, `WHERE`, `AND`, `OR`, `NOT` (case-insensitive in SQL, unlike identifiers in quotes).
+- **Identifiers**: unquoted (`orders`, `cust_id`—folded to lowercase in PostgreSQL, uppercase in ANSI/Snowflake) vs. delimited (`"Order Total"` or `` `order` ``—preserving exact case and allowing reserved words).
+- **Literals**: numeric (`42`, `3.14e-2`), single-quoted strings (`'it''s'` with doubled quote escapes), and typed literals (`DATE '2026-01-01'`).
+- **Operators & punctuation**: multi-character tokens must be matched greedily (`!=`, `<>`, `<=`, `>=`, `||`, `::`) before single-character ones (`<`, `=`, `:`).
+
+Tracking exact byte offsets (`span: start..end`) on every token is not cosmetic—it is how the parser and binder point error carets (`^`) directly at the offending column name later.
+
+## Phase 2: Parsing and operator precedence
+
+Statement structure (`SELECT ... FROM ... WHERE ... GROUP BY ...`) is straightforward to parse with **recursive descent**: one function per grammar rule (`parse_select`, `parse_from`, `parse_join`).
+
+Expressions are harder because operators bind at different strengths and associate left-to-right or right-to-left. Without precedence rules, `a + b * c = 10 OR x = 1 AND y = 2` is ambiguous. Real SQL parsers (PostgreSQL's expression precedence, DuckDB, DataFusion's `sqlparser-rs`) use **Pratt parsing (precedence climbing)** inside recursive descent:
+
+| Precedence (low → high) | Operators | Associativity | Example grouping |
+| --- | --- | --- | --- |
+| 1 | `OR` | Left | `a OR b OR c` → `((a OR b) OR c)` |
+| 2 | `AND` | Left | `a OR b AND c` → `(a OR (b AND c))` |
+| 3 | `NOT` (prefix unary) | Right | `NOT a = 1` → `(NOT (= a 1))` |
+| 4 | `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS`, `IN` | Non / Left | `a + 1 = b` → `(= (+ a 1) b)` |
+| 5 | `+`, `-` | Left | `a - b - c` → `((a - b) - c)` |
+| 6 | `*`, `/`, `%` | Left | `a + b * c` → `(+ a (* b c))` |
+| 7 | Unary `-`, `::` cast, parentheses `(...)` | Right / Primary | `(a + b) * c` → `(* (+ a b) c)` |
+
+## Interactive lab: Live SQL tokenizer & precedence-climbing parser
+
+Type any SQL expression—or click a preset—to watch the lexer emit tagged tokens and the precedence-climbing parser construct the parenthesized S-expression AST in real time.
+
+<SqlParserLab />
+
+## Why SQL dialects complicate parsing
+
+SQL is not one grammar; it is a family of dialects with subtle lexical and syntactic collisions:
+
+- **Identifier quoting**: ANSI/PostgreSQL uses `"col"`, MySQL/BigQuery uses `` `col` ``, and SQL Server uses `[col]`.
+- **Non-reserved keywords**: SQL has hundreds of keywords (`date`, `value`, `level`, `type`, `offset`) that users routinely use as column or table names. A naive lexer that makes every keyword reserved breaks real queries; production parsers distinguish **reserved keywords** (`SELECT`, `FROM`, `WHERE`) from **contextual keywords** that can still parse as identifiers outside specific clauses.
+- **Dialect syntax extensions**: PostgreSQL's `x::INT` cast operator, DuckDB's `SELECT * EXCLUDE (col)` and `FROM`-first syntax, and Snowflake's `QUALIFY` all require dialect flags in shared parsers like `sqlparser-rs` (used by Apache DataFusion).
+
+<Aside type="note" title="Hand-written recursive descent vs. parser generators">
+PostgreSQL famously uses a Bison LALR(1) grammar (`gram.y`, ~20,000 lines) plus a custom lexer wrapper (`parser.c`) for multi-token lookahead. Newer engines—including DataFusion (`sqlparser-rs`), ClickHouse, and CockroachDB's extensions—lean heavily on hand-written recursive descent + Pratt parsing because error recovery, dialect switches, and contextual keywords are far easier to express in normal code than in shift/reduce conflict tables.
+</Aside>
+
+## Minimal precedence-climbing parser in Rust
+
+The `lab/crates/m04-frontend` crate implements a zero-dependency tokenizer and precedence-climbing expression parser that mirrors the interactive lab above:
+
+```rust
+fn parse_bp(&mut self, min_bp: u8) -> Result<ParsedExpr, String> {
+    let mut lhs = self.parse_prefix()?;
+    while let Some((l_bp, r_bp, op)) = self.peek_infix_bp() {
+        if l_bp < min_bp {
+            break;
+        }
+        self.advance();
+        let rhs = self.parse_bp(r_bp)?;
+        lhs = ParsedExpr::Binary { op, left: Box::new(lhs), right: Box::new(rhs) };
+    }
+    Ok(lhs)
+}
+```
+
+Passing `r_bp = l_bp + 1` makes an operator **left-associative** (`a - b - c` parses as `(a - b) - c`), while passing `r_bp = l_bp` makes it **right-associative**.
+
+## Check yourself
+
+<details>
+<summary>1. Why must a SQL lexer match multi-character operators like <code>&lt;=</code> and <code>!=</code> before single-character ones?</summary>
+If the lexer emitted <code>&lt;</code> immediately upon seeing the first character, <code>a &lt;= b</code> would tokenize as <code>&lt;</code> followed by <code>=</code>, causing a syntax error in the parser. Maximal-munch (longest match first) ensures multi-character operators stay intact.
+</details>
+
+<details>
+<summary>2. How does <code>x = 1 OR y = 2 AND z = 3</code> parse under standard SQL operator precedence?</summary>
+Because <code>=</code> binds tighter than <code>AND</code>, and <code>AND</code> binds tighter than <code>OR</code>, it parses as <code>(x = 1) OR ((y = 2) AND (z = 3))</code>—not left-to-right.
+</details>
+
+<details>
+<summary>3. In a Pratt (precedence-climbing) parser, how do you control left vs. right associativity?</summary>
+By comparing the left and right binding powers <code>(l_bp, r_bp)</code>. Setting <code>r_bp = l_bp + 1</code> forces left-associativity (the recursive right-hand parse stops when it sees an equal-precedence operator), whereas <code>r_bp = l_bp</code> yields right-associativity.
+</details>
+
+<details>
+<summary>4. Why do SQL parsers distinguish reserved keywords from non-reserved (contextual) keywords?</summary>
+SQL standards define hundreds of keywords (such as <code>status</code>, <code>type</code>, <code>data</code>, or <code>key</code>) that appear in real schemas as column names. Treating only core structural keywords as strictly reserved lets queries like <code>SELECT type FROM events</code> parse without mandatory quoting.
+</details>
+
+<details>
+<summary>5. What does a parser NOT know even after successfully producing a valid AST?</summary>
+A parser has no catalog access: it does not know whether referenced tables or columns exist, whether a column name is ambiguous across a join, what data types each expression has, or whether an aggregate appears illegally inside a <code>WHERE</code> clause.
+</details>
+
+## Further reading
+
+- Vaughan Pratt, *Top Down Operator Precedence* (POPL 1973) — the foundational paper behind Pratt / precedence-climbing expression parsing.
+- Aleksey Kladov (*matklad*), *Simple but Powerful Pratt Parsing* — crisp modern walkthrough of binding-power parsing in Rust.
+- `apache/datafusion-sqlparser-rs` — production multi-dialect recursive-descent + Pratt SQL parser used by Apache DataFusion and other Rust query engines.

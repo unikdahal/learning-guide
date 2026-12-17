@@ -2,15 +2,99 @@
 title: "Push vs pull execution"
 description: "Control flow direction, its effect on scheduling and parallelism, and push-based engines such as DuckDB."
 level: I
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import PushVsPullLab from '@components/visuals/execution/PushVsPullLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="push-vs-pull-execution" />
+<ArticleMeta module="05" slug="push-vs-pull-execution" minutes={12} lab="m05-execution/src/lib.rs" />
+
+In a classic Volcano engine, the **root operator drives execution**: it calls `child.next()`, which calls `grandchild.next()`, pulling data upward from the leaf scans. In **push-based execution** (used by HyPer, Umbra, and DuckDB since v0.3), control flow reverses: a **pipeline scheduler drives execution from the leaf `Source`**, pushing chunks forward through each `Operator` into a `Sink`.
+
+## The question
+
+How does reversing control flow from pull to push simplify parallelism, DAG plans, and pipeline scheduling—and what becomes harder (like `LIMIT`)?
+
+## Pull (`next()`) vs. Push (`Source → Operator → Sink`)
+
+| Dimension | Pull-based (Volcano, PostgreSQL, DataFusion streams) | Push-based (DuckDB, HyPer, Umbra) |
+| --- | --- | --- |
+| **Control flow** | Parent calls `child.next()` | Scheduler pulls from `Source`, pushes through `Operator`s into `Sink` |
+| **Parallelism** | Requires explicit `Exchange` / partition streams | Scheduler simply hands morsels of the same `Pipeline` to `T` worker threads |
+| **Multi-consumer DAGs (CTEs)** | Hard — two parents pulling at different speeds need buffering/replay | Natural — a tee/fork operator pushes the same chunk to both downstream sinks |
+| **`LIMIT` early termination** | **Trivial** — root stops calling `next()` | Requires explicit `SinkResult::Finished` / `OperatorResult::Finished` backpressure return code |
+| **Operator state machines** | Every operator must save/resume iterator state across `next()` | Operators often stay pure stateless transforms (`Execute(input, output)`) |
+
+## How DuckDB's push-based `Pipeline` works
+
+DuckDB decomposes every query into explicit `Pipeline` objects (`Source`, `Vec<PhysicalOperator>`, `Sink`) and runs a simple outer loop on each worker thread:
+
+```rust
+// Conceptual DuckDB push-based pipeline executor loop
+loop {
+    let mut chunk = match source.get_data(&mut local_source_state) {
+        SourceResult::HaveMoreOutput(c) => c,
+        SourceResult::Finished => break,
+    };
+    let mut finished = false;
+    for op in &operators {
+        match op.execute(&chunk, &mut next_chunk) {
+            OpResult::NeedMoreInput => { chunk = next_chunk; }
+            OpResult::Finished => { finished = true; break; }
+        }
+    }
+    if sink.sink(&chunk, &mut local_sink_state) == SinkResult::Finished || finished {
+        break;
+    }
+}
+sink.combine(&mut global_sink_state, local_sink_state);
+```
+
+Notice how clean that loop is: **there is no deep recursion between operators**, every thread holds its own lock-free `local_sink_state` (merged via `combine()` at the end of the pipeline), and `SinkResult::Finished` handles `LIMIT` cleanly.
+
+## Interactive lab: Push-based vs. pull-based control flow comparator
+
+Switch between Push (DuckDB/HyPer) and Pull (Volcano/PostgreSQL) to compare control direction, scheduling advantages, and early-exit trade-offs.
+
+<PushVsPullLab />
+
+<Aside type="note" title="Wait—isn't source.get_data() still a pull?">
+Yes! In vectorized push-based engines like DuckDB, the **pipeline executor loop** pulls one chunk from the `Source` and then *pushes* it through all intermediate operators into the `Sink`. The key distinction from Volcano is that **operators never call `child.next()`**—a centralized pipeline scheduler owns the loop and controls thread scheduling and backpressure.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why is <code>LIMIT 10</code> trivial in a pull-based engine but requires an explicit signal in a push-based engine?</summary>
+In a pull engine, <code>Limit</code> simply stops calling <code>child.next()</code> once 10 rows arrive. In a push engine, the source/scheduler keeps pushing chunks unless the <code>Limit</code> sink returns a <code>Finished</code> signal telling the executor loop to abort the pipeline.
+</details>
+
+<details>
+<summary>2. How does DuckDB's push-based pipeline model avoid lock contention during parallel hash aggregation?</summary>
+Each worker thread maintains its own thread-local <code>local_sink_state</code> (a private hash table or partitioned buffer) while processing chunks in the push loop, and merges into <code>global_sink_state</code> via <code>combine()</code> only when its thread finishes.
+</details>
+
+<details>
+<summary>3. Why are shared CTEs (DAG plans with two consumers) easier in push-based execution than in pull-based execution?</summary>
+In pull execution, two parents call <code>next()</code> at unpredictable, unsynchronized rates. In push execution, the producer can push each chunk directly to both consumers in lockstep (or into bounded queues) under scheduler control.
+</details>
+
+<details>
+<summary>4. What happens to operator recursion depth in a push-based vectorized loop compared to Volcano?</summary>
+Volcano nests stack frames <code>O(plan_depth)</code> deep on every <code>next()</code> call. A push-based pipeline executor runs a flat <code>for op in &amp;operators</code> loop with <code>O(1)</code> call-stack depth.
+</details>
+
+<details>
+<summary>5. Why did Shaikhha et al. and DuckDB note that push-based execution pairs naturally with morsel-driven parallelism?</summary>
+Because the pipeline scheduler owns the outer loop, it can dynamically hand out small morsels of source data to whichever worker thread is free and cleanly synchronize all threads at the pipeline's `finalize()` barrier.
+</details>
+
+## Further reading
+
+- Amir Shaikhha, Ioannis Klonatos, Christoph Koch, *Building Efficient Query Engines in a High-Level Language* (ACM TODS 2018) — formal comparison of pull vs. push.
+- DuckDB Engineering Blog, *Push-Based Execution Model in DuckDB* — why DuckDB migrated from pull to push in v0.3.

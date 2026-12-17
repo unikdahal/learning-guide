@@ -2,15 +2,87 @@
 title: "Vectorized execution"
 description: "Batches of a few thousand values, tight loops per operator, and how this recovers cache and SIMD efficiency."
 level: I
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import VectorizedBatchLab from '@components/visuals/execution/VectorizedBatchLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="vectorized-execution" />
+<ArticleMeta module="05" slug="vectorized-execution" minutes={13} lab="m05-execution/src/lib.rs" />
+
+Volcano pays millions of virtual calls per query. Full column materialization eliminates virtual calls but blows out CPU caches and saturates DRAM bandwidth. **Vectorized execution** lands directly on the sweet spot between them: operators exchange **batches ("vectors") of ~1,024 to 8,192 rows** stored column-by-column.
+
+That one change simultaneously amortizes operator dispatch by **1,000×+**, unlocks **SIMD auto-vectorization**, keeps intermediate buffers **resident inside L1/L2 cache**, and preserves **early exit for `LIMIT`**.
+
+## The question
+
+Why does processing 1,024–4,096 values per operator call create a U-shaped performance curve, and how do selection vectors keep filtered batches fast without copying?
+
+## The U-shaped batch-size curve
+
+Suppose a pipeline has 4 live 8-byte columns (`32 bytes/row` working set) and runs on a core with 32 KB L1d and 256 KB L2 cache:
+
+- **Too small (`batch = 1..32`)**: virtual `next()` dispatch, loop setup, and batch-header allocation dominate—behaving just like Volcano.
+- **Sweet spot (`batch = 1,024..4,096`)**: `2,048 × 32 B = 64 KB` fits cleanly inside L2 cache! Dispatch overhead drops by 2,048× to ~0.02 cycles/row, and every operator runs a tight `for i in 0..len` loop that LLVM compiles to AVX2/NEON SIMD instructions.
+- **Too large (`batch = 65,536+`)**: `65,536 × 32 B = 2 MB` overflows L2 cache—each operator evicts the previous operator's output out to L3/DRAM, recreating the MonetDB materialization bottleneck.
+
+| Engine | Default vector / batch size | Representation |
+| --- | --- | --- |
+| **DuckDB** | `2,048` rows (`STANDARD_VECTOR_SIZE`) | `DataChunk` + `SelectionVector` + dictionary/constant vectors |
+| **Apache DataFusion** | `8,192` rows (`batch_size`) | Apache Arrow `RecordBatch` |
+| **Meta Velox** | `1,024`–`4,096` rows | `RowVector` + `SelectivityVector` bitmask |
+| **ClickHouse** | `65,505` rows (granule-aligned, tuned for I/O + compression) | `Block` of `IColumn`s |
+
+## Interactive lab: Vector size sweet-spot explorer
+
+Click batch sizes from `1` (Volcano) up to `65,536` (L3/RAM overflow) to inspect the working-set cache tier, amortized call overhead, and estimated cycles per row.
+
+<VectorizedBatchLab />
+
+## Handling sparse filters: selection vectors & constant vectors
+
+If a filter passes only 10% of rows in a 2,048-row batch, copying all remaining columns into a brand-new 205-row batch wastes memory bandwidth. Vectorized engines use two tricks:
+
+1. **Selection vectors (`u16` / `u32` index arrays)**: `Filter` leaves the input column buffers untouched and attaches a compact list of passing indices `[3, 19, 44, ...]`. Downstream operators iterate `for &idx in sel`—and only compact/materialize when density drops below a threshold or before a pipeline breaker.
+2. **Compressed / constant vector propagation**: DuckDB and Velox pass **Constant vectors** (1 value repeated 2,048 times) and **Dictionary vectors** directly between operators, letting `x + 1` or dictionary-encoded `GROUP BY` operate without decompressing!
+
+<Aside type="tip" title="Why vectorized kernels love tight loops">
+In Rust or C++, a loop like `for i in 0..n { out[i] = a[i] + b[i]; }` over aligned `&[i64]` slices has zero branches, zero pointer chasing, and predictable stride-1 memory access—enabling both hardware prefetching and 4-wide/8-wide SIMD instructions in a single cycle.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why does vectorized execution produce a U-shaped latency curve as batch size grows from 1 to 1,000,000?</summary>
+Very small batches pay high per-row virtual call and loop-setup overhead (left side of the U). Very large batches exceed L1/L2 CPU cache and force DRAM round-trips between operators (right side of the U). Batches of ~1,024–4,096 rows minimize both simultaneously.
+</details>
+
+<details>
+<summary>2. How does a vectorized engine still support fast <code>LIMIT 10</code> short-circuiting?</summary>
+Because operators stream one small batch (e.g. 2,048 rows) at a time rather than materializing the entire table. As soon as <code>Limit</code> accumulates 10 rows from the first batch, it stops pulling further batches.
+</details>
+
+<details>
+<summary>3. Why do DuckDB and Velox attach a selection vector instead of immediately copying filtered rows?</summary>
+Copying wide columns (especially strings) on every filter wastes memory bandwidth. Passing a compact array of passing row indices lets downstream filters and projections touch only the surviving rows.
+</details>
+
+<details>
+<summary>4. What happens if a wide table has 100 columns of 8 bytes each (`800 bytes/row`) and a fixed batch size of 8,192 rows?</summary>
+One batch's working set reaches <code>8,192 × 800 B ≈ 6.4 MB</code>, overflowing a 256 KB–1 MB L2 cache. Projection pruning (dropping unused columns early) and adaptive batch sizing keep wide queries cache-resident.
+</details>
+
+<details>
+<summary>5. Why does a constant vector make expressions like <code>price * 1.08</code> faster in a vectorized engine?</summary>
+Instead of materializing an array of 2,048 identical copies of <code>1.08</code> in memory, the kernel broadcasts a single scalar <code>1.08</code> into a SIMD register once and multiplies every lane of <code>price</code> against that register.
+</details>
+
+## Further reading
+
+- Peter Boncz, Marcin Zukowski, Niels Nes, *MonetDB/X100: Hyper-Pipelining Query Execution* (CIDR 2005).
+- Pedro Pedreira et al., *Velox: Meta's Unified Execution Engine* (VLDB 2022) — Section 4 on `SelectivityVector` and lazy/dictionary vector execution.
+- `lab/crates/m05-execution/src/lib.rs` — `batch_fits_cache` cache-budget helper and Rust vectorized engine lab.

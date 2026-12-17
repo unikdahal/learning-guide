@@ -2,15 +2,80 @@
 title: "Exchange-based parallelism"
 description: "Volcano-style exchange operators inside a single machine, and their limits."
 level: I
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ExchangeParallelismLab from '@components/visuals/execution/ExchangeParallelismLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="exchange-based-parallelism" />
+<ArticleMeta module="05" slug="exchange-based-parallelism" minutes={11} lab="m05-execution/src/lib.rs" />
+
+Long before morsel-driven parallelism existed, Goetz Graefe showed how to parallelize an entire single-threaded Volcano query engine **without modifying a single existing operator** (`Scan`, `Filter`, `HashJoin`, `Sort`). His trick was the **`Exchange` operator**: drop an `Exchange` node into the plan tree to decouple producer threads below it from consumer threads above it using bounded queues.
+
+The elegance of `Exchange` made it the foundation of PostgreSQL parallel query (`Gather` / `Gather Merge`), Trino (`LocalExchange`), Spark (`ShuffleExchange`), and DataFusion (`RepartitionExec`). Inside a single many-core machine, however, `Exchange` has real structural limits.
+
+## The question
+
+How does the Volcano `Exchange` operator encapsulate parallelism, and why does it struggle on high-core-count single-node machines compared to morsel-driven execution?
+
+## How Volcano `Exchange` works
+
+An `Exchange` node has two halves connected by in-memory (or network) channels:
+
+- **Producer side**: pulls batches from its child subplan and routes each row (or batch) to one of `P` consumer queues via **round-robin**, **hash-partitioning (`hash(key) % P`)**, or **broadcast**.
+- **Consumer side**: implements the exact same `next()` iterator interface as any other operator, dequeuing batches from its assigned queue and feeding its parent operator.
+
+Because every operator above and below `Exchange` still thinks it is running single-threaded, you get intra-query parallelism almost for free—and the **exact same `Exchange` abstraction generalizes seamlessly to distributed multi-node shuffles over TCP**.
+
+## Four limits of intra-node `Exchange` parallelism
+
+1. **Static degree of parallelism**: the plan hardcodes `P` producer/consumer threads up front. If partition 3 gets a skewed hot key, the other `P - 1` consumer threads finish early and sit idle—they cannot steal rows from partition 3's queue.
+2. **Thread explosion & context switching**: a deep query with 3 `Exchange` stages and `P = 16` partitions spawns `4 × 16 = 64` threads competing for 16 CPU cores, thrashing OS schedulers and L1/L2 caches.
+3. **Cache-line bouncing & queue synchronization**: passing batches through bounded MPSC/SPSC queues between producer and consumer threads moves data across CPU cores—triggering L1/L2 cache invalidations on every hop.
+4. **No elastic concurrency**: you cannot shrink or grow `P` mid-query when other queries arrive.
+
+## Interactive lab: Volcano `Exchange` queue & thread-boundary counter
+
+Scale partition count and exchange stages to see how quickly inter-thread queues and cross-core row hops multiply inside a single machine.
+
+<ExchangeParallelismLab />
+
+<Aside type="note" title="Where Exchange still wins: distributed clusters">
+Across *multiple machines* over a network (Spark, Trino, Ballista, ClickHouse distributed), you **must** serialize and ship hash-partitioned data across nodes—making `Exchange` indispensable at cluster boundaries. Modern distributed engines therefore use a two-level design: **network `Exchange` between nodes, and morsel-driven (or work-stealing) parallelism inside each node**.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. What was the primary software-engineering advantage of Graefe's Volcano <code>Exchange</code> operator?</summary>
+It encapsulated all threading, partitioning, and inter-thread communication inside a single operator, allowing existing single-threaded operators (<code>Filter</code>, <code>HashJoin</code>, <code>Aggregate</code>) to run in parallel without changing their code.
+</details>
+
+<details>
+<summary>2. Why does an intra-node hash <code>Exchange</code> handle data skew poorly compared to morsel-driven parallelism?</summary>
+Because hash <code>Exchange</code> statically routes all rows for a hot key to one fixed consumer queue/thread; idle consumer threads cannot steal work from that overloaded queue.
+</details>
+
+<details>
+<summary>3. Why can chaining multiple <code>Exchange</code> operators inside a single machine hurt L1/L2 cache performance?</summary>
+Each <code>Exchange</code> hands data from a producer thread on one core to a consumer thread on another core through synchronized queues, invalidating local L1/L2 cache lines and increasing context-switch overhead.
+</details>
+
+<details>
+<summary>4. What are the three standard routing policies an <code>Exchange</code> operator uses?</summary>
+<strong>Round-robin</strong> (balance batches evenly), <strong>hash partitioning</strong> (co-locate equal join/group keys on the same consumer), and <strong>broadcast</strong> (replicate a small build table to every consumer).
+</details>
+
+<details>
+<summary>5. Why do distributed engines like Spark and Trino still rely on <code>Exchange</code> even when single-node engines prefer morsels?</summary>
+Across separate machines that do not share RAM, data must be explicitly partitioned and transferred over the network—which maps directly to a distributed <code>Exchange</code> stage.
+</details>
+
+## Further reading
+
+- Goetz Graefe, *Encapsulation of Parallelism in the Volcano Query Processing System* (SIGMOD 1990) — the original `Exchange` paper.
+- Viktor Leis et al., *Morsel-Driven Parallelism* (SIGMOD 2014) — Section 2 directly benchmarks intra-node Volcano `Exchange` against morsel scheduling.

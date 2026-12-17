@@ -2,15 +2,101 @@
 title: "Arrow IPC and Arrow Flight"
 description: "The IPC stream and file formats, and Flight as RPC for moving record batches between processes."
 level: I
-status: planned
+status: published
 module: "03"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 17
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ArrowFlightLab from '@components/visuals/representation/ArrowFlightLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="03" slug="arrow-ipc-and-arrow-flight" />
+<ArticleMeta module="03" slug="arrow-ipc-and-arrow-flight" minutes={13} lab="m03-representation/examples/arrow_ipc.rs" />
+
+An analytical query engine rarely works in isolation. A client submits SQL from Python, a coordinator plans the query in Rust or Java, and worker nodes exchange intermediate partitions over the network. If every hop converts columnar batches into JSON, CSV, or row-oriented JDBC/ODBC result sets, **serialization and deserialization quickly consume more CPU than the query itself**.
+
+Apache Arrow solves cross-process and cross-network exchange with two layered protocols: **Arrow IPC** (the wire/file framing for raw Arrow buffers) and **Arrow Flight** (a gRPC-based RPC layer that streams IPC batches in parallel across multiple endpoints).
+
+## The question
+
+How do Arrow IPC and Arrow Flight move columnar record batches across processes and networks without row-by-row serialization?
+
+## Anatomy of an Arrow IPC message
+
+Arrow IPC does not invent a new encoding for numbers or strings. It writes the **exact same 8-byte or 64-byte aligned memory buffers** used by in-memory Arrow arrays, preceded by a tiny FlatBuffers metadata header:
+
+```
+[ 4B continuation 0xFFFFFFFF ]
+[ 4B metadata_length (int32) ]
+[ FlatBuffers Message: Schema | DictionaryBatch | RecordBatch ]
+[ padding to 8-byte boundary ]
+[ Body: concatenated raw Arrow buffers (validity, offsets, values), each padded ]
+```
+
+Because the metadata describes every buffer's `(offset, length)` inside the body, a receiver that reads the message into an aligned memory region can construct Arrow `ArrayData` handles by **pointing directly into the received buffer**—no per-row parsing, no endian conversion on little-endian CPUs, and no field-by-field object allocation.
+
+## IPC Stream vs. IPC File (Feather V2)
+
+Arrow defines two containers over the exact same encapsulated message format:
+
+| Format | Magic header / footer | Random access to batch `k`? | Typical use case |
+| --- | --- | --- | --- |
+| **IPC Stream** | None; ends with 8-byte EOS (`0xFFFFFFFF`, `0x00000000`) | No — sequential read only | Pipes, sockets, shared-memory ring buffers, Flight `DoGet` |
+| **IPC File** (`.arrow` / `.feather`) | `ARROW1\0\0` header + FlatBuffers Footer with block offsets + `ARROW1` trailer | Yes — `O(1)` seek via Footer | Local spill files, `mmap` caches, zero-copy disk exchange |
+
+<Aside type="tip" title="Dictionary batches travel once, not per batch">
+When a column is dictionary-encoded, Arrow IPC sends a `DictionaryBatch` message once (or incremental delta batches) keyed by `dict_id`, and subsequent `RecordBatch` messages carry only the compact integer index buffers.
+</Aside>
+
+## Arrow Flight: parallel columnar RPC
+
+Standard database wire protocols (PostgreSQL wire protocol, MySQL, JDBC/ODBC) funnel all result rows through a single TCP connection and serialize values row by row. **Arrow Flight** breaks both bottlenecks using a two-phase gRPC flow:
+
+1. **Plan & locate (`GetFlightInfo`)**: the client sends a `FlightDescriptor` (a SQL query or dataset path). The coordinator returns a `FlightInfo` containing the Arrow `Schema` and a list of **`FlightEndpoint`s**—each pairing an opaque `Ticket` with one or more worker host URIs.
+2. **Parallel data streams (`DoGet`)**: the client opens concurrent gRPC streams directly to every worker endpoint, passing each endpoint's `Ticket`. Workers stream `FlightData` messages whose payloads are raw Arrow IPC buffers—bypassing the coordinator entirely.
+
+When gRPC's default protobuf marshaler would otherwise copy large byte fields, Flight implementations override the protobuf payload codec to hand the Arrow body buffer directly to the gRPC transport slice.
+
+## Interactive lab: Row-wire vs. Arrow Flight throughput model
+
+Adjust row count, column count, network link speed, and parallel Flight endpoints to compare serialized row-wire transfer (like JSON/JDBC) against single-stream and multi-endpoint Arrow Flight.
+
+<ArrowFlightLab />
+
+## Why Flight SQL matters
+
+Raw Arrow Flight leaves command semantics up to the application (`Ticket` and `FlightDescriptor` are opaque byte arrays). **Arrow Flight SQL** standardizes the command protobufs on top of Flight—prepared statements, catalog metadata (`CommandGetTables`, `CommandGetCatalogs`), and distributed result tickets—so BI tools and drivers (like ADBC) can speak one high-speed columnar wire protocol to DuckDB, DataFusion, Dremio, or ClickHouse without custom connectors.
+
+## Check yourself
+
+<details>
+<summary>1. Why can a receiver reconstruct an Arrow <code>RecordBatch</code> from an IPC message without iterating over rows?</summary>
+Because the IPC body holds the exact contiguous Arrow memory buffers (validity bitmaps, offset arrays, value buffers) aligned to 8-byte boundaries, and the FlatBuffers header records each buffer's byte offset and length. The receiver simply slices the received memory buffer into array descriptors.
+</details>
+
+<details>
+<summary>2. What is the structural difference between an Arrow IPC Stream and an Arrow IPC File?</summary>
+Both contain the same sequence of encapsulated FlatBuffers + body messages, but the IPC File wraps them with <code>ARROW1</code> magic bytes and appends a Footer listing the byte offset and length of every <code>RecordBatch</code> block, enabling <code>O(1)</code> random access and <code>mmap</code> slicing.
+</details>
+
+<details>
+<summary>3. How does Arrow Flight avoid turning the query coordinator into a data bottleneck?</summary>
+<code>GetFlightInfo</code> returns a list of <code>FlightEndpoint</code>s pointing directly to the worker nodes holding each partition. The client issues parallel <code>DoGet</code> RPCs straight to those workers, so result bytes never traverse the coordinator.
+</details>
+
+<details>
+<summary>4. When does Arrow IPC still incur a CPU cost even though it avoids row serialization?</summary>
+Network/socket I/O still copies bytes from kernel socket buffers into user space (unless RDMA/UCX is used), and optional LZ4 or ZSTD body compression trades CPU cycles for lower network bandwidth. Misaligned buffers also force a realignment copy before SIMD execution.
+</details>
+
+<details>
+<summary>5. Why does Arrow IPC use <code>0xFFFFFFFF</code> as a continuation token before each message length?</summary>
+The 4-byte continuation token (`0xFFFFFFFF`) disambiguates the current IPC format (Arrow 0.15+) from the legacy 4-byte-length-only format, allows stream framing alignment to 8 bytes, and pairs with length `0` to mark clean End-of-Stream (EOS).
+</details>
+
+## Further reading
+
+- Apache Arrow Specification, *Arrow Columnar Format — Serialization and Interprocess Communication (IPC)* — exact FlatBuffers schemas (`Message.fbs`, `Schema.fbs`) and alignment rules.
+- Apache Arrow Documentation, *Arrow Flight RPC & Flight SQL* — gRPC service definition (`Flight.proto`) and parallel endpoint architecture.
+- Apache Arrow ADBC Specification — database connectivity API built around Arrow C Data Interface and Flight SQL.

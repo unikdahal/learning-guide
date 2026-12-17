@@ -2,15 +2,81 @@
 title: "From logical to physical plans"
 description: "Choosing algorithms for each logical operator, physical properties, and the physical plan as an executable artifact."
 level: B
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import LogicalToPhysicalLab from '@components/visuals/execution/LogicalToPhysicalLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="from-logical-to-physical-plans" />
+<ArticleMeta module="05" slug="from-logical-to-physical-plans" minutes={12} lab="m05-execution/src/lib.rs" />
+
+A **Logical Plan** specifies *what* relational result to compute (`Join(orders, customers, o.cust_id = c.id)`), not *how* to compute it. It says nothing about whether to build a hash table or run a sort-merge join, which side is the build side, how many worker threads execute it, or where data must be repartitioned.
+
+The **physical planner** bridges algebra and hardware: it maps every logical operator to a concrete executable algorithm and enforces required **physical properties** (sort order and data partitioning).
+
+## The question
+
+How does a physical planner turn a logical operator tree into an executable physical plan, and what are physical property enforcers?
+
+## One logical operator → many physical algorithms
+
+| Logical operator | Common physical implementations | When each wins |
+| --- | --- | --- |
+| `TableScan(T)` | `ParquetExec`, `IndexScanExec`, `MemoryExec` | Point lookup → IndexScan; analytical scan → ParquetExec |
+| `Join(R, S)` | `HashJoinExec`, `SortMergeJoinExec`, `NestedLoopJoinExec`, `BroadcastHashJoinExec` | Unsorted equi-join → HashJoin; pre-sorted inputs → SortMergeJoin; non-equi (`<`) → NestedLoopJoin |
+| `Aggregate(G, A)` | `HashAggregateExec`, `StreamAggregateExec` | Unsorted input → HashAggregate; input already sorted by `G` → O(1)-memory StreamAggregate |
+| `Sort(k)` + `Limit(n)` | `SortExec` vs `TopKExec` (bounded heap) | `Sort + Limit 10` collapses into `O(N log 10)` `TopKExec` instead of `O(N log N)` full sort |
+
+## Physical properties and enforcers
+
+Physical operators do not just declare their algorithm—they declare **required input properties** and **output properties**:
+
+1. **Ordering (`SortOrder`)**: `SortMergeJoinExec` and `StreamAggregateExec` require inputs sorted on the join/group key. If a child does not already provide that ordering, the planner inserts a **`SortExec` enforcer**. If the child is *already* sorted (e.g., from a clustered Parquet file or upstream sort), zero `SortExec` is inserted!
+2. **Partitioning (`Distribution`)**: a partitioned `HashJoinExec` requires both inputs to be hash-partitioned on the exact same join key (or one side broadcast to every partition). If not satisfied, the planner inserts a **`RepartitionExec` / `Exchange` enforcer**.
+
+## Interactive lab: Logical join → physical algorithm & property enforcer
+
+Adjust left/right row counts and toggle whether inputs are pre-sorted to see how the physical planner picks `HashJoinExec` (selecting the smaller build side) vs. zero-sort streaming `SortMergeJoinExec`.
+
+<LogicalToPhysicalLab />
+
+<Aside type="note" title="Physical plans are executable trees with runtime state">
+Unlike immutable logical plans, physical plan nodes hold concrete Arrow schemas, compiled physical expressions, memory-pool handles, metrics counters (`output_rows`, `elapsed_compute`), and partition counts—ready to spawn streams or tasks immediately.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why does a single logical <code>Join</code> node map to multiple distinct physical operators?</summary>
+Because no single join algorithm is optimal for every input: hash join excels on unsorted equi-joins, sort-merge join avoids hash-table memory when inputs are already sorted, and nested-loop join handles arbitrary non-equi predicates.
+</details>
+
+<details>
+<summary>2. What is a physical property enforcer?</summary>
+An operator (like <code>SortExec</code> or <code>RepartitionExec</code>) inserted automatically by the physical planner when a parent operator requires an input ordering or partitioning that its child does not naturally produce.
+</details>
+
+<details>
+<summary>3. Why should the physical planner place the smaller input on the build side of a <code>HashJoinExec</code>?</summary>
+The build side must be materialized in an in-memory hash table before probing begins. Building on the smaller input minimizes RAM usage, avoids spilling to disk, and keeps the hash table inside L2/L3 CPU cache.
+</details>
+
+<details>
+<summary>4. When can <code>Aggregate(group=[region])</code> execute with <code>O(1)</code> memory instead of a hash table?</summary>
+When its input is already sorted (or clustered) on <code>region</code>, allowing a streaming <code>StreamAggregateExec</code> to emit each group as soon as the key changes.
+</details>
+
+<details>
+<summary>5. Why do engines fuse <code>Sort(k) + Limit(10)</code> into a single physical <code>TopKExec</code> operator?</summary>
+Maintaining a 10-element priority heap takes <code>O(N log 10)</code> time and <code>O(10)</code> memory, whereas materializing and sorting all <code>N</code> rows first takes <code>O(N log N)</code> time and <code>O(N)</code> memory.
+</details>
+
+## Further reading
+
+- Goetz Graefe, *The Cascades Framework for Query Optimization* (IEEE Data Engineering Bulletin, 1995) — formalizes physical properties and enforcers.
+- Apache DataFusion `datafusion/physical-optimizer/src/enforce_sorting.rs` and `enforce_distribution.rs` — real-world Rust property enforcers.
+- `lab/crates/m05-execution/src/lib.rs` — executable physical operator models in Rust.

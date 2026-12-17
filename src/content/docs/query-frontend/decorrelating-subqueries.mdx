@@ -2,15 +2,102 @@
 title: "Decorrelating subqueries"
 description: "Turning correlated subqueries into joins and aggregates, including the general unnesting approach for arbitrary queries."
 level: A
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import DecorrelationStepper from '@components/visuals/frontend/DecorrelationStepper.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="decorrelating-subqueries" />
+<ArticleMeta module="04" slug="decorrelating-subqueries" minutes={15} lab="m04-frontend/src/lib.rs" />
+
+A correlated subquery references columns from an enclosing query block. Executed literally, it forces a nested loop: for every outer tuple `r ∈ R`, re-execute the entire inner query plan `S(r)`. On a 1,000,000-row outer table and a 1,000,000-row inner table, that is `10^12` tuple inspections—a query that never finishes.
+
+**Subquery decorrelation (unnesting)** rewrites correlated subqueries into set-oriented joins and grouped aggregates so the engine executes in `O(|R| + |S|)` instead of `O(|R| × |S|)`.
+
+## The question
+
+How does general subquery unnesting eliminate arbitrary correlations—including aggregations, outer joins, and `LIMIT`—without falling into the classic `COUNT(*)` bug?
+
+## The classic `COUNT(*)` bug (Kim 1982)
+
+Early pattern-matching unnesters rewrote:
+```sql
+SELECT d.name
+FROM departments d
+WHERE d.budget > (SELECT COUNT(*) FROM employees e WHERE e.dept_id = d.id);
+```
+into an `InnerJoin` with a grouped aggregate:
+```sql
+-- WRONG when a department has ZERO employees!
+SELECT d.name
+FROM departments d
+JOIN (SELECT dept_id, COUNT(*) AS cnt FROM employees GROUP BY dept_id) e
+  ON d.id = e.dept_id
+WHERE d.budget > e.cnt;
+```
+For a department with **0 employees**, the correlated subquery returns `0`, and `d.budget > 0` is `TRUE`. The `InnerJoin` drops that department completely! Even a naive `LeftOuterJoin` yields `NULL` instead of `0` unless you wrap `COUNT` with `COALESCE(e.cnt, 0)` (or count a non-null right-hand column `COUNT(e.dept_id)` after a `LeftOuterJoin`).
+
+## General unnesting (Neumann & Kemper, BTW 2015)
+
+Instead of fragile special-case pattern rules, modern analytical engines (HyPer, Umbra, DuckDB, DataFusion) use **Neumann & Kemper's general unnesting algorithm** over the Dependent Join (`Apply`) operator:
+
+1. **Deduplicate the outer correlation keys**: extract the domain `D = Distinct(π_{corr_keys}(R))` once.
+2. **Push `DependentJoin(D, S)` down through every operator inside `S`**:
+   - **Through `Filter(p, X)`**: `D ⋈_dep σ_p(X)` → `σ_p(D ⋈_dep X)`.
+   - **Through `Projection(e, X)`**: keep `D`'s columns alongside `e`.
+   - **Through `Aggregate(G, A, X)`**: push `D` underneath and add `D`'s keys to `GROUP BY`, using a **Left Outer Join** with `D` so empty groups survive (fixing the `COUNT(*)` bug automatically—`COUNT(x)` returns `0`, `SUM(x)` returns `NULL`).
+   - **Through `Join(X, Y)`**: push `D` into whichever branch(es) reference outer columns.
+3. **Eliminate `Apply` at the leaves**: once the inner leaf no longer depends on `D`, `DependentJoin(D, Leaf)` becomes a plain `CrossProduct` or `HashJoin` (using `IS NOT DISTINCT FROM` so `NULL` correlation keys match!).
+4. **Join back to `R`**: replace the original `Apply` with a normal `HashJoin` (or `LeftMarkJoin` for `IN`/`NOT IN`/`EXISTS`) between `R` and the unnested inner result on `corr_keys`.
+
+<Aside type="caution" title="Why equality on correlation keys must use IS NOT DISTINCT FROM">
+If `orders.region` can be `NULL`, a standard `=` join drops `NULL = NULL` because `NULL = NULL` evaluates to `UNKNOWN`. General unnesting joins `R` back to `D` with **null-safe equality (`IS NOT DISTINCT FROM`)** so outer rows with `NULL` keys still receive their unnested result.
+</Aside>
+
+## Interactive lab: Neumann & Kemper decorrelation stepper
+
+Step through the 4 phases of general unnesting on a correlated `AVG(amount)` query to see `Apply`, domain extraction `D`, and the final `O(N)` `HashJoin`.
+
+<DecorrelationStepper />
+
+## When decorrelation must be careful
+
+- **Side-effecting or volatile functions** (`RANDOM()`, `NEXTVAL()`): pulling a volatile expression out of a correlated loop changes how many times it executes. Unnesters mark volatile expressions as non-decorrelatable.
+- **`LIMIT 1` correlated subqueries**: unnesting `ORDER BY ts DESC LIMIT 1` per outer key lowers into a `ROW_NUMBER() OVER (PARTITION BY corr_key ORDER BY ts DESC) = 1` window filter—often dramatically faster than nested-loop probes.
+
+## Check yourself
+
+<details>
+<summary>1. Why does rewriting a correlated <code>COUNT(*)</code> subquery into an <code>InnerJoin</code> with <code>GROUP BY</code> produce wrong answers?</summary>
+Outer rows that have zero matching inner rows evaluate <code>COUNT(*)</code> to <code>0</code> in the original correlated query, whereas an <code>InnerJoin</code> with a grouped inner table drops those outer rows entirely.
+</details>
+
+<details>
+<summary>2. What role does the domain relation <code>D = Distinct(corr_keys)</code> play in Neumann &amp; Kemper's algorithm?</summary>
+It deduplicates the set of correlated parameter values coming from the outer query so the inner plan is evaluated once per distinct key (via set-oriented joins/aggregates) instead of once per outer row, and lets empty groups survive via <code>LeftOuterJoin</code>.
+</details>
+
+<details>
+<summary>3. Why must the final join back to the outer relation use <code>IS NOT DISTINCT FROM</code> instead of <code>=</code>?</summary>
+If a correlation key is <code>NULL</code>, SQL's <code>=</code> evaluates <code>NULL = NULL</code> as <code>UNKNOWN</code> and drops the row. Null-safe equality ensures outer rows with <code>NULL</code> correlation keys still join with their corresponding unnested result.
+</details>
+
+<details>
+<summary>4. How can a correlated subquery containing <code>ORDER BY ts DESC LIMIT 1</code> be decorrelated?</summary>
+By replacing the per-row <code>LIMIT 1</code> with a partitioned window function <code>ROW_NUMBER() OVER (PARTITION BY corr_key ORDER BY ts DESC)</code> filtered to <code>rn = 1</code>, then joining on <code>corr_key</code>.
+</details>
+
+<details>
+<summary>5. Why do engines refuse to decorrelate a subquery containing <code>RANDOM()</code>?</summary>
+Because <code>RANDOM()</code> is volatile: evaluating it once per distinct key in <code>D</code> instead of once per outer row in <code>R</code> changes the observable output distribution.
+</details>
+
+## Further reading
+
+- Thomas Neumann & Alfons Kemper, *Unnesting Arbitrary Queries* (BTW 2015) — the complete general decorrelation calculus.
+- Won Kim, *On Optimizing an SQL-like Nested Query* (ACM TODS, 1982) & Richard Ganski, Harry Wong, *Optimization of Nested SQL Queries Revisited* (SIGMOD 1987) — discovery and resolution of the `COUNT(*)` bug.
+- DuckDB `src/optimizer/unnest_rewriter.cpp` — production C++ implementation of `LogicalDelimGet` / `LogicalDelimJoin`.

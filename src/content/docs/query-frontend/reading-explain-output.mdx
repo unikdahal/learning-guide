@@ -2,15 +2,88 @@
 title: "Reading EXPLAIN output"
 description: "EXPLAIN and EXPLAIN ANALYZE in DuckDB, DataFusion, Spark and Trino, and what each tells you."
 level: B
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ExplainReaderLab from '@components/visuals/frontend/ExplainReaderLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="reading-explain-output" />
+<ArticleMeta module="04" slug="reading-explain-output" minutes={12} lab="m04-frontend/src/lib.rs" />
+
+When a query takes 45 seconds instead of 400 milliseconds, guessing at SQL rewrites wastes hours. Every serious query engine exposes its internal plan through **`EXPLAIN`** (what the optimizer *plans* to run) and **`EXPLAIN ANALYZE`** (what the engine *actually* ran, annotated with real row counts, timings, memory, and I/O).
+
+Learning to read `EXPLAIN` output fluently is the single highest-leverage debugging skill in query engineering.
+
+## The question
+
+How do you read `EXPLAIN` and `EXPLAIN ANALYZE` across DuckDB, DataFusion, Spark, and Trino—and which 4 numbers immediately expose almost every performance bug?
+
+## `EXPLAIN` vs. `EXPLAIN ANALYZE`
+
+- **`EXPLAIN`**: runs parser → binder → optimizer → physical planner, then prints the tree **without executing the query**. Shows logical vs. physical operators, join algorithms, pushdowns, and *estimated* row counts.
+- **`EXPLAIN ANALYZE`**: actually executes the query (careful with `INSERT`/`DELETE`!) and instruments every physical operator with **actual rows emitted, elapsed wall/CPU time, bytes spilled, and files/row-groups pruned**.
+
+## How the 4 major engines format `EXPLAIN`
+
+| Engine | Command for full breakdown | Key things to check first |
+| --- | --- | --- |
+| **DuckDB** | `EXPLAIN ANALYZE SELECT ...` | Top-down box tree; compare `EC` (estimated cardinality) vs actual row count and per-operator `Timing`. |
+| **DataFusion** | `EXPLAIN ANALYZE VERBOSE SELECT ...` | Shows `logical_plan` → `optimized_logical_plan` → `physical_plan`; metrics show `output_rows`, `elapsed_compute`, `row_groups_pruned`. |
+| **Apache Spark** | `df.explain("formatted")` / Spark UI SQL tab | Shows `AdaptiveSparkPlan` (`BroadcastHashJoin` vs `SortMergeJoin`), `Exchange` shuffles, and `WholeStageCodegen` blocks. |
+| **Trino** | `EXPLAIN (TYPE DISTRIBUTED)` / `EXPLAIN ANALYZE` | Shows `Fragment` stages, `RemoteExchange` (`REPARTITION` vs `REPLICATE`), and per-stage CPU/skew histograms. |
+
+## The 4-point diagnostic checklist
+
+Whenever you open an `EXPLAIN ANALYZE` plan, read **bottom-up from the leaves (scans)** and check these four signals:
+
+1. **Estimated vs. Actual cardinality (`est` vs `act`)**: an order-of-magnitude gap (e.g., `est=500`, `act=520,000`) almost always means stale statistics or correlated predicates—causing the optimizer to put the huge table on the hash-join build side or pick a Broadcast join that OOMs.
+2. **Predicate & projection pushdown at the scan**: is `Filter` pushed *inside* `ParquetExec` (with `row_groups_pruned > 0`), or sitting above the scan because a `CAST()` or UDF blocked pruning?
+3. **Join algorithm & build side**: is the smaller side on the hash build side? Did an inequality or missing join condition accidentally fall back to a `NestedLoopJoin` / `CrossJoin`?
+4. **Exchange shuffles & skew**: how many `Exchange` / `RepartitionExec` boundaries exist, and is `max_task_time >> median_task_time` (indicating hot-key skew)?
+
+## Interactive lab: `EXPLAIN ANALYZE` bottleneck diagnostic lab
+
+Inspect three classic production query profiles—a 1,000× cardinality misestimate, a `CAST()` blocking Parquet row-group pruning, and a skewed hash exchange—to practice spotting root causes in seconds.
+
+<ExplainReaderLab />
+
+<Aside type="tip" title="Read EXPLAIN trees bottom-up, left-to-right">
+Data flows from the leaf `TableScan` / `ParquetExec` nodes upward to the root `Limit` / `Projection`. A slow operator at the top of the tree is often innocent—the true culprit is frequently a leaf scan that failed to prune 99% of files or a join below it that multiplied row count by 100×.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. What is the critical difference between <code>EXPLAIN</code> and <code>EXPLAIN ANALYZE</code>?</summary>
+<code>EXPLAIN</code> only plans the query and prints estimated costs/cardinalities without running it. <code>EXPLAIN ANALYZE</code> actually executes the query and reports measured row counts, timings, pruning counts, and spill metrics at every operator.
+</details>
+
+<details>
+<summary>2. You see <code>HashJoin (est=400, act=800,000)</code> in an <code>EXPLAIN ANALYZE</code> plan. What is the most likely root cause?</summary>
+Stale table statistics or correlated filter predicates (where the optimizer assumes independence and multiplies selectivities), leading to a massive cardinality underestimate and potentially putting the wrong table on the build side.
+</details>
+
+<details>
+<summary>3. In DataFusion's <code>EXPLAIN ANALYZE</code>, you see <code>ParquetExec</code> scanning <code>128/128</code> row groups with a <code>Filter(CAST(ts AS DATE) &gt;= ...)</code> sitting directly above it. Why were zero row groups pruned?</summary>
+Wrapping the column in <code>CAST()</code> prevents the engine from comparing the predicate directly against Parquet's native min/max column statistics, defeating row-group pruning.
+</details>
+
+<details>
+<summary>4. What does <code>max_task_time = 8.4s, median_task_time = 95ms</code> right above a hash <code>Exchange</code> indicate?</summary>
+Severe partition/key skew: a tiny number of hot keys (often <code>NULL</code> or a sentinel ID) hashed to one partition, leaving 63 other worker tasks idle while one task processes most of the data.
+</details>
+
+<details>
+<summary>5. Why is DataFusion's <code>EXPLAIN VERBOSE</code> useful when debugging an optimizer rule?</summary>
+<code>EXPLAIN VERBOSE</code> prints the plan after every individual logical and physical optimizer pass, letting you pinpoint the exact rule that failed to push down a predicate or rewrote a join unexpectedly.
+</details>
+
+## Further reading
+
+- DuckDB Documentation, *Profiling & EXPLAIN ANALYZE* — detailed reference for DuckDB's operator timing tree and JSON profiler.
+- Apache DataFusion User Guide, *Reading Explain Plans* — guide to `EXPLAIN`, `EXPLAIN VERBOSE`, and `EXPLAIN ANALYZE` metrics.
+- Apache Spark SQL Performance Tuning Guide — reading `AdaptiveSparkPlan` and `WholeStageCodegen` plans.

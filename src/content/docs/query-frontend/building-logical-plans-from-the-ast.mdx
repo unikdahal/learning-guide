@@ -2,15 +2,104 @@
 title: "Building logical plans from the AST"
 description: "Walking the AST to emit plan nodes in the right order, including GROUP BY, HAVING and ORDER BY by alias."
 level: I
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import AstToPlanStepper from '@components/visuals/frontend/AstToPlanStepper.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="building-logical-plans-from-the-ast" />
+<ArticleMeta module="04" slug="building-logical-plans-from-the-ast" minutes={13} lab="m04-frontend/src/lib.rs" />
+
+SQL queries are written top-to-bottom starting with `SELECT`, yet a relational plan executes bottom-to-top starting with `FROM`. Lowering an AST into a logical plan is the choreography that resolves that inversion—wrapping each clause around the previous plan node in the exact order that makes SQL's scoping rules work.
+
+## The question
+
+In what exact sequence does a SQL planner walk a `SELECT` AST to build a logical plan tree, and how does it handle aggregates hidden inside `SELECT`/`HAVING` and aliases referenced by `ORDER BY`?
+
+## The 7-step bottom-up lowering sequence
+
+Given a `Select` AST node, the planner builds `plan: LogicalPlan` incrementally from the leaves up:
+
+1. **`FROM` / `JOIN` → `TableScan` + `Join` tree**: resolves every base table, CTE, or derived subquery and connects them left-deep via `Join` nodes. (If `FROM` is omitted, as in `SELECT 1 + 1`, emits a 1-row `EmptyRelation`.)
+2. **`WHERE` → `Filter(plan, pred)`**: binds the predicate against the `FROM` schema. **Rejects any aggregate or window function** inside `WHERE`. Because `Projection` has not been built yet, `SELECT` aliases are invisible here.
+3. **`GROUP BY` + aggregate extraction → `Aggregate(plan, group_exprs, aggr_exprs)`**: scans `SELECT`, `HAVING`, and `ORDER BY` for aggregate calls (`SUM`, `COUNT`, `AVG`). Even if there is no `GROUP BY` clause, finding any aggregate triggers a global `Aggregate(group=[], aggr=[...])`!
+4. **`HAVING` → `Filter(plan, having_pred)`**: rewrites aggregate expressions in `HAVING` to reference the columns produced by Step 3, then wraps `Aggregate` in a normal `Filter`.
+5. **Window functions (`OVER (...)`) → `Window(plan, window_exprs)`**: if any expression contains `OVER (...)`, inserts a `Window` operator *above* `HAVING` and *below* final `Projection` (which is why window functions cannot appear in `WHERE` or `HAVING`, and why dialects like DuckDB/Snowflake add `QUALIFY` as a `Filter` above `Window`).
+6. **`SELECT` (+ `DISTINCT`) → `Projection(plan, proj_exprs)` (+ `Distinct`)**: materializes final output expressions and binds user-facing output aliases (`AS total`).
+7. **`ORDER BY` + `LIMIT` / `OFFSET` → `Sort` → `Limit`**: binds sort keys against `SELECT` aliases (and input columns if sorting by an unprojected column), wraps in `Sort`, and caps the ordered stream with `Limit`.
+
+## Interactive lab: Clause-by-clause AST → Logical Plan lowering stepper
+
+Step through all 7 lowering phases on a single multi-clause query to watch the logical plan tree grow bottom-up and see exactly which columns and aliases are visible at each phase.
+
+<AstToPlanStepper />
+
+## Two subtle lowering cases every planner must get right
+
+### Case 1: `ORDER BY` on a column NOT in `SELECT`
+
+Consider:
+```sql
+SELECT name FROM customers ORDER BY created_at DESC LIMIT 5;
+```
+If the planner naively built `Projection(name)` *before* `Sort(created_at DESC)`, then `created_at` would already be dropped from the schema before `Sort` could see it!
+
+Production planners solve this in one of two ways:
+- **Carry-and-strip projection**: include `created_at` in an inner `Projection(name, created_at)`, apply `Sort(created_at DESC)` and `Limit(5)`, then wrap a final `Projection(name)` on top to strip the hidden sort key.
+- **Alias-aware pre-projection sort**: evaluate `SELECT` alias expressions below `Sort` while keeping base columns visible, then project final output columns above `Sort` (only invalid when `SELECT DISTINCT` is present, because sorting by a non-distinct column is ambiguous!).
+
+### Case 2: Complex expressions wrapping aggregates in `SELECT`
+
+Consider:
+```sql
+SELECT region, SUM(amount) / COUNT(*) AS avg_order
+FROM orders
+GROUP BY region;
+```
+The `Aggregate` operator only computes raw aggregates (`SUM(amount) AS __agg0`, `COUNT(*) AS __agg1`). The planner **splits** `SUM(amount) / COUNT(*)` across two operators:
+
+1. `Aggregate(group=[region], aggr=[SUM(amount) AS __agg0, COUNT(*) AS __agg1])`
+2. `Projection(region, __agg0 / __agg1 AS avg_order)`
+
+The same rewrite turns `HAVING SUM(amount) > 100` into `Filter(__agg0 > 100)`—avoiding recomputing `SUM(amount)` twice!
+
+<Aside type="note" title="Why GROUP BY alias works in PostgreSQL and DuckDB but WHERE alias does not">
+Standard SQL strictly forbids referencing `SELECT` aliases in `WHERE`, `GROUP BY`, and `HAVING`. PostgreSQL, DuckDB, and BigQuery relax this for `GROUP BY` and `ORDER BY` (rewriting the alias back to its underlying expression or output slot), while still rejecting `WHERE alias` so row filtering cannot accidentally depend on post-aggregation expressions.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why does <code>SELECT amount * 2 AS doubled FROM orders WHERE doubled &gt; 10</code> fail in standard SQL?</summary>
+Because <code>WHERE</code> is lowered into a <code>Filter</code> right above <code>FROM</code> (Step 2), before <code>SELECT</code> is lowered into a <code>Projection</code> (Step 6). The alias <code>doubled</code> does not exist in scope when <code>WHERE</code> is bound.
+</details>
+
+<details>
+<summary>2. How does a planner lower <code>SELECT region, SUM(amount) + 10 AS adj FROM orders GROUP BY region</code> without putting <code>+ 10</code> inside the <code>Aggregate</code> node?</summary>
+It extracts <code>SUM(amount)</code> as an internal aggregate output (e.g. <code>__agg0</code>) on the <code>Aggregate</code> node, then rewrites the <code>SELECT</code> expression into <code>Projection(region, __agg0 + 10 AS adj)</code> directly above it.
+</details>
+
+<details>
+<summary>3. How can <code>SELECT name FROM customers ORDER BY created_at DESC</code> succeed if <code>Projection</code> runs before <code>Sort</code>?</summary>
+The planner either keeps <code>created_at</code> alive as a hidden column through <code>Sort</code> and strips it in a tiny final <code>Projection(name)</code> above <code>Sort</code>, or binds <code>Sort</code> against the pre-projection schema when <code>DISTINCT</code> is not used.
+</details>
+
+<details>
+<summary>4. Why are window functions forbidden in <code>WHERE</code> and <code>HAVING</code>, and where does a <code>Window</code> operator sit in the lowered plan?</summary>
+Window functions operate on the post-filter, post-aggregation result set, so the <code>Window</code> node sits above <code>Aggregate</code> and <code>HAVING</code> (and below final <code>Projection</code>). Filtering on window results requires a wrapping subquery/CTE or a dialect <code>QUALIFY</code> filter placed above <code>Window</code>.
+</details>
+
+<details>
+<summary>5. Why is <code>SELECT DISTINCT name FROM customers ORDER BY created_at</code> rejected by SQL planners?</summary>
+Because <code>DISTINCT</code> collapses multiple rows with the same <code>name</code> (and potentially different <code>created_at</code> timestamps) into a single row, making the sort order by <code>created_at</code> undefined.
+</details>
+
+## Further reading
+
+- Apache DataFusion `datafusion-sql/src/select.rs` — readable, production Rust implementation of the exact 7-step `select_to_plan` lowering pipeline.
+- DuckDB `src/planner/binder/query_node/bind_select_node.cpp` — shows how DuckDB lowers `GROUP BY ALL`, `HAVING`, `QUALIFY`, and `ORDER BY` aliases.
+- PostgreSQL Documentation, *SELECT — Logical Processing Order of Clauses*.

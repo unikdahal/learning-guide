@@ -2,15 +2,82 @@
 title: "Vectorized expression kernels"
 description: "Kernels that run one operation over a whole array, and composing them to evaluate a tree."
 level: I
-status: planned
+status: published
 module: "06"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import VectorKernelLab from '@components/visuals/expressions/VectorKernelLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="06" slug="vectorized-expression-kernels" />
+<ArticleMeta module="06" slug="vectorized-expression-kernels" minutes={12} lab="m06-expressions/src/lib.rs" />
+
+Recursive per-row expression evaluation calls `eval()` millions of times per query. **Vectorized expression evaluation** flips the loop inside out: instead of walking the expression tree inside a `for row in rows` loop, we walk the expression tree **once per batch** (`RecordBatch` / `DataChunk`) and run a tight array **kernel** at each node.
+
+## The question
+
+How do vectorized expression kernels compose to evaluate arbitrary expression trees, and how do they stay fast when mixing arrays, scalar constants, and validity bitmaps?
+
+## Composing kernels bottom-up
+
+Every node in a physical expression tree implements one method:
+```rust
+fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue>;
+```
+where `ColumnarValue` is either an `ArrayRef` (length `N`) or a `ScalarValue` (a single constant).
+
+For `(a * b) + c` on a 2,048-row batch:
+1. `Col(a)` returns a zero-copy `Arc` reference to column `a`'s buffer.
+2. `Col(b)` returns a zero-copy `Arc` reference to column `b`.
+3. `Mul` runs **`mul_i64_kernel(a, b) -> tmp`** in one tight SIMD loop (`for i in 0..2048 { tmp[i] = a[i] * b[i]; }`) and combines validity bitmaps with a single bitwise `AND` (`valid_out[w] = valid_a[w] & valid_b[w]`).
+4. `Add` runs **`add_i64_kernel(tmp, c) -> out`** in a second SIMD loop.
+
+Total tree walks for 2,048 rows: **1** (instead of 2,048).
+
+## Interactive lab: Vectorized expression kernel composer
+
+Scale `b` to trace whole-array kernel composition on `a * b + c` and compare kernel call count against recursive per-row evaluation.
+
+<VectorKernelLab />
+
+## Avoiding wasted allocations with `ColumnarValue::Scalar`
+
+If a user writes `amount * 2 + 10`, materializing an array of 2,048 copies of `2` wastes memory bandwidth. Returning `ColumnarValue::Scalar(2)` lets the `Mul` kernel dispatch to `mul_scalar_i64(amount, 2)`—loading `2` into a single SIMD register once and multiplying every lane of `amount` against it.
+
+<Aside type="tip" title="Bitwise NULL propagation in 1 cycle per 64 rows">
+Because Arrow stores nullability in a dense 1-bit-per-row validity bitmap (`u64` words), computing the output null mask for `a + b` or `a * b` does not even need a per-row `if` check—it is just `out_valid[w] = a_valid[w] & b_valid[w]`, resolving **64 rows in a single CPU instruction**!
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. How does vectorized expression evaluation reduce tree-dispatch overhead by 2,048×?</summary>
+It walks the expression tree once per 2,048-row batch instead of once per row, delegating each operator node to a tight array kernel loop over contiguous slices.
+</details>
+
+<details>
+<summary>2. How does a vectorized <code>add</code> kernel propagate SQL <code>NULL</code>s across 64 rows in a single CPU instruction?</summary>
+By computing the bitwise <code>AND</code> of the two 64-bit validity-bitmap words (<code>a_valid[w] &amp; b_valid[w]</code>) separately from the value-array SIMD addition loop.
+</details>
+
+<details>
+<summary>3. Why do engines return <code>ColumnarValue::Scalar</code> for literals like <code>10</code> instead of allocating a full-length array?</summary>
+A scalar can be broadcast directly into a SIMD register once, avoiding heap allocation and memory-bandwidth traffic for a constant array.
+</details>
+
+<details>
+<summary>4. What is the main cost that pure vectorized kernels still pay on deep expressions like <code>((a + b) * c) - (d / e)</code>?</summary>
+Each intermediate kernel allocates and writes a temporary vector (staying in L1/L2 cache when batch sizes are ~2,048), whereas a fused/compiled loop keeps intermediate values purely in CPU registers.
+</details>
+
+<details>
+<summary>5. Why must a vectorized integer division kernel sanitize <code>NULL</code> lanes before running a branchless SIMD divide loop?</summary>
+In Arrow, the value slot of a <code>NULL</code> element can contain arbitrary bytes—including <code>0</code>! Dividing blindly over all lanes without replacing null divisors with <code>1</code> would trigger a CPU divide-by-zero trap (<code>SIGFPE</code>) on a row that is supposed to be <code>NULL</code>.
+</details>
+
+## Further reading
+
+- Apache Arrow `arrow-rs` (`arrow-arith` & `arrow-ord`) — production Rust vectorized kernels.
+- Apache DataFusion `datafusion-physical-expr` — `PhysicalExpr::evaluate(&RecordBatch) -> ColumnarValue`.

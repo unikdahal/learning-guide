@@ -2,15 +2,76 @@
 title: "Predicate pushdown"
 description: "Moving filters into the scan, what can and can't be pushed, and exact vs inexact pushdown."
 level: B
-status: planned
+status: published
 module: "07"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import PredicatePushdownLab from '@components/visuals/scans/PredicatePushdownLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="07" slug="predicate-pushdown" />
+<ArticleMeta module="07" slug="predicate-pushdown" minutes={12} lab="m07-scans/src/lib.rs" />
+
+The fastest row your query engine will ever process is the row it **never reads from disk**. **Predicate pushdown** moves `WHERE` filters as close to storage as possible—into table partition manifests, Parquet row-group zone maps, Bloom filters, and page-level `RowFilter`s—so irrelevant megabytes are skipped before decompression.
+
+## The question
+
+Which predicates can be pushed into a columnar scan, which expressions silently block pushdown, and what is the critical difference between **exact** and **inexact** pushdown?
+
+## Exact vs. Inexact pushdown
+
+When an optimizer pushes `WHERE amount > 100` into `ParquetExec`, the scan can respond in one of three ways:
+
+- **Exact pushdown**: the scan guarantees that **100% of rows it emits satisfy the predicate** (for example, a row group whose zone map is `[150, 900]` satisfies `amount > 100` for every row, or the scan applied an exact row-level `RowFilter`). The parent `Filter` node above the scan can be **removed**!
+- **Inexact pushdown**: the scan uses metadata (min/max zone maps, Bloom filters) to **skip guaranteed non-matching row groups**, while surviving row groups may still contain a mix of matching and non-matching rows (`[50, 500]`). The parent `Filter` **must remain above the scan** to filter surviving rows accurately!
+- **Unsupported / Blocked**: the scan cannot evaluate the predicate against single-column statistics (e.g., `CAST(ts_str AS DATE) >= ...`, `LOWER(email) = ...`, `amount + fee > 500`, or volatile UDFs). Zero row groups are pruned!
+
+## Interactive lab: Predicate pushdown classifier
+
+Click common `WHERE` predicates to see whether they qualify for zone-map/Bloom pushdown or get blocked by casts and multi-column expressions.
+
+<PredicatePushdownLab />
+
+## Handling `NULL` and `NaN` safely in pushdown
+
+Two subtle correctness traps every scan pushdown implementation must honor:
+1. **`IS NULL` / `IS NOT NULL`**: a row group with `null_count == 0` can safely be pruned for `WHERE col IS NULL`, and a row group with `null_count == num_rows` can be pruned for `WHERE col IS NOT NULL` or `col > 100`.
+2. **Missing statistics or `NaN` floats**: if a Parquet writer omitted min/max stats (or a float column contains `NaN` without clean min/max ordering), the pruner **must conservatively return `true` (keep the row group)**—never falsely prune valid data!
+
+<Aside type="tip" title="Rewriting predicates to unlock pushdown">
+Optimizers routinely rewrite `WHERE amount + 10 > 110` → `WHERE amount > 100` and `WHERE region IN ('US', 'CA')` → `region >= 'CA' AND region <= 'US'` (or multi-point Bloom/zone-map checks) specifically so the predicate can push into Parquet statistics.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why must the engine keep a <code>Filter</code> operator above <code>ParquetExec</code> when pushdown is <em>inexact</em>?</summary>
+Inexact pushdown (like row-group min/max pruning) only drops blocks guaranteed to contain zero matches. Surviving row groups whose range overlaps the predicate still contain non-matching rows that must be filtered row-by-row.
+</details>
+
+<details>
+<summary>2. What must a zone-map pruner do when a Parquet column chunk has missing min/max statistics?</summary>
+Conservatively keep the row group (return <code>may_overlap = true</code>). Pruning can tolerate false positives (reading an extra row group), but never false negatives (dropping matching rows).
+</details>
+
+<details>
+<summary>3. Why does <code>WHERE CAST(order_date_str AS DATE) &gt;= DATE '2026-01-01'</code> usually fail to prune Parquet row groups?</summary>
+Because wrapping the column in a cast or function hides the raw column value from the single-column min/max comparator (unless the optimizer proves the cast is order-preserving on ISO-8601 strings and rewrites the predicate).
+</details>
+
+<details>
+<summary>4. When can <code>WHERE col IS NULL</code> prune an entire Parquet row group?</summary>
+Whenever the row group's column statistics record <code>null_count == 0</code> (every value in that row group is guaranteed non-null).
+</details>
+
+<details>
+<summary>5. How can an optimizer push <code>WHERE price * 2 &gt; 200</code> into a scan?</summary>
+By algebraically isolating the column on one side (<code>WHERE price &gt; 100</code>) during logical simplification before handing the predicate to the scan pruner.
+</details>
+
+## Further reading
+
+- Apache DataFusion `datafusion-pruning` (`PruningPredicate`) — general Rust framework translating arbitrary SQL predicates into min/max/null-count pruning expressions.
+- `lab/crates/m07-scans/src/lib.rs` — `zone_may_overlap` implementation and unit tests.

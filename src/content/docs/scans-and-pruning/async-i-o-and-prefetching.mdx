@@ -2,15 +2,83 @@
 title: "Async I/O and prefetching"
 description: "Overlapping I/O with compute, read-ahead, and concurrency limits for object storage."
 level: A
-status: planned
+status: published
 module: "07"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import AsyncIoPrefetchLab from '@components/visuals/scans/AsyncIoPrefetchLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="07" slug="async-i-o-and-prefetching" />
+<ArticleMeta module="07" slug="async-i-o-and-prefetching" minutes={12} lab="m07-scans/src/lib.rs" />
+
+Reading a Parquet file from local NVMe takes ~100 microseconds per request. Reading from S3, GCS, or ADLS Gen2 takes **20–60 milliseconds of time-to-first-byte (TTFB)** per HTTP GET! If a scanner reads row group 1, waits 40 ms, decodes it on CPU for 10 ms, then requests row group 2 and waits another 40 ms, **your CPU sits idle 80% of the time**.
+
+**Async I/O and read-ahead prefetching** overlap network latency with CPU decompression/execution so both the network pipe and CPU cores stay saturated simultaneously.
+
+## The question
+
+How do bounded async prefetch pipelines hide cloud object-store latency—and what breaks if you set prefetch concurrency too high?
+
+## Latency hiding via bounded read-ahead
+
+To saturate a 10 Gbps (1.25 GB/s) network link at `40 ms` RTT, Little's Law tells us the required **Bandwidth-Delay Product (BDP)**:
+
+$$\text{In-flight bytes} = \text{Bandwidth} \times \text{RTT} = 1.25\text{ GB/s} \times 0.04\text{ s} = 50\text{ MB}$$
+
+With 2 MB range reads, you need roughly **25 concurrent in-flight HTTP GETs** just to keep the pipe full!
+
+A clean async prefetch scanner runs two decoupled stages connected by a **bounded channel** (capacity `K`, e.g., 4–8 row groups):
+1. **Prefetcher task**: issues up to `C` concurrent async HTTP range GETs ahead of the cursor and pushes raw compressed page buffers into the bounded channel.
+2. **Decoder / Executor task**: pulls ready compressed buffers from the channel, decompresses/decodes into Arrow batches, and feeds downstream operators—never stalling on S3 RTT as long as the channel isn't empty.
+
+## Interactive lab: Object-store async prefetch & concurrency simulator
+
+Adjust in-flight HTTP GET concurrency across 32 cloud range reads (40 ms RTT each) to see how latency hiding scales wall-clock throughput.
+
+<AsyncIoPrefetchLab />
+
+## Why concurrency MUST be bounded
+
+Unbounded prefetching (`join_all` over 500 row groups) causes three production failures:
+1. **Memory explosion (OOM)**: 500 prefetched compressed row groups × 10 MB = **5 GB of raw buffers** sitting in RAM before the executor decodes row group #1!
+2. **S3/ADLS `503 SlowDown` / throttling**: blasting thousands of simultaneous GETs per prefix triggers cloud rate limits and exponential backoff tails.
+3. **Wasted I/O on `LIMIT 10`**: if the query stops after 10 rows, every prefetched megabyte already in flight is wasted bandwidth and egress cost.
+
+<Aside type="tip" title="Smart read-ahead ramps up exponentially">
+Modern object-store readers start with small prefetch depth (`1 → 2 → 4 → 8`) so `LIMIT 10` queries only fetch 1 chunk, while full table scans ramp smoothly up to full BDP concurrency!
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why does a single-threaded synchronous scanner leave the CPU mostly idle when reading from S3 or ADLS Gen2?</summary>
+Each sequential HTTP range request stalls the thread for 20–60 ms of network round-trip latency before bytes arrive, preventing CPU decompression and execution from overlapping with I/O.
+</details>
+
+<details>
+<summary>2. Using Little's Law (Bandwidth-Delay Product), how many megabytes must be in flight to saturate a 1 GB/s link with 50 ms RTT?</summary>
+<code>1,000 MB/s × 0.05 s = 50 MB</code> in flight simultaneously.
+</details>
+
+<details>
+<summary>3. Why must the buffer channel between an async prefetcher and a Parquet decoder have a strict memory/count bound?</summary>
+Without backpressure, a fast network prefetcher will buffer gigabytes of unread compressed chunks in RAM faster than a slower downstream join or aggregate can consume them, causing OOM crashes.
+</details>
+
+<details>
+<summary>4. How does ramping prefetch depth gradually (1 → 2 → 4 → 8) protect <code>LIMIT</code> queries?</summary>
+Short <code>LIMIT</code> queries finish after the first chunk before aggressive prefetching kicks in, avoiding wasted S3 GET requests and egress bytes, while long scans still reach peak concurrency within milliseconds.
+</details>
+
+<details>
+<summary>5. What happens on cloud object storage if a query launches 2,000 simultaneous GET requests against one prefix?</summary>
+Object stores throttle requests with HTTP <code>503 SlowDown</code> / <code>429 Too Many Requests</code>, increasing tail latency via retries and backoff.
+</details>
+
+## Further reading
+
+- Viktor Leis, *Cloud-Native Database Systems & Object Storage I/O* (AnyBlob, VLDB 2023) — sizing concurrency and request sizes on AWS S3.
+- Rust `object_store` crate (`get_ranges`) — production async bounded concurrent range fetching used by DataFusion and Iceberg-Rust.

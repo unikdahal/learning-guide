@@ -2,15 +2,85 @@
 title: "Early vs late materialization"
 description: "When to stitch columns into rows, and how late materialization saves work on selective queries."
 level: I
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 14
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import EarlyVsLateMatLab from '@components/visuals/execution/EarlyVsLateMatLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="early-vs-late-materialization" />
+<ArticleMeta module="05" slug="early-vs-late-materialization" minutes={12} lab="m05-execution/src/lib.rs" />
+
+Suppose a query reads a 20-column Parquet table with 10,000,000 rows:
+```sql
+SELECT user_id, email, address, notes, total
+FROM orders
+WHERE status = 'FRAUD' AND amount > 5000;
+```
+Only 0.5% of rows (50,000 rows) pass the `WHERE` filter. If the scan decodes `email`, `address`, and `notes` (wide variable-length strings!) for all 10,000,000 rows *before* running the filter, **99.5% of your CPU decompression and RAM bandwidth is thrown straight into the trash**.
+
+**Late materialization** flips the order: read and filter *only* the predicate columns first, carry compact passing **row IDs** (or selection vectors), and defer decoding/fetching the wide payload columns until as late as possible.
+
+## The question
+
+How does late materialization save I/O and CPU on selective queries, and at what selectivity threshold does early materialization become faster?
+
+## Early vs. Late materialization step by step
+
+- **Early materialization**: at the scan, read and decompress all referenced columns (`status`, `amount`, `user_id`, `email`, `address`, `notes`, `total`) together into rows or full column batches, then evaluate `Filter` and drop 99.5% of them.
+- **Late materialization** (Abadi et al., SIGMOD 2007; Parquet `RowSelection` in DataFusion/DuckDB):
+  1. Read & decode **only** `status` → produce passing row IDs `sel_1` (say 2% of rows).
+  2. Read **only** the pages/positions of `amount` needed for `sel_1` → narrow to `sel_2` (0.5% of rows).
+  3. Only now fetch & decode `user_id`, `email`, `address`, `notes`, `total` for the surviving `sel_2` positions!
+
+## Interactive lab: Early vs. late materialization bandwidth calculator
+
+Adjust filter selectivity (1% → 100%) and payload column count on 1,000,000 rows to compare bytes read under early vs. late materialization and find the exact crossover point.
+
+<EarlyVsLateMatLab />
+
+## When early materialization wins (the crossover)
+
+Late materialization is not free: looking up sparse row positions inside payload columns requires **random/gather accesses** (and in compressed Parquet pages, if even 1 row per page survives, you may still have to decompress the whole page!).
+
+- **Low selectivity (`< 10–25%` passing) + wide payload columns (strings/structs)**: **Late materialization crushes** early materialization—often 5–20× faster.
+- **High selectivity (`> 50–80%` passing) + narrow fixed-width columns**: random gather overhead and extra row-ID arrays cost more than sequential scan, so **early materialization wins**.
+
+<Aside type="tip" title="Late materialization in Parquet & DuckDB">
+Modern Parquet readers (such as `arrow-rs` `RowFilter` / `RowSelection` in DataFusion) combine Parquet's **Offset Index** with late materialization: if a predicate eliminates every row in pages 4–11 of a row group, the payload columns skip downloading and decompressing pages 4–11 completely!
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why does late materialization yield its biggest speedups when a query selects wide <code>VARCHAR</code> columns alongside a selective integer filter?</summary>
+Evaluating the compact integer filter first eliminates most rows before the engine ever decompresses, decodes, or allocates memory for the expensive variable-length string columns.
+</details>
+
+<details>
+<summary>2. What intermediate representation does a late-materialization pipeline pass between filter stages instead of full tuples?</summary>
+Compact <strong>row IDs</strong> (position lists / selection vectors / bitmaps) identifying only the surviving row offsets.
+</details>
+
+<details>
+<summary>3. Why can late materialization actually be slower than early materialization when 95% of rows pass the filter?</summary>
+At 95% selectivity, almost every payload value and compressed page must be decoded anyway—so maintaining row-ID lists and performing indexed gather lookups adds overhead without skipping meaningful I/O or decompression.
+</details>
+
+<details>
+<summary>4. How does a Parquet Offset Index make late materialization even more effective on cloud object stores?</summary>
+By mapping surviving row ranges directly to specific Parquet data pages, allowing the reader to issue smaller HTTP range requests and skip downloading/decompressing payload pages that contain zero passing rows.
+</details>
+
+<details>
+<summary>5. Beyond scans, where else does late materialization help inside a query plan?</summary>
+In <strong>Top-K sorting</strong> (<code>ORDER BY score DESC LIMIT 10</code>): sorting only <code>(score, row_id)</code> pairs and fetching wide payload columns for just the final 10 winning row IDs avoids shuffling megabytes of strings during the sort.
+</details>
+
+## Further reading
+
+- Daniel J. Abadi, Daniel S. Myers, David J. DeWitt, Samuel R. Madden, *Materialization Strategies in a Column-Oriented DBMS* (ICDE 2007) — the foundational analysis of early vs. late materialization.
+- Apache Arrow `arrow-rs` Parquet `RowFilter` & `RowSelection` documentation — production late materialization over Parquet pages.

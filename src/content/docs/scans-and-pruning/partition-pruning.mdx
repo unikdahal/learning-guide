@@ -2,15 +2,79 @@
 title: "Partition pruning"
 description: "Directory and metadata partitioning, pruning by partition values, and the trap of over-partitioning."
 level: I
-status: planned
+status: published
 module: "07"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import PartitionPruningLab from '@components/visuals/scans/PartitionPruningLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="07" slug="partition-pruning" />
+<ArticleMeta module="07" slug="partition-pruning" minutes={12} lab="m07-scans/src/lib.rs" />
+
+Row-group pruning skips blocks *inside* a Parquet file—which still requires opening the file and reading its footer. **Partition pruning** works one level higher: it eliminates **entire directories and files before a single Parquet footer is ever opened**.
+
+## The question
+
+How do Hive-style directory partitioning and Iceberg/Delta metadata partitioning prune files, and why does over-partitioning silently destroy query performance?
+
+## Hive directory partitioning vs. Lakehouse hidden partitioning
+
+- **Hive-style directory partitioning** (`s3://bucket/orders/dt=2026-12-17/region=US/part-0.parquet`):
+  - The partition column values (`dt`, `region`) live in the **directory path**, not even repeated inside the Parquet file.
+  - A query with `WHERE dt = '2026-12-17'` skips listing and opening the other 364 day directories!
+  - **Big weakness**: users must filter on the *exact* physical partition column (`dt`). Filtering on `WHERE event_ts >= '2026-12-17 00:00:00'` **cannot prune** Hive `dt=` directories unless the user manually adds a redundant `AND dt >= '2026-12-17'` predicate!
+- **Metadata / Hidden partitioning (Apache Iceberg / Delta Liquid Clustering)**:
+  - Stores partition transforms (`days(event_ts)`) and per-file min/max bounds inside compact Avro/Parquet **manifest files**—zero slow S3 `LIST` calls!
+  - The planner automatically maps `WHERE event_ts >= '2026-12-17 00:00:00'` to `days(event_ts) >= 2026-12-17`, pruning manifests and files transparently.
+
+## Interactive lab: Partition pruning & over-partitioning small-files lab
+
+Adjust queried days and toggle hourly over-partitioning on a 1-year table to compare file-pruning gains against the small-files metadata explosion.
+
+<PartitionPruningLab />
+
+## The over-partitioning trap (the small-files problem)
+
+Partitioning by `(year, month, day, hour, country, tenant_id)` sounds great in theory—until a 10 GB table shatters into **500,000 tiny 20 KB Parquet files**:
+- S3 `LIST` and footer fetches take **longer than scanning the actual data**.
+- Parquet dictionary and ZSTD compression ratios collapse because each file holds only a few hundred rows.
+- Every query hitting a 30-day window opens tens of thousands of tiny files.
+
+<Aside type="tip" title="Rule of thumb for healthy partitions">
+Target **128 MB to 1 GB per Parquet file** inside each partition. If a partition holds less than ~100 MB of data, coarsen the partition key (e.g., daily or monthly instead of hourly) and rely on **sorting + Parquet row-group min/max pruning** for finer-grained filtering inside those large files.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why is partition pruning even faster than Parquet row-group pruning?</summary>
+Partition pruning eliminates entire files at the directory or manifest level before the engine ever issues a network GET to open those Parquet files or read their footers.
+</details>
+
+<details>
+<summary>2. Why does filtering on <code>WHERE event_ts &gt;= '2026-12-01'</code> fail to prune Hive-style <code>dt=YYYY-MM-DD/</code> partitions?</summary>
+Hive partitioning has no declared transform linking <code>event_ts</code> to the separate string column <code>dt</code>; the user must explicitly filter on <code>dt</code> (unlike Iceberg hidden partitioning, which knows <code>dt = days(event_ts)</code>).
+</details>
+
+<details>
+<summary>3. What are two ways over-partitioning (creating thousands of 50 KB files) hurts analytical performance?</summary>
+It explodes metadata listing/footer-fetch latency (one HTTP GET per file) and destroys Parquet compression/dictionary efficiency because each tiny file has too few rows per row group.
+</details>
+
+<details>
+<summary>4. How does Apache Iceberg eliminate expensive S3 <code>LIST</code> operations during partition pruning?</summary>
+It tracks every active data file, its partition tuple, and its column min/max bounds inside versioned manifest lists and manifest files, so pruning reads a handful of sequential manifest files instead of listing S3 prefixes.
+</details>
+
+<details>
+<summary>5. What is <em>dynamic partition pruning</em> (DPP) in a star-schema join?</summary>
+When joining a huge partitioned fact table (<code>orders</code> partitioned by <code>dt</code>) with a filtered dimension table (<code>dates WHERE quarter = 'Q4'</code>), the engine executes the small dimension side first and sends its surviving <code>dt</code> keys as a runtime filter to prune the fact table's partitions before scanning them.
+</details>
+
+## Further reading
+
+- Apache Iceberg Specification, *Hidden Partitioning & Manifest Pruning*.
+- Apache Spark SQL *Dynamic Partition Pruning (DPP)* design doc.

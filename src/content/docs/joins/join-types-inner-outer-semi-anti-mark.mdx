@@ -2,15 +2,117 @@
 title: "Join types: inner, outer, semi, anti, mark"
 description: "Each join type defined by example, including the semi and anti joins that come from subqueries."
 level: B
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="join-types-inner-outer-semi-anti-mark" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import JoinTypesLab from '@components/visuals/joins/JoinTypesLab.astro';
+
+<ArticleMeta
+  level="B"
+  module="08"
+  readTime="11 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+SQL exposes `INNER`, `LEFT`, `RIGHT`, `FULL`, and `CROSS` joins directly in the `FROM` clause, yet a production query engine implements at least three more physical join types that rarely appear in hand-written SQL: **semi**, **anti**, and **mark** joins. They exist because the optimizer decorrelates `EXISTS`, `NOT EXISTS`, `IN`, and `NOT IN` subqueries into relational joins so that the execution engine can run them with hash or sort-merge algorithms instead of per-row nested loops.
+
+Understanding the exact output schema, row-multiplicity rules, and `NULL` semantics of every join type is essential before building any join operator — because a single off-by-one bug in duplicate emission or `NULL` handling silently returns wrong answers.
+
+## Output schema and row multiplicity
+
+Given a left relation $L$ (the "probe" or "outer" side in many diagrams) and a right relation $R$, every join type differs along three orthogonal axes:
+
+1. **Multiplicity on matches**: Does a left row that matches $k$ right rows emit $k$ output rows (`INNER`, `LEFT`, `RIGHT`, `FULL`) or at most **1** output row (`LEFT SEMI`, `LEFT ANTI`, `LEFT MARK`)?
+2. **Unmatched rows**: Are unmatched left rows dropped (`INNER`, `RIGHT`, `SEMI`) or preserved with right columns padded to `NULL` (`LEFT`, `FULL`) or emitted as-is (`ANTI`)?
+3. **Output columns**: Does the output carry columns from both $L$ and $R$ (`INNER`, `OUTER`), only $L$ (`SEMI`, `ANTI`), or $L$ plus a single boolean/nullable `mark` column (`MARK`)?
+
+| Join type | SQL origin | Output columns | Left row matches $k > 0$ right rows | Left row matches $0$ right rows |
+| --- | --- | --- | --- | --- |
+| `INNER` | `L JOIN R` | $L \cup R$ | $k$ rows | $0$ rows |
+| `LEFT OUTER` | `L LEFT JOIN R` | $L \cup R$ | $k$ rows | $1$ row ($R$ = `NULL`) |
+| `RIGHT OUTER` | `L RIGHT JOIN R` | $L \cup R$ | $k$ rows | $0$ rows (unmatched $R$ emitted with $L$ = `NULL`) |
+| `FULL OUTER` | `L FULL JOIN R` | $L \cup R$ | $k$ rows | $1$ row ($R$ = `NULL`), plus unmatched $R$ |
+| `LEFT SEMI` | `EXISTS` / `IN` | $L$ only | **1** row | $0$ rows |
+| `LEFT ANTI` | `NOT EXISTS` | $L$ only | $0$ rows | **1** row |
+| `LEFT MARK` | `IN` inside `OR` / `CASE` | $L \cup \{\text{mark}\}$ | **1** row (`mark = true`) | **1** row (`mark = false` or `NULL`) |
+
+## Interactive lab: compare every join type side by side
+
+Switch join types below to inspect exact output rows, multiplicity with duplicate keys, and how `NULL` keys behave under `INNER`, `OUTER`, `SEMI`, `ANTI`, and `MARK` joins.
+
+<JoinTypesLab />
+
+## Why `MARK` join exists (and why `ANTI` isn't enough)
+
+Consider this seemingly innocent query:
+
+```sql
+SELECT o.order_id
+FROM orders o
+WHERE o.region = 'APAC'
+   OR o.customer_id IN (SELECT c.id FROM vip_customers c);
+```
+
+You cannot rewrite this into a plain `LEFT SEMI` join because a semi join **discards** non-matching rows before the `OR o.region = 'APAC'` predicate gets a chance to rescue them. Likewise, `NOT IN` inside a `SELECT` expression or `CASE` statement needs three-valued logic (`TRUE`, `FALSE`, `UNKNOWN`):
+
+- If `o.customer_id` matches any row in `vip_customers`, `mark = TRUE`.
+- If `o.customer_id` is `NULL` (and `vip_customers` is non-empty), or if `vip_customers` contains a `NULL` id and no match is found, `mark = NULL` (`UNKNOWN`).
+- Otherwise, `mark = FALSE`.
+
+A **left mark join** (popularized in HyPer and DuckDB) evaluates the membership test once in a hash join, attaches the single tri-state `mark` column to every row of $L$ without duplicating or dropping any row, and lets a standard `Filter` or `Projection` operator above the join evaluate arbitrary boolean expressions like `region = 'APAC' OR mark`.
+
+## The `NOT IN` vs `NOT EXISTS` NULL trap
+
+In SQL three-valued logic, `x NOT IN (1, 2, NULL)` expands to `x != 1 AND x != 2 AND x != NULL`. Because `x != NULL` evaluates to `UNKNOWN`, the whole conjunction can **never** be `TRUE` — meaning a single `NULL` on the right side makes a `NOT IN` query return zero rows.
+
+Engines therefore distinguish two physical anti-join variants:
+- **Standard `LEFT ANTI` (for `NOT EXISTS`)**: `NULL` keys simply fail equality and do not poison other rows.
+- **`NULL-AWARE LEFT ANTI` (for `NOT IN`)**: If the build side is non-empty and contains any `NULL` key, the operator short-circuits and emits **zero** rows; if a probe key itself is `NULL` (and the build side is non-empty), that probe row is suppressed.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does a `LEFT SEMI` join never multiply rows even when the right side has duplicate keys?</summary>
+
+A semi join tests *existence* of at least one match in $R$, not every pair of matches. Once the probe finds a single matching key in $R$ (or checks a deduplicated hash set built from $R$), it emits the left row once and stops scanning that key's chain.
+
+</details>
+
+<details>
+<summary>2. How does a hash join track unmatched build-side rows for `RIGHT OUTER` and `FULL OUTER` joins?</summary>
+
+It maintains a `matched` bitset (one bit per build-side row, initialized to `0`). Whenever a probe row matches a build row, the engine sets its bit to `1`. After the probe stream is exhausted, a final scan over the build table emits every build row whose bit is still `0`, padded with `NULL`s for the probe columns.
+
+</details>
+
+<details>
+<summary>3. Why can't `WHERE a = 1 OR b IN (SELECT c FROM t)` be lowered to a `LEFT SEMI` join?</summary>
+
+Because a `LEFT SEMI` join immediately drops rows where `b` is not in `t`, losing rows where `a = 1` is true. A `LEFT MARK` join preserves every row of the left side and appends a boolean/nullable `mark` column so the parent `Filter` can evaluate `a = 1 OR mark`.
+
+</details>
+
+<details>
+<summary>4. What happens in `SELECT * FROM L WHERE L.k NOT IN (SELECT R.k FROM R)` if `R.k` contains a single `NULL`?</summary>
+
+Under SQL three-valued logic, every row in `L` compares `L.k != NULL`, which yields `UNKNOWN`, making the entire `WHERE` predicate never `TRUE`. A null-aware anti join detects the `NULL` on the build side and short-circuits to return zero rows (unless `R` is completely empty, in which case all rows of `L` survive).
+
+</details>
+
+<details>
+<summary>5. Why is `RIGHT SEMI` / `RIGHT ANTI` useful when the optimizer chooses build vs. probe sides?</summary>
+
+In a hash join, you always want the *smaller* table on the build side. If the outer table of an `EXISTS` query is much smaller than the subquery table, flipping `L LEFT SEMI R` into `R RIGHT SEMI L` lets the engine build the hash table on the small `L` side, mark matched build rows during the probe of `R`, and emit the marked (for `RIGHT SEMI`) or unmarked (for `RIGHT ANTI`) rows of `L` at the end.
+
+</details>
+
+## Further reading
+
+- [Thomas Neumann & Alfons Kemper, *Unnesting Arbitrary Queries* (BTW 2015)](https://btw-2015.informatik.uni-hamburg.de/res/proceedings/Hauptband/Wiss/Neumann-Unnesting_Arbitrary_Querie.pdf)
+- [DuckDB Blog: Join Types and Mark Joins](https://duckdb.org/docs/sql/query_syntax/from.html#joins)
+- [Apache DataFusion `JoinType` Documentation](https://docs.rs/datafusion-expr/latest/datafusion_expr/enum.JoinType.html)

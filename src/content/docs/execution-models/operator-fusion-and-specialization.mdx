@@ -2,15 +2,97 @@
 title: "Operator fusion and specialization"
 description: "Fusing adjacent operators, specializing on types and nullability, and the code-size cost."
 level: A
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 15
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import OperatorFusionLab from '@components/visuals/execution/OperatorFusionLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="operator-fusion-and-specialization" />
+<ArticleMeta module="05" slug="operator-fusion-and-specialization" minutes={12} lab="m05-execution/src/lib.rs" />
+
+Even inside a vectorized engine, running `Filter`, `Projection`, and `Aggregate` as separate generic loops pays two avoidable taxes: **redundant cache passes** over intermediate vectors and **per-row nullability/type checks** inside the hottest inner loop.
+
+**Operator fusion** merges adjacent loops into one memory pass, while **specialization** generates monomorphic fast paths tailored to exact data types (`Int64` vs `Float64`), encodings (flat vs. dictionary), and nullability (`null_count == 0`).
+
+## The question
+
+How much performance do fusion and nullability specialization recover—and why does naive specialization trigger catastrophic binary-size and compile-time blowups?
+
+## Two complementary levers
+
+### 1. Operator & expression fusion
+
+Instead of 3 separate loops:
+```rust
+// Unfused: 3 loops, 2 intermediate vectors written/read
+let tmp1 = mul_vec(price, qty);      // write tmp1
+let tmp2 = sub_vec(tmp1, discount);  // read tmp1, write tmp2
+let total = sum_vec(tmp2);           // read tmp2
+```
+Fusing them into 1 loop eliminates both intermediate allocations and keeps `price[i] * qty[i] - discount[i]` in a single SIMD register:
+```rust
+// Fused: 1 memory pass, 0 intermediate allocations
+let mut total = 0_i64;
+for i in 0..n {
+    total += price[i] * qty[i] - discount[i];
+}
+```
+
+### 2. Nullability, type, and encoding specialization
+
+Checking `if bitmap.is_valid(i)` inside an inner loop adds bit-shift instructions and unpredictable branches on every element—often preventing LLVM from emitting AVX2/NEON vector instructions. Because an Arrow `Array` stores `null_count` in its header, engines check **`if arr.null_count() == 0` once per batch** and dispatch to a branchless, null-free SIMD fast path!
+
+## Interactive lab: Fusion & specialization trade-off lab
+
+Toggle loop fusion and non-null specialization to compare memory passes eliminated against the combinatorial explosion of compiled code variants.
+
+<OperatorFusionLab />
+
+## The combinatorial code-size trap
+
+Specialization is addictive—and dangerous in ahead-of-time compiled languages like Rust and C++:
+
+- 12 numeric types × 12 right-hand types × 4 vector encodings (flat, constant, dictionary, selection) × 2 nullability states = **1,152 monomorphized instantiations** for a *single* binary operator!
+- That explodes Rust/C++ compile times, bloats binary size by tens of megabytes, and **pollutes the CPU's L1 instruction cache (`I-cache`)**—paradoxically slowing down execution.
+
+<Aside type="tip" title="How production engines tame specialization">
+1. **Normalize before dispatching**: coerce mixed types in the frontend (`INT32 + INT64 → INT64 + INT64`) so kernels only specialize on `T` (12 variants, not `12 × 12 = 144`).
+2. **Specialize only the hot 95%**: fast-path `null_count == 0` + flat/constant vectors, and fall back to one generic loop for rare combinations (like dictionary + nulls + selection vector).
+3. **JIT-compile only what the query uses**: compiled engines generate only the exact 1 fused variant needed for the current query.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. What two hardware costs does fusing <code>(price * qty) - discount</code> into one loop eliminate?</summary>
+It eliminates allocating/writing/reading intermediate vectors in L1/L2 cache and cuts loop-control overhead from 3 passes down to 1 register-resident pass.
+</details>
+
+<details>
+<summary>2. How can a vectorized engine specialize on non-null data in <code>O(1)</code> time per batch?</summary>
+By checking the batch's cached <code>null_count == 0</code> header once outside the loop and branching to a branchless, SIMD-vectorized inner loop that skips validity-bitmap checks entirely.
+</details>
+
+<details>
+<summary>3. Why can excessive Rust/C++ template specialization actually make a query engine slower?</summary>
+Combinatorial monomorphization across types, encodings, and nullability bloats binary size, slows build times, and overflows the CPU's small 32 KB L1 instruction cache (<code>I-cache</code>), causing instruction-fetch stalls.
+</details>
+
+<details>
+<summary>4. How does frontend type coercion dramatically shrink kernel specialization explosion?</summary>
+By inserting explicit <code>CAST</code> nodes so every binary arithmetic kernel receives two operands of the <em>same</em> type <code>(T, T)</code>—reducing the specialization matrix from <code>O(K^2)</code> to <code>O(K)</code>.
+</details>
+
+<details>
+<summary>5. Why does a JIT compiler avoid ahead-of-time binary bloat when fusing arbitrary operator chains?</summary>
+Because a JIT compiler generates machine code only for the exact fused operator chain and types present in the running query, rather than pre-compiling every possible combination into the engine binary.
+</details>
+
+## Further reading
+
+- Apache Arrow `arrow-rs` `arrow-arith` crate — real-world Rust specialization of `null_count() == 0` SIMD fast paths.
+- DuckDB `VectorOperations` & `UnifiedVectorFormat` — balancing specialized flat/constant loops with a unified fallback path.

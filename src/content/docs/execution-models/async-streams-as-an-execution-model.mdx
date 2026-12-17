@@ -2,15 +2,79 @@
 title: "Async streams as an execution model"
 description: "DataFusion's approach with Rust async streams and partitions, and what the async runtime does and doesn't give you."
 level: A
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import AsyncStreamsLab from '@components/visuals/execution/AsyncStreamsLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="async-streams-as-an-execution-model" />
+<ArticleMeta module="05" slug="async-streams-as-an-execution-model" minutes={13} lab="m05-execution/src/lib.rs" />
+
+Apache DataFusion took a bold architectural path compared to C++ engines like DuckDB and Velox: instead of building a custom OS thread pool and morsel scheduler from scratch, every physical operator implements `ExecutionPlan::execute(partition: usize) -> SendableRecordBatchStream`—a **pull-based Rust `futures::Stream` yielding `Result<RecordBatch>`** driven by Tokio's async runtime.
+
+That design gives DataFusion extraordinary cloud-native I/O ergonomics—and a very specific set of runtime traps that every Rust query engineer needs to understand.
+
+## The question
+
+How does modeling partitions as Rust async streams unify vectorized execution with cloud object-store I/O, and where does Tokio's cooperative scheduler fall short for CPU-bound operators?
+
+## How `SendableRecordBatchStream` works
+
+In DataFusion, a physical plan is partitioned into `P` independent output streams (typically `P = target_partitions = num_cpus`). Calling `plan.execute(p, task_ctx)` returns a `Pin<Box<dyn RecordBatchStream + Send>>`.
+
+When a consumer polls `stream.next().await`:
+- **Async I/O (`ParquetExec` over S3/GCS/ADLS)**: issuing an HTTP range read returns `Poll::Pending` immediately, freeing the Tokio worker thread to poll another partition or decode another Parquet row group without blocking an OS thread!
+- **Backpressure & cancellation for free**: if `GlobalLimitExec` stops polling after 10 rows and drops the stream, Rust's `Drop` semantics automatically cancel in-flight upstream futures and close S3 HTTP streams.
+- **Partitioned parallelism via `RepartitionExec`**: DataFusion spawns `P` Tokio tasks pulling from upstream partitions and feeding bounded `tokio::sync::mpsc` channels (`Exchange`-style parallelism over async tasks).
+
+## Interactive lab: Rust async streams runtime auditor
+
+Switch between I/O-bound object-store scans and CPU-bound hash/sort loops to see where Tokio's cooperative polling excels and where it risks worker starvation.
+
+<AsyncStreamsLab />
+
+## What Tokio does NOT give you (the CPU starvation trap)
+
+Tokio is a **cooperative** async runtime, not a preemptive OS scheduler: a task only yields its worker thread when it hits an `.await` that returns `Poll::Pending`.
+
+If a `HashJoinExec` probe or `SortExec` runs a tight synchronous vectorized loop for 25 milliseconds without yielding, it **monopolizes that Tokio worker thread**—delaying S3 I/O completions, gRPC Flight heartbeats, and tail latency of short queries sharing the same runtime!
+
+<Aside type="tip" title="The production rule: separate I/O and CPU Tokio runtimes">
+Production DataFusion deployments (including InfluxDB 3.0 and Comet-adjacent services) run **two separate Tokio runtimes**: a small I/O runtime exclusively for network/object-store sockets and Flight RPCs, and a dedicated CPU-bound compute runtime for `ExecutionPlan::execute()`, bridging them with `SpawnedTask` / channels so heavy analytical CPU loops can never starve network I/O.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why are Rust async streams an especially good fit for scanning Parquet files directly from S3 or ADLS?</summary>
+Object-store reads involve hundreds of concurrent high-latency HTTP range requests. Returning <code>Poll::Pending</code> while awaiting network bytes lets a handful of threads multiplex thousands of I/O reads with zero thread-per-request blocking.
+</details>
+
+<details>
+<summary>2. How does dropping a <code>SendableRecordBatchStream</code> implement query cancellation and <code>LIMIT</code> early exit?</summary>
+Because Rust futures are lazy and poll-driven, dropping the downstream stream immediately stops polling upstream operators and recursively drops their state, aborting in-flight I/O and freeing buffers cleanly.
+</details>
+
+<details>
+<summary>3. Why can running heavy <code>SortExec</code> or <code>HashAggregateExec</code> loops directly on a shared Tokio I/O runtime cause network timeouts?</summary>
+Tokio schedules tasks cooperatively at <code>.await</code> points. Long synchronous CPU loops never yield, starving socket-polling tasks, health checks, and Flight RPC streams on the same worker threads.
+</details>
+
+<details>
+<summary>4. What is the standard production architecture for avoiding CPU/I/O interference in DataFusion?</summary>
+Running two dedicated Tokio runtimes—one for async network/object-store I/O and one sized to CPU cores for query execution—so synchronous vectorized batches never block socket progress.
+</details>
+
+<details>
+<summary>5. How does DataFusion's execution model compare to DuckDB's in terms of control flow?</summary>
+DataFusion's <code>RecordBatchStream</code> is fundamentally <strong>pull-based</strong> (consumers poll <code>.next().await</code>) with <code>RepartitionExec</code> channels for parallelism, whereas DuckDB is <strong>push-based</strong> with a custom morsel-driven task scheduler.
+</details>
+
+## Further reading
+
+- Andrew Lamb et al., *Apache DataFusion: A Fast, Embeddable, Modular Analytic Query Engine* (SIGMOD 2024) — Section 4 on `ExecutionPlan` and async streams.
+- Andrew Lamb, *Using Rustlang's Async Tokio Runtime for CPU-Bound Tasks* (InfluxData Engineering Blog) — the classic guide to separating I/O and CPU Tokio runtimes.

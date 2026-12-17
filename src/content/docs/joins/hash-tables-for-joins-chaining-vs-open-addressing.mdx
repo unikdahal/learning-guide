@@ -2,15 +2,110 @@
 title: "Hash tables for joins: chaining vs open addressing"
 description: "Collision strategies, load factors, and what each does to cache misses."
 level: I
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="hash-tables-for-joins-chaining-vs-open-addressing" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import HashTableCollisionLab from '@components/visuals/joins/HashTableCollisionLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="08"
+  readTime="13 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+Inside every hash join sits a hash table, and almost never is it the language standard library's `std::collections::HashMap`. A general-purpose hash map is optimized for single-key updates, deletions, and arbitrary growth. A **join hash table** has a radically different workload: bulk insert once, never delete, tolerate duplicate keys cleanly, and survive millions of read-only probes per second with minimal L2/L3 cache misses.
+
+The choice of collision-resolution layout — **chaining** (specifically flat-array chaining) vs. **open addressing** (linear probing, Robin Hood, or SwissTable/SIMD-tag probing) — directly determines how many cache lines each probe touches and how badly performance degrades when load factor climbs or keys repeat.
+
+## Chaining vs. open addressing in join engines
+
+### 1. Flat-array chaining (DataFusion, DuckDB, HyPer)
+
+Textbook linked-list chaining (`malloc` per node) is catastrophic for cache locality because every node sits at a random heap address. Production analytical engines use **array-backed (intrusive) chaining** instead:
+
+- `head[bucket]`: an array of `u32` (4 bytes per bucket, 0 = empty) storing `row_id + 1` of the first build row in that bucket.
+- `next[row_id]`: a flat `u32` array of length `N` storing `next_row_id + 1` in the same collision chain.
+
+Why analytical engines love flat-array chaining:
+- **Zero-effort duplicate keys**: Duplicate build keys simply chain together in `next[]` without inflating the bucket directory or causing primary clustering.
+- **High load factors stay healthy**: Even at load factor $\alpha = 1.0$, the expected chain length for a miss is $\alpha = 1.0$ and for a hit is $1 + \alpha/2 = 1.5$.
+- **Exact memory sizing**: Once the build rows are collected, you know `N` exactly and allocate `head` and `next` in two contiguous arrays — zero rehashing.
+
+The downside is **two dependent memory accesses** on every non-empty bucket: first `head[h & mask]`, then `next[row]` / payload fetch at a different address.
+
+### 2. Open addressing with linear probing (and 16-bit hash tags)
+
+Open addressing stores entries directly inside one flat slot array (`slots[0..M)`). On collision, the probe scans `slot + 1, slot + 2, ...` linearly until it hits a match or an empty slot.
+
+Why open addressing shines on modern CPUs:
+- **Single cache-line probe**: Adjacent slots sit on the **same 64-byte cache line**. Checking slots `i`, `i+1`, `i+2`, `i+3` costs **1 cache miss**, not 4.
+- **Hash-tag filtering (SwissTable / DuckDB pointer-tagging)**: Store a 7-bit or 16-bit hash fingerprint alongside the pointer (or in a separate SIMD control-byte array). On probe, compare 16 control bytes in a single SSE2/NEON instruction; you only dereference the full build key when the tag matches (~99.6% of false bucket collisions are rejected without touching the payload!).
+
+The classic trap of linear probing is **primary clustering** as load factor $\alpha \to 1$: expected probe length grows as:
+
+$$E[\text{unsuccessful probes}] \approx \frac{1}{2}\left(1 + \frac{1}{(1 - \alpha)^2}\right)$$
+
+At $\alpha = 0.5$, that's just **2.5 probes** (easily 1 cache line). At $\alpha = 0.9$, it explodes to **50.5 probes** (multiple cache lines and severe latency spikes). That is why open-addressing join tables strictly cap load factor at $\alpha \le 0.5\text{--}0.7$.
+
+## Interactive lab: load factor, duplicates, and cache-line touches
+
+Sweep the load factor $\alpha$, toggle duplicate-key skew, and compare flat-array chaining against linear probing and tag-filtered open addressing.
+
+<HashTableCollisionLab />
+
+## Duplicate keys: the deciding factor
+
+In a primary-key / foreign-key join (`orders.customer_id = customers.id`), build-side keys are unique and open addressing with $\alpha \approx 0.5$ plus SIMD tags is extraordinarily fast.
+
+In a many-to-many join where a single hot key repeats 500 times on the build side, naive open addressing places all 500 entries into contiguous slots, creating a 500-slot "wall" that every neighboring key must walk past. Production open-addressing engines solve this in one of two ways:
+- **Hybrid directory + chain**: Keep unique keys in an open-addressed table, and attach a compact overflow list only to keys with duplicates (used by Velox's `HashTable` and DuckDB's `TupleDataCollection`).
+- **Flat-array chaining with Bloom/tag filter in `head`**: Pack a 16-bit salt/Bloom mask into the upper bits of a 64-bit `head[bucket]` entry so non-matching probes reject in **1 cache miss** without ever chasing `next[]` (HyPer's tagged pointer table).
+
+## Check your understanding
+
+<details>
+<summary>1. Why does textbook pointer-based chaining perform poorly compared to flat-array chaining in a join?</summary>
+
+Allocating each chain node separately scatters nodes across the heap, causing a DRAM cache miss on every pointer hop and wasting memory on allocator metadata and 64-bit pointers. Flat-array chaining packs `head[]` and `next[]` into contiguous 32-bit arrays with zero per-row heap allocations and predictable memory footprint.
+
+</details>
+
+<details>
+<summary>2. Why does linear probing degrade dramatically above $\alpha = 0.75$ while chaining degrades linearly?</summary>
+
+In linear probing, runs of occupied slots merge into longer clusters ("primary clustering"), and longer clusters are proportionally more likely to absorb new insertions. Unsuccessful probe length grows quadratically with $1/(1-\alpha)$, reaching ~50 probes at $\alpha = 0.9$, whereas chaining grows linearly as $O(\alpha)$.
+
+</details>
+
+<details>
+<summary>3. How do 7-bit or 16-bit hash tags reduce cache misses during a probe?</summary>
+
+Without tags, every slot in a probe sequence or chain forces a dereference into the build-side payload buffer to compare the full join key. Storing a compact hash fingerprint inside the hash directory (or SIMD control bytes) filters out ~99.6% of non-matching entries in-register before touching the payload cache line.
+
+</details>
+
+<details>
+<summary>4. What happens to a naive open-addressing table when the build side has 1,000 duplicate copies of the same key?</summary>
+
+All 1,000 copies hash to the same starting slot and spill into 1,000 consecutive slots, creating a massive primary cluster. Any unrelated key that hashes into that 1,000-slot span must linearly scan past all 1,000 duplicates before finding its own entry or an empty slot.
+
+</details>
+
+<details>
+<summary>5. Why do analytical engines size the hash table directory to a power of two?</summary>
+
+Mapping a 64-bit hash to a bucket with `hash & (cap - 1)` compiles to a single 1-cycle `AND` instruction, whereas modulo (`hash % cap`) requires an integer division taking 20–40 CPU cycles. With a good 64-bit hash function (whose low bits are well-mixed) or Fibonacci hashing (`(hash * 11400714819323198485) >> shift`), power-of-two masking is both fast and uniformly distributed.
+
+</details>
+
+## Further reading
+
+- [Stefan Richter, Victor Alvarez, Jens Dittrich, *A Seven-Dimensional Analysis of Hashing Methods and its Implications on Query Processing* (VLDB 2015)](https://infosys.uni-saarland.de/publications/p249-richter.pdf)
+- [Viktor Leis et al., *Morsel-Driven Parallelism: A NUMA-Aware Query Evaluation Framework for the Many-Core Age* (SIGMOD 2014)](https://db.in.tum.de/~leis/papers/morsels.pdf)
+- [Abseil Swiss Tables Design Notes](https://abseil.io/about/design/swisstables)

@@ -2,15 +2,82 @@
 title: "Bloom filters for pruning"
 description: "Bloom filter basics, false positive rates, and where they help equality predicates."
 level: I
-status: planned
+status: published
 module: "07"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import BloomFprLab from '@components/visuals/scans/BloomFprLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="07" slug="bloom-filters-for-pruning" />
+<ArticleMeta module="07" slug="bloom-filters-for-pruning" minutes={12} lab="m07-scans/src/lib.rs" />
+
+Min/max zone maps are unbeatable for sorted columns like `event_timestamp`—but completely useless on unsorted high-cardinality columns like `user_uuid` or `trace_id`. In every 1,000,000-row group, the minimum UUID starts with `0000...` and the maximum starts with `ffff...`, so `WHERE trace_id = '7f3a...'` overlaps **100% of row groups**.
+
+**Parquet Bloom filters** solve that exact blind spot: a tiny bitset per column chunk (~10 bits per distinct value) that answers *"is key `x` definitely absent from this row group?"* with **0% false negatives** and ~1% false positives.
+
+## The question
+
+How do Bloom filters trade bits per key against false-positive rate, why does Parquet use a **Split-Block Bloom Filter**, and which queries benefit (or don't)?
+
+## Classic vs. Split-Block Bloom Filter (Parquet SBBF)
+
+In a classic Bloom filter with `m` bits, `n` distinct keys, and `k` hash functions, the false-positive probability is:
+
+$$p \approx \left(1 - e^{-k / (m/n)}\right)^k$$
+
+At `m/n = 10` bits/key and `k = 7` hashes, `p ≈ 0.82%`—meaning **>99% of non-matching row groups are pruned** for just ~122 KB per 100,000 distinct keys!
+
+However, setting 7 random bits across a 128 KB bitset causes **7 separate L2/L3 cache misses** per lookup. Parquet therefore uses a **Split-Block Bloom Filter (Putze et al., 2007)**:
+1. Hash the key once with `xxHash64`.
+2. Use the upper 32 bits to pick **one 256-bit (32-byte) block** (fits inside a single 64-byte CPU cache line!).
+3. Use the lower 32 bits to check **8 bits inside that single 256-bit block** in parallel with one AVX2 instruction—**guaranteed 1 cache line touch per probe**.
+
+## Interactive lab: Split-Block Bloom filter sizing & FPR calculator
+
+Tune bits per distinct key (`m/n`) and hash count (`k`) to see the false-positive rate and memory footprint per 100,000 distinct values.
+
+<BloomFprLab />
+
+## When Bloom filters help—and when they don't
+
+- **Big wins**: point equality (`WHERE trace_id = '...'`), small `IN (...)` lists, and selective join pushdown on **unsorted high-cardinality columns**.
+- **Zero help**: range predicates (`WHERE amount > 500`), `LIKE '%foo%'`, or low-cardinality columns (`country` with 50 values—dictionary pages already answer membership with **0% false positives**!).
+
+<Aside type="note" title="Watch out for Bloom filter I/O overhead">
+Bloom filters live in their own byte range in Parquet (not inside the tiny footer). On S3, if a query has no equality predicate on `trace_id`, the reader **must not fetch** the Bloom filter bytes; only fetch a row group's Bloom filter when an equality/`IN` predicate targets that column and survives zone-map pruning.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why are min/max zone maps ineffective for <code>WHERE user_uuid = '...'</code>, and how does a Bloom filter fix it?</summary>
+Random UUIDs span nearly the full min-to-max range in every row group, so zone maps prune 0% of row groups. A Bloom filter tests set membership directly, pruning ~99% of row groups that do not contain that specific UUID.
+</details>
+
+<details>
+<summary>2. Why can a Bloom filter safely skip a row group when it returns <code>false</code>, but must read the row group when it returns <code>true</code>?</summary>
+Bloom filters have <strong>zero false negatives</strong> (if any required bit is 0, the key was definitely never inserted) but a small <strong>false positive</strong> rate (~1%, when other keys happened to set the same bits).
+</details>
+
+<details>
+<summary>3. Why does Parquet use a <em>Split-Block</em> Bloom Filter instead of a classic Bloom filter?</summary>
+All 8 probe bits live inside one 256-bit (32-byte) block, guaranteeing at most 1 CPU cache-line access per lookup and allowing single-instruction AVX2 SIMD probing.
+</details>
+
+<details>
+<summary>4. Can a Bloom filter prune row groups for <code>WHERE amount &gt; 500</code>?</summary>
+No. Hash functions destroy sort order, so Bloom filters only answer exact membership (<code>=</code> and <code>IN</code>), never range inequalities.
+</details>
+
+<details>
+<summary>5. Why is a Bloom filter redundant on a dictionary-encoded column with 20 distinct values?</summary>
+A dictionary page already lists all 20 exact distinct values in a few hundred bytes, answering equality membership with <strong>0% false positives</strong>.
+</details>
+
+## Further reading
+
+- Apache Parquet Format Specification, *Split-Block Bloom Filter (`xxHash64` + 256-bit blocks)*.
+- Felix Putze, Peter Sanders, Johannes Singler, *Cache-, Hash-, and Space-Efficient Bloom Filters* (ACM JEA, 2009).

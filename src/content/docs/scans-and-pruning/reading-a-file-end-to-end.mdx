@@ -2,15 +2,69 @@
 title: "Reading a file end to end"
 description: "Opening a file, reading metadata, decoding columns and producing batches, the full path of a scan."
 level: B
-status: planned
+status: published
 module: "07"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import FileReadPathLab from '@components/visuals/scans/FileReadPathLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="07" slug="reading-a-file-end-to-end" />
+<ArticleMeta module="07" slug="reading-a-file-end-to-end" minutes={12} lab="m07-scans/src/lib.rs" />
+
+In an analytical query plan, every operator sits above a leaf **`TableScan` (`ParquetExec`)**. Understanding what happens inside that single scan operator—between receiving a file path like `s3://bucket/orders/part-0042.parquet` and emitting the first aligned Arrow `RecordBatch`—reveals why 90% of analytical performance engineering happens before the first `Join` or `Aggregate` ever runs.
+
+## The question
+
+What exact sequence of I/O requests, metadata checks, and decoding steps transforms a Parquet file on disk or object storage into Arrow record batches?
+
+## The 4-stage Parquet scan lifecycle
+
+1. **Tail Footer Read (metadata discovery)**: Parquet places its Thrift `FileMetaData` at the *end* of the file. Instead of reading from byte 0, the scanner issues a single suffix GET (e.g., last 64 KB) to read the 4-byte `PAR1` magic, 4-byte `footer_len`, and `FileMetaData`—learning the schema, row-group byte offsets, column chunk offsets, and min/max statistics.
+2. **In-memory pruning (0 data bytes read)**: using the `FileMetaData` (and optional Page `ColumnIndex` / `OffsetIndex` + Bloom filters), the scanner eliminates entire row groups and pages that cannot satisfy pushed-down `WHERE` predicates.
+3. **Projected, coalesced range reads**: for surviving row groups, the scanner builds byte-range requests **only for columns referenced by the query** (projection pushdown), merges nearby ranges (coalescing), and issues concurrent async HTTP range GETs.
+4. **Decompress → Decode → Emit `RecordBatch`es**: for each compressed data page, the scanner decompresses (ZSTD/Snappy), decodes RLE/Dictionary/Delta/Dremel streams directly into aligned 8,192-row Arrow arrays, applies any `RowFilter` late-materialization mask, and yields `RecordBatch`es upstream.
+
+## Interactive lab: End-to-end Parquet file scan path stepper
+
+Step through all 4 scan stages to see which work is network I/O, which is pure metadata pruning, and which is CPU decoding.
+
+<FileReadPathLab />
+
+<Aside type="tip" title="Why reading the last 64 KB first saves an entire S3 round trip">
+A naive reader issues 3 sequential HTTP requests just to open a Parquet file: `HEAD` (to learn file size), `GET` (last 8 bytes for `footer_len`), and `GET` (the footer itself). Modern readers (`arrow-rs`, DuckDB) issue a single **suffix range request (`bytes=-65536`)** that retrieves both the 8-byte trailer and the entire Thrift footer in **1 RTT** (falling back to a second GET only if `footer_len > 64 KB`).
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why does a Parquet reader start by reading the <em>end</em> of the file rather than byte 0?</summary>
+Because Parquet writes its Thrift <code>FileMetaData</code> footer (schema, row-group offsets, column chunk offsets, and min/max statistics) at the end of the file so writers can stream row groups sequentially without knowing final sizes up front.
+</details>
+
+<details>
+<summary>2. How does a single suffix range GET (<code>bytes=-65536</code>) cut file-open latency on S3/GCS?</summary>
+It fetches the 8-byte trailer and the entire footer in one network round trip instead of paying separate <code>HEAD</code> + 8-byte <code>GET</code> + footer <code>GET</code> RTTs.
+</details>
+
+<details>
+<summary>3. Between Stage 1 (Footer read) and Stage 3 (Data range reads), how many data bytes are read during Stage 2 (Pruning)?</summary>
+Zero data bytes! Row-group min/max pruning runs purely in memory over the footer statistics before any column-chunk bytes are requested.
+</details>
+
+<details>
+<summary>4. What are the two primary CPU costs in Stage 4 when converting Parquet pages into Arrow <code>RecordBatch</code>es?</summary>
+Page decompression (Snappy/ZSTD/LZ4) and encoding/level decoding (dictionary/RLE/bit-packing/delta/Dremel level reconstruction into aligned Arrow buffers).
+</details>
+
+<details>
+<summary>5. Why is caching parsed Parquet footers in memory across queries so impactful on cloud object stores?</summary>
+It eliminates the footer network RTT and Thrift deserialization cost completely on repeated queries over the same immutable Parquet files.
+</details>
+
+## Further reading
+
+- Apache Arrow `arrow-rs` Parquet Async Reader (`ParquetRecordBatchStreamBuilder`) — production suffix-fetch, pruning, and async decoding pipeline.
+- `lab/crates/m07-scans/src/lib.rs` — executable projection-pushdown, zone-map, and generation-pinned cache models.

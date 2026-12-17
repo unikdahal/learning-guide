@@ -2,15 +2,132 @@
 title: "Representing subqueries"
 description: "Subquery expressions, the apply or dependent join operator, and mark joins."
 level: A
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SubqueryRepLab from '@components/visuals/frontend/SubqueryRepLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="representing-subqueries" />
+<ArticleMeta module="04" slug="representing-subqueries" minutes={15} lab="m04-frontend/src/lib.rs" />
+
+Up to this point, every logical plan operator took **relations** as children and **scalar expressions** as predicates. Subqueries break that clean separation: a whole nested `LogicalPlan` can appear *inside* a scalar expression—in `WHERE x IN (SELECT ...)`, `WHERE EXISTS (SELECT ...)`, `SELECT (SELECT MAX(y) FROM ...)`, or `WHERE x NOT IN (SELECT ...) OR flag`.
+
+Executing a correlated subquery naively means running an entire inner query plan once per outer row (`O(|R| × |S|)`). To let the optimizer **decorrelate** subqueries into fast hash joins without breaking SQL's 3-valued `NULL` logic, the logical plan needs two specialized representations: **Dependent Join (`Apply`)** and **Mark Join**.
+
+## The question
+
+How should a logical plan represent scalar, `EXISTS`, `IN`, and `NOT IN` subqueries—and why does `NOT IN` break if you lower it to an ordinary Anti Join?
+
+## Step 1: Subquery expressions vs. `Apply` (Dependent Join)
+
+Immediately after AST lowering, a planner has two options for representing a subquery:
+
+1. **Nested `SubqueryExpr` inside `Filter` / `Projection`**: `Filter(ScalarSubquery(plan) > 10)` or `Filter(InSubquery(c.dept, plan))`. Easy to emit from the AST, but opaque to join reordering and predicate pushdown until rewritten.
+2. **Dependent Join (`Apply`, written `R ⋈_dep S(r)`)**: pioneered by Galindo-Legaria & Joshi (SQL Server) and generalized by Neumann & Kemper (HyPer / Umbra). `Apply` explicitly represents *"for each tuple `r ∈ R`, bind `r`'s correlated parameters and evaluate inner plan `S(r)`"*.
+
+The power of `Apply` is algebraic: once subqueries are lifted out of expressions into `Apply` operators, **decorrelation becomes a set of local tree rewrites** that push `Apply` down through `Filter`, `Projection`, `Join`, and `Aggregate` until the inner plan no longer references any outer columns—at which point `Apply` collapses into a regular `Inner`, `LeftOuter`, `LeftSemi`, or `LeftMark` Join!
+
+## Step 2: The four subquery forms and their exact join equivalents
+
+| SQL form | Cardinality contract | Naive join lowering | Edge case that breaks naive lowering |
+| --- | --- | --- | --- |
+| **`EXISTS (SELECT ...)`** | Boolean (`TRUE` / `FALSE`, never `NULL`) | `LeftSemiJoin` | None in top-level `WHERE`! In `SELECT` or `OR`, needs `LeftMarkJoin`. |
+| **`NOT EXISTS (SELECT ...)`** | Boolean (`TRUE` / `FALSE`, never `NULL`) | `LeftAntiJoin` | None in top-level `WHERE`! Inner `NULL`s cannot poison `NOT EXISTS`. |
+| **`x IN (SELECT y ...)`** | 3-valued (`TRUE` / `FALSE` / `UNKNOWN`) | `LeftSemiJoin` (top-level `WHERE` only) | In `OR` (`x IN (...) OR flag`) or `SELECT`, needs `LeftMarkJoin` to preserve `UNKNOWN`. |
+| **`x NOT IN (SELECT y ...)`** | 3-valued (`TRUE` / `FALSE` / `UNKNOWN`) | **WRONG as ordinary `LeftAntiJoin`!** | **NULL trap**: if inner returns `{10, NULL}`, `20 NOT IN (10, NULL)` is `UNKNOWN` (not `TRUE`), so `WHERE` must emit **0 rows**! |
+| **Scalar `(SELECT y ...)`** | At most 1 row (0 rows → `NULL`; `≥2` rows → runtime error) | `LeftOuterJoin` + `SingleJoin` cardinality check | Must enforce `Max1Row` error if inner produces 2+ rows for one outer key! |
+
+## Why `NOT IN` requires a NULL-aware Mark Join
+
+By the SQL standard, `x NOT IN (y_1, y_2, ...)` is defined as:
+
+```
+x != y_1  AND  x != y_2  AND  ...
+```
+
+Walk through the truth table for `x = 20` against inner set `{10, NULL}`:
+- `20 != 10` → `TRUE`
+- `20 != NULL` → `UNKNOWN`
+- `TRUE AND UNKNOWN` → **`UNKNOWN`** → rejected by `WHERE`!
+
+An ordinary `LeftAntiJoin` only asks *"did `20` match any inner key?"*, sees no match, and **wrongly emits `20`**. A **NULL-aware `LeftMarkJoin`** tracks two bits on the build side: whether `x` matched *and* whether the build side contained any `NULL` (or whether the build side was completely empty).
+
+| Inner set | `x = 10` | `x = 20` | `x = NULL` |
+| --- | --- | --- | --- |
+| `∅` (empty) | `TRUE` | `TRUE` | **`TRUE`** (vacuously true!) |
+| `{10}` (no NULLs) | `FALSE` | `TRUE` | `UNKNOWN` |
+| `{10, NULL}` (has NULL) | `FALSE` | **`UNKNOWN` (NULL trap!)** | `UNKNOWN` |
+
+<Aside type="tip" title="When an optimizer CAN safely turn NOT IN into a fast Anti Join">
+Because our logical plan tracks column nullability, if the binder proves that **both** `x` and `y` are `NOT NULL` (or the user wrote `WHERE y IS NOT NULL` inside the subquery), the `UNKNOWN` branch becomes unreachable—and the optimizer can safely lower `NOT IN` to a plain `LeftAntiJoin`.
+</Aside>
+
+## Interactive lab: Subquery lowering & NULL Mark-Join trap simulator
+
+Toggle between `EXISTS`, `IN`, and `NOT IN`, and flip whether the inner table contains `NULL` or is empty (`∅`), to verify the exact 3-valued Mark column and `WHERE` output rows.
+
+<SubqueryRepLab />
+
+## Executable Mark-Join logic in Rust
+
+`lab/crates/m04-frontend/src/lib.rs` encodes the exact 3-valued `NOT IN` Mark Join truth table so every edge case (`∅`, outer `NULL`, inner `NULL`) is unit-tested:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriBool { True, False, Unknown }
+
+pub fn eval_not_in_mark(outer: Option<i64>, inner: &[Option<i64>]) -> TriBool {
+    if inner.is_empty() {
+        return TriBool::True; // vacuously true, even when outer is NULL!
+    }
+    let Some(x) = outer else {
+        return TriBool::Unknown;
+    };
+    let mut saw_null = false;
+    for y in inner {
+        match y {
+            Some(v) if *v == x => return TriBool::False,
+            None => saw_null = true,
+            _ => {}
+        }
+    }
+    if saw_null { TriBool::Unknown } else { TriBool::True }
+}
+```
+
+## Check yourself
+
+<details>
+<summary>1. Why does <code>WHERE c.dept NOT IN (SELECT d.id FROM d)</code> return zero rows whenever <code>d.id</code> contains even a single <code>NULL</code>?</summary>
+Because <code>x NOT IN (y1, NULL)</code> expands to <code>x != y1 AND x != NULL</code>. If <code>x = y1</code>, the conjunction is <code>FALSE</code>; if <code>x != y1</code>, <code>TRUE AND UNKNOWN</code> is <code>UNKNOWN</code>. Since <code>WHERE</code> only keeps <code>TRUE</code> rows, no row can ever pass.
+</details>
+
+<details>
+<summary>2. What does <code>NULL NOT IN (SELECT id FROM empty_table)</code> evaluate to in SQL?</summary>
+<code>TRUE</code>! When the inner subquery returns zero rows, the universal quantification over the empty set is vacuously true—even if the outer value itself is <code>NULL</code>.
+</details>
+
+<details>
+<summary>3. Why can't <code>WHERE x IN (SELECT y FROM s) OR flag</code> be lowered directly to a <code>LeftSemiJoin</code>?</summary>
+A <code>LeftSemiJoin</code> discards non-matching outer rows immediately, which would throw away rows where <code>x IN (...)</code> is <code>FALSE</code> or <code>UNKNOWN</code> but <code>flag</code> is <code>TRUE</code>. A <code>LeftMarkJoin</code> preserves all outer rows and attaches a boolean/nullable mark column so the outer <code>Filter(mark OR flag)</code> can evaluate the disjunction accurately.
+</details>
+
+<details>
+<summary>4. What extra semantic invariant must a scalar subquery enforce that a regular <code>LeftOuterJoin</code> does not?</summary>
+A scalar subquery must return at most one row per outer tuple. If the inner query produces 0 rows, it yields <code>NULL</code> (matching <code>LeftOuterJoin</code>); if it produces 2 or more rows, SQL requires a runtime cardinality error—which engines enforce with a <code>SingleJoin</code> or <code>Max1Row</code> operator.
+</details>
+
+<details>
+<summary>5. What is the main advantage of representing correlated subqueries with a Dependent Join (<code>Apply</code>) operator?</summary>
+<code>Apply</code> turns ad-hoc subquery expressions into a relational operator that obeys algebraic pushdown identities, letting the optimizer systematically decorrelate arbitrarily nested subqueries into standard set-oriented joins.
+</details>
+
+## Further reading
+
+- Thomas Neumann & Alfons Kemper, *Unnesting Arbitrary Queries* (BTW 2015) — the modern gold standard for general subquery decorrelation using Dependent Join (`Apply`) and Mark Joins (used in HyPer, Umbra, and DuckDB).
+- César Galindo-Legaria & Milind Joshi, *Orthogonal Optimization of Subqueries and Aggregation* (SIGMOD 2001) — original SQL Server `Apply` algebra.
+- Mark Raasveldt & Hannes Mühleisen, *DuckDB Unnesting* (`src/optimizer/unnest_rewriter.cpp`) — production implementation of Neumann & Kemper's algorithm with Mark Joins.

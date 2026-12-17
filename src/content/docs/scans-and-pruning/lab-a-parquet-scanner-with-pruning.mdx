@@ -2,15 +2,141 @@
 title: "Lab: a Parquet scanner with pruning"
 description: "Build a scan with projection, row-group and page pruning, then measure bytes read and time across query shapes."
 level: I
-status: planned
 module: "07"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 14
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="07" slug="lab-a-parquet-scanner-with-pruning" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ParquetScannerLab from '@components/visuals/scans/ParquetScannerLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="07"
+  readTime="14 min"
+  lab="m07-scans/src/lib.rs"
+/>
+
+Every optimization in this module — columnar projection, row-group min/max pruning, Bloom filter probing, Parquet Page Index skipping, late materialization, and range coalescing — is easy to describe in isolation and surprisingly tricky to compose into a single scanner. In real engines (DataFusion, DuckDB, Velox), the scanner is a multi-stage funnel where each stage trims the set of byte ranges before the next stage issues I/O or decompresses pages.
+
+This lab puts the entire funnel together on a synthetic Parquet layout and lets you measure how **bytes read**, **HTTP/POSIX GET requests**, and **wall-clock scan time** shift across three classic query shapes: a wide analytical scan, a selective point lookup on a high-cardinality key, and a sorted time-range query.
+
+## The pruning funnel
+
+A Parquet file's footer (read in a single tail `GET` of the last 64 KB–256 KB) describes every row group, its column chunk byte offsets, and per-column min/max statistics. Modern writers also append a **ColumnIndex** (per-page min/max bounds) and **OffsetIndex** (byte offset and first row index of every data page) just before the footer.
+
+The scanner walks five stages in strict cheapest-first order:
+
+1. **Projection pruning**: Discard every column chunk not referenced by the query's `SELECT`, `WHERE`, or `JOIN` clauses. On a 40-column fact table where a query touches 3 columns, this alone eliminates 90%+ of file bytes before inspecting a single statistic.
+2. **Row-group min/max & null-count pruning**: For each surviving row group, evaluate the predicate against `[min, max]` and `null_count`. A row group is dropped only if the predicate is *provably* false for every value in the range (for example, `id = 42` when `max < 42` or `min > 42`).
+3. **Bloom filter pruning**: For equality and `IN (...)` predicates on high-cardinality columns whose `[min, max]` spans the whole domain, fetch the small Split-Block Bloom filter byte range and test `might_contain(value)`. A negative result eliminates the entire row group's column chunks.
+4. **Page Index pruning**: Within surviving row groups, read the `ColumnIndex` and `OffsetIndex` to compute a `RowSelection` — a run-length encoded list of `Skip(n)` / `Select(n)` row ranges. Only data pages intersecting a `Select` range are scheduled for I/O.
+5. **Range coalescing & async prefetch**: Sort all surviving `(offset, length)` byte ranges across the needed columns, merge ranges separated by a gap smaller than `max_gap` (typically 64 KB–1 MB on object storage) without exceeding `max_chunk`, and dispatch coalesced `GET`s concurrently with bounded prefetch depth.
+
+## Interactive lab: trace bytes read and latency
+
+Toggle each pruning stage and switch between query shapes to see how much work each stage actually eliminates — and where diminishing returns or coalescing trade-offs appear.
+
+<ParquetScannerLab />
+
+## Implementation blueprint (`m07-scans/src/lib.rs`)
+
+The companion Rust crate in `lab/crates/m07-scans/src/lib.rs` implements the core planning primitives cleanly without pulling in a full Parquet parser:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Merge adjacent or nearby byte ranges when the gap is <= max_gap
+/// and the merged span stays <= max_span.
+pub fn coalesce_byte_ranges(
+    mut ranges: Vec<ByteRange>,
+    max_gap: u64,
+    max_span: u64,
+) -> Vec<ByteRange> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut cur = ranges[0].clone();
+    for next in ranges.into_iter().skip(1) {
+        let gap = next.start.saturating_sub(cur.end);
+        let merged_end = cur.end.max(next.end);
+        let merged_span = merged_end.saturating_sub(cur.start);
+        if gap <= max_gap && merged_span <= max_span {
+            cur.end = merged_end;
+        } else {
+            out.push(cur);
+            cur = next;
+        }
+    }
+    out.push(cur);
+    out
+}
+```
+
+Notice the two invariants that prevent pathological behavior:
+- **Sorting by `(start, end)` first**: Column chunks for a single row group sit sequentially on disk, but predicates and late materialization may collect ranges in column order rather than physical file order. Sorting before coalescing guarantees monotonically increasing offsets.
+- **Capping `max_span`**: On S3/GCS, merging two 1 MB ranges across a 256 KB gap saves a ~40 ms round-trip; merging 500 ranges into a single 200 MB request destroys request-level parallelism and increases tail latency. Most cloud engines cap coalesced spans at 4 MB–16 MB.
+
+## Benchmark discipline: what to measure
+
+When benchmarking your scanner locally (`cargo test -p m07-scans`), never measure wall-clock time alone. Always record four counters per query shape:
+
+| Counter | What it exposes |
+| --- | --- |
+| `row_groups_pruned / total` | Whether data clustering or sort order matches the filter predicate |
+| `pages_pruned / total` | Whether Page Index pruning is active and data has local order |
+| `bytes_read / file_bytes` | True I/O amplification (including coalescing gap waste) |
+| `io_requests` | Object-store round-trip count and per-request overhead |
+
+A common trap in benchmarks is testing on warm OS page cache with a single NVMe SSD, where 100 tiny `pread()` calls look as fast as 2 coalesced calls. Simulate object-store RTT (e.g., 30 ms per request + 200 MB/s per-stream throughput) in your harness so the coalescing trade-off shows up clearly.
+
+## Check your understanding
+
+<details>
+<summary>1. Why must projection pruning happen before row-group and page pruning?</summary>
+
+Projection pruning immediately eliminates column chunks whose statistics, Bloom filters, and Page Indexes are never needed. Even if a row group survives the filter, the scanner only reads metadata and data pages for the projected columns plus the filter columns — avoiding both metadata I/O and unnecessary decompression.
+
+</details>
+
+<details>
+<summary>2. When does Page Index pruning help even if zero row groups were pruned by min/max?</summary>
+
+When a row group's overall `[min, max]` spans the query value — for example, a row group covering 1 million rows over a whole week when the query asks for a 5-minute window. If rows are locally sorted or clustered by timestamp inside the row group, 95%+ of the 1 MB data pages inside that row group have disjoint `[min, max]` ranges and can be skipped via `ColumnIndex` + `OffsetIndex`.
+
+</details>
+
+<details>
+<summary>3. Why can an overly aggressive `max_gap` during range coalescing hurt scan latency?</summary>
+
+Two reasons: first, bridging large gaps downloads and discards unprojected column bytes ("read amplification"), saturating network bandwidth; second, merging many ranges into a few huge requests reduces HTTP concurrency against object storage, which needs multiple parallel streams to reach peak throughput.
+
+</details>
+
+<details>
+<summary>4. How does late materialization interact with `RowSelection` inside a Parquet scanner?</summary>
+
+The scanner first fetches and decodes only the filter column's surviving pages to produce a precise row-level mask (`RowSelection` or selection vector). It then intersects that mask with the `OffsetIndex` of the remaining projected columns so that pages containing zero matching rows are never fetched or decoded at all.
+
+</details>
+
+<details>
+<summary>5. Why is a Bloom filter useless for a range predicate like `price > 100`?</summary>
+
+A Bloom filter hashes exact keys into bit positions and destroys order completely. It can only answer set membership (`x = k` or `x IN (k1, k2, ...)`); for open-ended inequalities like `price > 100`, there are infinitely many candidate values, so the scanner must rely on min/max statistics, Page Indexes, or dictionary page inspection instead.
+
+</details>
+
+## Further reading
+
+- [Apache Parquet Format: Page Index Specification](https://github.com/apache/parquet-format/blob/master/PageIndex.md)
+- [Apache DataFusion `ParquetAccessPlan` and `RowSelection` Architecture](https://docs.rs/parquet/latest/parquet/arrow/arrow_reader/struct.RowSelection.html)
+- [DuckDB: Parquet Metadata and Filter Pushdown](https://duckdb.org/docs/data/parquet/overview)

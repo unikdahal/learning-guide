@@ -2,15 +2,85 @@
 title: "Query compilation with produce/consume"
 description: "Generating fused code per pipeline in the style of HyPer, and data-centric execution."
 level: A
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ProduceConsumeLab from '@components/visuals/execution/ProduceConsumeLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="query-compilation-with-produce-consume" />
+<ArticleMeta module="05" slug="query-compilation-with-produce-consume" minutes={14} lab="m05-execution/src/lib.rs" />
+
+Vectorized execution keeps intermediate vectors inside L2 cache, which is fast—but it still writes and reads temporary arrays between operators (`Filter` writes a selection vector, `Project` writes `a * b`, `HashAgg` reads it). Can an engine go even further and **keep every tuple inside CPU registers from scan all the way to the hash table**?
+
+In 2011, Thomas Neumann introduced **data-centric query compilation (`produce` / `consume`)** in **HyPer**: instead of interpreting operators at runtime, the engine compiles each pipeline into a single fused native machine-code loop (via LLVM or a custom bytecode/C++ backend) with **zero intermediate buffers and zero virtual calls**.
+
+## The question
+
+How does the two-method `produce()` / `consume()` protocol turn an arbitrary tree of relational operators into tight, register-resident fused loops?
+
+## Inverting control: operator-centric vs. data-centric
+
+In Volcano, **operators drive control flow**: the root calls `next()` down the tree, and data is passed back up across function boundaries.
+
+In Neumann's data-centric model, **data drives control flow**: once a tuple is loaded from a scan into CPU registers, the generated code pushes that tuple through *every* streaming operator in the pipeline until it hits a **pipeline breaker** (like a hash table build or sort buffer).
+
+Every operator implements just two code-generation methods (called at **compile time**, not per row!):
+
+1. **`produce()`**: tells the operator *"generate code that produces your output tuples and passes them to `parent.consume()`"*. Usually, a streaming operator simply calls `child.produce()`.
+2. **`consume(tuple_vars, source)`**: tells the operator *"given these LLVM/C++ variables currently sitting in CPU registers, emit the instructions for your logic and call `parent.consume()`"*.
+
+## Interactive lab: HyPer `produce()` / `consume()` fused loop generator
+
+Step through all 4 compilation phases on `SELECT region, SUM(amount) FROM orders WHERE amount > 100 GROUP BY region` to watch `produce()` walk down and `consume()` emit one fused loop.
+
+<ProduceConsumeLab />
+
+## Why pipeline breakers split compilation into separate loops
+
+Consider `Scan(orders) → Filter(amount > 100) → HashAgg(region, SUM(amount)) → Filter(sum > 500) → Print`:
+
+- **Pipeline 1** (ends at `HashAgg` build): `Scan` loops over `orders`, `Filter` emits an inline `if (amt > 100)`, and `HashAgg::consume()` probes/updates `agg_table[reg] += amt` directly in registers.
+- **Pipeline 2** (starts at `HashAgg::produce()`): once Pipeline 1's loop finishes, `HashAgg::produce()` emits a *second* `for (entry : agg_table)` loop, calls `Filter(sum > 500)::consume()`, and calls `Print::consume()`.
+
+Notice the magic: **every operator boundary inside a pipeline completely vanishes** in the compiled binary. There are zero `next()` calls, zero temporary arrays, and zero type-dispatch switches!
+
+<Aside type="caution" title="The hidden cost: compilation latency">
+Generating LLVM IR and running `-O2` optimization passes can take 20–150 milliseconds—longer than the entire runtime of a 2 ms query! Modern compiling engines (Umbra, Spark WholeStageCodegen, DuckDB's hybrid ideas) solve this with **adaptive execution**: start immediately in an interpreter or fast unoptimized bytecode (Flying Start), and only trigger LLVM compilation if the query actually processes enough rows to amortize compile time.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. In Neumann's compilation model, when are <code>produce()</code> and <code>consume()</code> called—once per row, or once per query?</summary>
+Once per query at <strong>compile time</strong>! They are code-generation methods that emit native loops (LLVM IR / C++ / machine code); at runtime, only the generated fused loops execute.
+</details>
+
+<details>
+<summary>2. Why is data-centric compilation able to keep intermediate column values inside CPU registers?</summary>
+Because all streaming operators between two pipeline breakers are fused into a single <code>for</code> loop body. A value loaded from the scan stays in an SSA register through filters, arithmetic, and hash computation without ever being written to an intermediate buffer.
+</details>
+
+<details>
+<summary>3. What happens when <code>consume()</code> reaches a pipeline breaker like <code>HashAggregate</code> or the build side of a <code>HashJoin</code>?</summary>
+It stops pushing upward and emits code to materialize the tuple into the breaker's hash table or buffer. Later, the breaker's own <code>produce()</code> method emits a new loop over that materialized structure to drive the next pipeline.
+</details>
+
+<details>
+<summary>4. How does Umbra avoid paying 50 ms of LLVM compilation latency on a 1 ms query?</summary>
+With <strong>adaptive execution ("Flying Start")</strong>: it starts running immediately with a fast interpreter or zero-optimization baseline compiler, and dynamically upgrades to optimized LLVM machine code only if the pipeline runs long enough to pay back compilation time.
+</details>
+
+<details>
+<summary>5. How does Apache Spark's <code>WholeStageCodegen</code> relate to HyPer's produce/consume?</summary>
+Spark's <code>WholeStageCodegen</code> uses the exact same <code>produce()</code> / <code>consume()</code> architecture, emitting fused Java bytecode via Janino (marked with <code>*(1)</code> stages in Spark <code>EXPLAIN</code>) to eliminate Volcano virtual calls on the JVM.
+</details>
+
+## Further reading
+
+- Thomas Neumann, *Efficiently Compiling Efficient Query Plans for Modern Hardware* (VLDB 2011) — the foundational `produce`/`consume` paper.
+- André Kohn, Viktor Leis, Thomas Neumann, *Adaptive Execution of Compiled Queries* (ICDE 2018) — solving LLVM compile-time latency in HyPer/Umbra.
+- Apache Spark `WholeStageCodegenExec.scala` — production JVM implementation of `produce`/`consume`.

@@ -2,15 +2,71 @@
 title: "Late materialization in scans"
 description: "Decoding filter columns first and fetching other columns only for surviving rows."
 level: A
-status: planned
+status: published
 module: "07"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ScanLateMatLab from '@components/visuals/scans/ScanLateMatLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="07" slug="late-materialization-in-scans" />
+<ArticleMeta module="07" slug="late-materialization-in-scans" minutes={12} lab="m07-scans/src/lib.rs" />
+
+Projection pushdown skips columns you *never* select. Zone maps skip row groups where *zero* rows match. But what about a surviving row group where **only 1% of rows pass `WHERE status = 'FRAUD'`** and the query selects 15 wide string/JSON payload columns?
+
+Without **late materialization inside the scan**, the Parquet reader decompresses and decodes all 15 wide columns for 100% of rows in that row group—only for the `Filter` operator right above it to throw away 99% of them!
+
+## The question
+
+How does a Parquet scanner implement late materialization using **`RowFilter` + `RowSelection` + `OffsetIndex`**, and when should a scanner skip it?
+
+## Inside a late-materializing Parquet scan (`arrow-rs` / DuckDB)
+
+1. **Split projected columns into filter columns vs. payload columns**: for `SELECT id, payload_json, notes FROM events WHERE status = 'FRAUD'`, `status` is the filter column; `id, payload_json, notes` are payload columns.
+2. **Decode ONLY `status` first** (often tiny RLE/dictionary-encoded integers—only a few KB!) and evaluate `status == 'FRAUD'`, producing a compact **`RowSelection`** (run-length encoded ranges of `Select(k)` / `Skip(m)` row counts, e.g., `[Skip(12400), Select(3), Skip(88000), ...]`).
+3. **Skip entire payload pages via `OffsetIndex`**: for each payload column (`payload_json`, `notes`), intersect `RowSelection` with that column's Parquet `OffsetIndex`. Any compressed data page covered 100% by `Skip(...)` is **never downloaded and never decompressed**!
+4. **Skip decoding inside surviving pages**: even inside a partially surviving page, fixed-width/RLE decoders advance past skipped runs without allocating output strings for discarded rows.
+
+## Interactive lab: Parquet `RowFilter` late-materialization I/O savings
+
+Slide filter selectivity over a 420 MB row group (20 MB predicate column + 400 MB wide payload columns) to measure bytes skipped by late materialization.
+
+<ScanLateMatLab />
+
+<Aside type="caution" title="When late materialization hurts inside a scan">
+If 80% of rows pass the filter (scattered randomly across every page), almost every payload page still has to be fetched and decompressed—and now the scanner paid for **two separate I/O phases** (filter column GET → wait → payload column GET) instead of one coalesced GET! Production readers therefore gate late materialization on **estimated selectivity** and **column width**.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. What is a Parquet <code>RowSelection</code>, and why is it stored as run-length <code>Skip(m) / Select(k)</code> ranges?</summary>
+A <code>RowSelection</code> encodes which rows in a row group survived the predicate columns. Run-length encoding makes skipping contiguous blocks of thousands of rejected rows <code>O(1)</code> and lets the reader check directly against Parquet page row boundaries in the <code>OffsetIndex</code>.
+</details>
+
+<details>
+<summary>2. How does a Parquet <code>OffsetIndex</code> turn a <code>RowSelection</code> into actual network/disk I/O savings?</summary>
+The <code>OffsetIndex</code> maps each compressed data page to its starting row index and byte offset. Any payload page whose entire row range falls inside a <code>Skip</code> segment is omitted from the byte-range read list completely.
+</details>
+
+<details>
+<summary>3. If a query has two filters (<code>WHERE status = 'FRAUD' AND region = 'EU'</code>), in what order should a late-materializing scan evaluate them?</summary>
+Cheapest and most selective column first (e.g., narrow dictionary-encoded <code>status</code>), feeding its narrowed <code>RowSelection</code> into <code>region</code>, and only decoding wide payload columns after both filters have run.
+</details>
+
+<details>
+<summary>4. Why can late materialization add latency on S3 when selectivity is high (e.g., 70% passing scattered uniformly)?</summary>
+Because evaluating the filter column first adds an extra sequential network round trip before payload reads begin, while scattered passing rows still force fetching nearly 100% of payload pages anyway.
+</details>
+
+<details>
+<summary>5. What happens if a row group has 0 rows surviving the filter column?</summary>
+The resulting <code>RowSelection</code> is completely empty, so the scanner immediately skips all payload column reads and decodes for that entire row group.
+</details>
+
+## Further reading
+
+- Apache Arrow `arrow-rs` Blog, *Querying Parquet with Millisecond Latency (RowFilter & RowSelection)* — exact architecture used by Apache DataFusion.
+- DuckDB Parquet Reader — adaptive filter pushdown and column-chunk late materialization.

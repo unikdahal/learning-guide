@@ -2,15 +2,79 @@
 title: "The cost of tuple-at-a-time execution"
 description: "Virtual calls, interpretation overhead and poor cache use per tuple, measured."
 level: I
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TupleCostLab from '@components/visuals/execution/TupleCostLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="the-cost-of-tuple-at-a-time-execution" />
+<ArticleMeta module="05" slug="the-cost-of-tuple-at-a-time-execution" minutes={12} lab="m05-execution/src/lib.rs" />
+
+The Volcano iterator model (`open()` / `next()` / `close()`) is one of the cleanest software abstractions ever invented. Every operator pulls one tuple at a time from its child, making operator composition, streaming pipelines, and `LIMIT` short-circuiting effortless.
+
+Yet on modern CPUs scanning in-memory or NVMe columnar data, **Volcano spends roughly 80–90% of its CPU cycles on plumbing rather than useful query work**.
+
+## The question
+
+Where exactly do the CPU cycles disappear in tuple-at-a-time execution, and why can't a modern superscalar CPU hide that overhead?
+
+## Four concrete costs paid on every single tuple
+
+1. **Indirect virtual calls (`vtable` dispatch)**: in a 5-operator pipeline (`Scan → Filter → Project → HashProbe → Agg`), processing 1,000,000 rows requires **5,000,000 virtual `next()` calls**. Each call pushes/pops stack frames, prevents the compiler from inlining across operator boundaries, and forces indirect branch prediction.
+2. **Expression-tree interpretation per row**: inside `Filter::next()` and `Project::next()`, evaluating `(a * b) > 100` walks a recursive expression AST once per tuple—adding another 5–10 indirect calls *per row*.
+3. **Instruction-cache (`I-cache`) and branch-predictor thrashing**: jumping between `Scan`, `Filter`, `Project`, `HashJoin`, and `Aggregate` for every single row keeps dozens of operator code paths hot simultaneously instead of running one tight loop over a contiguous array.
+4. **Zero SIMD vectorization & poor hardware prefetching**: a modern x86 AVX2/AVX-512 or ARM NEON core can compare 8–16 integers in a single clock cycle, but `next()` hands the CPU **one scalar tuple at a time**—making auto-vectorization impossible and exposing data-dependent branch mispredictions (`if row.amount > 50`).
+
+| Metric (1M rows, 5 operators) | Tuple-at-a-time (Volcano) | Vectorized (batch = 2,048) |
+| --- | --- | --- |
+| Operator `next()` calls | **5,000,000** | **2,445** (~2,045× fewer) |
+| Inner loop structure | 1 tuple per call, opaque across boundary | Tight `for i in 0..2048` over contiguous slices |
+| Auto-vectorization (SIMD) | Impossible across `next()` | Compiler emits AVX2 / NEON automatically |
+| CPU cycles spent on useful work | ~10–15% (Boncz et al., CIDR 2005) | ~70–85% |
+
+## Interactive lab: Tuple-at-a-time virtual call & cycle overhead calculator
+
+Adjust operator depth and vector batch size on 1,000,000 rows to compare total `next()` virtual dispatches and per-row cycle overhead between Volcano and vectorized execution.
+
+<TupleCostLab />
+
+<Aside type="note" title="Why Volcano was still brilliant in 1990">
+When Goetz Graefe published Volcano in 1990, spinning hard disks delivered ~5 MB/s and random I/O took 10 milliseconds. Spending 100 CPU cycles per tuple was completely invisible behind disk latency. Once data moved into RAM and 7 GB/s NVMe SSDs, CPU interpretation became the bottleneck—sparking both vectorization (MonetDB/X100 → DuckDB/Velox) and query compilation (HyPer).
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. How many <code>next()</code> calls does a 6-operator Volcano pipeline make to scan 1,000,000 rows (assuming 100% pass)? </summary>
+At least <code>6,000,006</code> calls (1,000,000 rows plus 1 EOF <code>None</code> per operator). Every single tuple pays the full call-chain overhead.
+</details>
+
+<details>
+<summary>2. Why can't LLVM or rustc auto-vectorize a Volcano <code>Filter::next()</code> loop with SIMD instructions?</summary>
+Because <code>next()</code> processes one tuple per virtual method call across opaque trait/vtable boundaries. The compiler never sees a contiguous loop over multiple adjacent array elements.
+</details>
+
+<details>
+<summary>3. In Boncz et al.'s classic MonetDB/X100 measurements (CIDR 2005), roughly what fraction of instructions in tuple-at-a-time MySQL/PostgreSQL went to actual query computation vs. tuple-handling overhead?</summary>
+Only ~10% went to actual arithmetic/predicate computation; ~90% went to iterator dispatch, tuple slot decoding, null/type switching, and expression interpretation.
+</details>
+
+<details>
+<summary>4. Why did tuple-at-a-time overhead matter far less in 1990s disk-bound databases than in modern OLAP engines?</summary>
+When queries were bottlenecked by millisecond-latency spinning disks, a few dozen nanoseconds of per-tuple CPU overhead was hidden completely by I/O wait time.
+</details>
+
+<details>
+<summary>5. What is the one scenario where tuple-at-a-time Volcano is still completely fine?</summary>
+Point OLTP lookups (fetching 1–10 rows by primary key via a B-tree index), where network round-trip, locking, and WAL logging dominate and per-tuple dispatch cost is negligible.
+</details>
+
+## Further reading
+
+- Peter Boncz, Marcin Zukowski, Niels Nes, *MonetDB/X100: Hyper-Pipelining Query Execution* (CIDR 2005) — the landmark paper measuring tuple-at-a-time IPC and instruction breakdown.
+- Goetz Graefe, *Volcano — An Extensible and Parallel Query Evaluation System* (IEEE TKDE, 1994).
+- `lab/crates/m05-execution/src/lib.rs` — executable Volcano iterator with exact `calls` instrumentation.

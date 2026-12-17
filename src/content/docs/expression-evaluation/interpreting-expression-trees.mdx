@@ -2,15 +2,104 @@
 title: "Interpreting expression trees"
 description: "Recursive evaluation, the overhead per node, and why per-row interpretation is slow."
 level: B
-status: planned
+status: published
 module: "06"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ExprTreeInterpLab from '@components/visuals/expressions/ExprTreeInterpLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="06" slug="interpreting-expression-trees" />
+<ArticleMeta module="06" slug="interpreting-expression-trees" minutes={12} lab="m06-expressions/src/lib.rs" />
+
+Every `WHERE` predicate, `SELECT` formula, and `JOIN` condition starts as an **expression tree**: `(a * b) + (c - 10)` is a tree of 7 nodes (`Add`, `Mul`, `Sub`, `Col(a)`, `Col(b)`, `Col(c)`, `Lit(10)`). The most straightforward way to evaluate that tree is a **recursive tree-walking interpreter**: write `eval(&self, row: &Row) -> Datum` on an `Expr` enum or trait object and call it once per row.
+
+It takes 30 lines of code to write—and it is **catastrophically slow** on analytical data.
+
+## The question
+
+Exactly what overhead does recursive per-row expression-tree evaluation pay on every node, and how do vectorized expression evaluation and bytecode/JIT compilation eliminate it?
+
+## Tracing one row through a 7-node expression tree
+
+Consider a classic Rust recursive evaluator:
+
+```rust
+pub enum ScalarExpr {
+    Lit(i64),
+    Col(usize),
+    Add(Box<ScalarExpr>, Box<ScalarExpr>),
+    Sub(Box<ScalarExpr>, Box<ScalarExpr>),
+    Mul(Box<ScalarExpr>, Box<ScalarExpr>),
+}
+
+pub fn eval_row(expr: &ScalarExpr, row: &[Option<i64>]) -> Option<i64> {
+    match expr {
+        ScalarExpr::Lit(v) => Some(*v),
+        ScalarExpr::Col(idx) => row[*idx],
+        ScalarExpr::Add(l, r) => Some(eval_row(l, row)? + eval_row(r, row)?),
+        ScalarExpr::Sub(l, r) => Some(eval_row(l, row)? - eval_row(r, row)?),
+        ScalarExpr::Mul(l, r) => Some(eval_row(l, row)? * eval_row(r, row)?),
+    }
+}
+```
+
+Look at what the CPU must do to execute **just three integer operations** (`*`, `-`, `+`) for a **single row**:
+1. **7 recursive function calls** (push/pop stack frames, save/restore registers).
+2. **7 `match` / vtable dispatches** (indirect branches that confuse the CPU branch predictor).
+3. **Pointer chasing across heap-allocated `Box<ScalarExpr>` nodes** (poor spatial locality).
+4. **7 `Option<i64>` null tag checks** and dynamic `Datum` enum tag boxing/unboxing (in a real engine supporting `Int32`, `Int64`, `Float64`, `Utf8`, `Decimal`).
+
+Multiply that by 1,000,000 rows: **7,000,000 recursive calls** to perform 3,000,000 single-cycle integer instructions!
+
+## Interactive lab: Recursive expression-tree dispatch counter
+
+Scale row count and expression-tree depth to compare total recursive `eval()` dispatches against vectorized batch evaluation (2,048 rows per tight SIMD loop).
+
+<ExprTreeInterpLab />
+
+## Three ways real engines escape tree interpretation
+
+| Strategy | Used by | How it eliminates per-node overhead |
+| --- | --- | --- |
+| **Vectorized expression evaluation** | DuckDB, DataFusion, Velox | Each node runs *once per batch* (`eval(&RecordBatch) -> ArrayRef`), amortizing tree recursion by 2,048–8,192× and running SIMD loops inside each node. |
+| **Flat bytecode VM (linearized RPN)** | PostgreSQL (`ExprState` step array), SQLite VDBE | Flattens the heap pointer tree into a contiguous array of steps executed in a single loop—eliminating recursion and pointer chasing. |
+| **Expression JIT compilation** | PostgreSQL LLVM JIT, Gandiva (Arrow), HyPer | Compiles `(a * b) + (c - 10)` into 3 native machine instructions (`imul`, `sub`, `add`) inside a single loop. |
+
+<Aside type="note" title="PostgreSQL's famous v10 shift">
+PostgreSQL 10 replaced its decades-old recursive `ExecEvalExpr` tree walker with a **flattened step-array bytecode interpreter** (`ExprState`)—plus optional LLVM JIT in PostgreSQL 11—cutting expression evaluation overhead by 2–5× even inside a tuple-at-a-time Volcano engine!
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. How many recursive <code>eval()</code> calls does a tree-walking interpreter execute for a 9-node expression over 500,000 rows?</summary>
+<code>9 × 500,000 = 4,500,000</code> recursive calls—paying stack-frame, branch-dispatch, and heap pointer-chasing overhead on every single node of every single row.
+</details>
+
+<details>
+<summary>2. Why does a dynamic <code>Datum</code> enum (<code>Int64 | Float64 | Utf8 | Null</code>) make per-row expression interpretation even slower?</summary>
+Every intermediate node must tag-check, unwrap, and re-wrap a tagged union (<code>Datum</code>) at runtime on every row—even though the expression's types are statically known at plan time!
+</details>
+
+<details>
+<summary>3. How does vectorized expression evaluation eliminate 99.95% of tree-walking overhead without needing LLVM?</summary>
+Instead of calling <code>eval()</code> per row, it walks the 7-node expression tree <strong>once per 2,048-row batch</strong>; each operator node executes a tight, monomorphic SIMD loop over contiguous column arrays.
+</details>
+
+<details>
+<summary>4. What problem did PostgreSQL 10 solve by flattening its expression tree into a linear array of <code>ExprEvalStep</code> instructions?</summary>
+It eliminated recursive function calls and heap pointer chasing across AST nodes, improving instruction locality and allowing threaded-code dispatch even when evaluating one tuple at a time.
+</details>
+
+<details>
+<summary>5. Why is a simple recursive tree interpreter still useful for constant folding during query optimization?</summary>
+Constant folding runs once at compile time on tiny constant subtrees (like <code>10 + 5</code>), where simplicity and clarity matter far more than per-row throughput.
+</details>
+
+## Further reading
+
+- Andres Freund, *Faster Expression Evaluation and Targetlist Projection* (PostgreSQL 10 Architecture) — flattening recursive expression trees into linear bytecode steps.
+- `lab/crates/m06-expressions/src/lib.rs` — executable Rust expression tree evaluator, constant folder, and 8-lane NULL-safe vectorized kernels.

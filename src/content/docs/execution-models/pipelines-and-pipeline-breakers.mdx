@@ -2,15 +2,87 @@
 title: "Pipelines and pipeline breakers"
 description: "Which operators must see all input before producing output, and how plans split into pipelines."
 level: I
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import PipelineBreakerLab from '@components/visuals/execution/PipelineBreakerLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="pipelines-and-pipeline-breakers" />
+<ArticleMeta module="05" slug="pipelines-and-pipeline-breakers" minutes={12} lab="m05-execution/src/lib.rs" />
+
+Not every operator can emit rows as soon as it sees them. A `Filter` can decide immediately whether row #1 passes, so it streams rows in `O(1)` memory. A `Sort` cannot emit even the *first* output row until it has inspected the *very last* input row—because the final row might hold the global minimum!
+
+This single distinction—**streaming operators vs. pipeline breakers**—governs query memory usage, time-to-first-row latency, compilation boundaries, and parallel scheduling.
+
+## The question
+
+Which operators are full, partial, or non-blocking pipeline breakers, and how does an execution engine decompose a physical plan tree into a DAG of pipelines?
+
+## Three classes of operators
+
+| Operator class | Memory requirement | Time to first output | Examples |
+| --- | --- | --- | --- |
+| **Streaming (non-blocking)** | `O(1)` (just current batch) | Immediate (1st batch) | `TableScan`, `Filter`, `Projection`, `HashJoin` (**probe side**), `Union` |
+| **Partial pipeline breaker** | `O(window / group / k)` | After a subset of rows | `StreamAggregate` (per sorted group), `MergeJoin`, `TopK` (bounded `O(K)` heap) |
+| **Full pipeline breaker** | `O(N)` or `O(G)` (may spill to disk) | Only after **100% of input** arrives | `Sort`, `HashAggregate`, `HashJoin` (**build side**), `Window` (full partition) |
+
+Notice the asymmetry of `HashJoin`: its **build side is a full pipeline breaker** (the hash table must be completely populated before probing starts), while its **probe side is purely streaming** (each probe batch matches against the finished hash table and flows straight upward!).
+
+## Splitting a plan into pipelines
+
+Every **pipeline** is a maximal chain of streaming operators starting at a **Source** (a `TableScan` or the output of a finished breaker) and ending at a **Sink** (a pipeline breaker or the final query result):
+
+```
+Pipeline 1: TableScan(customers) → Filter(tier='VIP') → HashJoinBuild(HT)   [Sink = Breaker]
+Pipeline 2: TableScan(orders)    → HashJoinProbe(HT)  → HashAgg(region)     [Sink = Breaker]
+Pipeline 3: HashAgg(output)      → Sort(total DESC)                         [Sink = Breaker]
+Pipeline 4: Sort(output)         → Limit(10)          → ResultSink
+```
+
+Pipeline 2 **cannot start** until Pipeline 1 completes (`HT` is built); Pipeline 3 cannot start until Pipeline 2 completes; and Pipeline 4 starts only after `Sort` finishes.
+
+## Interactive lab: Pipeline splitter & pipeline-breaker classifier
+
+Toggle `HashJoinBuild`, `HashAggregate`, and `Sort` on and off to watch how a query plan automatically splits into sequential pipelines with dependency barriers.
+
+<PipelineBreakerLab />
+
+<Aside type="caution" title="Why pipeline breakers are where OOMs happen">
+Streaming operators need only a few kilobytes of RAM for the active vector. Every Out-Of-Memory crash or disk spill in an analytical engine happens inside a **full pipeline breaker** (`HashJoinBuild`, `HashAggregate`, `Sort`, `Window`). Knowing your breakers tells you immediately where memory reservations and spilling must live.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why is a <code>HashJoin</code> simultaneously a full pipeline breaker AND a streaming operator?</summary>
+Its <strong>build input</strong> is a full pipeline breaker—every build row must be inserted into the hash table before probing begins. Once the hash table is built, its <strong>probe input</strong> streams batch-by-batch without buffering.
+</details>
+
+<details>
+<summary>2. How many pipelines exist in <code>TableScan → Filter → Projection → Limit(10)</code>?</summary>
+Exactly <strong>one</strong> pipeline! None of those operators is a pipeline breaker, so rows flow straight from scan to result and stop after 10 passing rows.
+</details>
+
+<details>
+<summary>3. Why is <code>Sort</code> a full pipeline breaker, whereas <code>StreamAggregate</code> over pre-sorted input is only a partial breaker?</summary>
+<code>Sort</code> cannot safely emit the smallest row until the entire input has been read (the last row could be smaller). <code>StreamAggregate</code> only buffers one group at a time and emits it immediately as soon as the sorted group key changes.
+</details>
+
+<details>
+<summary>4. In a query with two full pipeline breakers (<code>HashAggregate</code> followed by <code>Sort</code>), can both breakers hold peak memory simultaneously?</summary>
+Only during the brief transition! As soon as Pipeline 2 finishes building the <code>HashAggregate</code> table and Pipeline 3 finishes scanning it into <code>Sort</code>, the engine can immediately free the hash-aggregate memory pool.
+</details>
+
+<details>
+<summary>5. Why do compiled engines (HyPer) and morsel-driven engines (DuckDB) both organize execution around pipelines rather than individual operators?</summary>
+Because everything inside one pipeline has zero synchronization barriers and can run as a single fused loop or a single parallel morsel task per worker thread, synchronizing only at pipeline-breaker boundaries.
+</details>
+
+## Further reading
+
+- Thomas Neumann, *Efficiently Compiling Efficient Query Plans for Modern Hardware* (VLDB 2011) — formal definition of pipeline breakers.
+- Mark Raasveldt & Hannes Mühleisen, *Push-Based Execution in DuckDB* — how DuckDB represents `Pipeline(Source, Operators[], Sink)` and `PipelineEvent` dependencies.

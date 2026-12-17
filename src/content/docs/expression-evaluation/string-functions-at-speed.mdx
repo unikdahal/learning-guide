@@ -2,15 +2,85 @@
 title: "String functions at speed"
 description: "LIKE, substring, case conversion and regex over string arrays, and the tricks fast engines use."
 level: A
-status: planned
+status: published
 module: "06"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import StringAccelLab from '@components/visuals/expressions/StringAccelLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="06" slug="string-functions-at-speed" />
+<ArticleMeta module="06" slug="string-functions-at-speed" minutes={13} lab="m06-expressions/src/lib.rs" />
+
+In real-world enterprise warehouses, **string columns dominate both storage and CPU time**: URLs, user agents, log lines, JSON blobs, and SKU codes. Running a naive UTF-8 regex engine or per-character `SUBSTR` over millions of strings easily burns 10–50× more CPU than numeric predicates.
+
+Modern engines (DuckDB, Umbra, Velox, DataFusion) deploy four hardware-aware tricks to run string operations at gigabytes per second.
+
+## The question
+
+How do fast analytical engines accelerate `LIKE`, `SUBSTR`, `LOWER`, and regexes over columnar string arrays without paying per-character UTF-8 or NFA overhead?
+
+## Four speed tricks in modern string kernels
+
+### 1. Specializing `LIKE` out of regex engines
+Compiling `col LIKE 'order_%'` into a general NFA regex engine is a classic rookie mistake. Fast engines inspect the constant pattern at plan time and dispatch to specialized byte kernels:
+- No wildcards (`'completed'`) → exact length + `memcmp` (or 4-byte German-string prefix check).
+- Prefix (`'order_%'`) → `starts_with` (single `memcmp` on the first `k` bytes).
+- Suffix (`'%_v2'`) → `ends_with`.
+- Substring (`'%error%'`) → SIMD `memmem` (AVX2/NEON two-byte needle filter scanning 32 bytes per cycle).
+- Complex (`'a%b_c%'`) → compiled linear-time DFA (`regex-automata` / RE2, never catastrophic-backtracking PCRE).
+
+### 2. ASCII fast paths (`is_ascii()`)
+UTF-8 variable-width decoding makes `LENGTH(s)`, `SUBSTR(s, 3, 5)`, and `LOWER(s)` slow because byte offset ≠ character offset. Fast engines check **once per batch** (via SIMD bitmask `(byte & 0x80) == 0` across 32 bytes at a time) whether the entire string buffer is pure ASCII:
+- If pure ASCII: `LENGTH` is `O(1)` (`offset[i+1] - offset[i]`), `SUBSTR` is an `O(1)` byte slice (zero copy on `StringView`!), and `LOWER` is a branchless SIMD vector add (`+ 32` for bytes in `'A'..='Z'`).
+- If any non-ASCII byte is present: fall back to full Unicode UTF-8 decoding.
+
+### 3. German-style `StringView` 4-byte inline prefix
+In Umbra / DuckDB / Arrow `StringView`, every 16-byte string header stores the **length and first 4 bytes inline**. A predicate `url LIKE 'https://%'` checks the inline 4-byte prefix (`"http"`) **without dereferencing the out-of-line string buffer**—rejecting 99% of non-matching strings with zero pointer chasing!
+
+### 4. Operating directly on dictionary values
+If a `country` or `user_agent` column is dictionary-encoded, running `LOWER(col)` or `col LIKE '%Chrome%'` evaluates the kernel **only on the unique dictionary entries** instead of millions of repeated rows.
+
+## Interactive lab: `LIKE` & string kernel fast-path dispatcher
+
+Click different SQL `LIKE` patterns to see which specialized fast path a modern engine selects—and the typical speedup over a general regex automaton.
+
+<StringAccelLab />
+
+<Aside type="tip" title="Zero-copy SUBSTR with StringView">
+On Arrow `Utf8` (offset arrays), `SUBSTR(s, 5, 10)` must copy the sliced bytes into a brand-new output data buffer. On Arrow **`Utf8View` (StringView)**, `SUBSTR` simply emits a new 16-byte view pointing at `(buf_idx, old_offset + 5, 10)`—**zero string bytes copied**!
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why does checking <code>is_ascii()</code> with SIMD once per batch dramatically accelerate <code>SUBSTR</code> and <code>LENGTH</code>?</summary>
+In pure ASCII, 1 byte equals 1 character—so <code>LENGTH</code> is an <code>O(1)</code> byte-length lookup and <code>SUBSTR</code> slices directly by byte offsets without scanning UTF-8 continuation bytes.
+</details>
+
+<details>
+<summary>2. How does a 4-byte inline prefix in <code>StringView</code> speed up <code>WHERE code LIKE 'ERR_%'</code>?</summary>
+The kernel compares the inline 4-byte prefix against <code>"ERR_"</code> directly inside the 16-byte header array, rejecting non-matching rows without chasing pointers into the out-of-line string heap buffer.
+</details>
+
+<details>
+<summary>3. Why should query engines use DFA/RE2-style regex engines instead of backtracking regex engines (like PCRE)?</summary>
+Backtracking engines can exhibit exponential <code>O(2^n)</code> blowup on adversarial inputs ("ReDoS"), stalling worker threads; finite-automaton engines like RE2 or Rust's <code>regex</code> crate guarantee <code>O(n)</code> linear time.
+</details>
+
+<details>
+<summary>4. How does dictionary encoding accelerate <code>WHERE user_agent LIKE '%Mobile%'</code>?</summary>
+By running the substring search once per unique entry in the small dictionary (producing a tiny boolean array) and looking up each row's boolean via its dictionary index, avoiding redundant scans of identical strings.
+</details>
+
+<details>
+<summary>5. Why is <code>SUBSTR</code> zero-copy on Arrow <code>Utf8View</code> but not on classic Arrow <code>Utf8</code>?</summary>
+Classic <code>Utf8</code> requires all output strings to sit contiguously in a single offsets-indexed buffer, forcing a copy. <code>Utf8View</code> lets each view hold an independent <code>(buffer_index, offset, len)</code> pointer into the original buffer.
+</details>
+
+## Further reading
+
+- Thomas Neumann & Michael J. Freitag, *Umbra: A Disk-Based System with In-Memory Performance* (CIDR 2020) — German strings (16-byte inline/prefix views).
+- Apache Arrow `arrow-string` (`like.rs`) & `memchr::memmem` — real-world Rust SIMD string-matching fast paths.

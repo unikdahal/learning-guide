@@ -2,15 +2,117 @@
 title: "Hash join: build and probe"
 description: "Building a hash table on the smaller side and probing it with the larger, the workhorse of analytics."
 level: B
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="hash-join-build-and-probe" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import HashJoinBuildProbeLab from '@components/visuals/joins/HashJoinBuildProbeLab.astro';
+
+<ArticleMeta
+  level="B"
+  module="08"
+  readTime="12 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+If you profile a modern analytical query engine on TPC-H or TPC-DS, you will find that **hash join** executes the vast majority of equi-joins. Its core idea is deceptively simple: instead of sorting both inputs or scanning the inner table repeatedly, materialize one input into an in-memory hash table (**build phase**) and stream the other input past it in $O(1)$ expected time per row (**probe phase**).
+
+Yet the difference between a naive hash join and a production vectorized hash join (like DuckDB, Velox, or DataFusion) is often **10× in throughput and 5× in memory**. Almost all of that gap comes from four engineering decisions: choosing the right build side, keeping the build table cache-resident, hashing in batches, and separating key comparison from payload gathering.
+
+## The two phases of a hash join
+
+### Phase 1: Build (pipeline breaker)
+
+The build operator consumes **all** batches from the smaller input (say, `customers`, 100K rows) before emitting a single output row:
+
+1. Compute 64-bit hashes for the batch's join keys in a tight SIMD-friendly loop (using a fast non-cryptographic hash such as `xxh3`, `wyhash`, or `ahash` — never SipHash in a hot inner loop).
+2. Append the build-side payload columns into compact contiguous buffers (row-oriented `RowContainer` or column-oriented `RecordBatch` slabs).
+3. Insert `(hash, build_row_id)` entries into the hash directory, linking collisions either via an open-addressing probe sequence or a compact `next[build_row_id]` array.
+
+Because the probe phase cannot begin until the last build row is inserted, the build side is a **pipeline breaker**: its full footprint must fit in the operator's memory budget (or spill via Grace hash partitioning).
+
+### Phase 2: Probe (streaming pipeline)
+
+Once the hash table is frozen (read-only — meaning zero locks across worker threads!), the probe side (`orders`, 10M rows) streams through in batches of 1,024–8,192 rows:
+
+1. Hash all probe keys in the batch into a `u64` array.
+2. Look up each hash in the directory (`hash & mask` for power-of-two table sizes).
+3. Verify **exact key equality** on candidate matches (a 64-bit hash match is a filter, not a proof; hash collisions must be rejected).
+4. Record matching `(probe_row_id, build_row_id)` index pairs into two small selection vectors, and emit an output batch once the selection vectors reach `batch_size`.
+5. Materialize output columns by gathering from the probe batch and build buffer using those index vectors.
+
+## Why build-side selection matters so much
+
+Suppose you join a 50,000-row dimension table (`dim_store`) with a 50,000,000-row fact table (`fact_sales`):
+
+- **Build on `dim_store` (50K rows)**: Hash table occupies ~2 MB — fits comfortably inside L2/L3 CPU cache! Every probe from `fact_sales` hits L3 cache (~10 ns) instead of DRAM (~80 ns), and the build phase takes milliseconds.
+- **Build on `fact_sales` (50M rows)**: Hash table occupies ~2+ GB — blows past L3 cache by 50×, triggers memory-budget spilling, spends seconds allocating and hashing 50M rows, and every probe misses DRAM.
+
+Even though both plans are asymptotically $O(|L| + |R|)$, flipping the build side changes wall-clock time by an order of magnitude because **cache hierarchy residency** and **memory footprint** depend exclusively on the build side.
+
+## Interactive lab: compare build-side choice and cache residency
+
+Swap the build side, adjust table cardinalities, and vary the L3 cache size below to observe how hash-table memory footprint, cache miss rate, and total join latency change.
+
+<HashJoinBuildProbeLab />
+
+## Vectorized probe and late payload gathering
+
+In a tuple-at-a-time Volcano engine, probing a single row executes a pointer chase into the hash table, a key comparison, and a payload copy — stalling the CPU pipeline on every DRAM miss. Vectorized engines break the probe loop into three tight stages over a batch of 2,048 rows:
+
+1. **Vectorized hash**: Compute all 2,048 hashes with no data-dependent branches.
+2. **Batched prefetch + bucket lookup**: Issue software prefetch (`_mm_prefetch`) for `hash[i + 8] & mask` while resolving `hash[i]`, hiding 60–80 ns DRAM latency behind memory-level parallelism (MLP).
+3. **Two-step gather**: Only after filtering out non-matching probe rows (often 80–95% of the batch!) do you copy wide string or decimal payload columns into the output batch.
+
+## Handling `NULL` join keys
+
+In standard SQL equi-joins (`L.k = R.k`), `NULL = NULL` evaluates to `UNKNOWN`, never `TRUE`. That gives hash joins a free optimization:
+- **During build** (for `INNER` and `LEFT` joins where build is the right side): skip inserting rows with a `NULL` join key entirely — they can never match any probe row. (For `RIGHT` or `FULL` outer joins, still keep them in the build buffer so the unmatched-build pass can emit them with `NULL` probe columns.)
+- **During probe**: mask out `NULL` probe keys before hashing so they never pollute the CPU cache with wasted table lookups.
+
+## Check your understanding
+
+<details>
+<summary>1. Why is the build side of a hash join a pipeline breaker while the probe side is streaming?</summary>
+
+A probe row cannot know whether it has matched *all* possible build rows (or zero build rows, for an outer/anti join) until every single row from the build input has been inserted into the hash table. Once the build table is complete and immutable, probe batches can stream through and emit output batches immediately without buffering the probe input.
+
+</details>
+
+<details>
+<summary>2. Why can flipping the build and probe sides cause a 5–10× slowdown even though both are $O(|L| + |R|)$?</summary>
+
+Only the build side is materialized in memory. Building on the smaller input minimizes RAM usage, avoids disk spilling, and often keeps the hash table inside L2/L3 CPU cache — turning 80 ns DRAM random misses into 5–15 ns cache hits across millions of probe rows.
+
+</details>
+
+<details>
+<summary>3. Why can a hash join never skip exact key equality checks after a 64-bit hash match?</summary>
+
+Two distinct keys can map to the same bucket (`hash & mask`) and even collide on the full 64-bit hash (by the birthday paradox, collisions become non-negligible at ~$2^{32}$ distinct keys, and bucket collisions happen constantly at `hash & mask`). The hash narrows candidates to $O(1)$ rows; exact key comparison guarantees correctness.
+
+</details>
+
+<details>
+<summary>4. Why do vectorized engines freeze the build hash table as read-only before starting the probe phase?</summary>
+
+Once the build phase finishes, the hash table is never mutated during probing (except an optional `matched` bitset for outer/right-semi joins, which uses lock-free atomic bit-sets or per-thread bitsets). Freezing the table allows all CPU cores to probe it concurrently with zero mutex contention.
+
+</details>
+
+<details>
+<summary>5. When is it safe to drop `NULL` keys during the build phase of an equi-join?</summary>
+
+Whenever unmatched build rows do not need to be emitted — specifically `INNER`, `LEFT OUTER` (when building on the right), `LEFT SEMI`, and `LEFT ANTI` (non-null-aware). For `RIGHT OUTER` and `FULL OUTER` joins (or `NULL`-aware anti joins for `NOT IN`), build-side `NULL`s must be tracked so unmatched rows or `NULL`-poisoning semantics are preserved.
+
+</details>
+
+## Further reading
+
+- [Peter Boncz, Marcin Zukowski, Niels Nes, *MonetDB/X100: Hyper-Pipelining Query Execution* (CIDR 2005)](https://www.cidrdb.org/cidr2005/papers/P19.pdf)
+- [Stefan Manegold et al., *Optimizing Main-Memory Join on Modern Hardware* (IEEE TKDE 2002)](https://ir.cwi.nl/pub/14746)
+- [Apache DataFusion `HashJoinExec` Implementation](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/joins/struct.HashJoinExec.html)

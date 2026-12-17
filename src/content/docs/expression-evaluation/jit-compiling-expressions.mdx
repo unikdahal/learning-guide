@@ -2,15 +2,82 @@
 title: "JIT-compiling expressions"
 description: "LLVM-based expression compilation as in Gandiva, compile cost vs run cost, and caching."
 level: A
-status: planned
+status: published
 module: "06"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import JitBreakevenLab from '@components/visuals/expressions/JitBreakevenLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="06" slug="jit-compiling-expressions" />
+<ArticleMeta module="06" slug="jit-compiling-expressions" minutes={13} lab="m06-expressions/src/lib.rs" />
+
+Vectorized expression kernels eliminate per-row tree recursion, yet a deep formula like `(price * qty) * (1 - discount) * (1 + tax) - shipping` still runs **5 separate kernel loops** and allocates **4 temporary vectors** per batch.
+
+**Expression JIT compilation** (pioneered in Arrow's **Gandiva** and PostgreSQL's LLVM expression compiler) takes a targeted middle ground: keep your simple vectorized operators (`Scan`, `HashJoin`, `HashAgg`), and **compile just the hot expression trees into a single fused LLVM SIMD loop** over Arrow buffers!
+
+## The question
+
+When does JIT-compiling expressions beat vectorized kernel interpretation, how does Gandiva fuse validity bitmaps, and why is **expression plan caching** essential?
+
+## How Gandiva compiles an expression over Arrow batches
+
+Given `(a * b) + (c - 10)`:
+1. **Emit LLVM IR**: generate one loop `for (i = 0; i < len; ++i)` that loads `a[i]`, `b[i]`, `c[i]` directly into SSA registers, executes `mul`, `sub`, `add`, and stores directly into `out[i]`—zero temporary arrays.
+2. **Pre-compute the combined validity bitmap**: for null-propagating arithmetic, Gandiva intersects `valid_a & valid_b & valid_c` in 64-bit word chunks *outside* the main arithmetic loop, leaving the inner loop completely branchless so LLVM auto-vectorizes it with AVX2/AVX-512!
+3. **Run LLVM optimization + MCJIT**: emits native machine code callable via a C function pointer on every 8,192-row `RecordBatch`.
+
+## The compile-cost vs. run-cost breakeven
+
+Suppose LLVM compilation takes `T_compile = 35 ms`, vectorized interpretation runs at `12 ns/row`, and JIT runs at `2 ns/row`:
+- On **100,000 rows**: interpreter takes `1.2 ms`; JIT takes `35 + 0.2 = 35.2 ms` (**JIT is 29× slower!**).
+- On **10,000,000 rows**: interpreter takes `120 ms`; JIT takes `35 + 20 = 55 ms` (**JIT is 2.2× faster!**).
+- **Breakeven**: `N* = T_compile / (t_interp - t_jit) = 35 ms / 10 ns = 3,500,000 rows`.
+
+## Interactive lab: LLVM expression JIT breakeven calculator
+
+Slide row count and LLVM compile latency to see exactly where JIT pays off—and where a vectorized interpreter wins cleanly.
+
+<JitBreakevenLab />
+
+## Expression caching: amortizing `T_compile` to zero
+
+In BI dashboards and recurring ETL pipelines, the exact same expression shape (`(col0 * col1) * (1 - col2)`) runs thousands of times with different literal constants. By **parameterizing literals** (`lit($0)`) and caching compiled machine-code handles in an LRU cache keyed by `(canonical_expr_shape, input_types)`, the second execution pays **`0 ms` compile time**—making JIT win even on 10,000-row queries!
+
+<Aside type="note" title="Lightweight alternatives to full LLVM">
+Embedding LLVM adds ~100 MB+ to binary size and high compile latency. Newer engines explore **Cranelift** (written in Rust, much faster compile times than LLVM), **Copy-and-Patch JIT** (Xu & Kjolstad, OOPSLA 2021 — sub-millisecond compilation by stitching pre-compiled stencils), or adaptive tiered execution.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why can JIT-compiling a 6-operator expression be 20× <em>slower</em> than vectorized interpretation on a 50,000-row table?</summary>
+Because LLVM IR generation and optimization passes take tens of milliseconds (<code>T_compile</code>), which dwarfs the ~0.6 ms it takes a vectorized interpreter to scan 50,000 rows.
+</details>
+
+<details>
+<summary>2. How does Gandiva keep its compiled inner arithmetic loop branchless even when input Arrow arrays contain <code>NULL</code>s?</summary>
+For pure null-propagating expressions, it computes the output validity bitmap separately via 64-bit wordwise bitwise <code>AND</code>s, allowing the value loop to run unconditionally with SIMD instructions (while sanitizing divide-by-zero lanes where needed).
+</details>
+
+<details>
+<summary>3. How does parameterizing constants make an expression JIT cache dramatically more effective?</summary>
+If <code>amount &gt; 100</code> and <code>amount &gt; 250</code> both canonicalize to <code>col0 &gt; $param0</code>, they hit the exact same cached machine-code function instead of triggering a fresh LLVM compile for every distinct constant.
+</details>
+
+<details>
+<summary>4. What is the difference between Gandiva's expression JIT and HyPer's whole-query compilation?</summary>
+Gandiva only JIT-compiles scalar expression trees inside a vectorized engine (leaving joins, scans, and aggregations as standard operators), whereas HyPer compiles entire pipelines across scan, filter, join probe, and aggregate into one fused loop.
+</details>
+
+<details>
+<summary>5. Why are Copy-and-Patch JIT and Cranelift gaining traction over full LLVM for query engines?</summary>
+They compile expressions 10–100× faster than LLVM (sub-millisecond to low single-digit milliseconds) with a much smaller binary footprint, drastically lowering the row-count breakeven threshold.
+</details>
+
+## Further reading
+
+- Apache Arrow Gandiva Architecture — LLVM-based expression compiler over Arrow `RecordBatch`es.
+- Haoran Xu & Fredrik Kjolstad, *Copy-and-Patch Compilation: A Fast Compilation Algorithm for High-Level Languages and Bytecode* (OOPSLA 2021).

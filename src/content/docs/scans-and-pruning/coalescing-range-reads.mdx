@@ -2,15 +2,76 @@
 title: "Coalescing range reads"
 description: "Merging nearby byte ranges to cut request count on object storage, and the waste-vs-requests trade-off."
 level: A
-status: planned
+status: published
 module: "07"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import CoalesceRangeLab from '@components/visuals/scans/CoalesceRangeLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="07" slug="coalescing-range-reads" />
+<ArticleMeta module="07" slug="coalescing-range-reads" minutes={11} lab="m07-scans/src/lib.rs" />
+
+Projection pushdown on a 100-column Parquet row group might select columns #2, #5, #6, and #48. Physically, those 4 column chunks sit at non-contiguous byte ranges: `[0..80 KB]`, `[100..180 KB]`, `[210..290 KB]`, and `[600..680 KB]`.
+
+Should the scanner issue **4 separate HTTP GETs** (zero wasted bytes, 4× request cost & latency) or **merge nearby ranges** across the tiny 20–30 KB gaps into **2 HTTP GETs** (`[0..290 KB]` and `[600..680 KB]`) and discard the 50 KB of gap bytes in RAM?
+
+## The question
+
+How does range-read coalescing balance HTTP request count against wasted gap bytes, and what is the optimal merge-gap threshold on cloud object storage?
+
+## The math of the waste-vs-request trade-off
+
+On AWS S3, GCS, or ADLS Gen2:
+- Every extra HTTP GET pays **~20–50 ms of TTFB latency** plus a **per-request dollar cost** (`$0.0004` per 1,000 GETs).
+- Downloading an extra **64 KB** inside an already-open TCP/TLS stream at 500 MB/s takes **`0.13 milliseconds`**—more than **200× cheaper** than starting a second HTTP request!
+
+Therefore, `object_store::coalesce_ranges` (used by Apache DataFusion, `arrow-rs`, and `iceberg-rust`) sorts all needed byte ranges and merges two adjacent ranges `[s1, e1]` and `[s2, e2]` whenever:
+
+$$s_2 - e_1 \le \text{coalesce\_gap} \quad (\text{typically } 64\text{ KB} \text{ to } 1\text{ MB})$$
+
+while also capping the maximum merged request size (e.g., `8–16 MB`) so huge contiguous reads still parallelize across multiple concurrent HTTP connections!
+
+## Interactive lab: Object-store range-read coalescer
+
+Slide `max_gap_kb` across 4 needed column byte ranges to observe HTTP GET count drop from 4 → 2 → 1 alongside the exact wasted gap bytes.
+
+<CoalesceRangeLab />
+
+<Aside type="tip" title="Always pair coalescing with a max_size cap">
+Merging *everything* into one giant 128 MB GET kills parallel download throughput (1 TCP stream instead of 8). Production coalescers use two thresholds: **`coalesce_gap` (e.g. 1 MB)** to bridge small holes, and **`max_request_size` (e.g. 8–16 MB)** to keep large scans parallelizable across connections.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why is downloading 50 KB of unwanted gap bytes inside one HTTP GET faster than issuing two separate HTTP GETs on S3?</summary>
+Because an extra HTTP GET pays 20–50 ms of network/TLS/API latency (plus per-request billing), whereas streaming 50 KB over an already-established connection takes under 0.1 milliseconds.
+</details>
+
+<details>
+<summary>2. What two parameters control a production range coalescer like Rust's <code>object_store::coalesce_ranges</code>?</summary>
+A <strong>maximum gap threshold</strong> (merge ranges separated by less than e.g. 64 KB–1 MB) and a <strong>maximum coalesced size</strong> (e.g. 8–16 MB) so huge reads still split across parallel connections.
+</details>
+
+<details>
+<summary>3. What happens if you set <code>coalesce_gap = 0</code> on a query selecting 10 non-adjacent columns?</summary>
+Zero ranges merge: the scanner issues 10 separate tiny HTTP GET requests per row group, inflating request count, latency, and cloud API bills.
+</details>
+
+<details>
+<summary>4. What happens if you set <code>coalesce_gap = 100 MB</code> on a sparse 2-column projection?</summary>
+The scanner merges across tens of megabytes of unreferenced string columns, effectively undoing projection pushdown and wasting network bandwidth and RAM.
+</details>
+
+<details>
+<summary>5. Why must the scanner sort all requested byte ranges by start offset before running the coalescing loop?</summary>
+Parquet column projection lists may appear in SQL <code>SELECT</code> order rather than physical file offset order; sorting by start offset ensures adjacent physical chunks are discovered in a single <code>O(k log k)</code> pass.
+</details>
+
+## Further reading
+
+- Rust `object_store::coalesce_ranges` (`src/util.rs`) — clean, production 30-line coalescing algorithm.
+- `lab/crates/m07-scans/src/lib.rs` — executable `coalesce_byte_ranges` function and unit tests.

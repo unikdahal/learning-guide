@@ -2,15 +2,84 @@
 title: "Vectorization vs compilation"
 description: "What the research comparisons found, where each wins, and why many engines mix both."
 level: A
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import VectorVsCompileLab from '@components/visuals/execution/VectorVsCompileLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="vectorization-vs-compilation" />
+<ArticleMeta module="05" slug="vectorization-vs-compilation" minutes={12} lab="m05-execution/src/lib.rs" />
+
+For over a decade, database architects debated a central question: should a modern analytical engine use **vectorized interpretation** (MonetDB/X100, DuckDB, Velox, DataFusion, ClickHouse) or **data-centric query compilation** (HyPer, Umbra, SingleStore, Spark WholeStageCodegen)?
+
+In 2018, Timo Kersten, Viktor Leis, Alfons Kemper, Thomas Neumann, Andrew Pavlo, and Peter Boncz settled the debate empirically by building **two clean-room engines (Tectorwise and Typer)** sharing the exact same storage, hash tables, and hardware—changing *only* the execution model.
+
+## The question
+
+What did the head-to-head research actually find, when does compilation beat vectorization (and vice versa), and why do modern engines increasingly blend both?
+
+## What Kersten et al. (VLDB 2018) actually found
+
+The headline result surprised both camps: **on full analytical benchmarks (TPC-H), vectorized execution and query compilation land within ~10–25% of each other**—both crushing tuple-at-a-time Volcano by 10–30×!
+
+The real differences appear when you isolate *specific bottlenecks*:
+
+| Workload characteristic | Winner | Why |
+| --- | --- | --- |
+| **Compute-heavy expressions** (e.g., TPC-H Q1: `sum(price*(1-disc)*(1+tax))`) | **Compilation** | Keeps all intermediate arithmetic values in CPU registers with zero L1/L2 temporary vectors and fewer instructions retired. |
+| **Memory-bound large hash joins** (TPC-H Q9 / Q18) | **Tie / Slight edge to Vectorization** | DRAM random-access latency (~80 ns) dominates both; vectorized batching naturally hides cache misses via **out-of-order CPU memory-level parallelism (MLP)** and software prefetching! |
+| **Short sub-10ms interactive queries** | **Vectorization** | Zero JIT compilation latency; starts executing on microsecond 1. |
+| **Engineering complexity & debuggability** | **Vectorization** | Normal C++/Rust functions, standard profilers (`perf`), stack traces, and zero LLVM dependency (~100 MB+ binary & version churn). |
+
+## Interactive lab: Vectorization vs. compilation workload matrix
+
+Switch between deep arithmetic expressions, short interactive queries, and DRAM-bound hash joins to inspect why each execution model wins or converges.
+
+<VectorVsCompileLab />
+
+## Why modern engines mix both (hybrid designs)
+
+Because the two paradigms are complementary, state-of-the-art engines borrow each other's best ideas:
+
+- **Vectorized engines adding expression compilation / fusion**: DataFusion, Velox, and ClickHouse keep vectorized operator pipelines (for zero startup latency, clean debugging, and easy SIMD/prefetching), while optionally JIT-compiling or specializing hot inner expression loops.
+- **Compiling engines adding vectorized batches ("Relaxed Operator Fusion" / SIMD)**: Menon et al. (VLDB 2017, Peloton/NoisePage) showed that inserting tiny cache-resident staging buffers inside compiled pipelines lets compiled engines issue **SIMD software prefetches** before hash-table probes—getting the best of both worlds!
+
+<Aside type="tip" title="The pragmatic engineering takeaway">
+If you are building a new analytical engine in Rust or C++ today, **start with vectorized execution**. It delivers 85–95% of compiled peak throughput with a fraction of the engineering complexity, instant query startup, and rock-solid profiling—and you can always add targeted expression JIT later if compute-heavy UDFs become your bottleneck.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. In Kersten et al.'s VLDB 2018 comparison (Typer vs. Tectorwise), why did compilation outperform vectorization on TPC-H Q1?</summary>
+TPC-H Q1 is compute-heavy with multiple chained arithmetic expressions over a tiny 4-group aggregate. Compilation fuses the entire pipeline into register-resident instructions, avoiding intermediate vector writes and retiring significantly fewer CPU instructions.
+</details>
+
+<details>
+<summary>2. Why can vectorized execution match or even slightly beat pure tuple-at-a-time compiled code on huge DRAM-bound hash joins?</summary>
+When probing a hash table larger than L3 cache, DRAM miss latency dominates. Vectorized loops process a batch of independent keys at once, exposing high Memory-Level Parallelism (MLP) and allowing explicit software prefetching across the vector.
+</details>
+
+<details>
+<summary>3. What is the main practical disadvantage of LLVM-based query compilation for short BI or point queries?</summary>
+Compilation latency (tens of milliseconds to emit and optimize LLVM IR) can exceed the actual execution time of a 1–5 ms query unless mitigated by an adaptive interpreter/baseline compiler.
+</details>
+
+<details>
+<summary>4. What is "Relaxed Operator Fusion" (ROF)?</summary>
+A hybrid technique that breaks a fully fused compiled pipeline at strategic points (such as before a hash probe) using tiny L1-resident staging vectors so the compiled code can batch SIMD operations and hide DRAM latency with prefetching.
+</details>
+
+<details>
+<summary>5. Why do DuckDB, Velox, and Apache DataFusion all choose vectorized execution as their primary model?</summary>
+Vectorized execution offers near-compiled throughput, sub-millisecond startup, straightforward SIMD/dictionary support, and dramatically simpler debugging, profiling, and maintenance without embedding LLVM.
+</details>
+
+## Further reading
+
+- Timo Kersten et al., *Everything You Always Wanted to Know About Compiled and Vectorized Queries But Were Afraid to Ask* (VLDB 2018) — the definitive empirical comparison.
+- Prashanth Menon, Todd C. Mowry, Andrew Pavlo, *Relaxed Operator Fusion for In-Memory Databases* (VLDB 2017) — blending compilation with vectorized prefetching.

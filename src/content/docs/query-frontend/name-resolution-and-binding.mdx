@@ -2,15 +2,128 @@
 title: "Name resolution and binding"
 description: "Resolving tables, columns, aliases and scopes, ambiguous names, and correlated references."
 level: I
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import NameBindingLab from '@components/visuals/frontend/NameBindingLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="name-resolution-and-binding" />
+<ArticleMeta module="04" slug="name-resolution-and-binding" minutes={13} lab="m04-frontend/src/lib.rs" />
+
+Once the parser hands over an AST, every table and column in the query is still just an untyped string (`id`, `orders`, `c.name`). The **binder** (also called the semantic analyzer or name resolver) bridges syntax and catalog metadata: it resolves every identifier to an exact `(relation_id, column_index, data_type)`—or rejects the query with a precise error before a single row is read.
+
+## The question
+
+How does a SQL binder construct lexical scopes across `FROM`, joins, aliases, and nested subqueries, and how does it distinguish local columns from correlated outer references?
+
+## The lexical scope stack
+
+A binder does not look up column names in a flat global map. Instead, it maintains a **stack of lexical scopes** mirroring the nesting of `SELECT` blocks:
+
+- **Depth 0 (innermost `FROM` scope)**: contains all relations visible in the current `FROM` clause—base tables, CTEs, views, and derived subqueries—keyed by their exposed **alias** (or table name if unaliased).
+- **Depth 1, 2, ... (enclosing outer scopes)**: pushed whenever the binder enters a scalar, `EXISTS`, `IN`, or `LATERAL` subquery.
+
+When the binder sees a column reference `col` or `qual.col`, it walks the scope stack from **Depth 0 outward**:
+
+1. **Within a single scope**: check every visible relation (or only the relation matching `qual` if qualified).
+   - `0 matches` → step up to Depth `d + 1` (the enclosing outer query).
+   - `1 match` → bind! If `d == 0`, emit a normal local column reference (`Column(rel, idx)`). If `d > 0`, emit a **correlated outer reference** (`OuterRef(depth=d, rel, idx)`) and mark the subquery as correlated.
+   - `≥ 2 matches` → **immediately fail with `Ambiguous column`**—do not silently pick the first table.
+2. **If no enclosing scope matches**: fail with `Unknown column`.
+
+## Four subtle SQL binding rules that trip up naive binders
+
+| Rule | Example | What SQL requires |
+| --- | --- | --- |
+| **Alias hides original table name** | `SELECT orders.amount FROM orders AS o` | **Error!** Once `orders` is aliased as `o`, only `o` is exposed in that scope. |
+| **Ambiguity across joins** | `SELECT id FROM orders JOIN customers ON ...` | **Error!** Both relations have `id`; caller must qualify (`orders.id`). |
+| **`USING (id)` coalesces duplicates** | `SELECT id FROM orders JOIN customers USING (id)` | **Valid!** `USING` merges the two `id` columns into one unqualified output column (`COALESCE(orders.id, customers.id)` for outer joins). |
+| **Inner shadows outer (no ambiguity across depths)** | `SELECT 1 FROM orders WHERE EXISTS (SELECT id FROM items)` | **Valid!** Depth 0 (`items.id`) wins without checking Depth 1 (`orders.id`), even though both tables have `id`. |
+
+<Aside type="caution" title="The silent correlation bug in real SQL">
+Suppose `orders` has a column `status`, and `items` does **not**. In `SELECT * FROM orders WHERE id IN (SELECT status FROM items)`, you might expect an `Unknown column items.status` error—but under SQL's scope-walk rule, the binder fails to find `status` in `items` (Depth 0), walks up to `orders` (Depth 1), and silently binds `orders.status` as a correlated outer reference! That is why production SQL style guides insist on qualifying every column inside subqueries.
+</Aside>
+
+## Interactive lab: Lexical scope chain & correlated name binder
+
+Toggle between unqualified resolution, join ambiguity, alias shadowing, and correlated subquery binding to trace the exact scope stack and binder decision.
+
+<NameBindingLab />
+
+## `LATERAL` joins and derived-table isolation
+
+Ordinarily, siblings inside the same `FROM` clause **cannot** see each other's columns:
+
+```sql
+-- Invalid without LATERAL: derived table d cannot reference outer sibling c
+SELECT c.name, d.cnt
+FROM customers c, (SELECT COUNT(*) AS cnt FROM orders o WHERE o.cust_id = c.id) d;
+```
+
+Adding the `LATERAL` keyword tells the binder to expose **all preceding `FROM` items to the left** as an enclosing outer scope when binding the right-hand subquery—turning a regular join into a correlated dependent join (`Apply`).
+
+## Minimal scope-stack binder in Rust
+
+In `lab/crates/m04-frontend/src/lib.rs`, a lexical scope binder models this exact inner-to-outer search and distinguishes local vs. correlated bindings:
+
+```rust
+pub fn resolve_column(
+    scopes: &[Vec<(&str, Vec<&str>)>],
+    qualifier: Option<&str>,
+    col: &str,
+) -> Result<BoundColumn, String> {
+    for (depth, scope) in scopes.iter().enumerate() {
+        let mut hits = Vec::new();
+        for (alias, cols) in scope {
+            if qualifier.is_none_or(|q| q == *alias) {
+                if let Some(idx) = cols.iter().position(|c| *c == col) {
+                    hits.push((*alias, idx));
+                }
+            }
+        }
+        match hits.len() {
+            0 => continue,
+            1 => return Ok(BoundColumn { depth, alias: hits[0].0.into(), index: hits[0].1 }),
+            _ => return Err(format!("ambiguous column '{col}'")),
+        }
+    }
+    Err(format!("unknown column '{col}'"))
+}
+```
+
+## Check yourself
+
+<details>
+<summary>1. Why does <code>SELECT orders.amount FROM orders AS o</code> fail during binding even though the table is named <code>orders</code>?</summary>
+In SQL's lexical scoping rules, assigning a table alias <code>AS o</code> replaces the table's exposed name in that <code>FROM</code> scope. The original table name <code>orders</code> is hidden so self-joins like <code>FROM employees e1 JOIN employees e2</code> stay unambiguous.
+</details>
+
+<details>
+<summary>2. How does the binder decide whether a column inside a subquery is local or correlated?</summary>
+It searches the innermost scope (Depth 0) first. If found at Depth 0, it is a local column reference. If not found at Depth 0, the binder walks up enclosing scopes (Depth 1, 2, ...); a match at Depth <code>&gt; 0</code> produces a correlated outer reference.
+</details>
+
+<details>
+<summary>3. If both an outer table and an inner subquery table have a column named <code>id</code>, is an unqualified <code>id</code> inside the subquery ambiguous?</summary>
+No. Ambiguity only occurs when two relations at the <strong>same</strong> scope depth match. An inner scope always shadows outer scopes, so unqualified <code>id</code> binds to the inner table.
+</details>
+
+<details>
+<summary>4. Why can <code>SELECT id FROM a JOIN b USING (id)</code> bind unqualified <code>id</code> when <code>ON a.id = b.id</code> fails?</summary>
+<code>JOIN ... ON</code> preserves both <code>a.id</code> and <code>b.id</code> as separate columns in the join's output scope, making unqualified <code>id</code> ambiguous. <code>USING (id)</code> explicitly coalesces the join key into a single exposed column in the output scope.
+</details>
+
+<details>
+<summary>5. What does the <code>LATERAL</code> keyword change in the binder's scope stack?</summary>
+Normally, sibling items in a <code>FROM</code> clause are isolated from each other. <code>LATERAL</code> pushes the relations listed to the left of the subquery onto the subquery's outer scope stack, allowing correlated references to sibling tables.
+</details>
+
+## Further reading
+
+- ISO/IEC 9075 (SQL Standard), *Foundation — Scope of Correlation Names and Column References* — formal rules for alias hiding and correlated scopes.
+- DuckDB Binder (`src/planner/binder.cpp` & `bind_context.cpp`) — clean C++ implementation of `BindContext`, `USING` column coalescing, and correlated column tracking.
+- PostgreSQL `src/backend/parser/parse_relation.c` — how `ParseState` chains outer `p_parent_parse_state` scopes and computes `varlevelsup`.

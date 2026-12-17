@@ -2,15 +2,126 @@
 title: "Sort-merge join"
 description: "Sorting both inputs and merging, handling duplicates, and when pre-sorted input makes it the best choice."
 level: I
-status: planned
 module: "08"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="08" slug="sort-merge-join" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SortMergeJoinLab from '@components/visuals/joins/SortMergeJoinLab.astro';
+
+<ArticleMeta
+  level="I"
+  module="08"
+  readTime="12 min"
+  lab="m08-joins/src/lib.rs"
+/>
+
+Hash join dominates analytical workloads, but **sort-merge join** remains indispensable in every serious query engine. When both inputs are already ordered on the join key (from a B-tree index, a partitioned/clustered Parquet layout, or an upstream `ORDER BY` / window operator), sort-merge join runs in a single linear streaming pass with **O(1) working memory** — zero hash-table allocation, zero random cache misses, and trivial spilling when inputs exceed RAM.
+
+## The two-pointer merge algorithm
+
+Given two relations $L$ and $R$ sorted in ascending order of join key $k$, maintain two cursors $i$ (into $L$) and $j$ (into $R$):
+
+1. If $L[i].k < R[j].k$: advance $i$. (In a `LEFT` or `FULL` outer join, emit $(L[i], \text{NULL})$ first.)
+2. If $L[i].k > R[j].k$: advance $j$. (In a `RIGHT` or `FULL` outer join, emit $(\text{NULL}, R[j])$ first.)
+3. If $L[i].k = R[j].k$: both cursors have landed on a matching key group.
+
+Step 3 is where naive implementations break. If $L$ has $m$ consecutive rows with key $k$ and $R$ has $n$ consecutive rows with key $k$, the join must emit the full $m \times n$ Cartesian product of that key group before moving past $k$.
+
+### Handling duplicates with a mark-and-rewind cursor
+
+To emit all $m \times n$ pairs without allocating a hash table, the merge loop saves the start of the right run (`mark = j`):
+
+```rust
+while i < left.len() && j < right.len() {
+    match left[i].0.cmp(&right[j].0) {
+        Ordering::Less => i += 1,
+        Ordering::Greater => j += 1,
+        Ordering::Equal => {
+            let key = left[i].0;
+            let mut r_end = j;
+            while r_end < right.len() && right[r_end].0 == key {
+                r_end += 1;
+            }
+            while i < left.len() && left[i].0 == key {
+                for r in j..r_end {
+                    out.push((left[i].1, right[r].1));
+                }
+                i += 1;
+            }
+            j = r_end;
+        }
+    }
+}
+```
+
+In a streaming (pull-based or vectorized) engine where $R$ arrives in batches, you only need to buffer the **single current duplicate group** of $R$ (rows sharing `key`). As soon as the key advances, that buffer is discarded. Only extreme key skew (millions of rows with the exact same key on both sides) forces that group buffer to spill to disk.
+
+## Interactive lab: step through the merge & duplicate rewind
+
+Adjust the key sequences and duplicate counts below to watch the left cursor, right cursor, mark-and-rewind window, and total comparisons vs. a hash join.
+
+<SortMergeJoinLab />
+
+## Cost model: when sort-merge beats hash join
+
+Let $|L|$ and $|R|$ be the input cardinalities:
+
+- **Unsorted inputs**: Sorting costs $O(|L| \log |L| + |R| \log |R|)$, plus $O(|L| + |R|)$ for the merge. An in-memory hash join costs $O(|L| + |R|)$ and usually wins by 2–5× when the smaller side fits in memory.
+- **Pre-sorted inputs ("interesting orders")**: If both inputs are already sorted on the join key, sort-merge skips both sorts and runs in pure sequential $O(|L| + |R|)$ memory bandwidth — often faster than hash join because it eliminates hash-table random access entirely.
+- **Ordered output needed downstream**: If the query ends with `ORDER BY join_key` or feeds a window function `OVER (PARTITION BY join_key ORDER BY ...)`, sort-merge preserves the sort order for free, saving an entire post-join sort.
+- **Band / range joins**: Sort-merge naturally extends to inequality predicates like `R.ts BETWEEN L.ts - INTERVAL '5 min' AND L.ts + INTERVAL '5 min'` using a sliding window on $R$, whereas a standard hash join only supports exact equality (`=`).
+- **Predictable memory under pressure**: External merge sort spills gracefully in sequential runs; hash join spilling requires multi-pass Grace partitioning and suffers sharply under heavy key skew.
+
+## Vectorizing sort-merge join
+
+Modern columnar engines (Velox, DuckDB, DataFusion) avoid per-row branch misprediction during the merge by:
+- Operating on contiguous key arrays (often 8-byte normalized keys) rather than tuple pointers.
+- Using **galloping (exponential) search** when one side is much sparser than the other (`|L| << |R|`): instead of incrementing $j$ one row at a time, probe $j + 1, j + 2, j + 4, \dots$ and binary-search the bracket, dropping comparisons from $O(|R|)$ to $O(|L| \log(|R|/|L|))$.
+- Emitting pairs of `(left_row_id, right_row_id)` index vectors first, then gathering payload columns in a single vectorized batch pass.
+
+## Check your understanding
+
+<details>
+<summary>1. Why must a sort-merge join rewind the right cursor when duplicate keys appear?</summary>
+
+Suppose $L$ has two rows with key `5` and $R$ has three rows with key `5`. After matching the first `L=5` against all three `R=5` rows, the right cursor has moved past the `5` group. Without rewinding to the start of the `R=5` group, the second `L=5` row would miss all three matches, emitting 3 rows instead of the required $2 \times 3 = 6$ rows.
+
+</details>
+
+<details>
+<summary>2. How much memory does a streaming sort-merge join need if both inputs are already sorted and keys are unique?</summary>
+
+$O(1)$ working memory (just the current batch from $L$ and the current batch from $R$). No build-side hash table is allocated, and output rows can stream immediately downstream.
+
+</details>
+
+<details>
+<summary>3. What is an "interesting order" in a query optimizer, and how does it affect join choice?</summary>
+
+An interesting order (introduced in System R) is a physical sort order that benefits an upstream or downstream operator — such as a `GROUP BY`, `ORDER BY`, `MERGE JOIN`, or `WINDOW` clause. Even if a hash join is cheaper in isolation, a sort-merge join can win globally because its output satisfies a downstream `ORDER BY` for free.
+
+</details>
+
+<details>
+<summary>4. When does galloping (exponential) search accelerate the merge phase?</summary>
+
+When one sorted input is much smaller than the other (e.g., 1,000 rows joining 10,000,000 rows). Linear stepping touches every row of the large side, whereas galloping jumps exponentially over non-matching runs and binary-searches the enclosing range, touching only $O(|L| \log(|R|/|L|))$ keys.
+
+</details>
+
+<details>
+<summary>5. Why does sort-merge join handle inequality / band joins (`a.ts BETWEEN b.ts AND b.ts + 10`) that hash joins cannot?</summary>
+
+Hashing destroys key ordering, so a hash table can only look up exact equality keys. Sorting preserves order, allowing the merge cursor to maintain a sliding window of all right-side rows whose timestamps fall inside `[a.ts, a.ts + 10]` and advance the window's left edge monotonically as `a.ts` increases.
+
+</details>
+
+## Further reading
+
+- [Goetz Graefe, *Query Evaluation Techniques for Large Databases* (ACM Computing Surveys, 1993)](https://dl.acm.org/doi/10.1145/152610.152611)
+- [Balkesen et al., *Multi-Core, Main-Memory Joins: Sort vs. Hash Revisited* (VLDB 2013)](https://www.vldb.org/pvldb/vol7/p85-balkesen.pdf)
+- [Apache DataFusion `SortMergeJoinExec` Source](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/joins/struct.SortMergeJoinExec.html)

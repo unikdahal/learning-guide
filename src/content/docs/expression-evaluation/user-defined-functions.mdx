@@ -2,15 +2,77 @@
 title: "User-defined functions"
 description: "Scalar, aggregate and table UDFs, vectorized UDF interfaces, and the cost of crossing language boundaries."
 level: I
-status: planned
+status: published
 module: "06"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import UdfBoundaryLab from '@components/visuals/expressions/UdfBoundaryLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="06" slug="user-defined-functions" />
+<ArticleMeta module="06" slug="user-defined-functions" minutes={12} lab="m06-expressions/src/lib.rs" />
+
+No built-in SQL function library can anticipate every business rule, proprietary tokenizer, geo-hash, or ML scoring model. **User-Defined Functions (UDFs)** let users plug custom code into the query engine—but *how* the engine invokes that code determines whether the query runs in **12 milliseconds** or **2 minutes**.
+
+## The question
+
+What are the three UDF kinds (scalar, aggregate, table), why are row-by-row Python/JVM UDFs notoriously slow, and how do vectorized Arrow UDFs eliminate most of the boundary tax?
+
+## The three UDF interfaces
+
+| UDF kind | Input → Output contract | Engine integration point |
+| --- | --- | --- |
+| **Scalar UDF (`ScalarUDF`)** | `N` input values → `N` output values (1-to-1 per row) | Runs inside `Filter`, `Projection`, `Join` expressions |
+| **Aggregate UDF (`UDAF`)** | Group of rows → 1 summary value (`update_batch`, `merge_batch`, `evaluate`) | Runs inside `HashAggregate`; must support **partial + final `merge()`** for parallel execution! |
+| **Table UDF (`UDTF`)** | Arguments (or input table) → stream of `RecordBatch`es | Runs in `FROM` (`TableScan` source) |
+
+## The language-boundary tax: Row UDF vs. Vectorized Arrow UDF
+
+Suppose a Rust or C++ engine calls a Python UDF over 1,000,000 rows:
+- **Row-by-row Python UDF**: crosses the Rust → Python FFI boundary **1,000,000 times**, acquires the Python GIL, boxes each C integer/string into a heap-allocated `PyObject`, invokes Python bytecode, and unboxes the result back into Arrow. Overhead: **~1,500–2,000 ms** for trivial math!
+- **Vectorized Arrow UDF (PySpark `pandas_udf`, DuckDB Arrow UDF, DataFusion `datafusion-python`)**: hands an entire **8,192-row Arrow `RecordBatch`** across the **Arrow C Data Interface (zero-copy!)** once per batch—just **123 boundary crossings** instead of 1,000,000—letting NumPy/PyArrow/PyTorch execute vectorized C/SIMD code inside Python!
+- **Native in-process Rust/C++ UDF**: zero FFI, zero GIL, direct Arrow `&PrimitiveArray` slices—**~10–15 ms**.
+
+## Interactive lab: UDF language-boundary overhead simulator
+
+Compare FFI crossings and modeled runtime on 1,000,000 rows across a row-by-row Python UDF, a vectorized Arrow UDF, and a native Rust scalar UDF.
+
+<UdfBoundaryLab />
+
+<Aside type="caution" title="UDFs are opaque to the optimizer unless annotated">
+By default, an optimizer treats a UDF as an opaque black box: it cannot push predicates through a UDF, cannot fold it if its volatility (`Immutable` vs `Volatile`) is undeclared, and cannot prune columns inside it. Always declare pure UDFs as `Volatility::Immutable` so constant folding and CSE can still optimize them!
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why must an Aggregate UDF (UDAF) implement <code>merge_batch</code> in addition to <code>update_batch</code>?</summary>
+So the engine can run <strong>two-stage parallel aggregation</strong>: each worker thread/partition accumulates a partial state via <code>update_batch</code>, and the final stage combines those partial states via <code>merge_batch</code>.
+</details>
+
+<details>
+<summary>2. Why is a vectorized Arrow/Pandas UDF often 20–50× faster than a row-by-row Python UDF?</summary>
+It amortizes FFI crossings, GIL acquisition, and serialization across 8,192-row batches via the zero-copy Arrow C Data Interface, and lets Python run vectorized C/NumPy/PyArrow kernels instead of a Python-level per-row loop.
+</details>
+
+<details>
+<summary>3. Why can't an optimizer constant-fold <code>my_udf(42)</code> if the UDF does not declare its volatility?</summary>
+Without knowing whether <code>my_udf</code> is <code>Immutable</code> (deterministic, side-effect free) vs. <code>Volatile</code> (like <code>random()</code> or reading external state), folding it at compile time could silently change query semantics.
+</details>
+
+<details>
+<summary>4. What extra safety risk does running a native C/Rust UDF inside the query engine process introduce compared to an out-of-process RPC or WASM UDF?</summary>
+An in-process native C/C++ UDF can segfault, corrupt memory, or leak allocations inside the database server. Engines isolating untrusted tenant UDFs therefore use **WebAssembly (WASM)** sandboxes or Arrow Flight out-of-process workers.
+</details>
+
+<details>
+<summary>5. How does a Table UDF (UDTF) differ from a Scalar UDF in where it appears in a SQL query?</summary>
+A Scalar UDF appears in expression positions (<code>SELECT</code>, <code>WHERE</code>) mapping 1 row to 1 value, whereas a Table UDF appears in the <code>FROM</code> clause and acts as a relational source emitting a stream of rows/batches.
+</details>
+
+## Further reading
+
+- Apache DataFusion User Guide, *Adding Scalar, Aggregate, and Window UDFs (`ScalarUDFImpl` / `Accumulator`)*.
+- DuckDB Documentation, *Python Vectorized Arrow UDFs* — zero-copy Python UDF execution over `DataChunk`s.

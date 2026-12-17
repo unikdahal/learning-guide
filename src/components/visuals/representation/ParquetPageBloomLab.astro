@@ -1,0 +1,203 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import { simulateParquetPruning } from './parquet-pruning-model.mjs';
+
+const uid = uniqueId(Astro.locals, 'qe-pq-bloom');
+const initial = simulateParquetPruning({ mode: 'range', lo: 23, hi: 27, usePageIndex: true, useBloom: true });
+---
+<qe-parquet-bloom class="qe-lab pq-bloom-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part">
+    <p class="qe-lab-h">Interactive 3-stage Parquet pruning lab · Zone Map → Page Index → Bloom Filter</p>
+    <p class="qe-lab-cap">Switch between range and equality predicates, toggle ColumnIndex/OffsetIndex and Bloom filters, or test absent value <code>24</code> (Bloom reject) vs <code>25</code> (Bloom false positive).</p>
+
+    <div class="pqb-controls" data-controls hidden>
+      <div class="pqb-grid">
+        <label for={`${uid}-mode`}>Predicate mode
+          <select id={`${uid}-mode`} data-mode>
+            <option value="range" selected>Range (BETWEEN low AND high)</option>
+            <option value="equality">Equality (price = target)</option>
+          </select>
+        </label>
+        <label for={`${uid}-lo`} data-range-wrap>Low price: <strong data-lo-val>23</strong>
+          <input id={`${uid}-lo`} type="range" min="5" max="55" value="23" data-lo />
+        </label>
+        <label for={`${uid}-hi`} data-range-wrap>High price: <strong data-hi-val>27</strong>
+          <input id={`${uid}-hi`} type="range" min="5" max="55" value="27" data-hi />
+        </label>
+        <label for={`${uid}-eq`} data-eq-wrap hidden>Equality target: <strong data-eq-val>24</strong>
+          <input id={`${uid}-eq`} type="range" min="5" max="55" value="24" data-eq />
+        </label>
+      </div>
+      <div class="qe-lab-row">
+        <label class="pqb-check" for={`${uid}-pi`}><input id={`${uid}-pi`} type="checkbox" data-page-index checked /> Use ColumnIndex + OffsetIndex</label>
+        <label class="pqb-check" for={`${uid}-bf`}><input id={`${uid}-bf`} type="checkbox" data-bloom checked /> Use Split-Block Bloom Filter</label>
+        <button type="button" class="qe-lab-btn quiet" data-preset="absent">Try absent (24)</button>
+        <button type="button" class="qe-lab-btn quiet" data-preset="fp">Try false positive (25)</button>
+        <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
+      </div>
+    </div>
+
+    <p class="qe-lab-sql" data-sql>SELECT payload FROM orders WHERE price BETWEEN 23 AND 27;</p>
+
+    <div class="pqb-stages">
+      <div class="pqb-stage"><strong>1. Row-Group Zone Map [10..49]</strong><span data-rg-status>{initial.rgOverlaps ? 'Overlaps (Keep)' : 'Disjoint (Skip)'}</span></div>
+      <div class="pqb-stage"><strong>2. Bloom Filter (chunk-level)</strong><span data-bf-status>{initial.bloomVerdict}</span></div>
+      <div class="pqb-stage"><strong>3. Bytes read / saved</strong><span data-bytes-status>{initial.readBytes} / {initial.totalBytes} B ({initial.savedPct}% saved)</span></div>
+    </div>
+
+    <div class="pqb-meter"><span data-io-bar style={`width:${(initial.readBytes / initial.totalBytes) * 100}%`}></span></div>
+
+    <div class="pqb-pages">
+      <div>
+        <h4>Price pages (ColumnIndex)</h4>
+        <div class="pqb-row" data-p-pages>
+          {initial.pPages.map((p) => (
+            <div class:list={['pqb-card', p.keep ? 'is-keep' : 'is-skip']}>
+              <strong>{p.id}</strong> rows [{p.start},{p.end}) · [{p.min}..{p.max}] · {p.bytes} B
+              <small>{p.reason}</small>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div>
+        <h4>Payload pages (OffsetIndex row intersection)</h4>
+        <div class="pqb-row" data-q-pages>
+          {initial.qPages.map((q) => (
+            <div class:list={['pqb-card', q.keep ? 'is-keep' : 'is-skip']}>
+              <strong>{q.id}</strong> rows [{q.start},{q.end}) · {q.bytes} B
+              <small>{q.reason}</small>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+
+    <p class="qe-lab-note" data-summary aria-live="polite">
+      Exact matching payloads: {initial.exactRows.map((r) => `${r.payload} (price=${r.price})`).join(', ')}. Conservative page plan reads {initial.readBytes} B and skips {initial.savedBytes} B ({initial.savedPct}%).
+    </p>
+
+    <noscript>
+      <p class="static-example">
+        Worked static summary for <code>WHERE price BETWEEN 23 AND 27</code>: Row-group bounds [10,49] overlap. ColumnIndex keeps only P1 ([20,29], rows [4,8), 40 B). OffsetIndex maps rows [4,8) to payload pages Q1 ([3,6)) and Q2 ([6,9)) totaling 120 B, reading 160 of 360 bytes (55.6% saved). For equality <code>price = 24</code>, the Bloom filter proves absence (0 bytes read); for false positive <code>price = 25</code>, pages P1, Q1, Q2 are decoded and the exact filter returns 0 rows.
+      </p>
+    </noscript>
+  </section>
+</qe-parquet-bloom>
+
+<script>
+  import { simulateParquetPruning } from './parquet-pruning-model.mjs';
+
+  class QeParquetBloom extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const mode = this.querySelector<HTMLSelectElement>('[data-mode]')!;
+      const lo = this.querySelector<HTMLInputElement>('[data-lo]')!;
+      const hi = this.querySelector<HTMLInputElement>('[data-hi]')!;
+      const eq = this.querySelector<HTMLInputElement>('[data-eq]')!;
+      const pi = this.querySelector<HTMLInputElement>('[data-page-index]')!;
+      const bf = this.querySelector<HTMLInputElement>('[data-bloom]')!;
+
+      const render = () => {
+        const isEq = mode.value === 'equality';
+        this.querySelectorAll<HTMLElement>('[data-range-wrap]').forEach((el) => (el.hidden = isEq));
+        this.querySelector<HTMLElement>('[data-eq-wrap]')!.hidden = !isEq;
+
+        const state = simulateParquetPruning({
+          mode: mode.value,
+          lo: Number(lo.value),
+          hi: Number(hi.value),
+          eqTarget: Number(eq.value),
+          usePageIndex: pi.checked,
+          useBloom: bf.checked,
+        });
+
+        this.querySelector('[data-lo-val]')!.textContent = String(state.lo);
+        this.querySelector('[data-hi-val]')!.textContent = String(state.hi);
+        this.querySelector('[data-eq-val]')!.textContent = String(eq.value);
+        this.querySelector('[data-sql]')!.textContent = isEq
+          ? `SELECT payload FROM orders WHERE price = ${eq.value};`
+          : `SELECT payload FROM orders WHERE price BETWEEN ${state.lo} AND ${state.hi};`;
+        this.querySelector('[data-rg-status]')!.textContent = state.rgOverlaps ? 'Overlaps (Keep)' : 'Disjoint (Skip chunk)';
+        this.querySelector('[data-bf-status]')!.textContent = state.bloomVerdict;
+        this.querySelector('[data-bytes-status]')!.textContent = `${state.readBytes} / ${state.totalBytes} B (${state.savedPct}% saved)`;
+        (this.querySelector<HTMLElement>('[data-io-bar]')!).style.width = `${(state.readBytes / state.totalBytes) * 100}%`;
+
+        const mkCard = (id: string, meta: string, keep: boolean, reason: string) => {
+          const d = document.createElement('div');
+          d.className = `pqb-card ${keep ? 'is-keep' : 'is-skip'}`;
+          const st = document.createElement('strong');
+          st.textContent = id;
+          const sm = document.createElement('small');
+          sm.textContent = reason;
+          d.append(st, document.createTextNode(' ' + meta), sm);
+          return d;
+        };
+
+        this.querySelector<HTMLElement>('[data-p-pages]')!.replaceChildren(
+          ...state.pPages.map((p) => mkCard(p.id, `rows [${p.start},${p.end}) · [${p.min}..${p.max}] · ${p.bytes} B`, p.keep, p.reason)),
+        );
+        this.querySelector<HTMLElement>('[data-q-pages]')!.replaceChildren(
+          ...state.qPages.map((q) => mkCard(q.id, `rows [${q.start},${q.end}) · ${q.bytes} B`, q.keep, q.reason)),
+        );
+
+        const matches = state.exactRows.length
+          ? state.exactRows.map((r) => `${r.payload} (price=${r.price})`).join(', ')
+          : 'none (0 rows)';
+        this.querySelector('[data-summary]')!.textContent =
+          `Exact matches: ${matches}. Plan reads ${state.readBytes} B and skips ${state.savedBytes} B (${state.savedPct}% saved).`;
+      };
+
+      [mode, lo, hi, eq, pi, bf].forEach((el) => {
+        el.addEventListener('input', render);
+        el.addEventListener('change', render);
+      });
+      this.querySelector('[data-preset="absent"]')!.addEventListener('click', () => {
+        mode.value = 'equality';
+        eq.value = '24';
+        pi.checked = true;
+        bf.checked = true;
+        render();
+      });
+      this.querySelector('[data-preset="fp"]')!.addEventListener('click', () => {
+        mode.value = 'equality';
+        eq.value = '25';
+        pi.checked = true;
+        bf.checked = true;
+        render();
+      });
+      this.querySelector('[data-reset]')!.addEventListener('click', () => {
+        mode.value = 'range';
+        lo.value = '23';
+        hi.value = '27';
+        eq.value = '24';
+        pi.checked = true;
+        bf.checked = true;
+        render();
+      });
+
+      this.querySelector<HTMLElement>('[data-controls]')!.hidden = false;
+      render();
+    }
+  }
+  if (!customElements.get('qe-parquet-bloom')) customElements.define('qe-parquet-bloom', QeParquetBloom);
+</script>
+
+<style>
+  .pqb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 0.7rem; margin-bottom: 0.7rem; }
+  .pqb-grid label { display: grid; gap: 0.25rem; font-size: 0.82rem; }
+  .pqb-grid select { background: var(--sl-color-black); color: var(--sl-color-white); border: 1px solid var(--sl-color-gray-4); border-radius: 6px; padding: 0.4rem; min-height: 2.4rem; }
+  .pqb-check { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.82rem; }
+  .pqb-stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 0.55rem; margin-top: 0.8rem; }
+  .pqb-stage { display: grid; gap: 0.15rem; padding: 0.55rem; border: 1px solid var(--sl-color-gray-5); border-radius: 6px; background: var(--sl-color-black); font-size: 0.8rem; }
+  .pqb-stage strong { color: var(--sl-color-white); font-size: 0.78rem; }
+  .pqb-meter { height: 8px; border-radius: 999px; background: var(--sl-color-gray-5); overflow: hidden; margin-top: 0.7rem; }
+  .pqb-meter span { display: block; height: 100%; background: var(--qe-series-1, var(--sl-color-accent)); transition: width 150ms ease; }
+  .pqb-pages { display: grid; gap: 0.75rem; margin-top: 0.8rem; }
+  .pqb-pages h4 { margin: 0 0 0.4rem; font-size: 0.84rem; color: var(--sl-color-white); }
+  .pqb-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: 0.45rem; }
+  .pqb-card { display: grid; gap: 0.15rem; padding: 0.45rem 0.55rem; border: 1px solid var(--sl-color-gray-5); border-left: 4px solid var(--sl-color-gray-4); border-radius: 5px; background: var(--sl-color-black); font-size: 0.78rem; }
+  .pqb-card.is-keep { border-left-color: var(--qe-series-2, var(--sl-color-accent)); background: color-mix(in srgb, var(--qe-series-2, var(--sl-color-accent)) 10%, var(--sl-color-black)); }
+  .pqb-card.is-skip { border-left-style: dashed; opacity: 0.72; }
+  .pqb-card small { color: var(--sl-color-gray-3); font-size: 0.72rem; }
+</style>

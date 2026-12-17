@@ -2,15 +2,92 @@
 title: "DataFrame APIs as plan builders"
 description: "How Spark, Polars and DataFusion DataFrames build the same logical plans as SQL."
 level: I
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import DataFramePlanLab from '@components/visuals/frontend/DataFramePlanLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="dataframe-apis-as-plan-builders" />
+<ArticleMeta module="04" slug="dataframe-apis-as-plan-builders" minutes={11} lab="m04-frontend/src/lib.rs" />
+
+To many users, SQL and DataFrames feel like opposite worlds—declarative text vs. imperative Python/Rust method chaining. Inside Spark, Polars (`LazyFrame`), and Apache DataFusion, however, **a lazy DataFrame is not a table in memory**. It is a **thin, ergonomic builder around the exact same `LogicalPlan` tree** that the SQL frontend produces.
+
+## The question
+
+How do lazy DataFrame APIs construct logical plans without a SQL parser, and why do eager DataFrames (like Pandas) give up whole-query optimization?
+
+## Every method call wraps a `LogicalPlan` node
+
+When you write:
+```rust
+let df = ctx.table("orders").await?
+    .filter(col("amount").gt(lit(100)))?
+    .aggregate(vec![col("region")], vec![sum(col("amount")).alias("total")])?
+    .sort(vec![col("total").sort(false, true)])?
+    .limit(0, Some(5))?;
+```
+not a single row of `orders` has been read! Each method call is an immutable builder step:
+
+1. `ctx.table("orders")` looks up `orders` in the catalog and creates `LogicalPlan::TableScan`.
+2. `.filter(...)` binds `col("amount")` against the current plan's schema, checks types, and wraps the previous plan in `LogicalPlan::Filter`.
+3. `.aggregate(...)` wraps it in `LogicalPlan::Aggregate`.
+4. `.sort(...)` and `.limit(...)` wrap `Sort` and `Limit`.
+
+Only when you invoke an **action** (`.collect()`, `.show()`, `.write_parquet()`) does the engine hand the finished `LogicalPlan` to the exact same optimizer and physical execution engine used for SQL.
+
+## Lazy DataFrame vs. Eager DataFrame (Pandas)
+
+| Capability | Eager DataFrame (Pandas) | Lazy DataFrame (Spark / Polars Lazy / DataFusion) |
+| --- | --- | --- |
+| **When work runs** | Immediately on every method call | Deferred until `.collect()` / `.write()` |
+| **Projection pruning** | Reads all columns from Parquet even if dropped 2 lines later | Optimizer prunes unused columns all the way into `ParquetScan` |
+| **Predicate pushdown** | Filters in RAM *after* reading full file | Pushes `.filter()` into Parquet row-group stats & partition pruning |
+| **Expression fusion** | Allocates temporary array per arithmetic step | Fuses expressions and shares subexpressions across the plan |
+| **Error timing** | Runtime on each step | Schema/type errors caught at plan-build time (or `.collect()`) |
+
+## Interactive lab: SQL vs. DataFrame API → Identical Logical Plan
+
+Switch between SQL, DataFusion/Polars LazyFrame, and PySpark DataFrame to compare how different surface APIs converge on the exact same relational operator tree.
+
+<DataFramePlanLab />
+
+<Aside type="tip" title="Why DataFrames shine for programmatic composition">
+Building dynamic queries by concatenating SQL strings is brittle and invites SQL-injection bugs. Because a DataFrame API manipulates typed `Expr` and `LogicalPlan` ASTs directly in host code, conditional filters, reusable metric expressions, and loop-generated projections compose safely with zero string escaping.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why does calling <code>.filter()</code> on a Spark or DataFusion DataFrame take microseconds even on a 10 TB Parquet table?</summary>
+Because lazy DataFrame transformations only wrap the existing <code>LogicalPlan</code> in a new <code>Filter</code> node and validate the schema—zero I/O or execution occurs until an action like <code>.collect()</code> triggers planning and execution.
+</details>
+
+<details>
+<summary>2. What major optimization does an eager DataFrame (like Pandas) lose when a user calls <code>read_parquet()</code> followed by <code>df[df.amount &gt; 100][["region"]]</code>?</summary>
+Because <code>read_parquet()</code> executes eagerly before seeing the filter or column selection, it cannot automatically push down projection pruning or row-group predicate pushdown into the Parquet reader.
+</details>
+
+<details>
+<summary>3. Why do Spark SQL and PySpark DataFrames produce identical physical performance?</summary>
+Both frontends lower to the exact same Catalyst <code>LogicalPlan</code> IR, so every logical rewrite (pushdown, pruning, join reordering) and physical rule (AQE, codegen/Comet) applies identically.
+</details>
+
+<details>
+<summary>4. Which frontend stage does a DataFrame API skip compared to SQL?</summary>
+It skips text lexing and SQL grammar parsing—going straight to expression construction, schema binding, type checking, and logical plan building.
+</details>
+
+<details>
+<summary>5. Why is caching/checkpointing sometimes needed when branching a lazy DataFrame into two downstream actions?</summary>
+Because a lazy DataFrame represents a plan recipe rather than materialized bytes, calling two separate actions on the same DataFrame re-executes the entire upstream plan twice unless explicitly persisted or combined into one multi-sink DAG.
+</details>
+
+## Further reading
+
+- Michael Armbrust et al., *Spark SQL: Relational Data Processing in Spark* (SIGMOD 2015) — how Catalyst unifies SQL and DataFrames.
+- Polars User Guide, *Lazy API & Query Optimization* — concrete examples of projection/predicate pushdown on `LazyFrame`.
+- Apache DataFusion `datafusion/core/src/dataframe/mod.rs` — minimal Rust implementation of `DataFrame` wrapping `LogicalPlanBuilder`.

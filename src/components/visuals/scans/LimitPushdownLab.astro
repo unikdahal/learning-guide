@@ -1,0 +1,144 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import { partitions, simulateLimit } from './limit-pushdown-model.mjs';
+
+const uid = uniqueId(Astro.locals, 'qe-limit-lab');
+const initial = simulateLimit({ mode: 'serial', limit: 3, offset: 0 });
+---
+<qe-limit-lab class="qe-lab limit-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part">
+    <p class="qe-lab-h">Interactive LIMIT pushdown &amp; early termination simulator</p>
+    <p class="qe-lab-cap">Compare serial early stop, parallel local+global caps, Top-K ordered execution, and the unsafe pre-filter cap bug on the 8-row fixture (<code>WHERE amount &gt;= 30</code>).</p>
+
+    <div class="lim-controls" data-controls hidden>
+      <div class="lim-grid">
+        <label for={`${uid}-mode`}>Execution strategy
+          <select id={`${uid}-mode`} data-mode>
+            <option value="serial" selected>Serial unordered early stop</option>
+            <option value="parallel">Parallel (local cap K + global cap)</option>
+            <option value="topk">Top-K heap (ORDER BY amount DESC)</option>
+            <option value="unsafe-prefilter">Unsafe pre-filter scan cap (bug demo)</option>
+          </select>
+        </label>
+        <label for={`${uid}-k`}>LIMIT K: <strong data-k-val>3</strong>
+          <input id={`${uid}-k`} type="range" min="1" max="5" value="3" data-k />
+        </label>
+        <label for={`${uid}-off`}>OFFSET: <strong data-off-val>0</strong>
+          <input id={`${uid}-off`} type="range" min="0" max="3" value="0" data-off />
+        </label>
+      </div>
+      <div class="qe-lab-row">
+        <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
+      </div>
+    </div>
+
+    <p class="qe-lab-sql" data-sql>SELECT id, amount FROM orders WHERE amount &gt;= 30 LIMIT 3;</p>
+
+    <div class="lim-parts" data-parts>
+      {partitions.map((p) => (
+        <div class="lim-part">
+          <h4>Partition {p.id}</h4>
+          <div class="lim-rows">
+            {p.rows.map((r) => (
+              <span class="lim-row" data-row-id={r.id}>
+                id={r.id} · {r.amount === null ? 'NULL' : r.amount}
+              </span>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+
+    <div class="lim-stats">
+      <div class="lim-stat"><strong>Logical rows inspected</strong><span data-inspected>{initial.inspectedCount} / {initial.totalRows}</span></div>
+      <div class="lim-stat"><strong>Rows emitted</strong><span data-emitted>{initial.emitted.map((r) => `id=${r.id} (${r.amount})`).join(', ')}</span></div>
+      <div class="lim-stat"><strong>Correctness</strong><span data-verdict>{initial.correct ? 'Valid SQL result' : 'Incorrect result'}</span></div>
+    </div>
+
+    <div class="lim-meter"><span data-scan-bar style={`width:${(initial.inspectedCount / initial.totalRows) * 100}%`}></span></div>
+
+    <p class="qe-lab-note" data-note aria-live="polite">{initial.note}</p>
+
+    <noscript>
+      <p class="static-example">
+        Worked static summary for <code>WHERE amount &gt;= 30 LIMIT 3</code>: serial execution inspects 6 of 8 rows and emits IDs 3, 5, 6. Parallel execution lets P0 emit ID 3 and P1 emit IDs 5, 6, 7, then the global limit trims ID 7. With <code>ORDER BY amount DESC</code>, a Top-K heap must inspect all 8 rows to return IDs 7, 5, 6. Capping raw scan rows at 3 before the filter returns only ID 3 (wrong).
+      </p>
+    </noscript>
+  </section>
+</qe-limit-lab>
+
+<script>
+  import { simulateLimit } from './limit-pushdown-model.mjs';
+
+  class QeLimitLab extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const mode = this.querySelector<HTMLSelectElement>('[data-mode]')!;
+      const k = this.querySelector<HTMLInputElement>('[data-k]')!;
+      const off = this.querySelector<HTMLInputElement>('[data-off]')!;
+      const reset = this.querySelector<HTMLButtonElement>('[data-reset]')!;
+
+      const render = () => {
+        const state = simulateLimit({ mode: mode.value, limit: Number(k.value), offset: Number(off.value) });
+        this.querySelector('[data-k-val]')!.textContent = String(state.limit);
+        this.querySelector('[data-off-val]')!.textContent = String(state.offset);
+        const orderClause = state.mode === 'topk' ? ' ORDER BY amount DESC, id ASC' : '';
+        const offClause = state.offset > 0 ? ` OFFSET ${state.offset}` : '';
+        this.querySelector('[data-sql]')!.textContent =
+          `SELECT id, amount FROM orders WHERE amount >= 30${orderClause} LIMIT ${state.limit}${offClause};`;
+
+        const emittedIds = new Set(state.emitted.map((r) => r.id));
+        const discardedIds = new Set(state.discarded.map((r) => r.id));
+        this.querySelectorAll<HTMLElement>('[data-row-id]').forEach((el) => {
+          const id = Number(el.dataset.rowId);
+          el.classList.toggle('is-emitted', emittedIds.has(id));
+          el.classList.toggle('is-discarded', discardedIds.has(id));
+        });
+
+        this.querySelector('[data-inspected]')!.textContent = `${state.inspectedCount} / ${state.totalRows}`;
+        this.querySelector('[data-emitted]')!.textContent = state.emitted.length
+          ? state.emitted.map((r) => `id=${r.id} (${r.amount})`).join(', ')
+          : 'none (0 rows)';
+        const verdict = this.querySelector<HTMLElement>('[data-verdict]')!;
+        verdict.textContent = state.correct ? 'Valid SQL result' : 'BUG: Missing qualifying rows';
+        verdict.classList.toggle('is-bug', !state.correct);
+        (this.querySelector<HTMLElement>('[data-scan-bar]')!).style.width = `${(state.inspectedCount / state.totalRows) * 100}%`;
+        this.querySelector('[data-note]')!.textContent = state.note;
+      };
+
+      [mode, k, off].forEach((el) => {
+        el.addEventListener('input', render);
+        el.addEventListener('change', render);
+      });
+      reset.addEventListener('click', () => {
+        mode.value = 'serial';
+        k.value = '3';
+        off.value = '0';
+        render();
+      });
+      this.querySelector<HTMLElement>('[data-controls]')!.hidden = false;
+      render();
+    }
+  }
+  if (!customElements.get('qe-limit-lab')) customElements.define('qe-limit-lab', QeLimitLab);
+</script>
+
+<style>
+  .lim-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 0.7rem; margin-bottom: 0.7rem; }
+  .lim-grid label { display: grid; gap: 0.25rem; font-size: 0.82rem; }
+  .lim-grid select { background: var(--sl-color-black); color: var(--sl-color-white); border: 1px solid var(--sl-color-gray-4); border-radius: 6px; padding: 0.4rem; min-height: 2.4rem; }
+  .lim-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 0.7rem; margin-top: 0.8rem; }
+  .lim-part { padding: 0.6rem; border: 1px solid var(--sl-color-gray-5); border-radius: 8px; background: var(--sl-color-black); }
+  .lim-part h4 { margin: 0 0 0.45rem; font-size: 0.84rem; color: var(--sl-color-white); }
+  .lim-rows { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+  .lim-row { font-family: var(--sl-font-mono); font-size: 0.76rem; padding: 0.25rem 0.45rem; border: 1px solid var(--sl-color-gray-5); border-radius: 5px; }
+  .lim-row.is-emitted { border-color: var(--qe-pipe-emit, var(--sl-color-accent)); background: color-mix(in srgb, var(--qe-pipe-emit, var(--sl-color-accent)) 18%, transparent); font-weight: 650; }
+  .lim-row.is-discarded { border-style: dashed; opacity: 0.8; }
+  .lim-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 0.55rem; margin-top: 0.8rem; }
+  .lim-stat { display: grid; gap: 0.15rem; padding: 0.55rem; border: 1px solid var(--sl-color-gray-5); border-radius: 6px; background: var(--sl-color-black); font-size: 0.8rem; }
+  .lim-stat strong { font-size: 0.76rem; color: var(--sl-color-white); }
+  .lim-stat .is-bug { color: #f87171; font-weight: 700; }
+  .lim-meter { height: 8px; border-radius: 999px; background: var(--sl-color-gray-5); overflow: hidden; margin-top: 0.7rem; }
+  .lim-meter span { display: block; height: 100%; background: var(--qe-pipe-probe, var(--sl-color-accent)); transition: width 150ms ease; }
+</style>

@@ -2,15 +2,91 @@
 title: "The AST is not a plan"
 description: "What the syntax tree knows and doesn't, and why engines need a separate logical representation."
 level: B
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import AstVsPlanLab from '@components/visuals/frontend/AstVsPlanLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="the-ast-is-not-a-plan" />
+<ArticleMeta module="04" slug="the-ast-is-not-a-plan" minutes={11} lab="m04-frontend/src/lib.rs" />
+
+When engineers build their first toy SQL engine, the most tempting shortcut is to execute—or optimize—the **Abstract Syntax Tree (AST)** directly. After all, the AST already has `Select`, `From`, `Where`, `GroupBy`, and `OrderBy` fields. Why translate it into an entirely separate **Logical Plan**?
+
+Because an AST mirrors **how humans write SQL syntax**, whereas an optimizer and execution engine need **relational algebra with resolved schemas, types, and operator invariants**. Trying to optimize an AST directly turns every rewrite rule into a tangle of dialect edge cases.
+
+## The question
+
+What information is missing from a SQL AST, and why do production query engines lower the AST into a separate relational logical plan before optimization?
+
+## Five reasons an AST cannot be optimized directly
+
+1. **Syntactic order is backwards from evaluation order**: SQL text puts `SELECT` first and `FROM` second, even though `FROM` produces the input schema, `WHERE` filters it, `GROUP BY` aggregates it, and `SELECT` projects the result. A logical plan is a bottom-up dataflow tree where every operator's output schema feeds its parent.
+2. **Names are raw unresolved strings**: in the AST, `orders` is just a string—not a catalog table ID, not an expanded view definition, and not checked for ambiguity. `SELECT *` in an AST is a single wildcard token; in a logical plan, it has already expanded into explicit typed columns (`orders.id: INT64, orders.amount: INT64`).
+3. **Many SQL spellings mean the exact same algebra**: `FROM a, b WHERE a.id = b.id`, `FROM a INNER JOIN b ON a.id = b.id`, and `FROM a JOIN b USING (id)` produce completely different AST shapes, yet all three lower to the exact same `InnerJoin` logical operator.
+4. **Types and implicit casts are absent**: the AST records `amount + 1.5` as `BinaryOp(Ident("amount"), Plus, Number("1.5"))`. Only after binding and type checking does the logical plan know that `amount` is `INT64`, insert `CAST(amount AS FLOAT64)`, and infer nullability.
+5. **SQL clauses hide implicit operators**: `SELECT DISTINCT` hides a `Distinct` (or `Aggregate`) node; `HAVING` is just a second `Filter` above `Aggregate`; a CTE (`WITH t AS (...)`) or view must be inlined or shared as a relational subgraph before predicate pushdown can cross its boundary.
+
+| Dimension | SQL AST | Logical Plan |
+| --- | --- | --- |
+| **Primary goal** | Faithful representation of SQL grammar & spans | Canonical relational algebra for rewrites |
+| **Catalog & schemas** | Unresolved raw strings (`*`, `amount`) | Bound column IDs, data types, nullability |
+| **Equivalent syntax** | Preserves differences (`USING` vs `ON`, comma joins) | Normalized into one canonical operator set |
+| **Execution order** | Clause-order struct (`SELECT` at top) | Dataflow tree (`TableScan` at leaves → `Limit` at root) |
+| **Optimizer readiness** | Poor — every rule must handle SQL syntax variants | High — ~10 core operators with compositional laws |
+
+## Interactive lab: AST vs. Logical Plan side-by-side inspector
+
+Switch between real SQL patterns—`SELECT *`, implicit comma joins, `HAVING` + alias `ORDER BY`, and correlated `EXISTS`—to compare the syntactic AST against the resolved, canonical Logical Plan and see exactly what information only exists after lowering.
+
+<AstVsPlanLab />
+
+<Aside type="note" title="Where SQL ASTs still shine">
+An AST is still the right representation for **SQL formatters, linters, syntax highlighters, and error-location reporting**—anything that needs to preserve exact comments, parentheses, or original clause order. The moment you need semantic meaning or algebraic rewrites, you cross into the logical plan.
+</Aside>
+
+## The three-tier IR pipeline in real engines
+
+Almost every modern analytical engine separates its intermediate representations into three distinct layers:
+
+1. **AST** (parser output): dialect-specific syntax tree (`sqlparser::ast::Statement` in DataFusion, `RawStmt` in PostgreSQL, `SQLStatement` in DuckDB).
+2. **Logical Plan** (binder/planner output): dialect-independent relational algebra (`LogicalPlan` in DataFusion, `Query` / `LogicalOperator` in DuckDB, `RelNode` in Apache Calcite). All algebraic optimizations—predicate pushdown, projection pruning, join reordering, decorrelation—run here.
+3. **Physical Plan** (physical planner output): concrete execution algorithms (`HashJoinExec` vs. `SortMergeJoinExec`, `ParquetExec`, partitioning & sort requirements).
+
+Separating AST from Logical Plan also unlocks **multi-frontend engines**: DataFusion, Spark, and DuckDB can feed SQL, DataFrame APIs, and Substrait plans into the exact same Logical Plan optimizer without duplicating a single rewrite rule.
+
+## Check yourself
+
+<details>
+<summary>1. Why does <code>SELECT * FROM orders</code> look simple in an AST but require catalog access to become a logical plan?</summary>
+In the AST, <code>*</code> is a single wildcard syntax node. A logical plan must know the exact ordered list of output column names, types, and nullability so downstream operators (like projection pruning or joins) can reason about column indices and schemas.
+</details>
+
+<details>
+<summary>2. How does lowering to a logical plan simplify an optimizer's predicate-pushdown rule?</summary>
+Instead of writing separate pushdown cases for comma joins, <code>INNER JOIN ... ON</code>, <code>JOIN ... USING</code>, and <code>NATURAL JOIN</code>, the frontend normalizes all of them into a single <code>InnerJoin</code> operator, so the optimizer writes one pushdown rule.
+</details>
+
+<details>
+<summary>3. Why can't a DataFrame API share an AST with a SQL parser, yet both can share a Logical Plan?</summary>
+An AST encodes SQL-specific syntax (keywords, clauses, token spans). A Logical Plan encodes language-neutral relational algebra (Scan, Filter, Projection, Join, Aggregate), so both SQL lowering and DataFrame builders can emit the same plan IR and reuse the entire optimizer.
+</details>
+
+<details>
+<summary>4. What happens to a <code>HAVING</code> clause when moving from AST to Logical Plan?</summary>
+In the AST, <code>WHERE</code> and <code>HAVING</code> are distinct syntactic slots on a <code>SELECT</code> statement. In the Logical Plan, both become ordinary <code>Filter</code> operators—one placed below <code>Aggregate</code> and one placed above it.
+</details>
+
+<details>
+<summary>5. Why do engines still keep source spans or AST context during lowering?</summary>
+So semantic errors discovered during binding or type checking (such as an ambiguous column or incompatible types) can report the exact line and column in the user's original SQL query.
+</details>
+
+## Further reading
+
+- Apache DataFusion Architecture Guide, *Query Planning: SQL AST → LogicalPlan → ExecutionPlan* — clean Rust example of the three-IR pipeline.
+- Edmon Begoli et al., *Apache Calcite: A Foundational Framework for Optimized Query Processing Over Heterogeneous Data Sources* (SIGMOD 2018) — relational algebra (`RelNode`) as a shared intermediate representation.
+- Joseph M. Hellerstein, Michael Stonebraker, James Hamilton, *Architecture of a Database System* (Foundations and Trends in Databases, 2007) — classic breakdown of parser, rewriter, and optimizer boundaries.

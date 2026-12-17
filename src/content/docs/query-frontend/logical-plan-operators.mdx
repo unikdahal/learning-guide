@@ -2,15 +2,93 @@
 title: "Logical plan operators"
 description: "Scan, Filter, Projection, Join, Aggregate, Sort, Limit, Union, and the schema each produces."
 level: B
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import LogicalPlanSchemaLab from '@components/visuals/frontend/LogicalPlanSchemaLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="logical-plan-operators" />
+<ArticleMeta module="04" slug="logical-plan-operators" minutes={12} lab="m04-frontend/src/lib.rs" />
+
+SQL looks enormous on the surface—CTEs, `HAVING`, `DISTINCT`, `USING`, `EXCEPT`, window functions—yet almost every analytical query compiles down to a tree built from **fewer than ten core relational operators**.
+
+Every node in a logical plan has one sacred contract: given the input schema(s) of its children, it deterministically defines an **output schema** (ordered list of `(name, type, nullable)`), **ordering guarantees**, and **cardinality bounds**.
+
+## The question
+
+What are the core logical plan operators, and how does each operator transform schema, nullability, row ordering, and row count?
+
+## The core relational operator set
+
+| Operator | Notation | Output schema | Nullability effect | Row-count & ordering |
+| --- | --- | --- | --- | --- |
+| **TableScan** | `Scan(T)` | Catalog columns of `T` (or projected subset) | From catalog `NOT NULL` constraints | `N` rows; unordered (unless table is clustered/sorted) |
+| **Filter** | `σ_p(R)` | Identical to child `R` | Can tighten (`x IS NOT NULL` makes `x` non-null) | `≤ |R|`; preserves child order |
+| **Projection** | `π_e1,...,ek(R)` | New columns `e1..ek` with computed types | Derived per expression (`a + b` nullable if either is) | `= |R|`; preserves order if sort key retained |
+| **Join** | `R ⋈_p S` | Concatenation of `R` and `S` (except Semi/Anti: `R` only) | **Left/Full Outer** forces `S` nullable; **Right/Full** forces `R` nullable | `0 .. |R|×|S|` (or `≥ |R|` for Left Outer); destroys order |
+| **Aggregate** | `γ_{G; A}(R)` | Grouping keys `G` + aggregate outputs `A` | `COUNT(*)` is `NOT NULL`; `SUM`/`MIN`/`MAX` are **nullable** (empty/all-null input!) | `≤ |G|` distinct groups (or `1` if `G = ∅`); destroys order |
+| **Sort** | `τ_k(R)` | Identical to child `R` | Unchanged | `= |R|`; establishes total order on `k` |
+| **Limit** | `λ_{n,o}(R)` | Identical to child `R` | Unchanged | `≤ n`; preserves child order |
+| **Union** | `R ∪ S` | Coerced common schema of `R` and `S` | Column nullable if nullable in **either** branch | `|R| + |S|` (`UNION ALL`); destroys order |
+
+<Aside type="tip" title="Why nullability tracking is an optimizer superpower">
+Tracking exact `nullable: bool` through every operator is not just bookkeeping. If `c.id` is proven `NOT NULL`, the optimizer can simplify `c.id IS NOT NULL` to `TRUE`, drop null-bitmap checks in vectorized inner loops, and safely rewrite `NOT IN` to an ordinary Anti Join without a NULL-aware Mark Join!
+</Aside>
+
+## Interactive lab: Logical operator schema & nullability pipeline
+
+Toggle individual operators in the pipeline below to watch how `LeftJoin`, `Filter`, `Aggregate`, `Projection`, `Sort`, and `Limit` rewrite the output schema, flip column nullability flags (`?`), and alter row-count and ordering properties.
+
+<LogicalPlanSchemaLab />
+
+## Subtleties that catch real engine bugs
+
+### 1. Empty-input `Aggregate` with vs. without `GROUP BY`
+
+- `SELECT COUNT(*), SUM(amount) FROM orders WHERE false` (**no `GROUP BY`**) returns **1 row**: `(0, NULL)`. Notice that `COUNT(*)` is `0` (`NOT NULL`), while `SUM(amount)` is `NULL`—which is why `SUM`'s output type is always nullable even when `amount` is `NOT NULL`!
+- `SELECT region, COUNT(*) FROM orders WHERE false GROUP BY region` (**with `GROUP BY`**) returns **0 rows**.
+
+### 2. Semi, Anti, and Mark Joins change the schema differently
+
+Unlike an `InnerJoin` (which outputs `schema(R) + schema(S)` and can duplicate rows of `R` if multiple rows of `S` match), a **LeftSemiJoin** and **LeftAntiJoin** output **only `schema(R)`** and emit each row of `R` **at most once**. A **LeftMarkJoin** outputs `schema(R) + (mark: BOOLEAN?)`—appending one 3-valued boolean column for subquery predicates.
+
+### 3. `UNION ALL` vs. `UNION`
+
+In a logical plan, `UNION ALL` is a single `Union` node. Plain SQL `UNION` (which deduplicates) lowers to `Distinct(Union(R, S))`—or `Aggregate(group=all_cols, Union(R, S))`—so deduplication reuses the exact same aggregate/hash machinery as `SELECT DISTINCT`.
+
+## Check yourself
+
+<details>
+<summary>1. Why must <code>LeftJoin(orders, customers)</code> mark every column from <code>customers</code> as nullable in its output schema, even if <code>customers.tier</code> is <code>NOT NULL</code> in the catalog?</summary>
+Whenever an <code>orders</code> row finds no matching row in <code>customers</code>, the <code>LeftJoin</code> still emits the left row and pads all right-side columns with <code>NULL</code>. Downstream operators must therefore treat every right-side column as nullable.
+</details>
+
+<details>
+<summary>2. Why is <code>SUM(amount)</code> nullable even when <code>orders.amount</code> is declared <code>NOT NULL</code>, whereas <code>COUNT(*)</code> is <code>NOT NULL</code>?</summary>
+On an empty input (for example, <code>SELECT SUM(amount), COUNT(*) FROM orders WHERE 1 = 0</code>), SQL requires <code>SUM</code> to return <code>NULL</code> while <code>COUNT(*)</code> returns <code>0</code>.
+</details>
+
+<details>
+<summary>3. How does a <code>LeftSemiJoin</code>'s output schema and cardinality differ from an <code>InnerJoin</code>?</summary>
+A <code>LeftSemiJoin</code> outputs only the left child's schema (no right-side columns) and emits each left row at most once, even when multiple right rows satisfy the join condition.
+</details>
+
+<details>
+<summary>4. Which operators in the core set preserve an input sort order, and which ones destroy it?</summary>
+<code>Filter</code>, <code>Limit</code>, and <code>Projection</code> (if sort keys remain) preserve input ordering. Hash-based <code>Join</code>, hash <code>Aggregate</code>, and parallel <code>Union</code> do not preserve input order.
+</details>
+
+<details>
+<summary>5. Why does a logical plan represent <code>UNION</code> as <code>Distinct(Union(R, S))</code> rather than two separate union operators?</summary>
+Separating concatenation (<code>Union</code>) from deduplication (<code>Distinct</code> / empty-aggregate <code>Aggregate</code>) keeps the operator set orthogonal, letting the optimizer push filters into both union branches independently of deduplication.
+</details>
+
+## Further reading
+
+- Apache DataFusion `datafusion-expr/src/logical_plan/plan.rs` — real-world Rust `enum LogicalPlan` definition with schema invariants.
+- Hector Garcia-Molina, Jeffrey D. Ullman, Jennifer Widom, *Database Systems: The Complete Book* (2nd ed.) — Chapter 5 (Extended Relational Algebra for bags, grouping, and sorting).
+- Goetz Graefe, *Query Evaluation Techniques for Large Databases* (ACM Computing Surveys, 1993) — foundational survey of relational operator properties.

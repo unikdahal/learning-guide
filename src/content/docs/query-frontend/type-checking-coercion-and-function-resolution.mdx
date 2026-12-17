@@ -2,15 +2,91 @@
 title: "Type checking, coercion and function resolution"
 description: "Implicit casts, numeric promotion, overload resolution, and the bugs that come from loose coercion."
 level: I
-status: planned
+status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TypeCoercionLab from '@components/visuals/frontend/TypeCoercionLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="04" slug="type-checking-coercion-and-function-resolution" />
+<ArticleMeta module="04" slug="type-checking-coercion-and-function-resolution" minutes={13} lab="m04-frontend/src/lib.rs" />
+
+After name binding, every column in an expression has a concrete catalog type (`INT32`, `INT64`, `DECIMAL(10, 2)`, `VARCHAR`, `TIMESTAMP`). Yet users constantly write mixed-type expressions: `int32_col + int64_col`, `price * 1.08`, `COALESCE(NULL, amount)`, or `ABS(delta)`. A vectorized execution kernel cannot add an `Int32Array` directly to an `Int64Array`—each physical kernel expects matching input types.
+
+The **type checker and coercion pass** bridges that gap: it resolves overloaded operators/functions, inserts explicit `CAST(...)` nodes into the logical expression tree, computes output types and nullability, and rejects nonsensical operations before execution begins.
+
+## The question
+
+How do SQL engines choose a common type for mixed operands and overloaded functions, and where does loose implicit coercion silently corrupt query results?
+
+## Implicit type coercion rules
+
+Type coercion is usually driven by a **type lattice (promotion hierarchy)** plus special rules for untyped `NULL` and string literals:
+
+1. **Untyped `NULL` adopts its peer**: in `NULL + amount` or `CASE WHEN flag THEN NULL ELSE amount END`, the untyped `NULL` literal is coerced to `CAST(NULL AS <type of amount>)`. If all branches are `NULL`, engines default to `NULL` or `VARCHAR`/`INT32` depending on dialect.
+2. **Lossless integer widening**: `INT8 → INT16 → INT32 → INT64 → INT128` widens the narrower operand without losing precision.
+3. **Exact decimal widening**: combining `INT64` with `DECIMAL(p, s)` widens the integer to a `DECIMAL` with enough integer digits so base-10 fractional values stay exact (critical for money).
+4. **Floating-point promotion**: combining an integer or decimal with `FLOAT64` promotes the non-float operand to `FLOAT64`—fast, but **lossy** for large 64-bit integers and exact decimals.
+
+## Three classic coercion bugs in real systems
+
+| Hazard | Expression | What goes wrong silently |
+| --- | --- | --- |
+| **53-bit IEEE-754 precision loss** | `id_i64 = float64_val` | `FLOAT64` only has 53 bits of significand (`2^53 = 9,007,199,254,740,992`). Two distinct Snowflake/64-bit IDs (`2^53` and `2^53 + 1`) cast to the **same** `FLOAT64` and falsely compare equal! |
+| **Integer division truncation** | `5 / 2` (`INT64 / INT64`) | In PostgreSQL, Spark, and DataFusion, integer division truncates toward zero (`2`), whereas DuckDB and MySQL promote `/` to floating-point/decimal (`2.5`). Porting queries across dialects silently changes KPI ratios. |
+| **Loose string ↔ numeric coercion** | `'10' > 2` vs `'10' > '2'` | Engines that implicitly cast `VARCHAR → NUMERIC` crash at runtime when a single dirty row contains `'N/A'`; engines that cast `NUMERIC → VARCHAR` evaluate `'10' > '2'` lexicographically as **`FALSE`**! |
+
+<Aside type="caution" title="Implicit casts can also defeat index and partition pruning">
+If a table is partitioned or indexed on `user_id: VARCHAR` and a user writes `WHERE user_id = 12345`, implicitly casting the *column* to `CAST(user_id AS INT64) = 12345` prevents the optimizer from pushing the predicate down to Parquet min/max statistics or B-tree indexes. Always keep casts on the **literal** side—or better yet, enforce strict types and reject mismatches at plan time.
+</Aside>
+
+## Interactive lab: SQL type coercion & precision-hazard matrix
+
+Pick any pair of operand types and an operator—or trigger the built-in hazard presets—to see the exact `CAST(...)` rewritten into the logical plan and any silent precision or dialect traps.
+
+<TypeCoercionLab />
+
+## Function overload resolution
+
+Built-in SQL functions like `ABS`, `SUBSTR`, `ROUND`, and `COALESCE` are heavily overloaded (`ABS(INT32)`, `ABS(INT64)`, `ABS(FLOAT64)`, `ABS(DECIMAL)`). When resolving `f(arg_1, ..., arg_k)`:
+
+1. **Collect candidates** with matching name and arity (handling variadic functions like `COALESCE` and default arguments).
+2. **Prefer exact matches** requiring zero implicit casts.
+3. **Score implicit coercions** by total coercion cost (preferring lossless widenings like `INT32 → INT64` over lossy ones like `INT64 → FLOAT64`, and never guessing when two candidates tie—tie = `Ambiguous function overload` error).
+4. **Emit explicit `CAST` nodes** into the bound logical expression so every downstream optimizer rule and physical kernel sees **exact, monomorphic types**.
+
+## Check yourself
+
+<details>
+<summary>1. Why can comparing an <code>INT64</code> primary key against a <code>FLOAT64</code> column produce false positives?</summary>
+IEEE-754 <code>FLOAT64</code> has 53 bits of significand precision, so integers above <code>2^53</code> cannot all be represented distinctly. Promoting <code>INT64</code> to <code>FLOAT64</code> rounds adjacent 64-bit integers to the same double, making unequal keys compare equal.
+</details>
+
+<details>
+<summary>2. Why do modern engines insert explicit <code>CAST</code> nodes during the frontend pass instead of letting physical execution kernels coerce on the fly?</summary>
+Inserting explicit <code>CAST</code> nodes keeps physical execution kernels simple, fast, and monomorphic (SIMD-friendly without runtime type-dispatch branches), and lets the optimizer inspect casts—for instance, folding <code>CAST('42' AS INT64)</code> at compile time or noticing when a cast blocks predicate pushdown.
+</details>
+
+<details>
+<summary>3. How does an untyped <code>NULL</code> literal get its concrete Arrow/SQL data type in <code>COALESCE(NULL, price)</code>?</summary>
+During type resolution, untyped <code>NULL</code> adopts the unified type of its sibling arguments (here, the type of <code>price</code>) by rewriting the literal to <code>CAST(NULL AS &lt;price_type&gt;)</code>.
+</details>
+
+<details>
+<summary>4. Why is implicitly casting a <code>VARCHAR</code> column to <code>INT64</code> in <code>WHERE str_col = 42</code> dangerous for both correctness and performance?</summary>
+For correctness, a single non-numeric string in the column can throw a runtime cast error (or silently coerce to 0 in loose dialects). For performance, wrapping the column in <code>CAST(str_col AS INT64)</code> defeats B-tree indexes, partition pruning, and Parquet row-group min/max statistics.
+</details>
+
+<details>
+<summary>5. What should overload resolution do when two function signatures match an input with the exact same coercion cost?</summary>
+It must fail at plan time with an <code>Ambiguous function call</code> error rather than picking arbitrarily based on registration order, so query semantics remain deterministic across engine versions.
+</details>
+
+## Further reading
+
+- PostgreSQL Documentation, *Chapter 10: Type Conversion (Operators, Functions, UNION/CASE)* — the canonical 5-step overload resolution algorithm.
+- Apache DataFusion `datafusion-expr-common/src/type_coercion/` — clean Rust implementation of binary, comparison, and signature-based type coercion.
+- IEEE 754-2019 Standard for Floating-Point Arithmetic — why binary64 exact integer representation ends at `2^53`.

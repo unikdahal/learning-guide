@@ -2,15 +2,152 @@
 title: "Parquet nested data: repetition and definition levels"
 description: "The Dremel encoding step by step, with worked examples for optional and repeated fields."
 level: A
-status: planned
+status: published
 module: "03"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import DremelLevelsLab from '@components/visuals/representation/DremelLevelsLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="03" slug="parquet-nested-data-repetition-and-definition-levels" />
+<ArticleMeta module="03" slug="parquet-nested-data-repetition-and-definition-levels" minutes={14} lab="m03-representation/examples/nested.rs" />
+
+A flat table needs only one validity bit per value to represent `NULL`. A nested record—such as an order with an optional shipping address or a list of lists of tags—has a much subtler problem: when a leaf value is missing, **which ancestor was `NULL` or empty**, and when a new leaf value arrives, **which repeated list started a new element**?
+
+Apache Parquet solves this without storing row pointers or duplicating parent structs. Instead, every leaf column stores two tiny integer streams alongside its physical values: the **definition level (`D`)** and the **repetition level (`R`)**, taken directly from Google's Dremel paper.
+
+## The question
+
+How can a single leaf column reconstruct arbitrarily nested optional structs and repeated lists without reading any sibling columns?
+
+## Maximum levels from the schema
+
+Every leaf path in a Parquet schema has two static upper bounds determined solely by the schema tree:
+
+- **Maximum definition level (`max_D`)**: count of `OPTIONAL` and `REPEATED` nodes along the path from root to leaf. A `REQUIRED` node never adds to `max_D` because it can never be absent.
+- **Maximum repetition level (`max_R`)**: count of `REPEATED` nodes along the path from root to leaf.
+
+For a field `doc.links.forward` where `links` is `OPTIONAL` and `forward` is `REPEATED` (or a two-level list `tags: OPTIONAL LIST<OPTIONAL LIST<OPTIONAL STRING>>`), every leaf entry emits a pair `(R, D)`—and emits a physical value into the values stream **if and only if `D == max_D`**.
+
+| Schema path | Optional/Repeated ancestors | `max_D` | `max_R` | Physical value stored when |
+| --- | --- | --- | --- | --- |
+| `id: REQUIRED INT64` | none | 0 | 0 | Every row (no D or R stream needed) |
+| `note: OPTIONAL UTF8` | `note` (optional) | 1 | 0 | `D == 1` (`D == 0` means `NULL`) |
+| `items: REPEATED INT32` | `items` (repeated) | 1 | 1 | `D == 1` (`D == 0` means empty list) |
+| `groups.tags: REPEATED<REPEATED<OPTIONAL UTF8>>` | `groups` (R), `tags` (R), `leaf` (O) | 3 | 2 | `D == 3` (`D < 3` encodes where it stopped) |
+
+## What definition level (`D`) actually encodes
+
+When a leaf value is missing, `D` tells the reader **how many optional or repeated levels were defined before the path became `NULL` or empty**:
+
+- `D = 0`: the outermost optional/repeated container itself is absent (`NULL` or empty list).
+- `D = 1`: the first container exists, but the second level inside it is `NULL` or empty.
+- `D = max_D`: the leaf itself is present, so the reader consumes the next value from the physical values stream.
+
+Because `D < max_D` consumes **zero** entries from the physical values buffer, Parquet's values stream is densely packed—unlike Arrow's fixed-width value buffers, which reserve placeholder slots for nulls.
+
+## What repetition level (`R`) actually encodes
+
+`R` tells the reader **at what repeated depth in the schema this entry starts a new element**:
+
+- `R = 0`: start of a brand-new top-level record (row).
+- `R = 1`: continuing the same top-level record, starting a new element in the 1st repeated list.
+- `R = 2`: continuing the same outer list element, starting a new element in the 2nd (inner) repeated list.
+
+<Aside type="note" title="Why empty lists still emit a (R, D) pair">
+If a record has `groups = [[]]`, the outer list has one element whose inner list is empty. Parquet must still emit one `(R=0, D=1)` marker (with no physical value) so the reader distinguishes `[]` (`D=0`) from `[[]]` (`D=1`) and `[[NULL]]` (`D=2`).
+</Aside>
+
+## Interactive lab: Dremel shredder & record reconstructor
+
+Toggle nested document presets—including empty lists, `NULL` inner lists, and multi-element nested arrays—to inspect the exact `(R, D, Value)` triplets written to the Parquet leaf page and verify how the column reconstructs the original hierarchy.
+
+<DremelLevelsLab />
+
+## Encoding `(R, D)` on disk
+
+In Parquet data pages, `R` and `D` are small bounded integers (`0..=max_R` and `0..=max_D`). A schema with `max_D = 3` needs only `ceil(log2(3 + 1)) = 2` bits per entry. Parquet encodes both streams with **RLE/Bit-Packing Hybrid** encoding:
+
+1. Runs of identical levels (for example, 4,096 non-null flat rows with `D = 1`) collapse into a single 2–4 byte RLE header.
+2. Mixed runs are bit-packed at `bit_width = ceil(log2(max_level + 1))` bits per value.
+3. Because `R` and `D` sit at the front of each data page before the values stream, a reader skipping nulls or counting rows can scan levels without decoding strings or floats.
+
+## Translating Parquet `(R, D)` into Arrow nested buffers
+
+When an engine like DataFusion or DuckDB reads a nested Parquet column into Arrow, it runs a small state machine over `(R, D)` that simultaneously populates:
+
+- Arrow **list offset buffers** (incremented whenever `R` drops to or below that list's repetition depth),
+- Arrow **validity bitmaps** at each nesting level (set to `0` when `D` is strictly below that level's definition threshold), and
+- the **leaf values buffer** (copied only when `D == max_D`, inserting dummy slots for `NULL` leaves).
+
+```rust
+/// Shreds a 2-level nested list `Option<Vec<Option<Vec<Option<i32>>>>>`
+/// into Parquet `(rep_level, def_level, Option<i32>)` entries.
+pub fn shred_nested(records: &[Option<Vec<Option<Vec<Option<i32>>>>>]) -> Vec<(u8, u8, Option<i32>)> {
+    let mut out = Vec::new();
+    for rec in records {
+        let Some(outer) = rec else {
+            out.push((0, 0, None));
+            continue;
+        };
+        if outer.is_empty() {
+            out.push((0, 1, None));
+            continue;
+        }
+        for (i, mid_opt) in outer.iter().enumerate() {
+            let r_outer = if i == 0 { 0 } else { 1 };
+            let Some(inner) = mid_opt else {
+                out.push((r_outer, 1, None));
+                continue;
+            };
+            if inner.is_empty() {
+                out.push((r_outer, 2, None));
+                continue;
+            }
+            for (j, val) in inner.iter().enumerate() {
+                let r = if i == 0 && j == 0 { 0 } else if j == 0 { 1 } else { 2 };
+                match val {
+                    Some(v) => out.push((r, 3, Some(*v))),
+                    None => out.push((r, 2, None)),
+                }
+            }
+        }
+    }
+    out
+}
+```
+
+## Check yourself
+
+<details>
+<summary>1. Why does a flat <code>REQUIRED INT64</code> column store neither repetition nor definition levels?</summary>
+Because there are zero <code>OPTIONAL</code> or <code>REPEATED</code> ancestors along its path, so <code>max_D = 0</code> and <code>max_R = 0</code>. Every row has exactly one non-null value, making both streams completely redundant.
+</details>
+
+<details>
+<summary>2. How does Parquet distinguish an empty outer list <code>[]</code> from a list containing one empty inner list <code>[[]]</code>?</summary>
+Both emit zero physical values, but <code>[]</code> emits a single marker at <code>D = 0</code> (or <code>D = 1</code> if the outer list itself is optional and present-but-empty), whereas <code>[[]]</code> emits a marker with a higher definition level indicating that one outer list element exists before the inner list is empty.
+</details>
+
+<details>
+<summary>3. When reconstructing records from a leaf column, what does <code>R = 0</code> always signify?</summary>
+<code>R = 0</code> always starts a brand-new top-level record (row). Any <code>R &gt; 0</code> continues the current top-level record by opening a new element at repeated depth <code>R</code>.
+</details>
+
+<details>
+<summary>4. Why are Parquet's leaf value buffers shorter than Arrow's leaf value buffers when nulls are present?</summary>
+Parquet only writes a physical value to the values stream when <code>D == max_D</code>; null and empty-container markers consume zero bytes in the values stream. Arrow's fixed-width arrays allocate a slot for every logical element (including nulls) so index <code>i</code> can be addressed in <code>O(1)</code> via <code>base + i * width</code>.
+</details>
+
+<details>
+<summary>5. What happens to <code>max_D</code> and <code>max_R</code> if you add an optional struct wrapper around an existing repeated field?</summary>
+Adding an <code>OPTIONAL</code> struct increments <code>max_D</code> by 1 (because the struct itself can now be null) while leaving <code>max_R</code> unchanged (because a struct is not repeated).
+</details>
+
+## Further reading
+
+- Sergey Melnik et al., *Dremel: Interactive Analysis of Web-Scale Datasets* (VLDB 2010) — Section 4 defines the original record shredding and assembly algorithms.
+- Apache Parquet Format Specification, *Nested Encoding (Definition and Repetition Levels)* — authoritative specification of 3-level list encoding and RLE/bit-packing hybrid level streams.
+- Julien Le Dem, *Dremel made simple with Parquet* — concise worked walkthrough of `R` and `D` on multi-level schemas.

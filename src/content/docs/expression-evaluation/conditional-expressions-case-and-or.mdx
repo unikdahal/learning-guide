@@ -2,15 +2,86 @@
 title: "Conditional expressions: CASE, AND, OR"
 description: "Short-circuiting, evaluating branches only on matching rows, and avoiding errors in unselected rows."
 level: A
-status: planned
+status: published
 module: "06"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ConditionalCaseLab from '@components/visuals/expressions/ConditionalCaseLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="06" slug="conditional-expressions-case-and-or" />
+<ArticleMeta module="06" slug="conditional-expressions-case-and-or" minutes={13} lab="m06-expressions/src/lib.rs" />
+
+Consider one of the most common defensive SQL expressions ever written:
+```sql
+SELECT CASE WHEN denom != 0 THEN total / denom ELSE 0 END FROM metrics;
+```
+In a tuple-at-a-time interpreter, `CASE` evaluates `denom != 0` first and only executes `total / denom` when the condition is `TRUE`. In a **vectorized engine**, however, a naive `zip(cond, then_vec, else_vec)` kernel that eagerly evaluates `total / denom` across *all 2,048 rows* before picking lanes **crashes the entire query with a divide-by-zero error on the very first row where `denom = 0`**!
+
+## The question
+
+How do vectorized engines evaluate `CASE`, `AND`, and `OR` without triggering runtime errors in unselected rows or wasting CPU on expensive branches?
+
+## Active-row filtering (selection-vector / masked evaluation)
+
+Vectorized engines (DuckDB, Velox, DataFusion) track a **remaining active row mask** as they step through `WHEN` clauses:
+
+1. Start with `active = all rows [0..N)`.
+2. Evaluate `WHEN cond_1` **only on `active`** → split into `matched_1` (where `cond_1` is `TRUE`) and `remaining` (where `cond_1` is `FALSE` or `NULL`).
+3. If `matched_1` is non-empty, slice/gather inputs to `matched_1`, evaluate `then_1` **only on those rows**, and scatter results into the output buffer.
+4. Set `active = remaining` and repeat for `WHEN cond_2`, ..., finally evaluating `ELSE` only on whatever rows remain in `active`!
+
+This guarantees two critical properties:
+- **Exact error safety**: `total / denom` **never sees** a row where `denom = 0`.
+- **Work avoidance**: if 99% of rows match `WHEN 1`, an expensive regex or JSON parse in `WHEN 2` runs on only 1% of rows (or 0% if `active` is empty!).
+
+## Interactive lab: Vectorized `CASE` safety simulator
+
+Toggle between safe masked/active-row evaluation and naive eager full-vector evaluation on `x = [0, 5, 0, 10]` to observe why unselected lanes must be shielded from division.
+
+<ConditionalCaseLab />
+
+## Short-circuiting `AND` and `OR` with 3-valued logic
+
+The same principle applies to `WHERE x > 0 AND (100 / x) > 5`:
+- Evaluate `x > 0` first; narrow the active selection vector to only rows where `x > 0` is `TRUE` (remember: in a `WHERE` filter, `FALSE` and `UNKNOWN` are both dropped!).
+- Evaluate `(100 / x) > 5` **only on the surviving rows**.
+- Outside `WHERE` (for example in `SELECT a AND b`), remember SQL 3-valued logic: `FALSE AND NULL` is **`FALSE`** (not `NULL`), and `TRUE OR NULL` is **`TRUE`**—so `a = FALSE` still short-circuits `b` cleanly!
+
+<Aside type="caution" title="SQL standard nuance on evaluation order">
+The SQL standard guarantees `CASE WHEN` branches are evaluated in order and unselected branches do not raise errors, whereas plain `AND` / `OR` operands may be reordered by a cost-based optimizer (putting cheap selective predicates first). Never rely on `AND` order alone to guard division by zero—use `CASE` or `NULLIF(denom, 0)`.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why does naive vectorized <code>zip(cond, then_arr, else_arr)</code> break <code>CASE WHEN x != 0 THEN 100 / x ELSE 0 END</code>?</summary>
+Because eagerly evaluating <code>then_arr</code> over the entire batch executes <code>100 / 0</code> on rows where <code>x = 0</code>, throwing a divide-by-zero runtime error even though those rows should take the <code>ELSE 0</code> branch.
+</details>
+
+<details>
+<summary>2. How does Velox's <code>SelectivityVector</code> (or DataFusion's filtered slice + scatter) avoid evaluating unselected <code>CASE</code> branches?</summary>
+It tracks the subset of active rows matching each <code>WHEN</code> predicate, evaluates the corresponding <code>THEN</code> expression only on those active rows, and scatters the computed values into the final output array.
+</details>
+
+<details>
+<summary>3. In <code>SELECT FALSE AND (1 / 0 = 1)</code>, why can short-circuiting legally return <code>FALSE</code> without dividing by zero?</summary>
+Under SQL 3-valued logic, <code>FALSE AND X</code> is always <code>FALSE</code> regardless of whether <code>X</code> is <code>TRUE</code>, <code>FALSE</code>, or <code>NULL</code>, so evaluating <code>X</code> is unnecessary when the left operand is known <code>FALSE</code>.
+</details>
+
+<details>
+<summary>4. When is eager branchless evaluation of <code>CASE</code> actually faster than slicing + scattering?</summary>
+When both branches are cheap, side-effect-free, and guaranteed never to error (such as <code>CASE WHEN flag THEN a + 1 ELSE a - 1 END</code> on non-overflowing floats), where SIMD <code>blend</code>/<code>select</code> avoids gather/scatter overhead.
+</details>
+
+<details>
+<summary>5. Why is <code>total / NULLIF(denom, 0)</code> safer than <code>WHERE denom != 0 AND total / denom &gt; 5</code>?</summary>
+Because optimizers are allowed to reorder <code>AND</code> predicates based on cost/selectivity, potentially running <code>total / denom &gt; 5</code> first, whereas <code>NULLIF(denom, 0)</code> converts <code>0</code> to <code>NULL</code> directly inside the division expression.
+</details>
+
+## Further reading
+
+- Meta Velox Documentation, *Expression Evaluation & Conjuncts / Switch (`SelectivityVector`)* — production masked short-circuiting.
+- Apache DataFusion `datafusion-physical-expr/src/expressions/case.rs` — Rust implementation of active-mask `CASE` evaluation.

@@ -2,15 +2,71 @@
 title: "Morsel-driven parallelism"
 description: "Splitting input into small morsels, work stealing, and elastic parallelism within a query."
 level: A
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import MorselParallelismLab from '@components/visuals/execution/MorselParallelismLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="morsel-driven-parallelism" />
+<ArticleMeta module="05" slug="morsel-driven-parallelism" minutes={14} lab="m05-execution/src/lib.rs" />
+
+If you divide a 100-million-row table statically across 8 CPU cores (12.5M rows per core), everything looks balanced—until core #3 hits a dense partition where 90% of rows pass the filter and trigger expensive hash-table probes, while the other 7 cores finish in 50 ms and sit completely idle for the next 4 seconds.
+
+In 2014, Viktor Leis, Peter Boncz, Alfons Kemper, and Thomas Neumann introduced **Morsel-Driven Parallelism** (in HyPer, later adopted by DuckDB and Umbra): instead of statically assigning huge partitions to threads, **chop the input into small work units ("morsels", e.g., ~100,000 rows)** and let a pool of worker threads dynamically pull the next morsel whenever they finish their current one.
+
+## The question
+
+How does morsel-driven parallelism eliminate straggler skew, preserve NUMA locality, and support elastic concurrency across multiple queries?
+
+## How morsel scheduling works
+
+1. **Small morsels (`~100K` rows / ~50 vectors)**: large enough that grabbing the next morsel via a single atomic counter (`fetch_add(1)`) costs nanoseconds, yet small enough that if 1 morsel is 10× slower due to data skew, the other 7 cores simply keep grabbing the remaining morsels!
+2. **Thread-local execution through the entire pipeline**: a worker thread runs its morsel *all the way* from `Scan` through `Filter`, `Project`, and `HashProbe` into a lock-free thread-local sink (or lock-free partitioned hash table) **without crossing any inter-thread queue**.
+3. **NUMA-aware work stealing**: on multi-socket servers, each worker prefers morsels residing in its local NUMA socket's RAM—and only **steals** a remote morsel when its local socket's queue runs dry.
+4. **Elastic parallelism**: because threads grab work one morsel at a time, if a second high-priority query arrives mid-execution, the scheduler can seamlessly move 4 of the 8 threads onto Query 2 at the very next morsel boundary—without re-partitioning or restarting Query 1!
+
+## Interactive lab: Morsel work stealing vs. static partitioning
+
+Adjust worker thread count and skew factor on a heavy morsel to compare worst-case makespan under static partitioning vs. dynamic morsel work stealing.
+
+<MorselParallelismLab />
+
+<Aside type="tip" title="Morsels vs. vectors: don't confuse the two!">
+A **morsel** (~100,000 rows) is the unit of **parallel work distribution** across threads. Inside a worker thread, that morsel is processed one **vector** (~2,048 rows) at a time so data stays inside L1/L2 cache. One morsel = ~50 consecutive vectors processed by the same core.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. Why does morsel-driven parallelism dramatically reduce tail latency under skewed filters compared to static partitioning?</summary>
+Because work is handed out dynamically in small morsels rather than 1/T static slices. While one thread is busy with a slow, high-selectivity morsel, the other threads automatically absorb the remaining morsels instead of sitting idle.
+</details>
+
+<details>
+<summary>2. What is the difference between a <em>morsel</em> and a <em>vector</em> in an engine like DuckDB?</summary>
+A <strong>morsel</strong> (~100K rows) is the scheduling granularity handed to a worker thread to amortize atomic coordination; a <strong>vector</strong> (~2,048 rows) is the cache-resident batch size processed inside each operator loop on that thread.
+</details>
+
+<details>
+<summary>3. How does NUMA-aware morsel scheduling balance memory locality with load balancing?</summary>
+Each thread preferentially pulls morsels stored on its local NUMA node's memory to avoid slow cross-socket interconnect traffic, and only steals morsels from remote NUMA nodes after its local work queue is exhausted.
+</details>
+
+<details>
+<summary>4. Why does morsel-driven parallelism enable <em>elastic</em> thread allocation across concurrent queries?</summary>
+Because threads are not statically bound to fixed partitions; at the end of any short morsel (~1 ms), the global scheduler can reassign a worker thread to another query without repartitioning state.
+</details>
+
+<details>
+<summary>5. What synchronization primitive is typically used to hand out morsels from a scan?</summary>
+A single lock-free atomic cursor (such as <code>AtomicUsize::fetch_add</code> over row-group / morsel indices), avoiding mutexes or per-row inter-thread queues.
+</details>
+
+## Further reading
+
+- Viktor Leis, Peter Boncz, Alfons Kemper, Thomas Neumann, *Morsel-Driven Parallelism: A NUMA-Aware Query Evaluation Framework for the Many-Core Age* (SIGMOD 2014) — the foundational paper.
+- DuckDB Architecture Documentation — morsel-driven parallel pipelines (`PipelineExecutor` + `TaskScheduler`).

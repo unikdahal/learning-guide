@@ -2,15 +2,84 @@
 title: "The materialization model"
 description: "Operators that produce whole columns at once, as in MonetDB, and the memory cost of doing so."
 level: I
-status: planned
+status: published
 module: "05"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import MaterializationModelLab from '@components/visuals/execution/MaterializationModelLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticlePlan module="05" slug="the-materialization-model" />
+<ArticleMeta module="05" slug="the-materialization-model" minutes={11} lab="m05-execution/src/lib.rs" />
+
+If calling `next()` once per tuple is too slow, what happens if you swing to the exact opposite extreme: **call each operator exactly once on the entire column**?
+
+That is the **materialization (operator-at-a-time / column-at-a-time) model**, pioneered by **MonetDB** (and familiar to anyone who uses NumPy or eager Pandas). Each operator takes full input column arrays, runs a single tight C loop over all `N` elements, and writes a complete output column array to memory before the next operator starts.
+
+## The question
+
+Why does full column-at-a-time materialization crush Volcano on small datasets, yet hit a severe **memory-bandwidth wall** on large analytical tables?
+
+## How MonetDB's Binary Association Tables (BATs) work
+
+In the pure materialization model, computing `SELECT a * b + c FROM t WHERE d > 10` runs as a sequence of whole-column primitives:
+
+1. `sel = select_gt(t.d, 10)` → writes full array of passing row IDs to RAM.
+2. `a1 = project(t.a, sel)`, `b1 = project(t.b, sel)`, `c1 = project(t.c, sel)` → materializes 3 full filtered columns to RAM.
+3. `tmp = mul_i64(a1, b1)` → reads `a1`, `b1` from RAM, writes full `tmp` array to RAM.
+4. `out = add_i64(tmp, c1)` → reads `tmp`, `c1` from RAM, writes full `out` array to RAM.
+
+Notice what disappeared: **virtual call overhead is 0%!** There is one function call per operator, and every inner loop is a compiler's dream for SIMD vectorization.
+
+## The hidden killer: cache eviction and DRAM round-trips
+
+When `N = 10,000` rows (80 KB per 8-byte column), every intermediate array stays inside the CPU's L2 cache (~256 KB–1 MB), and materialization screams.
+
+When `N = 10,000,000` rows (**80 MB per column**):
+- `tmp` exceeds L1 (32 KB), L2 (256 KB), and even L3 (16–32 MB) cache!
+- Writing `tmp` evicts it all the way to **main DRAM (~50–100 GB/s)**, and the very next operator (`add_i64`) immediately reads `tmp` back from DRAM—turning a 1-pass compute query into **4–8 full DRAM bandwidth passes**.
+- Worse, `LIMIT 10` cannot short-circuit easily: the upstream operator has already materialized millions of rows before `LIMIT` sees them.
+
+## Interactive lab: Materialization memory footprint vs. vectorized batches
+
+Scale the table row count to compare peak intermediate buffer memory across full column materialization, L2-resident vectorized batches (2,048 rows), and tuple-at-a-time Volcano.
+
+<MaterializationModelLab />
+
+<Aside type="tip" title="From MonetDB to Vectorwise (X100)">
+The MonetDB team themselves discovered this exact DRAM wall and invented **MonetDB/X100 (Vectorwise)**—keeping MonetDB's tight columnar loops, but chopping full columns into **1,024–4,096 element vectors** that never leave L1/L2 CPU cache. That single insight became the foundation of DuckDB, DataFusion, Velox, and ClickHouse.
+</Aside>
+
+## Check yourself
+
+<details>
+<summary>1. How does the materialization model eliminate Volcano's virtual-call overhead?</summary>
+Each operator executes once over the entire column (or relation) in a tight contiguous array loop and returns a complete materialized result column, reducing millions of virtual <code>next()</code> calls to a single call per operator.
+</details>
+
+<details>
+<summary>2. Why does full column materialization slow down dramatically once intermediate columns exceed L3 cache size?</summary>
+Every intermediate column must be written out to main DRAM and then read back from DRAM by the next operator, turning CPU-bound pipelines into memory-bandwidth-bound pipelines and multiplying RAM footprint.
+</details>
+
+<details>
+<summary>3. Why is <code>SELECT * FROM big_table WHERE x &gt; 0 LIMIT 5</code> inefficient in a pure materialization engine?</summary>
+Because the filter operator evaluates and materializes all matching rows across the entire table before handing the full result column to <code>LIMIT 5</code>, wasting work that Volcano or vectorized engines avoid by stopping early.
+</details>
+
+<details>
+<summary>4. Which popular Python data libraries essentially use the full column-at-a-time materialization model?</summary>
+NumPy and eager Pandas: an expression like <code>(df["a"] * df["b"]) + df["c"]</code> allocates a full intermediate array for <code>a * b</code> in RAM before adding <code>c</code>.
+</details>
+
+<details>
+<summary>5. What single architectural change fixes the materialization model's DRAM round-trip problem while keeping its tight SIMD loops?</summary>
+Splitting full columns into small cache-resident batches (vectors of ~1,024–4,096 rows) and pipelining batches between operators—i.e., vectorized execution.
+</details>
+
+## Further reading
+
+- Stefan Manegold, Martin Kersten, Peter Boncz, *Database Architecture Evolution: Mammals Flourished Long Before Dinosaurs Became Extinct* (VLDB 2009) — retrospective on MonetDB's column-at-a-time model.
+- Peter Boncz et al., *MonetDB/X100: Hyper-Pipelining Query Execution* (CIDR 2005) — Section 2 contrasts MonetDB materialization vs. Volcano vs. X100 vectorization.
