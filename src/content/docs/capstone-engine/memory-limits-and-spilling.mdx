@@ -2,15 +2,65 @@
 title: "Memory limits and spilling"
 description: "Adding memory accounting and spilling to the join and aggregate."
 level: E
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 17
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="memory-limits-and-spilling" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import CapstoneSpillLab from '../../../components/visuals/capstone/CapstoneSpillLab.astro';
+
+<ArticleMeta module="20" slug="memory-limits-and-spilling" minutes={22} lab="m20-capstone/src/lib.rs" />
+
+The difference between a toy query engine and a production-grade engine is **what happens when a query needs 12 GB of hash-table memory on a 4 GB container**. A toy engine triggers the Linux OOM killer. A real engine enforces a strict **`MemoryPool`**, catches reservation failures gracefully, and **spills intermediate state to disk** as compressed Arrow IPC files.
+
+### Cooperative `MemoryPool` & `MemoryReservation`
+
+Every memory-hungry operator (`SortExec`, `HashAggregateExec`, `HashJoinExec`) registers a `MemoryReservation` with a shared `Arc<dyn MemoryPool>` (`FairSpillPool` or `GreedyMemoryPool`). Before growing a hash table or buffering another `RecordBatch`, the operator calls `reservation.try_grow(bytes)`. When the pool is full, `try_grow` returns `Err(ResourcesExhausted)` instead of letting the OS allocator OOM—signaling the operator to trigger its spill routine and call `reservation.shrink(freed_bytes)`.
+
+### Spilling strategies for Sort, Aggregate, and Join
+
+1. **External Merge Sort (`SortExec`)**: Sort the current in-memory batches, write the sorted run to a temporary **Arrow IPC file** via `DiskManager`, clear RAM, and repeat. At the end, run a **K-way streaming merge** over the sorted spill files using a tiny min-heap.
+2. **Spillable `HashAggregateExec`**: When RAM fills, sort the current partial group-by accumulators by group key, flush them to an Arrow IPC spill file, reset the hash table to empty, and keep scanning. After input finishes, run a **streaming sort-merge aggregation** across all spilled runs plus the final in-memory table!
+3. **Grace Hash Join (`HashJoinExec`)**: Partition both build and probe inputs by hash into `P` disk-backed buckets (`part_0..part_{P-1}`). Once partitioned, read one bucket pair `(build_i, probe_i)` at a time into RAM and execute a standard in-memory hash join—keeping peak RAM at `TotalBuild / P`.
+
+<CapstoneSpillLab />
+
+## Check your understanding
+
+<details>
+<summary>Why is cooperative `MemoryPool` accounting necessary instead of relying on Rust's global allocator?</summary>
+
+The global allocator only fails when the OS kills the entire process with OOM; a `MemoryPool` returns a recoverable error at a configured budget so operators can spill cleanly.
+</details>
+
+<details>
+<summary>What file format is fastest and simplest for spilling Arrow `RecordBatch`es to local NVMe?</summary>
+
+Arrow IPC stream/file format (optionally LZ4-compressed), because it writes raw Arrow buffers directly with minimal CPU encoding overhead.
+</details>
+
+<details>
+<summary>How does a spillable `HashAggregateExec` combine spilled runs after reading all input?</summary>
+
+Each spill run is sorted by group key when flushed; at the end, a K-way merge streams matching keys together and merges their partial accumulators in O(1) memory per run.
+</details>
+
+<details>
+<summary>How does Grace Hash Join execute a join whose build side is 4x larger than RAM?</summary>
+
+It hash-partitions both build and probe inputs into `P` matching disk buckets and then runs an in-memory hash join on one bucket pair at a time.
+</details>
+
+<details>
+<summary>Why does `FairSpillPool` outperform a naive `GreedyMemoryPool` when a query has both a HashJoin and a Sort running concurrently?</summary>
+
+`FairSpillPool` divides available memory fairly among active spillable consumers so one greedy operator cannot starve another into premature thrashing or failure.
+</details>
+
+## Further reading
+
+- Apache DataFusion Memory Management & Disk Spilling Design
+- Goetz Graefe, Query Evaluation Techniques for Large Databases (ACM Computing Surveys 1993)

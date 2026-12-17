@@ -2,15 +2,74 @@
 title: "Commits and optimistic concurrency"
 description: "Atomic swaps of metadata pointers, conflicts and retries."
 level: A
-status: planned
 module: "18"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="18" slug="commits-and-optimistic-concurrency" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import OccCommitLab from '../../../components/visuals/table-formats/OccCommitLab.astro';
+
+<ArticleMeta module="18" slug="commits-and-optimistic-concurrency" minutes={18} lab="m18-table-formats/src/lib.rs" />
+
+Unlike a traditional RDBMS with a central lock manager holding row locks during transactions, a lakehouse table spans thousands of immutable Parquet files in object storage written by independent distributed engines (Spark, Flink, Trino, DataFusion). Locking the entire table for the duration of a 10-minute ETL job would stall all concurrent writers. Instead, Iceberg and Delta Lake implement **Optimistic Concurrency Control (OCC)** over immutable snapshots.
+
+### The three-phase OCC commit protocol
+
+1. **Read current state**: Writer reads the current metadata pointer `v_k` from the catalog (or `_delta_log` head) and plans its work against snapshot `v_k`.
+2. **Write data files speculatively**: Writer writes new Parquet data files and manifest files to object storage with unique UUID paths. No other reader can see these files yet.
+3. **Atomic Compare-and-Swap (CAS)**: Writer creates `v_{k+1}.metadata.json` pointing to its new snapshot and asks the catalog to atomically swap `current_metadata_location` from `v_k` to `v_{k+1}`.
+
+If another writer already committed `v_{k+1}` in the meantime, the CAS fails. Rather than aborting immediately and discarding 10 minutes of Parquet writes, the writer **re-reads `v_{k+1}` and runs conflict validation**.
+
+### Serializable vs Snapshot Isolation conflict rules
+
+| Concurrent operations | Conflict? | Resolution |
+| --- | --- | --- |
+| **Append + Append** | No | Re-parent new manifest onto `v_{k+1}` and retry CAS (0 data rewritten) |
+| **Compaction + Append** | No | Compaction only replaces old files; new append files remain intact |
+| **Delete + Delete (disjoint partitions)** | No | Validate no overlapping files were touched; retry CAS |
+| **Update/Delete + Update/Delete (same file)** | **Yes** | Abort with `CommitFailedException` to prevent lost updates |
+
+Under **Snapshot Isolation**, Iceberg validates that no concurrent commit deleted a data file that this commit also tries to delete. Under **Serializable Isolation**, Iceberg also validates that no concurrent commit *added* new data files matching this transaction's filter predicate (preventing phantom rows).
+
+<OccCommitLab />
+
+## Check your understanding
+
+<details>
+<summary>Why do lakehouse table formats use Optimistic Concurrency Control instead of pessimistic table locks?</summary>
+
+Analytical writes can run for minutes across distributed engines; pessimistic locks would block concurrent streaming and batch writers and risk orphaned locks if a driver crashes.
+</details>
+
+<details>
+<summary>What makes an Iceberg commit atomic across multiple engines?</summary>
+
+An atomic Compare-and-Swap (CAS) on the single `current_metadata_location` pointer stored in the catalog (or conditional `PUT If-None-Match` on object stores that support it).
+</details>
+
+<details>
+<summary>When two append-only jobs commit concurrently, does the losing writer have to rewrite its Parquet files?</summary>
+
+No — it only rewrites the lightweight metadata/manifest list referencing the new parent snapshot and retries the CAS.
+</details>
+
+<details>
+<summary>What is the difference between Snapshot Isolation and Serializable Isolation during Iceberg conflict validation?</summary>
+
+Snapshot Isolation checks that files being modified were not concurrently removed; Serializable Isolation additionally checks that no newly appended files match the transaction's filter predicate.
+</details>
+
+<details>
+<summary>What happens to Parquet files written by a transaction that ultimately fails validation and aborts?</summary>
+
+They become unreferenced orphan files in object storage and are later cleaned up by an `expire_snapshots` / `remove_orphan_files` maintenance job.
+</details>
+
+## Further reading
+
+- Apache Iceberg Specification: Optimistic Concurrency and Isolation Levels
+- Delta Lake: Concurrency Control and Optimistic Transactions

@@ -2,15 +2,72 @@
 title: "Why distribute a query"
 description: "Data that doesn't fit, compute that isn't enough, and the coordination costs you pay instead."
 level: B
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="why-distribute-a-query" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DistributeQueryLab from '../../../components/visuals/shuffle/DistributeQueryLab.astro';
+
+<ArticleMeta module="15" slug="why-distribute-a-query" minutes={11} lab="m15-shuffle/src/lib.rs" />
+
+Before you spin up a 64-node Spark or Trino cluster, ask the most important question in distributed systems: **does this query actually need more than one machine?** A single modern server in 2026 ships with 128–192 CPU cores, 1–2 TB of RAM, and 50+ GB/s of NVMe bandwidth—enough for DuckDB, ClickHouse, or DataFusion to scan and aggregate hundreds of gigabytes in seconds with zero network hops.
+
+Distributing a query is never free. You only win when the scale of your data or compute exceeds a single machine's ceiling by enough to overcome the **coordination, serialization, and network shuffle tax**.
+
+## The three genuine reasons to distribute
+
+1. **Working set exceeds single-node memory**: Joining two 500 GB tables or running a 2-billion-group `GROUP BY` requires terabytes of hash-table state. Even with NVMe spilling, distributing the state across 32 nodes keeps every partition in fast DRAM instead of thrashing local disk.
+2. **Aggregate I/O and CPU throughput**: Scanning 50 TB of Parquet from object storage over a single node's 25 Gbps NIC (~3 GB/s) takes over 4.5 hours just for the network download. Across 100 workers, aggregate NIC bandwidth hits 300 GB/s and the same scan finishes in under 3 minutes.
+3. **Elastic multi-tenant isolation and fault tolerance**: Shared analytical platforms run hundreds of concurrent queries across petabyte lakes; distributing work across stateless worker pools lets teams isolate workloads and survive node preemption (such as cloud spot instances) by retrying individual tasks rather than restarting a 2-hour job.
+
+## The hidden costs you pay the moment you go distributed
+
+The instant a query crosses a machine boundary, four new overheads appear that simply do not exist on a single node:
+
+- **Serialization and deserialization (serde)**: In-memory Arrow/columnar vectors must be serialized, compressed, framed into network packets, sent over TCP/RDMA, decompressed, and deserialized on the receiving node.
+- **Network shuffle ($M \times R$ all-to-all traffic)**: Re-partitioning data by join or group key moves terabytes across rack switches.
+- **Coordination and scheduling latency**: Launching tasks across 100 workers, tracking stage barriers, and collecting heartbeats adds hundreds of milliseconds to seconds of fixed latency.
+- **Stragglers and tail latency (Amdahl's Law in practice)**: A stage cannot finish until its **slowest single task** finishes. One noisy neighbor, GC pause, or skewed partition can erase the speedup of 99 other nodes.
+
+<DistributeQueryLab />
+
+## A practical rule of thumb (scale-up vs. scale-out)
+
+Engineers refer to this as the **COST** principle (*Configuration that Outperforms a Single Thread*): always benchmark your distributed system against a well-engineered single-node engine first. If your working dataset fits in under ~100–300 GB compressed and finishes in seconds on one big node, **scale up**—you avoid shuffle failures, skew debugging, and cluster overhead entirely. Cross into **scale out** when scan volume, memory state, or concurrency genuinely saturates a single box.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does a 16-node cluster rarely achieve a full 16x speedup over a single node?</summary>
+Because of Amdahl's Law and distributed overhead: serial planning/coordination phases, network shuffle serialization, and straggler tasks do not scale linearly with node count.
+</details>
+
+<details>
+<summary>2. What is the single biggest hardware bottleneck that forces large cloud-lake scans to distribute even if CPU is fast?</summary>
+Per-node network interface (NIC) bandwidth to object storage: a single node's NIC caps download speed at a few GB/s, whereas 100 nodes aggregate hundreds of GB/s in parallel.
+</details>
+
+<details>
+<summary>3. What does the COST (Configuration that Outperforms a Single Thread) metric measure?</summary>
+The minimum number of hardware threads or cluster nodes a distributed system needs just to match the performance of a competent single-threaded (or single-node) implementation on the same workload.
+</details>
+
+<details>
+<summary>4. Why can distributing a 200 MB query actually make it 10x slower than running it locally?</summary>
+Fixed coordination, task scheduling, stage-barrier synchronization, and network shuffle overhead easily take 1–3 seconds, whereas a single-node vectorized engine can scan and aggregate 200 MB in under 50 milliseconds.
+</details>
+
+<details>
+<summary>5. How does distributed execution improve resilience on cheap cloud spot/preemptible instances?</summary>
+Work is broken into fine-grained tasks with materialized shuffle boundaries, so losing one node only requires re-running the tasks assigned to that node rather than restarting the entire query from scratch.
+</details>
+
+## Further reading
+
+- McSherry, Isard, and Murray, *Scalability! But at what COST?*, HotOS 2015.
+- Raasveldt and Mühleisen, *DuckDB: an Embeddable Analytical Database*, SIGMOD 2019.
+- Dean and Barroso, *The Tail at Scale*, Communications of the ACM (2013).

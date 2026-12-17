@@ -2,15 +2,73 @@
 title: "Row-level deletes: position and equality deletes"
 description: "Iceberg v2 delete files, how readers apply them, and their cost."
 level: A
-status: planned
 module: "18"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="18" slug="row-level-deletes-position-and-equality-deletes" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import RowDeletesLab from '../../../components/visuals/table-formats/RowDeletesLab.astro';
+
+<ArticleMeta module="18" slug="row-level-deletes-position-and-equality-deletes" minutes={20} lab="m18-table-formats/src/lib.rs" />
+
+Object stores like S3, GCS, and ADLS are immutable: you cannot open a 256 MB Parquet file and zero out three rows in place for a GDPR erasure or CDC update. Iceberg v2 introduced **delete files** so writers can record row-level deletions without rewriting entire data files immediately. There are two fundamentally different delete file formats, each trading write-side simplicity against read-side CPU cost.
+
+### Position delete files
+
+A **position delete file** stores sorted `(file_path, pos)` tuples pinpointing the exact 0-based row offset inside a specific data file. Because both the data file and the position delete file are ordered by row position, a reader applies position deletes with a **streaming sorted merge** (or bitset lookup) in $O(N + D)$ time and negligible memory. The catch is on the write side: before writing a position delete, the writer must first scan or index the target data file to discover the exact `(file_path, pos)` of every matching row.
+
+### Equality delete files
+
+An **equality delete file** stores column values (e.g., `user_id = 42918`) identified by `equality_ids` along with a `sequence_number`. Streaming CDC writers (such as Flink ingesting Debezium) love equality deletes because they can emit a delete immediately without reading any existing Parquet files. However, the cost shifts dramatically to **every reader**: any data file with a `sequence_number` lower than the equality delete file must evaluate an **anti-join** against all applicable equality delete files in that partition (or globally if unpartitioned).
+
+```text
+Read-time merge for DataFile(seq = 12):
+  1. Position deletes targeting DataFile.path with seq > 12 -> sorted row-pos skip
+  2. Equality deletes in same partition with seq > 12       -> hash anti-join on equality_ids
+```
+
+### Controlling read amplification
+
+If equality deletes accumulate across hundreds of streaming micro-batches, query latency degrades rapidly because readers must build hash tables over every active equality delete file before emitting a single row. Production lakehouses therefore run periodic **delete compaction** to convert accumulated equality deletes into position deletes or rewrite the affected data files cleanly.
+
+<RowDeletesLab />
+
+## Check your understanding
+
+<details>
+<summary>What columns are stored inside an Iceberg v2 position delete file?</summary>
+
+The target `file_path` string and the 0-based `pos` (long) row index, optionally accompanied by the deleted row payload.
+</details>
+
+<details>
+<summary>Why do streaming Flink CDC pipelines prefer equality deletes over position deletes?</summary>
+
+Equality deletes require zero read-before-write lookup: the writer emits the deleted primary key directly without locating its Parquet file and row offset.
+</details>
+
+<details>
+<summary>How does Iceberg prevent an equality delete from accidentally deleting a newly re-inserted row with the same key?</summary>
+
+Every data file and delete file carries a commit `sequence_number`; an equality delete only applies to data files with a strictly lower sequence number.
+</details>
+
+<details>
+<summary>Why are equality deletes significantly more expensive at read time than position deletes?</summary>
+
+Readers must build a hash anti-join over the equality delete keys and probe every row of every older data file in scope, whereas position deletes are a fast per-file sorted offset skip.
+</details>
+
+<details>
+<summary>How do production teams bound read amplification from accumulated delete files?</summary>
+
+By scheduling background compaction jobs that fold equality and position deletes into rewritten data files and expire obsolete delete manifests.
+</details>
+
+## Further reading
+
+- Apache Iceberg v2 Format Specification: Row-level Deletes
+- Apache Flink + Iceberg CDC Upsert Architecture

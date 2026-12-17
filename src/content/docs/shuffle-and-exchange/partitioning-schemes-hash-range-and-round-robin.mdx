@@ -2,15 +2,90 @@
 title: "Partitioning schemes: hash, range and round-robin"
 description: "How rows are assigned to partitions and what each scheme guarantees downstream."
 level: B
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="partitioning-schemes-hash-range-and-round-robin" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import PartitioningSchemeLab from '../../../components/visuals/shuffle/PartitioningSchemeLab.astro';
+
+<ArticleMeta module="15" slug="partitioning-schemes-hash-range-and-round-robin" minutes={12} lab="m15-shuffle/src/lib.rs" />
+
+To execute an operator in parallel across `P` tasks, every row must be routed to a partition ID in `0..P`. That routing decision—the **partitioning scheme**—is not just a load-balancing detail; it establishes a **mathematical invariant** about which rows are guaranteed to land together, which determines whether downstream joins, aggregations, window functions, and sorts can run locally without another shuffle.
+
+## The four core partitioning schemes
+
+| Scheme | Partition assignment | Downstream guarantee | Skew risk | Primary use cases |
+|---|---|---|---|---|
+| **Hash** | `hash(keys) mod P` | All rows with equal `keys` land in the exact same partition | High if a single key is hot (`NULL`, viral ID) | Hash/sort-merge joins, `GROUP BY`, `PARTITION BY` windows |
+| **Range** | Binary search `key` in `P - 1` sorted split points | Partition `i` keys are strictly $\le$ partition `i + 1` keys | Low (if split points are sampled well), high on duplicate hot keys | Global `ORDER BY`, range joins, sorted file writes |
+| **Round-robin** | `row_idx mod P` (or batch-level cyclic) | Near-perfect row-count balance across all `P` partitions | Zero (perfect balance) | Re-balancing skewed scans, parallel UDFs, `repartition(N)` without keys |
+| **Broadcast / Single** | Copy to all `P` partitions (or route all to partition `0`) | Every task sees 100% of the small relation (or one task sees all) | N/A | Small-table broadcast joins, global `LIMIT` / final `ORDER BY` |
+
+## Hash partitioning: equality co-location
+
+Hash partitioning maps a tuple of key columns `(k1, k2, ...)` through a deterministic, uniform hash function (such as MurmurHash3 or xxHash64) and takes the result modulo `P`:
+
+```rust
+// Excerpt from lab/crates/m15-shuffle/src/lib.rs
+pub fn partition_hash(key: u64, num_partitions: usize) -> usize {
+    let mut x = key.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    ((x ^ (x >> 31)) as usize) % num_partitions
+}
+```
+
+Two critical subtleties trip up engine authors:
+1. **Type canonicalization**: Joining an `INT32` column to an `INT64` column requires casting both to the exact same type *before* hashing, otherwise `hash(42_i32) != hash(42_i64)` and the join silently drops matching rows!
+2. **Subset co-location**: Data hash-partitioned on `(a)` is **automatically** co-located for `GROUP BY (a, b)`, because all rows with the same `(a, b)` already share the same `a` and therefore sit in the same partition. The reverse is **false**: partitioning on `(a, b)` does *not* satisfy a join or group on `(a)` alone.
+
+## Range partitioning: global order via reservoir sampling
+
+Hash partitioning scrambles sort order. For a global `ORDER BY ts`, engines use **range partitioning**:
+1. Run a lightweight **reservoir sample** over the input partitions to estimate key quantiles.
+2. Pick `P - 1` sorted boundary split points `[b_0, b_1, ..., b_{P-2}]` that divide the sampled keys into `P` roughly equal-weight intervals.
+3. Route each row via binary search (`boundaries.partition_point(|&b| b < key)`).
+4. Once each reducer sorts its own partition locally, concatenating partitions `0, 1, ..., P-1` yields a **globally sorted output** without funneling everything through a single node!
+
+<PartitioningSchemeLab />
+
+## Round-robin partitioning: pure load balancing
+
+Round-robin destroys all key co-location guarantees, so you can never run a hash join or `GROUP BY` immediately after it without re-shuffling. Its purpose is the opposite: when upstream files have wildly uneven sizes or a filter left 90% of rows in 2 partitions, round-robin redistributes rows (usually in whole batches or row groups for SIMD efficiency) evenly across all `P` cores before an expensive CPU-bound UDF, ML inference, or file write.
+
+## Self-check questions
+
+<details>
+<summary>1. If a table is hash-partitioned on `(customer_id)`, can you run `GROUP BY customer_id, order_date` without a shuffle?</summary>
+Yes. Because every row sharing the same `(customer_id, order_date)` pair necessarily has the same `customer_id`, all rows belonging to any `(customer_id, order_date)` group are already co-located in the same partition.
+</details>
+
+<details>
+<summary>2. Why does hash partitioning on `(a, b)` NOT satisfy a join on `a` alone?</summary>
+Because rows with the same `a` but different values of `b` (e.g., `(1, 'x')` and `(1, 'y')`) hash to different partitions, splitting matching keys across different reducers.
+</details>
+
+<details>
+<summary>3. How does a distributed engine determine the split boundaries for range partitioning without sorting the entire dataset first?</summary>
+It runs a fast distributed reservoir sample across input partitions, sorts the small sample on the coordinator, and chooses `P - 1` quantile boundaries to balance partition weights.
+</details>
+
+<details>
+<summary>4. Why must both sides of a hash-partitioned join use the exact same hash function, seed, and canonicalized key data types?</summary>
+Any mismatch—such as `INT32` vs. `INT64`, trailing whitespace differences, or different hash seeds—sends equal keys to different partition IDs, silently producing wrong join results.
+</details>
+
+<details>
+<summary>5. When is round-robin partitioning better than hash partitioning?</summary>
+When you need perfectly even row distribution across workers for stateless CPU-heavy work (like regex extraction, JSON parsing, or writing evenly sized output Parquet files) and do not need key co-location.
+</details>
+
+## Further reading
+
+- DeWitt and Gray, *Parallel Database Systems: The Future of High Performance Database Systems*, CACM 1992.
+- `lab/crates/m15-shuffle/src/lib.rs` (`partition_hash`, `partition_range`, and `RoundRobinPartitioner`).
+- Apache Spark `Partitioning` trait (`HashPartitioning`, `RangePartitioning`, `RoundRobinPartitioning`, `BroadcastDistribution`).

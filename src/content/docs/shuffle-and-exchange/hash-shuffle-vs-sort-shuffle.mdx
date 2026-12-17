@@ -2,15 +2,75 @@
 title: "Hash shuffle vs sort shuffle"
 description: "File-per-partition vs sorted single-file outputs, and why Spark moved to sort-based shuffle."
 level: I
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="hash-shuffle-vs-sort-shuffle" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import HashVsSortShuffleLab from '../../../components/visuals/shuffle/HashVsSortShuffleLab.astro';
+
+<ArticleMeta module="15" slug="hash-shuffle-vs-sort-shuffle" minutes={12} lab="m15-shuffle/src/lib.rs" />
+
+Early Apache Spark (1.0–1.1) used **hash-based shuffle** by default. It seemed obvious and fast: each mapper opens `R` separate output files—one per reduce partition—hashes each row to partition `p`, and appends directly to file `p` with zero sorting. Within a year, production clusters running 1,000-way shuffles melted down from inode exhaustion, OS page-cache thrashing, and OOM crashes. By Spark 1.2, **sort-based shuffle** became the default, and by Spark 2.0 hash shuffle was deleted entirely.
+
+## Why naive hash shuffle collapses at scale
+
+Suppose a stage has `M = 2,000` map tasks and `R = 2,000` reduce partitions running across 20 executors (16 cores per executor):
+
+1. **Quadratic file explosion ($M \times R$ files)**: Every mapper creates `R` files on local disk, totaling $2{,}000 \times 2{,}000 = \mathbf{4{,}000{,}000}$ shuffle files! Even with consolidation across cores, file-system metadata (`ext4`/`xfs` directory entries, inodes, `open`/`close`/`unlink` syscalls) dominates execution time.
+2. **Massive write-buffer memory footprint**: Each open output file needs an in-memory serialization + OS write buffer (e.g., 32 KB–64 KB) to avoid unbuffered 100-byte writes. With 16 concurrent map tasks per executor $\times$ 2,000 open files $\times$ 64 KB buffer = **2 GB of pure write-buffer RAM per executor** before processing a single hash table!
+3. **Random disk writes**: Appending concurrently to 2,000 open files per task turns sequential writes into thousands of interleaved random disk writes.
+
+## How sort-based shuffle fixes it ($O(M)$ files)
+
+Sort-based shuffle flips the trade-off: spend a small amount of in-memory CPU to **group/sort buffered records by `partitionId`**, then write **exactly 2 files per mapper** regardless of how large `R` is:
+- `shuffle_<id>_<mapId>_0.data`: One contiguous file containing all `R` partitions concatenated in order `0, 1, ..., R-1`.
+- `shuffle_<id>_<mapId>_0.index`: A tiny binary offset table of `(R + 1)` 8-byte offsets pointing to where each partition starts and ends inside `.data`.
+
+For `M = 2,000` and `R = 2,000`, sort shuffle creates **4,000 files** instead of **4,000,000**—a **$1{,}000\times$ reduction**—and uses **one** active write buffer per mapper instead of `2,000`.
+
+<HashVsSortShuffleLab />
+
+## The three sort-shuffle code paths in Spark
+
+Sort-based shuffle is not just one implementation—Spark automatically picks the fastest of three writers per stage:
+
+1. **`BypassMergeSortShuffleWriter` (small `R`, no map-side agg/sort)**: When `R <= 200` (`bypassMergeThreshold`) and no map-side aggregation or key ordering is needed, it writes `R` temporary files and concatenates them sequentially into the single `.data` + `.index` pair—avoiding sorting overhead while keeping the exact 2-file output layout!
+2. **`UnsafeShuffleWriter` (Tungsten binary radix sort)**: When rows are fixed/serialized binary records and `R <= 16,777,216` with no map-side combiner, it sorts compact 16-byte `(partitionId, recordPointer)` pairs using cache-friendly **radix sort** directly on off-heap serialized bytes without deserializing Java objects.
+3. **`SortShuffleWriter` (general path)**: Uses `ExternalSorter` (TimSort / merge sort) when map-side aggregation (combiner) or key ordering is required.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does naive hash shuffle consume $O(C \times R)$ buffer memory per executor (where `C` is concurrent map slots and `R` is reduce partitions)?</summary>
+Because each running map task keeps `R` separate output file streams open simultaneously, and each stream requires its own serialization and I/O buffer to avoid tiny unbuffered writes.
+</details>
+
+<details>
+<summary>2. How many files does sort-based shuffle produce for `M = 1,000` mappers and `R = 500` reducers?</summary>
+Exactly `2,000` files total (`1,000` `.data` files and `1,000` `.index` files)—`2 * M`, completely independent of `R`.
+</details>
+
+<details>
+<summary>3. When can Spark use `BypassMergeSortShuffleWriter`, and why is it faster than full sort shuffle?</summary>
+When `R` is small (default $\le 200$) and neither map-side aggregation nor key ordering is needed; it skips in-memory sorting, buffers to `R` temporary files, and concatenates them into a single `.data` + `.index` output.
+</details>
+
+<details>
+<summary>4. Why is `UnsafeShuffleWriter` dramatically faster than generic `SortShuffleWriter`?</summary>
+It serializes rows once into off-heap binary pages and radix-sorts tiny `(partitionId, pointer)` pairs without allocating JVM objects or deserializing records during spills and merges.
+</details>
+
+<details>
+<summary>5. Does sort-based shuffle guarantee that keys *inside* each partition are sorted?</summary>
+Not by default! Unless a downstream operator explicitly requests key ordering (such as a sort-merge join or `repartitionAndSortWithinPartitions`), sort shuffle only sorts by `partitionId`, not by the join/group key itself.
+</details>
+
+## Further reading
+
+- Apache Spark `SortShuffleManager`, `UnsafeShuffleWriter`, and `BypassMergeSortShuffleWriter`.
+- `lab/crates/m15-shuffle/src/lib.rs` (`write_sort_shuffle` implementation).
+- Davidson and Or, *Optimizing Shuffle Performance in Spark*, UC Berkeley AMPLab technical report.

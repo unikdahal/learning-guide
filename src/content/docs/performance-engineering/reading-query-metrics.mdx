@@ -2,15 +2,71 @@
 title: "Reading query metrics"
 description: "EXPLAIN ANALYZE and engine metrics, and what each operator's numbers mean."
 level: I
-status: planned
 module: "21"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="21" slug="reading-query-metrics" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import QueryMetricsLab from '../../../components/visuals/perf/QueryMetricsLab.astro';
+
+<ArticleMeta module="21" slug="reading-query-metrics" minutes={16} lab="m21-perf/src/lib.rs" />
+
+Before attaching `perf` or digging into source code, **always run `EXPLAIN ANALYZE`**. A well-instrumented query engine prints every physical operator's exact runtime telemetry right beside the plan tree—letting you spot a 10x bug in 15 seconds.
+
+### The five operator metrics that matter most
+
+```text
+HashJoinExec: mode=Partitioned, join_type=Inner,
+  metrics=[output_rows=2_100_000, elapsed_compute=4.82s,
+           build_input_rows=48_000_000, spill_count=6, spilled_bytes=12.4 GB]
+  ParquetExec: file_groups={16}, projection=[o_orderkey, o_custkey],
+    metrics=[row_groups_pruned=12/120, bytes_scanned=8.2 GB, time_elapsed_opening=0.9s]
+```
+
+1. **`output_rows` vs child `output_rows` (actual selectivity)**: If `FilterExec` drops 50M rows down to 2M (4% selectivity) *above* a join or scan, ask why that filter was not pushed down! If `HashJoinExec` explodes 1M rows into 80M rows, you have a many-to-many join or missing join predicate.
+2. **`elapsed_compute` (CPU time across all partitions) vs Wall Time**: If `elapsed_compute` is 32s across 16 partitions and wall time is 2.1s, parallelism is healthy (`32 / 16 ≈ 2.0s`). If wall time is 18s while average partition compute is 2s, you have severe **partition skew**!
+3. **`row_groups_pruned` / `files_pruned`**: Checks whether Parquet/Iceberg zone maps are actually skipping data. `0%` pruned on a filtered timestamp column signals unsorted data or a non-pushable expression (`CAST(ts AS VARCHAR) LIKE '2026%'`).
+4. **`spill_count` & `spilled_bytes`**: Non-zero spilling explains sudden 3x–10x slowdowns—and immediately tells you which operator ran out of memory (often a flipped hash-join build side!).
+5. **Estimated rows vs Actual rows**: A 100x gap between optimizer estimate and `EXPLAIN ANALYZE` actual rows points straight to stale table statistics or correlated filter predicates.
+
+<QueryMetricsLab />
+
+## Check your understanding
+
+<details>
+<summary>What does it mean if `EXPLAIN ANALYZE` shows `elapsed_compute = 32s` across 16 partitions, but total wall time is `19s`?</summary>
+
+Severe partition skew: one straggler partition is doing ~19s of work while the other 15 cores finish in ~1s and sit idle.
+</details>
+
+<details>
+<summary>What is the first thing to check when `ParquetExec` reports `row_groups_pruned = 0` on a selective date filter?</summary>
+
+Whether the filter expression prevented pushdown (e.g., wrapping the column in a function/cast) or whether the Parquet files are physically unsorted on that column.
+</details>
+
+<details>
+<summary>Why is `build_input_rows = 48M` paired with `probe_input_rows = 500K` on a `HashJoinExec` an immediate red flag?</summary>
+
+The hash join built its hash table on the 96x larger table instead of the smaller table—causing unnecessary memory pressure and spilling.
+</details>
+
+<details>
+<summary>How does `EXPLAIN ANALYZE` differ from plain `EXPLAIN`?</summary>
+
+`EXPLAIN` only prints the compiled plan and optimizer *estimates*; `EXPLAIN ANALYZE` actually executes the query and prints real row counts, timings, pruning counts, and spill bytes.
+</details>
+
+<details>
+<summary>Why should you check `output_rows` at every operator bottom-up?</summary>
+
+To spot the exact operator where row counts either fail to shrink (missing pushdown) or unexpectedly explode (bad join order or missing join key).
+</details>
+
+## Further reading
+
+- Apache DataFusion `EXPLAIN ANALYZE` & ExecutionPlan Metrics Guide
+- PostgreSQL & DuckDB `EXPLAIN ANALYZE` Documentation

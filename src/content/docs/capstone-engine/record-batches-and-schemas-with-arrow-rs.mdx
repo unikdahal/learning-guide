@@ -2,15 +2,73 @@
 title: "Record batches and schemas with arrow-rs"
 description: "The data model the engine uses throughout."
 level: I
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="record-batches-and-schemas-with-arrow-rs" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ArrowBatchLab from '../../../components/visuals/capstone/ArrowBatchLab.astro';
+
+<ArticleMeta module="20" slug="record-batches-and-schemas-with-arrow-rs" minutes={18} lab="m20-capstone/src/lib.rs" />
+
+In our capstone engine, a **`RecordBatch`** is the universal unit of data flow—an immutable horizontal slice of a table containing a shared `SchemaRef` (`Arc<Schema>`) and a `Vec<ArrayRef>` where every column array has identical length (`num_rows()`).
+
+### Memory layout of an Arrow `RecordBatch`
+
+Every Arrow array consists of contiguous, 64-byte-aligned buffers:
+- **Validity bitmap** (optional `NullBuffer`, 1 bit per row): omitted completely when a column has zero nulls (`null_count == 0`), unlocking branchless fast paths.
+- **Data / Value buffer**: packed primitive values (`Int64Array` = 8 bytes/row, `Float64Array` = 8 bytes/row).
+- **Offset buffer** (for `Utf8Array` / `ListArray`): `N + 1` offsets indexing into a contiguous UTF-8 byte slab (or 16-byte inline/prefix views in `StringViewArray`).
+
+### Choosing the right batch size (`4,096`–`8,192` rows)
+
+Batch size is a classic hardware-mechanical trade-off:
+- **Too small (e.g., 64 rows)**: Per-batch `Stream::poll_next` overhead, virtual dispatch, and hash-table state setup dominate CPU time.
+- **Too large (e.g., 262,144 rows)**: Active working columns spill out of L2/L3 CPU cache (`262K * 8B = 2 MB` per column!), causing every operator in a pipeline to stream from slow DRAM.
+- **Sweet spot (`4,096`–`8,192` rows)**: An 8,192-row batch of 6 8-byte columns occupies ~384 KB—amortizing operator dispatch to near zero while keeping hot columns comfortably inside L2/L3 cache.
+
+### Zero-copy slicing and downcasting
+
+`arrow-rs` buffers are reference-counted (`Buffer` wraps `Arc<Bytes>`), so `batch.slice(offset, length)` and column projection (`RecordBatch::try_new(proj_schema, proj_cols)`) are **O(1) zero-copy operations** that simply bump refcounts.
+
+<ArrowBatchLab />
+
+## Check your understanding
+
+<details>
+<summary>What invariants does `RecordBatch::try_new` enforce?</summary>
+
+Every column `ArrayRef` must have the exact same row count and its `DataType` and nullability must match the corresponding `Field` in the `Schema`.
+</details>
+
+<details>
+<summary>Why do vectorized engines typically target 4,096–8,192 rows per `RecordBatch`?</summary>
+
+It amortizes per-batch operator dispatch overhead while keeping active column buffers small enough to stay resident in L2/L3 CPU cache.
+</details>
+
+<details>
+<summary>Why is `batch.slice(offset, len)` essentially free in `arrow-rs`?</summary>
+
+Arrow buffers are reference-counted immutable memory slices; slicing only increments an atomic refcount and adjusts an offset/length header with zero byte copying.
+</details>
+
+<details>
+<summary>How does Arrow represent NULL values without wasting a full byte per row?</summary>
+
+With an optional 1-bit-per-row validity bitmap (`NullBuffer`), which is omitted entirely when a batch contains no nulls.
+</details>
+
+<details>
+<summary>What makes Arrow `StringViewArray` faster than classic `StringArray` for string comparisons?</summary>
+
+Strings up to 12 bytes live inline in 16-byte views and longer strings store a 4-byte inline prefix, eliminating most random memory dereferences.
+</details>
+
+## Further reading
+
+- Apache Arrow Columnar Format Specification (arrow.apache.org/docs/format/Columnar.html)
+- arrow-rs Crate Documentation (docs.rs/arrow)

@@ -2,15 +2,75 @@
 title: "Remote shuffle services"
 description: "Celeborn and Uniffle, decoupling shuffle from executors, and the trade-offs."
 level: A
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="remote-shuffle-services" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import RemoteShuffleLab from '../../../components/visuals/shuffle/RemoteShuffleLab.astro';
+
+<ArticleMeta module="15" slug="remote-shuffle-services" minutes={13} lab="m15-shuffle/src/lib.rs" />
+
+In cloud-native Kubernetes deployments, Spark's classic local-disk shuffle breaks elasticity. Compute pods are designed to be **stateless, ephemeral, and autoscaled aggressively** on cheap spot/preemptible instances—yet classic Spark writes terabytes of shuffle files onto each executor pod's local disk. The moment an autoscaler scales down an idle executor or a cloud provider reclaims a spot VM, every shuffle block on that node vanishes, triggering cascading `FetchFailedException` errors and expensive map-stage recomputation.
+
+**Remote Shuffle Services (RSS)**—such as **Apache Celeborn** and **Apache Uniffle**—disaggregate shuffle storage from compute executors, turning executors back into truly stateless workers.
+
+## How Celeborn and Uniffle decouple shuffle
+
+A dedicated Remote Shuffle Service runs as an independent, stable fleet of storage-optimized worker nodes (provisioned with fast NVMe SSDs or tiered NVMe + object storage):
+
+1. **Direct memory-to-remote push (zero local executor disk)**: Instead of writing `.data` + `.index` files to local executor disk, each mapper buffers partitioned rows in memory and pushes compressed blocks directly over Netty/gRPC to assigned remote shuffle workers.
+2. **Partition-level sequential merging**: Similar to Magnet, remote shuffle workers append incoming blocks for reduce partition `r` from all `M` mappers into contiguous, reducer-major merged partition files (`Celeborn PartitionFiles`), turning $M \times R$ tiny random reads into large sequential reads.
+3. **Optional 2x replication and split-on-overflow**: For mission-critical jobs, Celeborn synchronously pipelines each pushed block to a primary and replica shuffle worker (`celeborn.client.push.replicate.enabled=true`). If a hot partition exceeds a size threshold (e.g., 1 GB), the shuffle worker **splits** it onto a fresh file/worker so no single disk saturates.
+4. **Stateless compute autoscaling**: Because compute executors hold **zero** shuffle state on disk, Kubernetes can scale executors down immediately after a map stage finishes—or lose 20% of spot executors mid-query—without losing a single shuffle byte.
+
+<RemoteShuffleLab />
+
+## The real engineering trade-offs
+
+Remote shuffle is not free; it shifts bottlenecks rather than erasing physics:
+
+| Trade-off | Local-disk Spark shuffle | Remote Shuffle Service (Celeborn / Uniffle) |
+|---|---|---|
+| **Network hops** | 1 hop (mapper local write -> reducer remote pull) | 2 hops (mapper remote push -> reducer remote pull) |
+| **Executor disk requirement** | Heavy NVMe required on every compute pod | Zero local shuffle disk on compute pods |
+| **Spot preemption & DRA** | Fragile; losing an executor loses its map outputs | Resilient; compute pods scale freely with zero recompute |
+| **Operational footprint** | None (built into executors / YARN ESS) | Separate stateful shuffle cluster to capacity-plan & monitor |
+
+Because every shuffle byte crosses the network **twice** (once on push, once on pull—and 3x if 2x-replicated), RSS requires high-bisection-bandwidth cloud networking (25–100 Gbps NICs) and fast codecs like LZ4 or Zstd-1 to keep network cost below the savings from eliminating random IOPS and spot recomputation.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does classic local-disk shuffle prevent aggressive Dynamic Resource Allocation (DRA) on Kubernetes?</summary>
+Because executors holding shuffle outputs from completed map stages cannot be safely terminated until every downstream reduce stage finishes reading those files; terminating them causes `FetchFailedException` and map recomputation.
+</details>
+
+<details>
+<summary>2. How does Apache Celeborn eliminate local disk I/O on compute executors?</summary>
+Mappers buffer partitioned records in memory and push them directly over the network to remote Celeborn workers, which merge and persist partition files on dedicated shuffle storage nodes.
+</details>
+
+<details>
+<summary>3. Why does a remote shuffle service double network bandwidth usage compared to local-disk shuffle?</summary>
+In local-disk shuffle, bytes cross the network once (when reducers pull from mappers); in remote shuffle, bytes cross once when mappers push to remote shuffle workers and a second time when reducers pull from those workers.
+</details>
+
+<details>
+<summary>4. How does Celeborn handle a single hot skewed partition without saturating one shuffle worker's disk?</summary>
+When a merged partition file crosses a configured size limit (e.g., 1 GB), the worker triggers a **partition split**, allocating a new file on another shuffle worker so future pushes spread across the fleet.
+</details>
+
+<details>
+<summary>5. What role does tiered storage (NVMe + HDFS/S3) play in remote shuffle services like Uniffle and Celeborn?</summary>
+It absorbs massive petabyte shuffle bursts that exceed the remote shuffle cluster's NVMe capacity by spilling cold or oversized partition files transparently to object storage or HDFS instead of failing the query.
+</details>
+
+## Further reading
+
+- Apache Celeborn architecture and push/merge/split design docs.
+- Apache Uniffle (Remote Shuffle Service) design documentation.
+- Shen et al., *Magnet: Push-based Shuffle Service for Large-scale Data Processing*, VLDB 2020.

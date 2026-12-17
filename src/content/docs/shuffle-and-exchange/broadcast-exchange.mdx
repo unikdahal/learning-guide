@@ -2,15 +2,70 @@
 title: "Broadcast exchange"
 description: "Sending a small input to every worker, and its memory and network costs."
 level: I
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="broadcast-exchange" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import BroadcastExchangeLab from '../../../components/visuals/shuffle/BroadcastExchangeLab.astro';
+
+<ArticleMeta module="15" slug="broadcast-exchange" minutes={11} lab="m15-shuffle/src/lib.rs" />
+
+When a 500 GB fact table joins a 30 MB dimension table, shuffling the 500 GB fact table across the cluster is absurd. A **broadcast exchange** does the exact opposite: it leaves the 500 GB fact table completely unshuffled in place and sends a **full copy of the 30 MB dimension table to every executor** in the cluster.
+
+Broadcast exchange is one of the cheapest operations in distributed SQL—right up until a bad cardinality estimate tries to broadcast a 4 GB table to 200 executors and blows up the driver and every worker simultaneously.
+
+## Network topology: why naive driver unicast collapses
+
+Suppose a table is $B = 40\text{ MB}$ compressed and the cluster has $N = 128$ executors:
+
+- **Naive driver star unicast**: The driver collects all 40 MB and sends 128 separate copies sequentially over its single NIC: $40\text{ MB} \times 128 = \mathbf{5.12\text{ GB}}$ pushed out of one machine! Every worker sits idle waiting for the driver's NIC.
+- **BitTorrent / P2P broadcast (`TorrentBroadcast` in Spark)**: The driver splits the 40 MB payload into fixed-size chunks (default `4 MB` = 10 chunks) and serves chunks to executors. As soon as Executor 1 finishes downloading Chunk 0, it advertises Chunk 0 to the `BlockManagerMaster` and begins serving Chunk 0 to peer executors! Distribution finishes in $O(\log N)$ rounds while keeping driver egress near $1\times$–$2\times B$ instead of $N \times B$.
+- **Direct peer-to-peer broadcast (MPP engines like Trino / Impala)**: Upstream scan workers push partitions directly to all downstream join workers in parallel without funneling through the coordinator at all—completely eliminating the coordinator memory bottleneck!
+
+<BroadcastExchangeLab />
+
+## The hidden memory multiplier: serialized vs. in-memory hash table
+
+A common production failure happens when an engineer checks the Parquet file size of a dimension table (say **15 MB on S3**), sees it is well below `autoBroadcastJoinThreshold = 64 MB`, and forces a broadcast hint—only to crash the driver or executors with `OutOfMemoryError`.
+
+Why? Because **storage size $\ne$ in-memory hash-table size**:
+1. **Decompression expansion**: Columnar Parquet with dictionary + Zstd encoding commonly compresses $5\times$–$10\times$. A 15 MB Parquet file becomes 120 MB of raw rows.
+2. **Hash-table & pointer overhead**: Building a `HashedRelation` (keys, payload rows, open-addressing array at 50% load factor, Java/object alignment) adds another $2\times$–$3\times$, turning 15 MB on disk into **300+ MB of executor heap**—pinned across every executor for the entire duration of the stage!
+3. **Multi-way broadcast stacking**: A star-schema query joining 6 dimension tables simultaneously pins **all 6 broadcast hash tables in memory at once** on every worker.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does Spark's `TorrentBroadcast` dramatically outperform sending a broadcast directly from the driver to every executor?</summary>
+Because `TorrentBroadcast` splits the payload into chunks and lets executors share downloaded chunks peer-to-peer in $O(\log N)$ rounds, preventing the driver's single NIC from becoming an $O(N)$ bottleneck.
+</details>
+
+<details>
+<summary>2. Why can a 15 MB Parquet dimension table still cause an OutOfMemoryError when broadcast?</summary>
+Because Parquet compression ($5\times$–$10\times$) plus in-memory hash-table load-factor and row-framing overhead ($2\times$–$3\times$) can expand 15 MB on disk into 250–400 MB of pinned heap on the driver and every executor.
+</details>
+
+<details>
+<summary>3. How do MPP engines like Trino avoid overloading the coordinator during a broadcast exchange?</summary>
+Upstream scan workers stream their partitions directly to all downstream join workers in parallel (all-to-all broadcast), so broadcast data never passes through the coordinator node.
+</details>
+
+<details>
+<summary>4. Why does Spark have a `spark.sql.broadcastTimeout` (default 300s) and what usually triggers it?</summary>
+If the broadcast side involves an expensive upstream computation (such as a large aggregation or nested join) or stalls on driver collection/GC, downstream tasks waiting on the broadcast future time out and fail the query.
+</details>
+
+<details>
+<summary>5. When does a broadcast exchange become more expensive in total network bytes than a hash-partitioned shuffle?</summary>
+When $B \times N > B + P$ (where $B$ is the build size, $N$ is the number of executors, and $P$ is the probe size): broadcasting a 2 GB table to 200 executors transfers 400 GB, which is worse than shuffling a 100 GB probe table!
+</details>
+
+## Further reading
+
+- Apache Spark `TorrentBroadcast` and `BroadcastExchangeExec` implementation.
+- Chowdhury et al., *Managing Data Transfers in Computer Clusters with Orchestra* (Cornet / TorrentBroadcast), SIGCOMM 2011.
+- Trino `BroadcastExchange` and `join-max-broadcast-table-size` memory guards.

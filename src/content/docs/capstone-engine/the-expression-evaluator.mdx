@@ -2,15 +2,78 @@
 title: "The expression evaluator"
 description: "Vectorized expression evaluation with arrow kernels."
 level: I
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="the-expression-evaluator" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ExprEvalLab from '../../../components/visuals/capstone/ExprEvalLab.astro';
+
+<ArticleMeta module="20" slug="the-expression-evaluator" minutes={18} lab="m20-capstone/src/lib.rs" />
+
+In a naive row-at-a-time interpreter, evaluating `(price * (1.0 - discount)) > 50.0` over an 8,192-row batch executes `8,192 * 4 = 32,768` recursive `match` dispatches and heap-boxed `ScalarValue` allocations. In our vectorized evaluator, the exact same expression executes **4 Arrow kernel calls total**, each running a tight, SIMD-vectorized loop over contiguous memory.
+
+### `PhysicalExpr` and `ColumnarValue`
+
+Every physical expression implements:
+
+```rust
+pub enum ColumnarValue {
+    Array(ArrayRef),
+    Scalar(ScalarValue),
+}
+
+pub trait PhysicalExpr: Debug + Send + Sync {
+    fn data_type(&self, input_schema: &Schema) -> Result<DataType>;
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue>;
+}
+```
+
+Returning `ColumnarValue` instead of always expanding literals into 8,192-element arrays is a crucial optimization: in `price > 50.0`, `50.0` stays a `ColumnarValue::Scalar` and Arrow's scalar-comparison kernel (`gt(&price_arr, &Int64Array::new_scalar(50))`) broadcasts `50` into a single SIMD register without allocating a temporary 64 KB array!
+
+### Handling `AND`, `OR`, `CASE WHEN`, and `CAST`
+
+- **Logical `AND` / `OR`**: Use Arrow's Kleene three-valued logic kernels (`and_kleene`, `or_kleene`) so `FALSE AND NULL = FALSE` and `TRUE OR NULL = TRUE` match SQL standards exactly.
+- **`CASE WHEN`**: Evaluate branch conditions into boolean masks and merge results cleanly via Arrow's `zip` kernel (evaluating expensive `THEN`/`ELSE` branches only when at least one row matches that branch).
+- **Type coercion & `CAST`**: Insert explicit `CastExpr` nodes during logical binding so physical kernels never guess mixed types like `Int32 + Float64` at runtime.
+
+<ExprEvalLab />
+
+## Check your understanding
+
+<details>
+<summary>Why does `PhysicalExpr::evaluate` return `ColumnarValue` (Array or Scalar) instead of always returning `ArrayRef`?</summary>
+
+Keeping literals as `Scalar` lets Arrow kernels broadcast constants in CPU registers without allocating full batch-length constant arrays.
+</details>
+
+<details>
+<summary>Why must a SQL engine use `and_kleene` / `or_kleene` instead of bitwise boolean AND/OR on Arrow `BooleanArray`s?</summary>
+
+SQL three-valued logic requires `FALSE AND NULL` to yield `FALSE` and `TRUE OR NULL` to yield `TRUE`, which Kleene kernels implement correctly.
+</details>
+
+<details>
+<summary>How many function dispatches does vectorized evaluation perform for a binary expression over an 8,192-row batch?</summary>
+
+One dispatch into the Arrow SIMD kernel, instead of 8,192 per-row virtual/match dispatches.
+</details>
+
+<details>
+<summary>When should implicit type coercion (e.g., `Int32 + Int64` -> `Int64`) happen?</summary>
+
+Once during SQL binding / logical planning by inserting explicit `CastExpr` nodes, keeping physical execution kernels simple and fast.
+</details>
+
+<details>
+<summary>How can `CASE WHEN` avoid computing expensive `ELSE` expressions when all rows satisfy `WHEN`?</summary>
+
+By checking the condition mask's `true_count`: if every row matched `WHEN`, skip evaluating the `ELSE` subtree altogether.
+</details>
+
+## Further reading
+
+- arrow-arith & arrow-ord Compute Kernel Documentation

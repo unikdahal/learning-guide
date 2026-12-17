@@ -2,15 +2,85 @@
 title: "Lab: a two-node shuffle over Arrow Flight"
 description: "Build a hash-partitioned exchange between two processes using Arrow Flight, and measure throughput."
 level: A
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 18
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="lab-a-two-node-shuffle-over-arrow-flight" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ArrowFlightLab from '../../../components/visuals/shuffle/ArrowFlightLab.astro';
+
+<ArticleMeta module="15" slug="lab-a-two-node-shuffle-over-arrow-flight" minutes={15} lab="m15-shuffle/src/lib.rs" />
+
+Reading about exchanges is useful; **watching two separate OS processes hash-partition and stream 10 million Arrow rows over loopback or a network NIC at 2+ GB/s** makes every concept in this module click permanently. In this lab, we design and benchmark a clean two-node hash-partitioned shuffle using **Apache Arrow Flight** (gRPC + Arrow IPC) and the exact partitioning/layout primitives in `lab/crates/m15-shuffle/src/lib.rs`.
+
+## Architecture of the two-node Flight shuffle
+
+Each of the two processes (`Node 0` and `Node 1`) acts simultaneously as a **mapper** (producing local input batches) and a **reducer** (serving/receiving its assigned hash partition):
+
+1. **Map-side hash partitioning (`partition_hash`)**:
+   - Each node generates `N / 2` rows of `(key: u64, value: i64)` in Arrow `RecordBatch`es of `B` rows (e.g., `B = 8192`).
+   - For each batch, compute `dest = partition_hash(key, 2)` using SplitMix64 mixing (`m15-shuffle/src/lib.rs`) to split the batch into two destination index vectors: `local_indices` (stays in-process) and `remote_indices` (crosses the wire).
+   - Materialize the remote slice via Arrow `take` kernels into a contiguous Arrow IPC `RecordBatch`.
+2. **Flight transport (`DoPut` streaming RPC)**:
+   - `Node 0` opens a single persistent Arrow Flight `DoPut` stream to `Node 1` (`127.0.0.1:50052`) tagged with `FlightDescriptor::path(["shuffle", "stage_1", "part_1"])`.
+   - `Node 1` simultaneously opens a persistent `DoPut` stream to `Node 0` (`127.0.0.1:50051`) for `part_0`.
+   - Both streams carry raw Arrow IPC buffers directly inside HTTP/2 gRPC DATA frames with **HTTP/2 per-stream flow control** providing automatic backpressure!
+3. **Reduce-side verification**:
+   - Each node merges its `local` batches and received `remote` Flight batches, verifies that **100% of received keys satisfy `partition_hash(key, 2) == my_node_id`**, and verifies that `count(node_0) + count(node_1) == N` and `sum(node_0) + sum(node_1) == expected_sum`.
+
+```rust
+// Deterministic partitioning core from lab/crates/m15-shuffle/src/lib.rs
+pub fn partition_hash(key: u64, num_partitions: usize) -> usize {
+    assert!(num_partitions > 0, "num_partitions must be positive");
+    let mut x = key.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    let mixed = x ^ (x >> 31);
+    (mixed as usize) % num_partitions
+}
+```
+
+<ArrowFlightLab />
+
+## Four experiments to run and measure
+
+1. **Sweep `batch_rows` from 256 to 65,536**: Watch throughput climb dramatically from 256 rows (gRPC/HTTP/2 framing overhead dominates) to 8,192–32,768 rows (saturates memory copy / TCP loopback at 2–4 GB/s), then plateau as batches exceed L2/L3 cache.
+2. **Toggle LZ4 compression on Arrow IPC (`IpcWriteOptions::with_compression`)**: Measure throughput on sequential/low-cardinality keys (LZ4 wins on real 10 Gbps NICs) versus random `u64` keys (LZ4 slows loopback down because compression ratio is ~1.0x).
+3. **Inject a slow consumer (`tokio::time::sleep` on `Node 1` receiver)**: Observe HTTP/2 `WINDOW_UPDATE` backpressure stall `Node 0`'s `DoPut` sender cleanly while keeping `Node 1`'s RSS memory completely flat.
+4. **Compare against sort-shuffle disk layout (`write_sort_shuffle`)**: Run the `m15-shuffle` unit tests (`cargo test -p m15-shuffle`) to compare in-memory streaming Flight exchange against Spark's `.data` + `.index` materialized layout.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does using a tiny `batch_rows = 256` cripple Arrow Flight shuffle throughput even though Arrow IPC is zero-copy?</summary>
+Because every `RecordBatch` still incurs a gRPC/HTTP/2 frame header, Flatbuffers schema/buffer metadata overhead, and async channel wakeups; 256 rows (~8 KB) spends more time on framing than payload transfer.
+</details>
+
+<details>
+<summary>2. Why do both nodes keep local-partition rows in-process instead of sending them through their own Flight server?</summary>
+Short-circuiting `dest == my_node_id` in memory avoids unnecessary IPC serialization, loopback TCP copies, and gRPC framing for 50% of the data in a 2-node shuffle.
+</details>
+
+<details>
+<summary>3. What built-in mechanism provides backpressure on an Arrow Flight `DoPut` stream without custom credit frames?</summary>
+HTTP/2 per-stream flow control (`WINDOW_UPDATE` frames underneath gRPC) automatically pauses the sender when the receiver stops polling incoming `FlightData` messages.
+</details>
+
+<details>
+<summary>4. What two invariants should every shuffle integration test assert after both nodes finish?</summary>
+First, every row received by node `p` satisfies `partition_hash(key, P) == p` (partitioning correctness); second, the global row count and checksum/sum across all nodes equal the exact input totals (zero dropped or duplicated rows).
+</details>
+
+<details>
+<summary>5. Why does this two-node Arrow Flight shuffle closely resemble Ballista / DataFusion Distributed and Velox/Presto exchanges?</summary>
+Because modern cloud-native distributed engines (like Apache DataFusion Ballista and Arrow Flight SQL clusters) use Arrow Flight + Arrow IPC directly as their high-throughput, language-agnostic columnar exchange layer.
+</details>
+
+## Further reading
+
+- `lab/crates/m15-shuffle/src/lib.rs` (run `(cd lab && cargo test -p m15-shuffle)`).
+- Apache Arrow `arrow-flight` Rust crate (`DoPut` / `DoGet` / `DoExchange` examples).
+- Apache DataFusion Ballista distributed shuffle over Arrow Flight.

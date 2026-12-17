@@ -2,15 +2,68 @@
 title: "Cost models"
 description: "CPU, I/O and network components, calibration, and why relative cost matters more than absolute."
 level: A
-status: planned
 module: "13"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="13" slug="cost-models" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import CostModelWeightsLab from '@components/visuals/cbo/CostModelWeightsLab.astro';
+
+<ArticleMeta module="13" slug="cost-models" minutes={11} lab="m13-cbo/src/lib.rs" />
+
+Once the cardinality estimator predicts how many rows flow through each operator, the **cost model** assigns a scalar number to each candidate physical plan so the enumerator can compare `Plan A` against `Plan B`.
+
+A classic analytical cost formula sums weighted resource dimensions:
+
+$$\text{Cost}(P) = w_{\text{cpu}} \cdot \text{CPU}(P) + w_{\text{io}} \cdot \text{IO}(P) + w_{\text{net}} \cdot \text{Net}(P) + w_{\text{mem}} \cdot \text{SpillPenalty}(P)$$
+
+## Why relative ranking matters more than wall-clock seconds
+
+Newcomers often ask why PostgreSQL's `EXPLAIN` prints mysterious unitless numbers like `cost=0.00..4821.35` instead of `42.5 ms`. The answer is profound: **a cost model does not need to predict exact execution time in milliseconds—it only needs to rank plans in the correct relative order!**
+
+Predicting exact wall-clock latency is nearly impossible because of CPU turbo boost, concurrent tenants, L3 cache state, SSD garbage collection, and cloud network jitter. Fortunately, for choosing a plan, you only need `Cost(GoodPlan) < Cost(BadPlan)`.
+
+## Hardware shifts and calibration traps
+
+Cost weights calibrated for spinning 1990s hard drives break badly on modern NVMe and cloud object storage:
+- **PostgreSQL's `random_page_cost = 4.0` vs. `seq_page_cost = 1.0`**: Assumes random disk seeks are 4× slower than sequential reads. On fast NVMe SSDs, random I/O is only ~1.1× slower than sequential I/O—leaving `random_page_cost = 4.0` makes the planner irrationally afraid of index scans!
+- **Cloud object storage (S3/ADLS/GCS)**: High first-byte latency (~50–100 ms) per HTTP `GET` but massive parallel throughput—so cost models weight **request count** and **bytes transferred** far more heavily than local random seeks.
+- **Startup cost vs. total cost**: `LIMIT 10` cares about **startup cost** (how fast the first row arrives—favoring pipelined Index Scan or Nested-Loop Join over a blocking Hash Join or Sort), whereas full aggregations care about **total cost**.
+
+<CostModelWeightsLab />
+
+## Check your understanding
+
+<details>
+<summary>1. Why do query optimizers use abstract cost units rather than trying to predict exact wall-clock milliseconds?</summary>
+Because exact runtime depends on unpredictable noise (cache state, concurrent queries, GC, network jitter), whereas the optimizer only needs an accurate **relative ranking** so cheaper plans score lower than slower plans.
+</details>
+
+<details>
+<summary>2. Why can leaving PostgreSQL's default `random_page_cost = 4.0` hurt performance on NVMe SSDs?</summary>
+The 4:1 ratio was calibrated for spinning hard drives; on NVMe SSDs (~1.1:1), over-penalizing random I/O causes the planner to choose full sequential scans when an index scan would be much faster.
+</details>
+
+<details>
+<summary>3. Why do cost models track BOTH startup cost and total cost for every operator?</summary>
+Queries with `LIMIT k` or streaming cursors can stop early, so an operator with low startup cost (like a streaming Index Scan) can beat an operator with lower total cost but high startup cost (like a full Sort or Hash Join build).
+</details>
+
+<details>
+<summary>4. How does a distributed MPP engine's cost model differ from a single-node database's?</summary>
+It adds a heavy **network shuffle / broadcast weight** (`w_net`) and serialization cost, because moving gigabytes across the network between stages frequently dominates both local CPU and NVMe I/O.
+</details>
+
+<details>
+<summary>5. In Leis et al.'s Join Order Benchmark (VLDB 2015), what happened when they replaced PostgreSQL's complex cost model with a simple "sum of intermediate cardinalities" (`C_out`)?</summary>
+When given accurate cardinalities, even the ultra-simple `C_out` cost model produced plans nearly as fast as PostgreSQL's full cost model—proving that cardinality accuracy matters far more than fine-tuning cost weights!
+</details>
+
+## Further reading
+
+- Viktor Leis et al., *How Good Are Query Optimizers, Really?* (VLDB, 2015) — `C_out` vs. detailed cost models.
+- PostgreSQL Documentation, *Planner Cost Constants (`seq_page_cost`, `random_page_cost`, `cpu_tuple_cost`)*.
+- Wentao Wu et al., *Towards Predicting Query Execution Time for Concurrent and Dynamic Database Workloads* (VLDB, 2013).

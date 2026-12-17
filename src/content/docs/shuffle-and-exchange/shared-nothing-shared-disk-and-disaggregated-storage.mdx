@@ -2,15 +2,78 @@
 title: "Shared-nothing, shared-disk and disaggregated storage"
 description: "Architectures for distributed databases and why the cloud moved most engines to disaggregated storage."
 level: B
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="shared-nothing-shared-disk-and-disaggregated-storage" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import StorageArchCompareLab from '../../../components/visuals/shuffle/StorageArchCompareLab.astro';
+
+<ArticleMeta module="15" slug="shared-nothing-shared-disk-and-disaggregated-storage" minutes={12} lab="m15-shuffle/src/lib.rs" />
+
+Every distributed query engine sits on top of a fundamental architectural choice: **how do compute nodes reach the bytes on disk?** Over the last forty years, database engineering moved through three major topologies—**shared-nothing**, **shared-disk**, and **cloud disaggregated storage**—and that choice directly dictates how fast you can scale, how you survive failures, and how much data moves over the network.
+
+## Comparing the three architectures
+
+| Dimension | Shared-Nothing (classic MPP) | Shared-Disk (SAN / GPFS) | Disaggregated Cloud Storage (S3/GCS/ADLS) |
+|---|---|---|---|
+| **Storage ownership** | Each node owns its local disks & shards | All nodes mount one shared block/file storage pool | Stateless compute reads immutable object storage |
+| **Data locality** | High (scan local NVMe directly) | Medium (SAN fabric hop) | Low on cold read; mitigated via local NVMe/SSD cache |
+| **Compute elasticity** | Painful (adding nodes forces terabyte shard rebalancing) | Good (add compute without moving data) | Instant (scale 0 to 1,000 nodes in seconds; pause at idle) |
+| **Fault recovery** | Re-replicate lost node's disks from peers | Fail over compute; storage stays intact | Replace stateless worker; zero data re-replication |
+| **Examples** | Teradata, Greenplum, classic Redshift, early Hadoop/HDFS | Oracle RAC, IBM DB2 pureScale | Snowflake, BigQuery, Databricks/Spark, Trino, Redshift Serverless |
+
+## Why shared-nothing dominated on-premise—and broke in the cloud
+
+In the 1990s and 2000s, network links (1 Gbps Ethernet) were much slower than local disk arrays, so **moving compute to the data** (shared-nothing MPP) was the only way to saturate storage bandwidth. Each node stored its own partition of every table and scanned it locally.
+
+In the public cloud, two shifts overturned shared-nothing:
+
+1. **Coupled scaling is economically brutal**: Analytics workloads are wildly spiky (heavy ETL at 2 AM, dashboards at 9 AM, idle at midnight) while data grows monotonically forever. In a shared-nothing cluster, storing 100 TB forces you to pay for enough compute nodes to hold 100 TB of disk 24/7—and adding compute for a 10-minute surge requires hours of reshuffling shards across nodes.
+2. **Cloud networks caught up to storage**: Datacenter fabrics now deliver 25–200 Gbps per VM, and object stores (S3, GCS, ADLS) provide virtually infinite aggregate bandwidth, 11 nines of durability, and pennies-per-GB pricing.
+
+## Making disaggregated storage fast: local ephemeral NVMe caching
+
+Disaggregated storage has one obvious weakness compared to shared-nothing: **cold read latency** (tens of milliseconds for object-storage `GET` requests) and repeated network fetches of hot tables. Modern cloud engines (Snowflake, Databricks Photon, ClickHouse Cloud, StarRocks) solve this with a **shared-data + local-cache hybrid**:
+
+- **Consistent hashing of files to workers**: The coordinator hashes each Parquet/Iceberg file path to a preferred worker node so repeat queries hit the **same worker's local ephemeral NVMe SSD cache** (achieving shared-nothing-grade scan speed on warm data).
+- **Zero-copy elasticity**: When a node dies or the cluster autoscales up, the local NVMe cache simply warms up lazily from object storage—no shard rebalancing, no downtime, and no data loss.
+- **Disaggregated shuffle too**: Even intermediate shuffle data is increasingly moving off compute-node local disks into dedicated remote shuffle services (such as Apache Celeborn, Uniffle, or Spark Magnet) so compute nodes remain truly stateless and spot-preemption safe.
+
+<StorageArchCompareLab />
+
+## Self-check questions
+
+<details>
+<summary>1. Why is scaling compute up or down slow and expensive in a strict shared-nothing database?</summary>
+Because storage and compute are coupled on each node: adding or removing nodes requires redistributing (rebalancing) terabytes of data shards across the new cluster topology over the network.
+</details>
+
+<details>
+<summary>2. How do cloud engines like Snowflake and Databricks get shared-nothing scan speeds on top of disaggregated object storage?</summary>
+They use consistent hashing to route scans of the same immutable files to the same compute workers, which cache hot columnar files and metadata on fast local ephemeral NVMe SSDs.
+</details>
+
+<details>
+<summary>3. Why did cloud datacenter networking make disaggregated storage viable when it was impractical in 2005?</summary>
+Modern cloud VMs have 25–200 Gbps network links and high-bisection-bandwidth fabrics that rival or exceed local disk throughput, removing the network bottleneck that originally required colocating compute with spinning disks.
+</details>
+
+<details>
+<summary>4. What happens to durable table data when a worker node is terminated in a disaggregated architecture?</summary>
+Nothing is lost: the authoritative data lives durably in object storage (S3/GCS/ADLS), so the scheduler simply launches a replacement stateless worker without any disk re-replication.
+</details>
+
+<details>
+<summary>5. Why do cloud engines also separate shuffle storage from compute workers using remote shuffle services?</summary>
+If shuffle files live only on a worker's local disk, scaling down or losing a spot node destroys intermediate shuffle blocks and forces upstream map stages to re-run; remote shuffle services decouple shuffle durability from compute elasticity.
+</details>
+
+## Further reading
+
+- Dageville et al., *The Snowflake Elastic Data Warehouse*, SIGMOD 2016.
+- Armenatzoglou et al., *Amazon Redshift Re-invented* (move from shared-nothing to disaggregated RA3/Serverless), SIGMOD 2022.
+- Melnik et al., *Dremel: A Decade of Interactive SQL Analysis at Web Scale*, VLDB 2020.

@@ -2,15 +2,77 @@
 title: "Runtime filter types: min/max, IN-list and bloom"
 description: "Building, sizing and choosing each type, and their costs."
 level: A
-status: planned
 module: "14"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="14" slug="runtime-filter-types-min-max-in-list-and-bloom" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import RuntimeFilterTypeLab from '../../../components/visuals/adaptive/RuntimeFilterTypeLab.astro';
+
+<ArticleMeta module="14" slug="runtime-filter-types-min-max-in-list-and-bloom" minutes={13} lab="m14-adaptive/src/lib.rs" />
+
+Not all runtime filters are created equal. Sending a 64 MB Bloom filter for a 12-row dimension table wastes network bandwidth and CPU cache, while sending an IN-list for 5 million distinct keys blows up memory and broadcast latency. Modern analytical engines (DuckDB, ClickHouse, Trino, Impala, StarRocks, DataFusion) choose dynamically among three filter representations—**min/max**, **IN-list**, and **Bloom filter**—based on the build side's observed cardinality and data type.
+
+## Comparing the three filter types
+
+| Filter type | Memory footprint | Build / probe cost | False positives | Storage pushdown |
+|---|---|---|---|---|
+| **Min / Max** | 16 bytes (2 values) | 2 comparisons (`x >= min && x <= max`) | High if keys span wide range with gaps | Excellent (Parquet row-group / page zone maps) |
+| **IN-list (exact set)** | $O(N \cdot w)$ bytes (typically capped at 1K–4K keys) | Binary search or tiny hash/SIMD probe | Zero (exact) | Excellent (dictionary + zone-map pruning) |
+| **Blocked Bloom filter** | ~10 bits per distinct key (~1.25 bytes/key for ~1% FPR) | 1 hash + 1 cache-line bitmask check | Tunable (~1% at 10 bits/key) | Good (Parquet Bloom filter pages + row filtering) |
+
+## Sizing and building each type
+
+### 1. Min / Max filter
+Trivial to build in $O(1)$ space and merge across distributed workers (`min = min(a, b)`, `max = max(a, b)`). Its superpower is **zone-map pruning**: even when a Bloom filter cannot prune a Parquet row group (because Parquet files may not contain Bloom filter pages), min/max bounds can skip entire files and row groups whenever `rg_max < rf_min || rg_min > rf_max`. Its weakness is sparse keys: if the build side contains keys `1` and `1_000_000_000`, the min/max range covers the entire domain and filters nothing.
+
+### 2. IN-list filter
+When the build side has few distinct keys (for example, `NDV <= 1024`), an exact sorted array or tiny hash set gives **0% false positives** and enables **dictionary filtering** in Parquet/ORC: the scanner tests the small dictionary page once (e.g., 500 dictionary entries) instead of testing 10 million decoded rows. If distinct keys exceed the cap during build, the engine seamlessly **upgrades** the IN-list into a Bloom filter.
+
+### 3. Blocked / Split-Block Bloom filter
+For medium-to-large build sides ($10^3$ to $10^7$ keys), a **cache-line-aligned split-block Bloom filter** (the same layout used in Parquet and Impala/DuckDB) hashes each key once to pick a single 256-bit (or 512-bit) block and sets `k` bits strictly inside that single cache line.
+
+- **Sizing formula**: For `n` distinct keys and target false-positive rate `p`, the classic bit count is $m \approx -1.44 \cdot n \cdot \log_2(p)$. At $p = 0.01$ (1% FPR), $m \approx 9.6 n$ bits (~1.2 bytes per key).
+- **Hard memory cap**: Engines cap Bloom filter size (typically 1 MB to 16 MB) so it fits inside L2/L3 cache and broadcasts quickly. If `n` is so large that the capped Bloom filter's fill factor exceeds ~50% (FPR rises above 20–30%), the engine **disables** the Bloom filter rather than burning probe CPU for negligible pruning.
+
+<RuntimeFilterTypeLab />
+
+## Combining types in practice
+
+Production engines rarely pick just one. A common and highly effective pattern is **Min/Max + IN-list-or-Bloom**: always attach the 16-byte min/max filter for zero-cost Parquet zone-map pruning, paired with an exact IN-list (if NDV is small) or a blocked Bloom filter (if NDV is moderate) for row-level and dictionary-level rejection.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does a split-block Bloom filter outperform a classic Bloom filter during vectorized probing?</summary>
+Because all `k` bit probes land inside a single 32- or 64-byte CPU cache line (causing at most one cache miss per key) and can be evaluated with SIMD instructions in parallel across a batch of keys.
+</details>
+
+<details>
+<summary>2. When does a min/max runtime filter fail to reject rows even though the build side has only 2 rows?</summary>
+When those 2 keys lie near the extremes of the probe table's key domain (e.g., `1` and `10_000_000`), creating a range that overlaps almost every probe row and row group.
+</details>
+
+<details>
+<summary>3. Why do engines dynamically upgrade an IN-list filter to a Bloom filter mid-build?</summary>
+Because exact cardinality is unknown before scanning the build side: starting as an IN-list captures exact pruning for small dimensions, and spilling over to a Bloom filter once NDV crosses a threshold (like 1,024 keys) keeps memory bounded.
+</details>
+
+<details>
+<summary>4. What happens if a Bloom filter is undersized for the number of inserted keys?</summary>
+Too many bits become `1`, causing the false-positive rate to spike toward 100%. The probe side then pays hashing and memory-lookup overhead on every row while filtering out almost nothing.
+</details>
+
+<details>
+<summary>5. Why is an IN-list filter especially powerful on dictionary-encoded Parquet columns?</summary>
+The scanner can test the small dictionary once and translate the surviving dictionary codes into a bitmask, skipping decoding of all non-matching row indices in a tight vectorized loop.
+</details>
+
+## Further reading
+
+- Putze, Sanders, and Singler, *Cache-, Hash-, and Space-Efficient Bloom Filters* (Split-Block Bloom Filters), JEA 2009.
+- `lab/crates/m14-adaptive/src/lib.rs` (`RuntimeMinMaxFilter` and `RuntimeBloomFilter`).
+- Apache Parquet Bloom Filter specification (`parquet-format/BloomFilter.md`).

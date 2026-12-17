@@ -2,15 +2,73 @@
 title: "Serialization over the wire"
 description: "Arrow IPC, Flight and engine-specific formats, and serialization cost in shuffles."
 level: I
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="serialization-over-the-wire" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import WireSerdeLab from '../../../components/visuals/shuffle/WireSerdeLab.astro';
+
+<ArticleMeta module="15" slug="serialization-over-the-wire" minutes={12} lab="m15-shuffle/src/lib.rs" />
+
+When you profile a distributed shuffle on a 25 Gbps or 100 Gbps cloud network, a surprising truth jumps out of the flame graph: **the cluster often spends more CPU time serializing and deserializing rows than actually executing the join or aggregation**. Every byte moving between two processes must be flattened into a contiguous byte stream, framed, sent over a socket, and reconstructed on the other side—and the choice of wire format can change that CPU cost by more than $10\times$.
+
+## Three generations of shuffle wire formats
+
+1. **Row-by-row object serialization (Java Serialization / Kryo / Protobuf)**:
+   - Walks every in-memory object graph, writes field tags/lengths, and allocates millions of tiny heap objects on the receiving side.
+   - Catastrophic for analytical workloads: high CPU overhead, poor compression (mixed data types interleaved row-by-row), and heavy GC pressure in JVM engines.
+2. **Engine-specific binary row/page formats (Spark Tungsten `UnsafeRow`, Trino `SerializedPage`, Velox `PrestoVectorSerde`)**:
+   - Stores rows in flat, off-heap binary memory (null bitset + fixed-width 8-byte slots + variable-length tail) or columnar typed pages (`Trino Page` / `Velox Vector`).
+   - Eliminates per-row object allocation and cuts serde CPU by $4\times$–$8\times$, while remaining tightly coupled to one engine's internal memory layout.
+3. **Standardized columnar wire formats (Apache Arrow IPC & Arrow Flight)**:
+   - Encodes a `RecordBatch` as a tiny Flatbuffers metadata header followed by **raw, 64-byte-aligned contiguous column buffers** (validity bitmaps, offset arrays, primitive value arrays).
+   - **Near-zero-copy deserialization**: On the receiver side, once the byte buffer arrives from the network (or decompresses), the engine simply wraps pointers to the existing buffers in an Arrow `RecordBatch`—zero per-row parsing, zero field-by-field unpacking, and instant SIMD readiness!
+
+<WireSerdeLab />
+
+## Why columnar wire formats compress better too
+
+Beyond CPU speed, sending data in **columnar batches** (Arrow IPC, Trino Pages, Comet native columnar shuffle) dramatically shrinks network volume compared to row-oriented formats:
+- In a row format, a `timestamp`, a `country_code`, an `amount`, and a `user_id` sit adjacent in bytes, defeating LZ4/Zstd sliding-window pattern matching.
+- In a columnar buffer, all 8,192 `country_code` values sit contiguously—allowing LZ4/Zstd (or dictionary/RLE encoding) to achieve **$2\times$–$4\times$ higher compression ratios** with less CPU!
+
+## The batch-size sweet spot for columnar shuffles
+
+Columnar wire formats have one subtle pitfall during high-fanout shuffles: if a mapper writes to `R = 2,000` partitions simultaneously and tries to build a 64 KB Arrow batch per partition, it must buffer `2,000 * 64 KB = 128 MB` of active column builders per map task! Engines like **Apache DataFusion Comet** and **Gluten/Velox** carefully size per-partition batch buffers (e.g., 4 KB–16 KB or dynamic adaptive sizing) and flush early when memory is tight so columnar shuffles never OOM at high `R`.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does Arrow IPC achieve near-zero-copy deserialization compared to Protobuf or Kryo?</summary>
+Because Arrow IPC transmits contiguous, aligned columnar memory buffers identical to the engine's in-memory execution layout; the receiver reads a tiny Flatbuffers header and wraps pointers directly onto the received buffers without parsing individual rows.
+</details>
+
+<details>
+<summary>2. Why do columnar wire formats achieve better LZ4/Zstd compression ratios than row-oriented wire formats?</summary>
+Because grouping values of the same column contiguously exposes strong byte-level locality (repeated strings, monotonically increasing timestamps, small integers), which sliding-window compressors exploit far more effectively than interleaved heterogeneous row fields.
+</details>
+
+<details>
+<summary>3. What is the main memory challenge of columnar shuffling when the reduce partition count `R` is very large (e.g., 2,000)?</summary>
+Maintaining `R` simultaneous per-partition columnar builders (one array builder per column per partition) multiplies active write-buffer memory; engines must cap batch sizes or spill partial batches when `R` is large.
+</details>
+
+<details>
+<summary>4. How does Spark's Tungsten `UnsafeRow` improve on Java/Kryo serialization even though it is still row-oriented?</summary>
+`UnsafeRow` stores each row as a flat, fixed-offset off-heap byte array that can be copied straight to shuffle buffers and radix-sorted by pointer without JVM object allocation or per-field reflection.
+</details>
+
+<details>
+<summary>5. Why is Arrow Flight built on top of gRPC + HTTP/2 rather than raw JSON/REST?</summary>
+Arrow Flight streams raw Arrow IPC `RecordBatch` payloads directly inside gRPC data frames with zero protobuf re-encoding of row values, enabling multi-GB/s parallel partitioned streams over standard HTTP/2.
+</details>
+
+## Further reading
+
+- Apache Arrow Columnar Format & IPC Streaming Format specification.
+- Apache Arrow Flight RPC architecture (`arrow.apache.org/docs/format/Flight.html`).
+- Apache DataFusion Comet native columnar shuffle design.

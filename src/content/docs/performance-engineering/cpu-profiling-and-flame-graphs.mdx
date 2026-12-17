@@ -2,15 +2,70 @@
 title: "CPU profiling and flame graphs"
 description: "perf, sampling profilers and reading flame graphs for query engines."
 level: I
-status: planned
 module: "21"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="21" slug="cpu-profiling-and-flame-graphs" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import FlameGraphLab from '../../../components/visuals/perf/FlameGraphLab.astro';
+
+<ArticleMeta module="21" slug="cpu-profiling-and-flame-graphs" minutes={18} lab="m21-perf/src/lib.rs" />
+
+When a query burns 100% CPU across 16 cores, guessing which operator is slow is a waste of time. A **sampling CPU profiler** (`perf record -F 997 -g` on Linux, `samply` on macOS/Linux, `async-profiler` on JVM) interrupts the CPU ~1,000 times per second, captures the call stack with `< 2%` overhead, and renders a **Flame Graph**.
+
+### How to read a Flame Graph accurately
+
+Two rules prevent 90% of beginner misreadings:
+1. **The X-axis is NOT time!** Stacks are sorted alphabetically left-to-right so identical call paths merge together. **Width = fraction of total CPU samples** (hotness).
+2. **The Y-axis is stack depth**: Bottom is `main()` / Tokio worker; the **top edge (wide flat plateaus)** shows the exact leaf functions actively running on CPU.
+
+### Recognizing query-engine flame graph signatures
+
+- **Wide plateau in `hash_probe` / `RawTable::find`**: Classic DRAM cache-miss stall during large hash joins or aggregations -> add software prefetching, shrink key width, or push Bloom filters down to the scan!
+- **Wide plateau in `zstd` / `snappy` / `parquet::decode`**: Decompression or UTF-8 decoding bottleneck -> verify projection pushdown and page-level late materialization (`RowFilter`) are active.
+- **Wide plateau in `malloc` / `free` / `jemalloc` / `memcpy`**: Per-batch or per-row allocation thrashing -> reuse scratch `Vec` buffers across batches or replace `StringArray` with `StringViewArray`.
+- **Wide plateau in `pthread_mutex_lock` / `futex`**: Lock contention across worker threads -> switch to thread-local partitioned hash tables.
+
+Remember: standard on-CPU flame graphs **hide threads sleeping on I/O or locks**! If wall time is 10s but CPU utilization is only 15%, capture an **Off-CPU Flame Graph** (via `perf` / eBPF `offcputime`) to see what threads are waiting on.
+
+<FlameGraphLab />
+
+## Check your understanding
+
+<details>
+<summary>What does the horizontal width of a box in a CPU Flame Graph represent?</summary>
+
+The percentage of total CPU samples in which that function (or its callees) was on the stack—NOT chronological time.
+</details>
+
+<details>
+<summary>Where on a Flame Graph do you look first to find the actual leaf function burning CPU?</summary>
+
+The widest flat plateaus along the **top edge** of the towers.
+</details>
+
+<details>
+<summary>Why can an on-CPU Flame Graph completely miss an S3 network or disk-spill bottleneck?</summary>
+
+Sampling CPU profilers only record threads actively executing on CPU cores; threads blocked waiting on disk or network I/O are off-CPU and invisible unless you capture an off-CPU profile.
+</details>
+
+<details>
+<summary>What profiler should you use for a mixed JVM + Rust native engine like Spark + DataFusion Comet?</summary>
+
+`async-profiler` (with native C/Rust stack unwinding enabled) or Linux `perf` with `perf-map-agent` so both Java JIT frames and Rust native frames appear in one unified flame graph.
+</details>
+
+<details>
+<summary>What does a wide `malloc`/`free` plateau inside a vectorized query engine signal?</summary>
+
+Excessive per-row or per-batch heap allocations that should be hoisted out of hot loops or replaced with pre-allocated reusable buffers.
+</details>
+
+## Further reading
+
+- Brendan Gregg, Flame Graphs (brendangregg.com/flamegraphs.html)
+- async-profiler & Linux `perf` Documentation

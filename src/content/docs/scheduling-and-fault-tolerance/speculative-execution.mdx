@@ -2,15 +2,77 @@
 title: "Speculative execution"
 description: "Launching backup copies of slow tasks, and when it helps or wastes resources."
 level: I
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="speculative-execution" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import SpeculationLab from '../../../components/visuals/scheduling/SpeculationLab.astro';
+
+<ArticleMeta module="17" slug="speculative-execution" minutes={11} lab="m17-scheduling/src/lib.rs" />
+
+In a 500-node cloud cluster, hardware and software are never perfectly uniform: one VM lands on a noisy-neighbor hypervisor, another suffers a dying NVMe SSD or a 45-second JVM full GC pause, and a third hits a flaky network switch port. One sick host turns a 10-second stage into a 2-minute straggler.
+
+**Speculative execution** (first popularized in Google MapReduce and implemented in Spark via `spark.speculation=true`) attacks tail latency by **launching a duplicate backup copy of a slow task on a different, healthy host**—and accepting whichever attempt finishes first while killing the slower twin!
+
+## How the speculation trigger works
+
+The `TaskSetManager` polls running tasks periodically (e.g., every 100 ms) and launches a speculative attempt only when **three guards** are satisfied:
+
+1. **Minimum stage progress (`speculation.quantile = 0.75`)**: At least 75% of tasks in the stage must have completed so the scheduler has a reliable empirical baseline of normal task runtime.
+2. **Duration outlier (`speculation.multiplier = 1.5`)**: A running task's elapsed time exceeds $1.5 \times \text{median}(\text{completed task durations})$ (and exceeds a minimum floor like 100 ms).
+3. **Different host placement**: The backup copy is explicitly excluded from the original task's executor/host so it does not hit the exact same sick machine.
+
+```rust
+// Excerpt from lab/crates/m17-scheduling/src/lib.rs
+let median = sorted[sorted.len() / 2];
+let threshold = ((median as f64) * multiplier).ceil() as u64;
+running_ms
+    .iter()
+    .filter_map(|&(tid, elapsed)| if elapsed > threshold { Some(tid) } else { None })
+    .collect()
+```
+
+<SpeculationLab />
+
+## When speculation helps vs. when it wastes resources (or corrupts data!)
+
+- **Big win — Transient environmental stragglers**: Noisy-neighbor cloud VM throttling, failing disk, GC storm, or network packet drops on one node. The backup copy lands on a clean host and finishes in 10 seconds, cutting stage latency by $5\times$–$10\times$.
+- **Pure waste — Data skew**: If Task 42 is slow because it has 20x more rows (a hot join key), launching a speculative copy of Task 42 on another host processes the **exact same 20x data**—burning double CPU, memory, and shuffle bandwidth while finishing even *later* than the original!
+- **Correctness hazard — Non-idempotent sinks**: If a task writes directly to an external database, Kafka topic, or non-atomic API without an idempotent commit protocol, speculative execution will **write duplicate rows**! File/table sinks protect against this with **OutputCommitters** (each attempt writes to a temporary task-attempt path; only the winning attempt's files are committed into the final Iceberg/Parquet snapshot).
+
+## Self-check questions
+
+<details>
+<summary>1. Why does Spark wait until 75% of a stage's tasks complete before triggering speculative execution?</summary>
+To gather a statistically stable median task duration; triggering speculation too early on the first 5% of tasks would falsely flag normal-speed tasks and flood the cluster with redundant duplicates.
+</details>
+
+<details>
+<summary>2. Why does speculative execution fail to speed up a stage suffering from hot-key data skew?</summary>
+Because the backup task processes the exact same skewed partition of data, so it runs just as slowly as the original while consuming an extra executor slot and doubling disk/network I/O.
+</details>
+
+<details>
+<summary>3. How do distributed engines prevent duplicate output rows when two speculative attempts of a write task race?</summary>
+By using an atomic task-attempt commit protocol (`OutputCommitter` / Iceberg snapshot commit): each attempt writes to an isolated staging path, and the driver authorizes only the single winning attempt's output while discarding or deleting the loser.
+</details>
+
+<details>
+<summary>4. Why must a speculative backup task be scheduled on a *different* host from the original attempt?</summary>
+If the slowness is caused by a degraded disk, noisy-neighbor VM, or network card on the original host, placing the backup on that same host hits the exact same bottleneck.
+</details>
+
+<details>
+<summary>5. Why is `spark.speculation` disabled by default in Apache Spark?</summary>
+Because blindly enabling it can double resource usage on skewed stages and cause duplicate side effects in user code that performs non-idempotent external writes (e.g., JDBC inserts or REST calls inside `foreachPartition`).
+</details>
+
+## Further reading
+
+- Dean and Ghemawat, *MapReduce: Simplified Data Processing on Large Clusters* (Section 3.6: Backup Tasks), OSDI 2004.
+- Zaharia et al., *Improving MapReduce Performance in Heterogeneous Environments* (LATE scheduler), OSDI 2008.
+- `lab/crates/m17-scheduling/src/lib.rs` (`detect_speculative_tasks` tests).

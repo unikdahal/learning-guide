@@ -2,15 +2,70 @@
 title: "Shuffle hash join"
 description: "Co-partitioning both sides by join key and joining partition-wise."
 level: I
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="shuffle-hash-join" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ShuffleHashJoinLab from '../../../components/visuals/distributed/ShuffleHashJoinLab.astro';
+
+<ArticleMeta module="16" slug="shuffle-hash-join" minutes={12} lab="m16-dist-ops/src/lib.rs" />
+
+When the smaller side of a join is **too big to broadcast** (say 8 GB across the cluster) yet still much smaller than the probe side (say 120 GB), **Shuffle Hash Join (SHJ)**—also called *partitioned hash join*—hits the sweet spot. Both tables are hash-partitioned on the join key into `P` matching partitions, so each reduce task `p` only builds a local hash table on **1/P of the build side** (8 GB / 64 = 128 MB!) and streams **1/P of the probe side** through it with **zero sorting**.
+
+## How Shuffle Hash Join works
+
+1. **Co-partition both inputs**: Shuffle both `Build` and `Probe` using the exact same hash function and partition count `P`: `hash(join_key) mod P`.
+2. **Build per-partition hash table**: Each reduce task `p` reads `Build[p]` into an in-memory hash table (`O(|Build[p]|)`).
+3. **Stream-probe**: Task `p` streams `Probe[p]` directly from the shuffle fetcher, probing the local hash table in `O(1)` expected time per row and emitting matches immediately—**neither `Build[p]` nor `Probe[p]` is ever sorted**!
+
+<ShuffleHashJoinLab />
+
+## Why SHJ beats Sort-Merge Join—and why it's riskier
+
+| Dimension | Shuffle Hash Join (SHJ) | Shuffle Sort-Merge Join (SMJ) |
+|---|---|---|
+| **CPU complexity** | $O(\|B\| + \|P\|)$ — no sorting on either side | $O(\|B\|\log\|B\| + \|P\|\log\|P\|)$ — sorts both sides |
+| **Memory requirement** | Entire `Build[p]` hash table must fit in task memory (or Grace-hash spill) | Streaming merge uses $O(1)$ memory; external sort spills cleanly |
+| **Skew vulnerability** | **High**: one oversized `Build[p]` partition OOMs the task (in engines without Grace-hash spill) | **Low**: oversized partition spills to disk and finishes slower, rarely OOMs |
+| **MPP / Native engine default** | **Default** in Trino, Impala, DuckDB, DataFusion, ClickHouse, Photon | **Default** in classic Spark (`preferSortMergeJoin=true`) |
+
+Notice the crucial engine divide:
+- **Classic Spark** disables SHJ by default (`spark.sql.join.preferSortMergeJoin=true`) because Spark's `ShuffledHashJoinExec` historically did **not** support spilling the hash table to disk (if one skewed build partition exceeded task memory, the task died with OOM).
+- **Native vectorized engines** (DataFusion, Velox/Presto, DuckDB, Photon) default to **partitioned hash join with Grace-hash / recursive spill**: if `Build[p]` exceeds its memory budget, the operator spills hash-partitioned buckets to NVMe and joins bucket-by-bucket—giving SHJ's $O(N)$ no-sort speed *without* the OOM cliff!
+
+## Self-check questions
+
+<details>
+<summary>1. Why can Shuffle Hash Join handle an 8 GB build table that would OOM a Broadcast Hash Join?</summary>
+Because BHJ replicates the entire 8 GB build table onto every executor, whereas SHJ hash-partitions it across `P` partitions so each reduce task only builds a hash table on `8 GB / P` (e.g., 128 MB for `P = 64`).
+</details>
+
+<details>
+<summary>2. Why does Shuffle Hash Join require significantly less CPU than Shuffle Sort-Merge Join on an asymmetric join (e.g., 8 GB vs. 120 GB)?</summary>
+Because SHJ avoids sorting the 120 GB probe side completely—it only hashes and probes each row once in $O(1)$ time instead of paying $O(N \log N)$ comparison sorting and spill/merge passes on 120 GB.
+</details>
+
+<details>
+<summary>3. Why did Apache Spark make Sort-Merge Join the default over Shuffle Hash Join?</summary>
+Because Spark's JVM `ShuffledHashJoinExec` requires each partition's build-side hash table to fit completely in memory without spilling, making it vulnerable to OOM crashes under data skew or bad size estimates.
+</details>
+
+<details>
+<summary>4. How do modern engines like DataFusion, DuckDB, and Velox make Shuffle Hash Join safe against OOM?</summary>
+They implement spillable hash joins (Grace / hybrid hash join): when a partition's build hash table exceeds its memory pool reservation, it spills sub-partitions to disk and processes them sequentially in bounded memory.
+</details>
+
+<details>
+<summary>5. Can Shuffle Hash Join execute a `FULL OUTER JOIN`?</summary>
+Yes! Unlike Broadcast Hash Join, every matching key pair is co-located in the exact same partition `p`, so tracking matched build-side rows with a local bitset lets each task emit all unmatched left and right rows accurately.
+</details>
+
+## Further reading
+
+- Kitsuregawa et al., *Application of Hash to Data Base Machine and Its Architecture* (Grace Hash Join), New Generation Computing 1983.
+- Apache Spark `ShuffledHashJoinExec` and `spark.sql.join.preferSortMergeJoin`.
+- Apache DataFusion `HashJoinExec` partitioned spill design.

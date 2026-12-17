@@ -2,15 +2,77 @@
 title: "Broadcast hash join"
 description: "Broadcasting the small side, size thresholds, and failure modes when estimates are wrong."
 level: I
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="broadcast-hash-join" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import BroadcastHashJoinLab from '../../../components/visuals/distributed/BroadcastHashJoinLab.astro';
+
+<ArticleMeta module="16" slug="broadcast-hash-join" minutes={12} lab="m16-dist-ops/src/lib.rs" />
+
+Among all distributed join algorithms, **Broadcast Hash Join (BHJ)**—also called *replicated join* or *map-side join*—is the undisputed speed champion whenever one side is small. Instead of shuffling a 500 GB fact table across the network and sorting it, BHJ ships a complete copy of the small build table to every worker, builds one shared read-only hash table per executor, and streams the entire 500 GB probe table straight from storage through local hash lookups with **zero probe-side shuffle and zero sorting**.
+
+## How Broadcast Hash Join executes
+
+1. **Collect & build**: The small side `B` is filtered and projected, collected into a compact read-only hash table (`LongHashedRelation` for single integer keys, `UnsafeHashedRelation` for general keys), and broadcast to every executor via `TorrentBroadcast` (Spark) or direct peer-to-peer streaming (Trino/Impala).
+2. **Local streaming probe**: Every task scanning a split of the large probe table `P` looks up `P.key` in the shared in-memory hash table (one shared copy per executor JVM/process, read concurrently by all CPU threads on that node with zero locks!).
+3. **Zero stage barrier on `P`**: Because `P` is never shuffled, `P` keeps its exact input partitioning and can chain directly into a second and third broadcast hash join inside the **exact same stage**!
+
+<BroadcastHashJoinLab />
+
+## Join-type restrictions
+
+You can only broadcast the side whose unmatched rows do **not** need global deduplication across partitions:
+
+- **Inner join**: Either side can be broadcast (pick the smaller side).
+- **Left outer / left semi / left anti join**: Only the **right** side can be broadcast. If you broadcast the left side, each worker only sees a slice of the right side and would falsely emit `NULL`-padded left rows that actually matched on another worker!
+- **Right outer join**: Only the **left** side can be broadcast.
+- **Full outer join**: Cannot use BHJ (both sides must track unmatched keys globally).
+
+## The four failure modes when estimates go wrong
+
+Broadcast hash join is fast *and* fragile when compile-time statistics lie:
+
+1. **Driver OOM (`Spark` collect phase)**: If the optimizer underestimates a 2 GB filtered table as 8 MB, the driver pulls 2 GB of rows into driver heap and crashes with `OutOfMemoryError` before broadcasting even starts.
+2. **Executor OOM from decompression + hash-table blowup**: A 40 MB compressed Parquet table can expand $8\times$–$15\times$ into a 500 MB `HashedRelation`, evicting execution memory or killing executors—especially when 4 broadcast joins run concurrently in one query.
+3. **`BroadcastTimeout` (`spark.sql.broadcastTimeout = 300s`)**: If the broadcast side sits on top of a slow subquery or skewed upstream join, the probe stage times out waiting for the broadcast future.
+4. **Broadcast amplification exceeding shuffle cost**: Broadcasting a 200 MB table to 500 executors sends 100 GB over the network—slower than simply shuffling a 30 GB probe table!
+
+Modern engines mitigate these failure modes with **AQE runtime broadcast switching** (wait for the small side's materialized stage to prove its exact size before broadcasting) and strict driver/executor memory caps.
+
+## Self-check questions
+
+<details>
+<summary>1. Why can multiple CPU cores on the same executor share a single broadcast hash table without locking?</summary>
+Because once built and broadcast, the hash table is completely immutable (read-only), so every probe task thread on that executor reads it concurrently with zero lock contention and zero per-thread memory duplication.
+</details>
+
+<details>
+<summary>2. Why can you NOT broadcast the left side of a `LEFT OUTER JOIN`?</summary>
+Because each worker only probes a partition of the right table; a left row that misses on Worker 1 might match on Worker 2, so Worker 1 cannot know whether to emit a `NULL`-padded unmatched left row.
+</details>
+
+<details>
+<summary>3. Why can a 3-way star-schema join with two broadcast dimensions execute in a single stage?</summary>
+Because neither broadcast join requires shuffling the fact table; each probe task simply streams fact rows through the first broadcast hash table and immediately probes the second broadcast hash table in memory.
+</details>
+
+<details>
+<summary>4. How does Trino's replicated (broadcast) join avoid Spark's driver-side OOM failure mode?</summary>
+Trino streams broadcast partitions directly from upstream scan workers to downstream join workers peer-to-peer without collecting the build table on the coordinator node.
+</details>
+
+<details>
+<summary>5. Why is Spark's default `autoBroadcastJoinThreshold` set conservatively at 10 MB?</summary>
+Because a 10 MB compressed Parquet or shuffle estimate can easily expand into 50–150 MB of in-memory hash-table structures, and multiple broadcasts can stack inside one query; keeping the default low prevents unexpected OOMs on small executors.
+</details>
+
+## Further reading
+
+- Apache Spark `BroadcastHashJoinExec` and `LongHashedRelation` specialization.
+- Trino `REPLICATED` join distribution documentation.
+- Blanas et al., *Design and Evaluation of Main Memory Hash Join Algorithms for Multi-Core CPUs*, SIGMOD 2011.

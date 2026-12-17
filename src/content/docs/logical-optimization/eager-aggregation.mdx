@@ -2,15 +2,73 @@
 title: "Eager aggregation"
 description: "Moving aggregations below joins, validity conditions, and cost trade-offs."
 level: A
-status: planned
 module: "12"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="12" slug="eager-aggregation" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import EagerAggLab from '@components/visuals/optimizer/EagerAggLab.astro';
+
+<ArticleMeta module="12" slug="eager-aggregation" minutes={13} lab="m12-logical-opt/src/lib.rs" />
+
+In classic star-schema analytics, queries join a massive fact table (`sales`, 20M rows) to a dimension table (`stores`, 50k rows) and then aggregate:
+
+```sql
+SELECT st.region, SUM(s.revenue)
+FROM sales s
+JOIN stores st ON s.store_id = st.id
+GROUP BY st.region;
+```
+
+Normally, the join runs **first**—probing 20 million fact rows against `stores`—and the aggregation runs **last**. **Eager aggregation** (Yan & Larson, 1994/1995) flips that order: it pushes a **partial `GROUP BY s.store_id` aggregation below the join**, collapsing 20 million `sales` rows into at most 50k per-store partial sums *before* the join ever executes, followed by a tiny final `GROUP BY st.region` above the join!
+
+## Validity conditions (when eager aggregation is legal)
+
+Pushing an aggregate below a join $F \bowtie D$ is **not** always semantically valid. Four strict conditions must hold:
+
+1. **Decomposable aggregate functions**: Every aggregate (`SUM`, `COUNT`, `MIN`, `MAX`, `AVG` split into `SUM`/`COUNT`) must support two-stage partial/final merging. Holistic aggregates (`MEDIAN`, `COUNT(DISTINCT)`) cannot be eagerly split unless the grouping key already determines the distinct column.
+2. **Join keys included in the eager `GROUP BY`**: The pre-aggregate on $F$ must group by the union of $F$'s original `GROUP BY` columns **and** all columns of $F$ referenced in the join predicate (e.g., `s.store_id`), so the join still sees exact join keys.
+3. **No duplication distortion (or `COUNT` compensation)**: If `st.id` is **unique** (primary key), each pre-aggregated row of $F$ matches at most one row of $D$, so `SUM(s.revenue)` is untouched. If `st.id` is *not* unique and a store row duplicates `k` times, `SUM` must be multiplied by the right-side multiplicity `k` (generalized **eager split** / **double eager aggregation**).
+4. **NULL and outer-join safety**: On a `LEFT OUTER JOIN`, unmatched rows must still contribute properly (watch `COUNT(*)` vs `COUNT(d.col)` when `d` is NULL-padded).
+
+<EagerAggLab />
+
+## Why eager aggregation is a cost-based decision
+
+Unlike projection pruning (which is always a win), eager aggregation **can hurt performance** when the pre-aggregation grouping key (`s.store_id`) has nearly as many distinct values as rows in `sales` (high cardinality, low reduction ratio). In that case, you pay for an expensive hash table *before* the join without shrinking the join input! Consequently, mature optimizers (Oracle, SQL Server, CockroachDB, DuckDB/Calcite) gate eager aggregation on **estimated reduction factor** (e.g., only push when `NDV(group_keys) < 0.2 × input_rows`).
+
+## Check your understanding
+
+<details>
+<summary>1. Why must the join key (`s.store_id`) be included in the eager partial `GROUP BY` even though the user only grouped by `st.region`?</summary>
+Because the join above the partial aggregate still needs `s.store_id` to match each pre-aggregated fact row against the right `stores` row so it can look up `st.region`.
+</details>
+
+<details>
+<summary>2. Why can't `MEDIAN(s.revenue)` be pushed below a join via standard eager aggregation?</summary>
+Because `MEDIAN` is a holistic aggregate—you cannot compute exact global medians by merging per-store local medians.
+</details>
+
+<details>
+<summary>3. When does eager aggregation actually make a query SLOWER?</summary>
+When the fact table's join/grouping key has very high cardinality (close to 1 row per group), so pre-aggregation burns CPU and hash-table memory without meaningfully reducing the number of rows entering the join.
+</details>
+
+<details>
+<summary>4. What goes wrong if you eagerly pre-aggregate `SUM(s.revenue)` on `s.store_id` before joining to a table where `st.id` has duplicate rows?</summary>
+If a `store_id` appears 3 times in `stores`, the un-pushed join would count each `sales` row 3 times; the eager partial sum must be multiplied by the right-side match count (or eager aggregation must be restricted to unique-key joins).
+</details>
+
+<details>
+<summary>5. Why is eager aggregation especially impactful in distributed MPP engines like Spark or Trino?</summary>
+Because shrinking 20M fact rows to 50k partial-aggregate rows *before* the join also shrinks network shuffle volume by up to 400×!
+</details>
+
+## Further reading
+
+- Weipeng P. Yan and Per-Åke Larson, *Eager Aggregation and Lazy Aggregation* (VLDB, 1995).
+- Apache Calcite, `AggregateJoinTransposeRule`.
+- Google Spanner / F1 & Oracle Cost-Based Query Transformation papers, *Group-By Placement*.

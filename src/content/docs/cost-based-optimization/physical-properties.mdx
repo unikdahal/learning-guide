@@ -2,15 +2,73 @@
 title: "Physical properties"
 description: "Sort order and partitioning as required and provided properties, and enforcers."
 level: A
-status: planned
 module: "13"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="13" slug="physical-properties" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import PhysicalPropsLab from '@components/visuals/cbo/PhysicalPropsLab.astro';
+
+<ArticleMeta module="13" slug="physical-properties" minutes={12} lab="m13-cbo/src/lib.rs" />
+
+Logical relational algebra treats tables as unordered bags on one abstract machine. Real physical execution cares deeply about **physical properties**—most notably **sort order** (ordering) and **data distribution / partitioning** (how rows are spread across threads or cluster nodes).
+
+A clean physical optimizer (like DataFusion's `EnforceSorting` / `EnforceDistribution`, Spark's `EnsureRequirements`, or Cascades property enforcement) models every physical operator using two contracts:
+1. **`required_input_properties()`**: What the operator *demands* from its children to execute correctly.
+   - `SortMergeJoinExec` requires both inputs to be **`Sorted(join_key)`** and **`HashPartitioned(join_key)`** with identical partition count.
+   - `HashJoinExec` (partitioned) requires **`HashPartitioned(join_key)`**, with no sort requirement.
+   - `WindowAggExec` (`PARTITION BY dept ORDER BY salary`) requires **`HashPartitioned(dept)`** and **`Sorted(dept, salary)`**.
+   - Global `SortExec` / `LIMIT` requires **`SinglePartition`** (or a `SortPreservingMergeExec`).
+2. **`output_properties()` (provided properties)**: What the operator *guarantees* about its output stream.
+   - A Parquet scan over files pre-sorted by `timestamp` provides `Sorted(timestamp)` for free!
+   - A `FilterExec` or `ProjectionExec` preserves both its child's partitioning and its sort order (as long as the projected sort column isn't mutated by a non-monotonic expression).
+   - A `HashJoinExec` preserves the probe side's partitioning—and if the probe side is streamed in order without spilling, it can even preserve probe-side sort order!
+
+## Enforcers & property satisfaction
+
+Whenever a child's `provided` properties do **not** satisfy the parent's `required` properties, the optimizer inserts an **Enforcer** operator:
+- Missing sort order → insert **`SortExec`** (or **`SortPreservingMergeExec`** when merging sorted partitions).
+- Missing partitioning → insert **`RepartitionExec`** (hash shuffle) or **`CoalescePartitionsExec`**.
+
+Crucially, **property satisfaction is a prefix/equivalence relation**:
+- `Sorted(a, b)` satisfies a requirement for `Sorted(a)`!
+- `HashPartitioned(a)` satisfies a requirement for `HashPartitioned(a, b)` (co-located keys stay co-located!), whereas `HashPartitioned(a, b)` does **NOT** satisfy `HashPartitioned(a)`!
+- Because of `a = b` equivalence classes from a join, `Sorted(a)` also satisfies `Sorted(b)` above the join!
+
+<PhysicalPropsLab />
+
+## Check your understanding
+
+<details>
+<summary>1. What is an "enforcer" operator in physical query optimization?</summary>
+A physical operator (like `SortExec` or `RepartitionExec`) that changes no logical rows or values—it exists solely to establish a required physical property (sort order or partitioning) demanded by its parent operator.
+</details>
+
+<details>
+<summary>2. Does an input already sorted by `(a, b)` satisfy a parent operator requiring `Sorted(a)`? What about the reverse?</summary>
+`Sorted(a, b)` satisfies `Sorted(a)` (prefix property, so no extra `SortExec` is needed!), whereas `Sorted(a)` does **not** satisfy `Sorted(a, b)` because ties on `a` are unsorted on `b`.
+</details>
+
+<details>
+<summary>3. Why does `HashPartitioned(a)` satisfy a `GROUP BY a, b` requirement, while `HashPartitioned(a, b)` does NOT satisfy `GROUP BY a`?</summary>
+If all rows with the same `a` are already on the same partition, then all rows with the same `(a, b)` are automatically on that partition too. Conversely, partitioning by `(a, b)` scatters rows with the same `a` across multiple partitions, breaking `GROUP BY a`.
+</details>
+
+<details>
+<summary>4. How can knowing that a Parquet table is pre-sorted on `user_id` save massive CPU during a `SortMergeJoin`?</summary>
+Because the scan already provides `Sorted(user_id)`, the physical optimizer elides the `SortExec` enforcer completely—turning an $O(N \log N)$ sort into a zero-copy streaming merge.
+</details>
+
+<details>
+<summary>5. Why do `EnforceDistribution` and `EnforceSorting` run in a specific order in DataFusion?</summary>
+Because inserting a hash `RepartitionExec` can *destroy* an existing sort order! Enforcing distribution first (or using sort-preserving repartitioning) ensures `EnforceSorting` sees the true post-repartition ordering and never leaves a plan unsorted.
+</details>
+
+## Further reading
+
+- Apache DataFusion, `EquivalenceProperties`, `EnforceDistribution`, and `EnforceSorting` (`datafusion-physical-optimizer`).
+- Apache Spark Catalyst, `EnsureRequirements` (`Partitioning` and `SortOrder` satisfaction).
+- Goetz Graefe and William J. McKenna, *The Volcano Optimizer Generator: Extensibility and Efficient Search* (ICDE, 1993 — Enforcers).

@@ -2,15 +2,73 @@
 title: "Copy-on-write vs merge-on-read"
 description: "Write amplification vs read amplification for updates and deletes."
 level: A
-status: planned
 module: "18"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="18" slug="copy-on-write-vs-merge-on-read" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import CowVsMorLab from '../../../components/visuals/table-formats/CowVsMorLab.astro';
+
+<ArticleMeta module="18" slug="copy-on-write-vs-merge-on-read" minutes={18} lab="m18-table-formats/src/lib.rs" />
+
+Every lakehouse table format—Iceberg, Delta Lake, and Hudi—faces the exact same fundamental physics of immutable columnar files: when a `MERGE`, `UPDATE`, or `DELETE` touches 0.5% of rows inside a 256 MB Parquet file, do you pay the cost **now** (at write time) or **later** (at read time)?
+
+### Copy-on-Write (COW)
+
+Under **Copy-on-Write**, any mutation to even a single row in a data file forces the writer to read the entire 256 MB Parquet file, apply the change in memory, and write a brand-new 256 MB Parquet file. The commit atomically swaps the old file pointer for the new file pointer.
+
+- **Write amplification**: Extreme for sparse updates. Updating 1 MB of rows scattered across 100 files rewrites 25.6 GB of Parquet.
+- **Read amplification**: Zero. Readers scan clean, contiguous Parquet files with accurate min/max statistics and zero delete-file joins.
+
+### Merge-on-Read (MOR)
+
+Under **Merge-on-Read**, the writer leaves the original 256 MB Parquet file untouched and emits only a small delete file (or Deletion Vector) plus any newly inserted/updated rows in a fresh delta file.
+
+- **Write amplification**: Minimal — proportional only to the mutated rows. Commits finish in seconds, making MOR essential for high-frequency CDC and streaming upserts.
+- **Read amplification**: Readers must merge base files with delete vectors/files on the fly, and min/max statistics on base files still reflect deleted rows until compaction runs.
+
+### Choosing per-operation strategies
+
+Modern Iceberg tables allow configuring COW vs MOR independently per DML verb (`write.delete.mode`, `write.update.mode`, `write.merge.mode`). A common production pattern is **MOR with Deletion Vectors** for frequent operational upserts paired with **asynchronous compaction** that rewrites hot partitions once their deleted-row ratio crosses a threshold (typically 10–20%).
+
+<CowVsMorLab />
+
+## Check your understanding
+
+<details>
+<summary>Why does Copy-on-Write suffer severe write amplification on random point updates?</summary>
+
+Modifying even a single row inside a 256 MB immutable Parquet file requires reading, decompressing, re-encoding, and rewriting the entire 256 MB file.
+</details>
+
+<details>
+<summary>Why can Merge-on-Read degrade Parquet min/max statistics pruning over time?</summary>
+
+The original base file's footer statistics still include values from rows that have been logically deleted, so files may fail to prune until compacted.
+</details>
+
+<details>
+<summary>Which workloads strongly favor Copy-on-Write?</summary>
+
+Read-heavy BI/reporting tables that undergo infrequent, bulk batch updates (such as nightly partition refreshes).
+</details>
+
+<details>
+<summary>Which workloads require Merge-on-Read?</summary>
+
+Low-latency CDC ingestion, frequent GDPR deletes, and streaming upsert pipelines where rewriting full Parquet files would miss SLAs.
+</details>
+
+<details>
+<summary>How do Deletion Vectors shift the crossover point between COW and MOR?</summary>
+
+Because Roaring-bitmap DVs reduce read-side merge overhead to a few percent, MOR with DVs becomes viable even for read-heavy tables when paired with scheduled compaction.
+</details>
+
+## Further reading
+
+- Apache Iceberg Documentation: Copy-on-Write vs Merge-on-Read
+- Apache Hudi Documentation: Table Types (COW vs MOR)

@@ -2,15 +2,71 @@
 title: "Projection and filter operators"
 description: "The first operators, and wiring them together."
 level: I
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="projection-and-filter-operators" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import FilterProjLab from '../../../components/visuals/capstone/FilterProjLab.astro';
+
+<ArticleMeta module="20" slug="projection-and-filter-operators" minutes={16} lab="m20-capstone/src/lib.rs" />
+
+`FilterExec` and `ProjectionExec` are the first two transforming operators in our capstone engine. Wiring `Scan -> Filter -> Project` end to end validates our entire `ExecutionPlan` stream pipeline before we tackle stateful operators like joins and aggregations.
+
+### `FilterExec`: boolean evaluation + compaction
+
+For every incoming `RecordBatch`, `FilterExec`:
+1. Evaluates its predicate `Arc<dyn PhysicalExpr>` to produce a `BooleanArray` of length `batch.num_rows()`.
+2. Short-circuits two fast paths:
+   - If `true_count == 0`, skip the batch immediately without yielding an empty batch downstream.
+   - If `true_count == batch.num_rows()` and `null_count == 0`, forward the original `RecordBatch` untouched (**zero-copy**!).
+3. Otherwise, calls `arrow::compute::filter_record_batch(&batch, &bool_array)` to compact only the surviving rows into a dense output batch.
+
+### `ProjectionExec`: column evaluation and zero-copy passthrough
+
+`ProjectionExec` holds a list of `(Arc<dyn PhysicalExpr>, String)` output expressions and a precomputed output `SchemaRef`. For each batch, it evaluates each expression to an `ArrayRef`. Simple column references (`ColumnExpr(idx)`) simply clone the `Arc` pointer (`batch.column(idx).clone()`) with zero data copying; computed expressions (`price * (1.0 - discount)`) invoke vectorized Arrow arithmetic kernels.
+
+### Why filter *before* project?
+
+Consider `SELECT a * b + c FROM t WHERE d > 100` where only 5% of rows satisfy `d > 100`. Running `FilterExec` first compacts 8,192 rows down to ~410 rows, cutting the arithmetic work in `ProjectionExec` by **20x**—and avoiding division-by-zero errors on rows that `WHERE` was supposed to exclude!
+
+<FilterProjLab />
+
+## Check your understanding
+
+<details>
+<summary>What two fast paths should `FilterExec` check before calling `filter_record_batch`?</summary>
+
+If zero rows match, drop the batch completely; if 100% of rows match (with no nulls), forward the input `RecordBatch` zero-copy.
+</details>
+
+<details>
+<summary>Why is a simple column reference in `ProjectionExec` zero-copy in `arrow-rs`?</summary>
+
+It simply clones the `Arc<dyn Array>` handle from the input `RecordBatch` without copying any underlying buffer bytes.
+</details>
+
+<details>
+<summary>Why must `FilterExec` run before `ProjectionExec` when computing `SELECT x / y FROM t WHERE y <> 0`?</summary>
+
+Filtering first both avoids wasted arithmetic on discarded rows and prevents evaluating `x / 0` on rows excluded by the `WHERE` clause.
+</details>
+
+<details>
+<summary>What Arrow kernel compacts a `RecordBatch` using a `BooleanArray` mask?</summary>
+
+`arrow::compute::filter_record_batch`.
+</details>
+
+<details>
+<summary>What subtle SQL bug occurs if `FilterExec` treats a `NULL` boolean predicate as `true`?</summary>
+
+In SQL three-valued logic, `WHERE` keeps only rows where the predicate evaluates to `TRUE`—both `FALSE` and `NULL` must be filtered out.
+</details>
+
+## Further reading
+
+- arrow-select `filter_record_batch` Kernel Documentation

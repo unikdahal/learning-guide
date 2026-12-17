@@ -2,15 +2,70 @@
 title: "Sort and top-K"
 description: "ORDER BY and ORDER BY with LIMIT."
 level: A
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="sort-and-top-k" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import CapstoneSortLab from '../../../components/visuals/capstone/CapstoneSortLab.astro';
+
+<ArticleMeta module="20" slug="sort-and-top-k" minutes={18} lab="m20-capstone/src/lib.rs" />
+
+Sorting is a classic **pipeline breaker**: `SortExec` cannot emit a single row until it has seen the very last input row. Yet most analytical `ORDER BY` queries actually ask for `ORDER BY revenue DESC LIMIT 100`. Treating `ORDER BY ... LIMIT K` as a full sort followed by `Limit(K)` wastes $O(N \log N)$ CPU and gigabytes of RAM when a bounded **Top-K heap** solves it in $O(N \log K)$ time and $O(K)$ memory.
+
+### Full `SortExec` with `arrow::compute::lexsort_to_indices`
+
+For general `ORDER BY` without a small `LIMIT`:
+1. Collect incoming `RecordBatch`es (triggering external merge-sort spilling if memory exceeds the `MemoryPool` budget).
+2. Concatenate batches or convert multi-column sort keys into comparable normalized byte strings via **`arrow::row::RowConverter`** (which encodes `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` directly into lexicographical byte order!).
+3. Compute sorted permutation indices (`UInt32Array`) and gather output batches via `take`.
+
+### Bounded `TopKExec` (min/max binary heap)
+
+When `LIMIT K` is present (and `K` is small, e.g., `K <= 10,000`):
+- Maintain a **binary heap of at most `K` entries** ordered so the *worst* element of the current top `K` sits at the root.
+- For each incoming row, compare its sort key against the heap root: if worse, **skip it in O(1)** without ever inserting or copying the row!
+- If better, pop the root and push the new row in $O(\log K)$.
+- Periodically compact backing batches so dead evicted rows are freed immediately, keeping peak RAM bounded at just a few kilobytes even over 100 million input rows.
+
+<CapstoneSortLab />
+
+## Check your understanding
+
+<details>
+<summary>What is the time and memory complexity difference between full `SortExec` and `TopKExec`?</summary>
+
+Full sort takes $O(N \log N)$ time and $O(N)$ memory; `TopKExec` takes $O(N \log K)$ time and $O(K)$ memory.
+</details>
+
+<details>
+<summary>How does `arrow::row::RowConverter` simplify multi-column `ORDER BY a ASC NULLS FIRST, b DESC`?</summary>
+
+It encodes all sort columns, sort directions, and null-ordering rules into a single normalized byte slice per row so sorting reduces to fast `memcmp` byte comparisons.
+</details>
+
+<details>
+<summary>Which element sits at the root of the binary heap in `TopKExec` for `ORDER BY score DESC LIMIT 10`?</summary>
+
+The *smallest* (10th largest) score—a min-heap—so any incoming row smaller than the root is rejected immediately in O(1).
+</details>
+
+<details>
+<summary>Why must `TopKExec` periodically compact its stored `RecordBatch` references?</summary>
+
+If heap entries point into 500 historical batches, holding references to all 500 batches would leak memory; periodically copying the `K` live rows into one compact batch frees the dead batches.
+</details>
+
+<details>
+<summary>Why is `SortExec` called a pipeline breaker?</summary>
+
+Because the very last input row might sort before every earlier row, so `SortExec` must consume 100% of its input before emitting the first output row.
+</details>
+
+## Further reading
+
+- arrow-row `RowConverter` Documentation (docs.rs/arrow-row)
+- Apache DataFusion `TopK` Heap Implementation

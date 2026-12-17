@@ -2,15 +2,89 @@
 title: "Rule ordering and fixpoints"
 description: "Batches of rules, repeated application, termination and rules that undo each other."
 level: A
-status: planned
 module: "12"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="12" slug="rule-ordering-and-fixpoints" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import RuleFixpointLab from '@components/visuals/optimizer/RuleFixpointLab.astro';
+
+<ArticleMeta module="12" slug="rule-ordering-and-fixpoints" minutes={12} lab="m12-logical-opt/src/lib.rs" />
+
+Writing 30 individual logical optimizer rules is the easy part. Making them **compose cleanly without missing optimizations or looping forever** is where real optimizer engineering begins.
+
+Consider this classic chain reaction:
+1. `SimplifyExpressions` folds `1 + 1 = 2` and discovers a filter is `r.amount > 100`.
+2. `EliminateOuterJoin` sees `r.amount > 100` is null-rejecting and converts `LEFT OUTER JOIN` → `INNER JOIN`.
+3. `PushDownFilter` can *now* push `r.amount > 100` down below the newly converted `INNER JOIN`.
+4. `OptimizeProjections` sees `r.amount` is no longer needed above the scan and prunes it from the join payload!
+
+If your optimizer ran `PushDownFilter` *before* `EliminateOuterJoin` in a single pass, steps 3 and 4 would never fire!
+
+## Batches and fixpoint iteration
+
+Production rule-based optimizers (Spark Catalyst, DataFusion `Optimizer`, Calcite `HepPlanner`) organize rules into **ordered batches**, each configured with a strategy:
+
+- **`Once` batches**: Normalization passes that only need to run once at the start or end (e.g., subquery decorrelation, type coercion, final column-pruning cleanup).
+- **`FixedPoint(max_passes)` batches**: Repeatedly apply the batch of interacting rules until either **a full pass produces zero transformations** (true fixpoint) or `max_passes` (e.g., `3` to `100`) is reached.
+
+```rust
+for pass in 0..max_passes {
+    let mut changed = false;
+    for rule in &rules {
+        let res = rule.rewrite(plan)?;
+        plan = res.data;
+        changed |= res.transformed;
+    }
+    if !changed {
+        break; // Fixpoint reached!
+    }
+}
+```
+
+<RuleFixpointLab />
+
+## The oscillation hazard: rules that undo each other
+
+Fixpoint loops carry one deadly failure mode: **infinite oscillation**. Suppose Rule A rewrites `a + b` → `b + a` (commutativity), or Rule A splits `Filter(p1 AND p2)` into two nested filters while Rule B merges `Filter(Filter(x, p1), p2)` back into `Filter(x, p1 AND p2)`!
+
+Engines prevent non-termination using three defenses:
+1. **Strict canonical ordering (directionality)**: Every algebraic rewrite must move strictly *down* a well-founded measure (fewer nodes, smaller depth, canonical operand order `col op literal`). Never put symmetric/reversible rules (like join commutativity) inside a heuristic fixpoint loop—those belong in a cost-based search (Cascades/DP)!
+2. **Phase separation**: Split mutually inverse rules into separate sequential batches (e.g., split conjuncts in Phase 1, push filters in Phase 2, merge remaining adjacent filters in Phase 3).
+3. **`max_passes` hard ceiling + debug assertion**: Always enforce a finite pass cap and log/fail in CI tests if a query hits `max_passes`, catching accidental rule cycles immediately.
+
+## Check your understanding
+
+<details>
+<summary>1. Why does running every optimizer rule exactly once miss major optimizations?</summary>
+Because rules unlock one another: simplifying an expression can expose a null-rejecting predicate, which turns an outer join into an inner join, which then unlocks predicate pushdown and projection pruning.
+</details>
+
+<details>
+<summary>2. What is a fixpoint in a rule-based optimizer?</summary>
+A plan state where running every rule in the batch produces zero changes (`transformed == false`), proving no further rewrites in that batch apply.
+</details>
+
+<details>
+<summary>3. Why must symmetric rules like join commutativity (`A ⋈ B ↔ B ⋈ A`) NEVER be placed in an unguarded fixpoint loop?</summary>
+Because flipping `A ⋈ B` to `B ⋈ A` and back oscillates infinitely until the `max_passes` limit aborts the loop. Bidirectional equivalences require a memoized cost-based search (like Cascades or DP).
+</details>
+
+<details>
+<summary>4. How does Spark Catalyst organize rules to balance convergence speed and safety?</summary>
+It groups rules into named `Batch`es—some `Once` (like subquery rewriting) and some `FixedPoint(100)` (like expression simplification + filter pushdown + column pruning)—ordered so upstream normalizations feed downstream pushdowns.
+</details>
+
+<details>
+<summary>5. Why should CI test suites fail if an optimizer batch hits its `max_passes` limit?</summary>
+Hitting `max_passes` almost always signals a bug—two rules undoing each other or a rule falsely returning `Transformed::yes` when nothing changed—which silently wastes compile-time CPU on every query.
+</details>
+
+## Further reading
+
+- Apache DataFusion, `Optimizer::optimize` (`datafusion-optimizer/src/optimizer.rs`).
+- Apache Spark Catalyst, `RuleExecutor` (`FixedPoint` vs. `Once` batches).
+- Franz Baader and Tobias Nipkow, *Term Rewriting and All That* (Termination & Confluence).

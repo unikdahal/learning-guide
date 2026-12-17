@@ -2,15 +2,84 @@
 title: "Co-located and bucketed joins"
 description: "Avoiding shuffles when data is already partitioned by the join key."
 level: A
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="co-located-and-bucketed-joins" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import BucketedJoinLab from '../../../components/visuals/distributed/BucketedJoinLab.astro';
+
+<ArticleMeta module="16" slug="co-located-and-bucketed-joins" minutes={12} lab="m16-dist-ops/src/lib.rs" />
+
+The fastest distributed shuffle is the shuffle you **never execute**. If two huge tables—say `orders` (1 TB) and `lineitem` (4 TB)—are joined on `order_id` fifty times a day by downstream dashboards and ETL pipelines, shuffling 5 TB across the network fifty times burns **250 TB of redundant shuffle I/O**.
+
+**Co-located (bucketed) joins** pay the hash-partitioning cost **once at write time**: both tables are written pre-bucketed by `hash(order_id) mod B` (and optionally pre-sorted by `order_id` within each bucket). Every subsequent join reads matching bucket files directly into the same task—**zero network shuffle**, and if pre-sorted, **zero sort** as well!
+
+## The strict compatibility rules for bucketed joins
+
+For the physical planner (`EnsureRequirements`) to skip the `Exchange` on both sides of a bucketed join, **five conditions** must hold simultaneously:
+
+1. **Same bucket column(s) as join key**: Both tables are bucketed on `order_id` (or a subset of the join keys).
+2. **Identical hash function and data type**: Both tables used the exact same hash algorithm (e.g., Spark's MurmurHash3 vs. Hive's hash—they are *not* interchangeable!) and identical key types (`BIGINT` vs `INT` breaks co-location).
+3. **Compatible bucket counts**: Either $B_L = B_R$, or one is an exact integer multiple of the other (e.g., $64$ and $32$, with `spark.sql.bucketing.coalesceBucketsInJoin.enabled=true` coalescing pairs of buckets from the 64-bucket side to match the 32-bucket side).
+4. **Catalog metadata awareness**: The tables must be read through a catalog (Hive Metastore / Unity Catalog / Glue) that records bucketing metadata; reading raw Parquet paths from S3 loses bucket metadata.
+5. **No intervening repartition**: Neither side can undergo an operation that alters its partitioning before the join.
+
+```rust
+// Excerpt from lab/crates/m16-dist-ops/src/lib.rs
+pub fn bucket_join_compatible(left_buckets: usize, right_buckets: usize) -> bool {
+    if left_buckets == 0 || right_buckets == 0 {
+        return false;
+    }
+    let hi = left_buckets.max(right_buckets);
+    let lo = left_buckets.min(right_buckets);
+    hi % lo == 0
+}
+```
+
+<BucketedJoinLab />
+
+## Why classic Hive/Spark bucketing fell out of favor in data lakes
+
+Despite its massive read-time speedup, classic Hive-style bucketing suffers from three painful operational flaws:
+- **Small-file explosion**: Writing a table partitioned by `date` (365 days) $\times$ 128 buckets $\times$ 100 write tasks produces **up to 4.6 million tiny files**!
+- **Rigid bucket count forever**: Once a 50 TB table is bucketed into 64 buckets, changing it to 256 buckets requires rewriting all 50 TB.
+- **No bucket pruning on partial-key or range predicates**, and fragile hash incompatibilities between Spark, Trino, and Hive.
+
+Those exact operational headaches led directly to **Storage-Partitioned Joins (SPJ)** in Apache Iceberg, which we cover next!
+
+## Self-check questions
+
+<details>
+<summary>1. Why can a 64-bucket table join a 32-bucket table with zero shuffle, whereas a 64-bucket table and a 48-bucket table cannot?</summary>
+Because `x mod 64` maps cleanly onto `x mod 32` (buckets `k` and `k + 32` both map to bucket `k` mod 32), allowing the planner to coalesce two 64-bucket slices per 32-bucket task; `48` does not divide `64`, so keys scatter across incompatible buckets.
+</details>
+
+<details>
+<summary>2. What happens if one table is bucketed on `order_id` (`INT`) and the other on `order_id` (`BIGINT`)?</summary>
+Even with identical bucket counts, the hash outputs differ (and Spark inserts a `Cast`), invalidating `HashClusteredDistribution` matching and forcing a full shuffle.
+</details>
+
+<details>
+<summary>3. If both bucketed tables are also pre-sorted by `order_id` within each bucket, what two expensive phases disappear in a Sort-Merge Join?</summary>
+Both the **network shuffle (`Exchange`)** and the **reduce-side external `Sort`** disappear; each task streams two already-sorted local files directly into the two-pointer merge!
+</details>
+
+<details>
+<summary>4. Why does classic Hive/Spark bucketing frequently cause a small-file problem on daily-partitioned tables?</summary>
+Because every writer task writing to a daily partition must emit up to `B` separate bucket files (one per bucket ID), multiplying file count by `tasks * B` per day.
+</details>
+
+<details>
+<summary>5. Why does joining a Hive-bucketed table written by Spark with a table written by Trino/Hive often fail to skip the shuffle?</summary>
+Because Spark uses MurmurHash3 (`spark_hash`) by default while classic Hive uses Java's `Object.hashCode` (`hive_hash`), placing the exact same key into completely different bucket numbers.
+</details>
+
+## Further reading
+
+- Apache Spark Bucketing (`bucketBy`, `sortBy`, `CoalesceBucketsInJoin`).
+- `lab/crates/m16-dist-ops/src/lib.rs` (`bucket_join_compatible` tests).
+- Trino Hive Connector `bucket_execution_enabled` documentation.

@@ -2,15 +2,78 @@
 title: "Dynamic allocation and autoscaling"
 description: "Adding and removing executors during a job, and the shuffle data problem it creates."
 level: A
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="dynamic-allocation-and-autoscaling" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DraScalingLab from '../../../components/visuals/scheduling/DraScalingLab.astro';
+
+<ArticleMeta module="17" slug="dynamic-allocation-and-autoscaling" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+Analytical workloads are notoriously bursty. A single Spark job might need **80 executors** during a 2-minute 5 TB scan stage, drop to **4 executors** during a coalesced post-shuffle aggregation, sit idle for 10 minutes in an interactive notebook or BI session, and then spike back to **60 executors**. Provisioning a static 80-executor cluster wastes 70%+ of your cloud bill.
+
+**Dynamic Resource Allocation (DRA)** adds executors when pending tasks pile up and releases idle executors back to the cluster when demand drops—**except for one notorious catch: local shuffle files pin idle executors alive!**
+
+## How DRA scales up and scales down
+
+Spark's `ExecutorAllocationManager` runs a continuous control loop on the driver:
+
+1. **Scale-up (exponential ramp)**:
+   - If tasks stay pending in the queue for `schedulerBacklogTimeout` (default 1s), DRA requests **1** new executor.
+   - If tasks are still pending after `sustainedSchedulerBacklogTimeout`, it doubles the request: **2, 4, 8, 16, ...** up to `maxExecutors` (capped by pending task count divided by cores per executor).
+2. **Scale-down (idle timeout)**:
+   - Any executor that runs **zero tasks** for `executorIdleTimeout` (default 60s) is marked eligible for removal and returned to Kubernetes/YARN.
+
+## The shuffle-data pinning problem
+
+Here is where naive DRA breaks on Kubernetes:
+
+- Suppose Stage 1 runs on 40 executors, writing 200 GB of local shuffle files across all 40 executors' ephemeral disks.
+- Stage 2 coalesces down to only **8 reduce tasks** (needing just 2 executors!).
+- **38 executors are now 100% idle**—yet DRA **cannot safely kill them**! Why? Because Stage 2's 8 reduce tasks are still fetching shuffle blocks from those 38 idle executors' local disks!
+- With `spark.dynamicAllocation.shuffleTracking.enabled=true` (Spark's K8s workaround without ESS/RSS), DRA tracks which executors hold active shuffle files and **refuses to scale them down** until the entire shuffle is garbage-collected—keeping 38 idle executors burning money!
+
+<DraScalingLab />
+
+## Three ways modern platforms unlock true elastic scale-down
+
+1. **Disaggregated Remote Shuffle Service (Celeborn / Uniffle — best for cloud/K8s)**: Executors hold **zero** shuffle files on local disk, so DRA scales down all 38 idle executors immediately after `executorIdleTimeout` with zero `FetchFailedException`!
+2. **YARN External Shuffle Service (ESS)**: The node-level ESS daemon keeps serving shuffle files after the executor JVM exits, letting YARN reclaim executor CPU/RAM immediately.
+3. **Graceful decommissioning + shuffle migration**: Before terminating an idle executor, Spark migrates its few remaining local shuffle blocks to active executors (works well for small shuffles, too slow for multi-terabyte shuffles).
+
+## Self-check questions
+
+<details>
+<summary>1. Why does Spark DRA ramp up executor requests exponentially (1, 2, 4, 8...) instead of requesting `maxExecutors` immediately?</summary>
+To avoid over-provisioning huge fleets for tiny 1-second queries that finish on 2 executors, while still reaching 64–128 executors within a few seconds when a genuinely large stage arrives.
+</details>
+
+<details>
+<summary>2. Why does `spark.dynamicAllocation.shuffleTracking.enabled=true` often fail to reclaim idle executors during multi-stage queries?</summary>
+Because shuffle tracking protects correctness by refusing to remove any executor that still holds local shuffle files referenced by an active or downstream stage—pinning idle executors until the shuffle completes or expires.
+</details>
+
+<details>
+<summary>3. How does pairing Spark DRA with Apache Celeborn (or Uniffle) solve the scale-down problem on Kubernetes?</summary>
+Because all shuffle outputs live on dedicated remote shuffle workers rather than executor pods, compute executors carry zero shuffle state and can be scaled down immediately whenever they go idle.
+</details>
+
+<details>
+<summary>4. What happens if an executor holds cached `.persist()` RDD/DataFrame blocks when DRA wants to scale down?</summary>
+By default, DRA will not remove executors holding cached blocks until `cachedExecutorIdleTimeout` (default `infinity`) expires, preventing expensive cache eviction unless explicitly configured.
+</details>
+
+<details>
+<summary>5. Why do cloud autoscalers (like Karpenter) interact poorly with overly aggressive DRA scale-down timeouts (e.g., 10 seconds)?</summary>
+Rapidly killing executors between consecutive stages of the same job forces Karpenter to repeatedly provision and boot brand-new EC2/GCE nodes (30–60s cold boot), adding massive pod-scheduling latency to every stage boundary!
+</details>
+
+## Further reading
+
+- Apache Spark Dynamic Resource Allocation (`spark.dynamicAllocation.*`) documentation.
+- Apache Spark Shuffle Tracking (`SPARK-27963`) vs. Remote Shuffle Services on Kubernetes.
+- AWS Karpenter & Kubernetes Cluster Autoscaler tuning for elastic analytics.

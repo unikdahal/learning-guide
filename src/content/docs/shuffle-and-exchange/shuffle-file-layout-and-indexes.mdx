@@ -2,15 +2,93 @@
 title: "Shuffle file layout and indexes"
 description: "Data and index files, fetch granularity, and the small-file problem at scale."
 level: A
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="shuffle-file-layout-and-indexes" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ShuffleFileLayoutLab from '../../../components/visuals/shuffle/ShuffleFileLayoutLab.astro';
+
+<ArticleMeta module="15" slug="shuffle-file-layout-and-indexes" minutes={12} lab="m15-shuffle/src/lib.rs" />
+
+Sort-based shuffle collapses `M * R` files down to `M` `.data` files and `M` `.index` files—solving the **write-side** file explosion. Yet if you inspect disk I/O metrics during the **reduce-side** fetch phase on a 1,000-mapper shuffle, you will still see something alarming: disk IOPS maxed out while sequential throughput crawls at a fraction of NVMe or HDD speed. The reason lies directly in the binary layout of `.data` and `.index` files.
+
+## Inside the `.data` and `.index` binary layout
+
+Each completed map task `m` writes two immutable files:
+
+- **`.data` file**: Raw concatenated compressed byte streams for partition `0`, then partition `1`, ..., up to partition `R - 1`. Empty partitions occupy 0 bytes.
+- **`.index` file**: Exactly `R + 1` consecutive 64-bit unsigned integers (`(R + 1) * 8` bytes). Entry `i` holds the starting byte offset of partition `i` in `.data`, and entry `R` holds the total `.data` file length.
+
+```rust
+// Excerpt from lab/crates/m15-shuffle/src/lib.rs
+pub fn read_partition(&self, partition_id: usize) -> &[u8] {
+    let start_off = u64::from_le_bytes(
+        self.index[partition_id * 8..(partition_id + 1) * 8].try_into().unwrap(),
+    ) as usize;
+    let end_off = u64::from_le_bytes(
+        self.index[(partition_id + 1) * 8..(partition_id + 2) * 8].try_into().unwrap(),
+    ) as usize;
+    &self.data[start_off..end_off]
+}
+```
+
+Serving a reducer's request for partition `r` (or a coalesced contiguous range `[r_start, r_end)`) takes **O(1)** time:
+1. Seek to `r_start * 8` in `.index` (usually cached in an LRU `IndexShuffleBlockResolver` memory cache on the shuffle server).
+2. Read `start_off` and `end_off` (`(r_end) * 8`).
+3. Transfer `data[start_off..end_off]` straight from OS page cache to the TCP socket using zero-copy `sendfile()` (Netty `FileRegion`).
+
+## Why reduce-side reads are still random I/O
+
+Here is the subtle catch: **mappers lay out bytes in mapper-major order, while reducers read them in reducer-major order!**
+
+- Mapper `0`'s `.data` file contains `[P0, P1, P2, ..., P999]` contiguously.
+- Reducer `42` needs `P42` from Mapper `0`, `P42` from Mapper `1`, ..., `P42` from Mapper `1,999`.
+- That means Reducer `42` issues **2,000 tiny random-offset seeks** across 2,000 different `.data` files!
+- When each slice `P42` is only 16 KB–64 KB, the storage device spends most of its time seeking (on HDD) or paying per-I/O syscall and read-amplification overhead (on cloud EBS/PD SSDs), while `sendfile` sends tiny fragmented TCP segments.
+
+<ShuffleFileLayoutLab />
+
+## Mitigations inside the file layout layer
+
+Before moving all the way to push-based shuffle, engines squeeze significant mileage out of the index/data layout:
+
+- **Contiguous range fetches for coalesced partitions**: Because partitions `r_start..r_end` are physically adjacent inside `.data`, reading a coalesced range `[10, 25)` is **one single sequential `sendfile`** from `index[10]` to `index[25]` instead of 15 separate seeks.
+- **In-memory index caching**: Caching `.index` files in a bounded LRU cache (`spark.shuffle.service.index.cache.size`) eliminates 50% of file opens and random disk reads on the shuffle server.
+- **Adaptive read-ahead tuning**: Setting Linux readahead too high (e.g., 4 MB) on random 32 KB shuffle fetches wastes 99% of disk bandwidth prefetching other reducers' partitions! Tuning `fadvise(POSIX_FADV_RANDOM)` or smaller readahead prevents read amplification.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does the `.index` file contain `R + 1` offsets instead of `R` offsets?</summary>
+So that the exact byte length of *every* partition `p` (including the final partition `R - 1`) is uniformly `offset[p + 1] - offset[p]` without needing a separate `stat()` syscall to query the `.data` file size.
+</details>
+
+<details>
+<summary>2. How does zero-copy `sendfile()` accelerate serving shuffle blocks from a `.data` file?</summary>
+It transfers the byte range `[start_off, end_off)` directly from the kernel's OS page cache into the network socket buffer without copying the bytes through user-space JVM or Rust heap memory.
+</details>
+
+<details>
+<summary>3. Why does sort-based shuffle fix write-side random I/O while leaving read-side random I/O unsolved?</summary>
+Each mapper writes one sequential `.data` file containing all `R` partitions, but each reducer must still jump to a small offset slice inside `M` separate mapper `.data` files—turning reduce-side reads into `M * R` small random seeks.
+</details>
+
+<details>
+<summary>4. How does high OS disk readahead hurt performance during a large shuffle fetch phase?</summary>
+When a reducer requests a 32 KB slice for partition `42`, aggressive OS readahead pulls megabytes of neighboring partitions (`43, 44, ...`) off disk unnecessarily, saturating disk bandwidth and evicting useful pages from the page cache.
+</details>
+
+<details>
+<summary>5. Why is contiguous partition coalescing (AQE) uniquely compatible with the `.data` + `.index` layout?</summary>
+Because adjacent partition IDs `[start, end)` occupy one unbroken byte span `[index[start], index[end])` in every mapper's `.data` file, allowing one sequential read and network transfer per mapper.
+</details>
+
+## Further reading
+
+- Apache Spark `IndexShuffleBlockResolver` (`org.apache.spark.shuffle.IndexShuffleBlockResolver`).
+- `lab/crates/m15-shuffle/src/lib.rs` (`SortShuffleOutput::read_partition` and unit tests).
+- Shen et al., *Magnet: Push-based Shuffle Service for Large-scale Data Processing*, VLDB 2020 (analysis of random small reads in pull-based shuffle).

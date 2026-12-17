@@ -2,15 +2,89 @@
 title: "DAG scheduling of stages"
 description: "Building the stage graph, scheduling ready stages, and stage dependencies."
 level: I
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="dag-scheduling-of-stages" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DagScheduleLab from '../../../components/visuals/scheduling/DagScheduleLab.astro';
+
+<ArticleMeta module="17" slug="dag-scheduling-of-stages" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+When you submit a SQL query with three joins and a final `GROUP BY`, the physical plan is a tree of operators—not yet a runnable schedule. The **DAG Scheduler** translates that operator tree into a **Directed Acyclic Graph (DAG) of Stages** by cutting the tree at every wide (shuffle/broadcast) dependency, fusing narrow chains into single pipelined stages, and dispatching stages in topological order as their upstream dependencies complete.
+
+## Narrow vs. wide dependencies: where stages cut
+
+1. **Narrow dependency** (each child partition depends on at most one parent partition—e.g., `Scan`, `Filter`, `Project`, `MapPartitions`, `PartialAgg`):
+   - All operators in a narrow chain fuse into **one single stage** and execute inside one tight task loop with zero intermediate materialization.
+2. **Wide dependency** (each child partition depends on *all* parent partitions—e.g., `ShuffleExchange(hash)`, `RangeExchange`, `BroadcastExchange`):
+   - Cuts the graph into an upstream **`ShuffleMapStage`** (which writes shuffle outputs) and a downstream stage (`ShuffleMapStage` or final **`ResultStage`**).
+
+## The topological scheduling loop
+
+The DAG scheduler maintains three sets—`waitingStages`, `runningStages`, and `completedStages`—and executes a clean event-driven loop:
+
+```rust
+// Topological wave scheduling from lab/crates/m17-scheduling/src/lib.rs
+while completed.len() < total {
+    let mut ready: Vec<usize> = deps
+        .iter()
+        .filter(|(stage, upstreams)| {
+            !completed.contains(stage) && upstreams.iter().all(|u| completed.contains(u))
+        })
+        .map(|(&stage, _)| stage)
+        .collect();
+    ready.sort_unstable();
+    for &s in &ready {
+        completed.insert(s);
+    }
+    waves.push(ready);
+}
+```
+
+1. **Walk backward from the root `ResultStage`**: Recursively discover all missing upstream `ShuffleMapStage` dependencies (skipping any stage whose shuffle outputs are already available via `ReuseExchange` or prior completion).
+2. **Submit all ready leaf stages concurrently**: If a 3-way join scans `orders`, `customers`, and `products`, all three leaf stages have zero unsatisfied dependencies and launch **in parallel**!
+3. **Unlock downstream stages on completion**: The moment the last map task of Stage 0 and Stage 1 finishes and registers its `MapStatus`, Stage 2 (the join) moves from `waitingStages` to `runningStages` and submits its `TaskSet` to the `TaskScheduler`.
+
+<DagScheduleLab />
+
+## Stage barriers vs. pipelined DAG scheduling
+
+- **Batch DAG scheduler (Spark)**: Strictly obeys stage barriers—Stage 2 cannot launch a single task until 100% of Stage 0 and Stage 1 tasks finish. This simplifies fault recovery and powers AQE.
+- **Pipelined DAG scheduler (Trino / Flink)**: Submits connected stages **simultaneously** (co-scheduling) and opens streaming channels between them, while still honoring hard pipeline-breakers (e.g., hash-join probe side waits for hash-join build side to finish building its hash table).
+
+## Self-check questions
+
+<details>
+<summary>1. What determines where the DAG Scheduler cuts a physical operator tree into separate stages?</summary>
+Wide dependencies (shuffle or broadcast exchanges), where each downstream partition needs data from multiple upstream partitions; narrow operators (`Filter`, `Project`, `PartialAgg`) stay fused inside the same stage.
+</details>
+
+<details>
+<summary>2. Why can independent leaf stages (scanning two different tables for a join) execute in parallel?</summary>
+Because neither stage depends on the other in the DAG; both have an empty set of unsatisfied upstream dependencies, so the DAG Scheduler marks both ready simultaneously.
+</details>
+
+<details>
+<summary>3. What is the difference between a `ShuffleMapStage` and a `ResultStage` in Spark?</summary>
+A `ShuffleMapStage` writes partitioned shuffle outputs for downstream stages to consume, whereas a `ResultStage` is the final stage of a job that computes the action's output (writing to storage or returning rows to the driver).
+</details>
+
+<details>
+<summary>4. What happens in the DAG Scheduler when a `ResultStage` fails with `FetchFailedException`?</summary>
+The DAG Scheduler aborts the running `ResultStage` attempt, marks the missing map partitions in the upstream `ShuffleMapStage` as unavailable, resubmits only the missing tasks of that upstream stage, and then launches a fresh attempt of the `ResultStage`.
+</details>
+
+<details>
+<summary>5. Why does `ReuseExchange` allow a DAG with two identical CTE branches to skip scheduling the second branch's stages?</summary>
+Because the DAG Scheduler deduplicates canonicalized `ShuffleMapStage`s; once the first branch's stage completes, its registered shuffle outputs satisfy both downstream consumers immediately.
+</details>
+
+## Further reading
+
+- Apache Spark `DAGScheduler` (`org.apache.spark.scheduler.DAGScheduler`).
+- `lab/crates/m17-scheduling/src/lib.rs` (`schedule_dag_waves` implementation and tests).
+- Saha et al., *Apache Tez: A Unifying Framework for Modeling and Building Data Processing Applications*, SIGMOD 2015.

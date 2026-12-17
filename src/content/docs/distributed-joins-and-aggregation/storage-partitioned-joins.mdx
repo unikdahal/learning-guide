@@ -2,15 +2,69 @@
 title: "Storage-partitioned joins"
 description: "Using table format partitioning, as in Iceberg, to avoid shuffles."
 level: A
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="storage-partitioned-joins" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import StoragePartitionedJoinLab from '../../../components/visuals/distributed/StoragePartitionedJoinLab.astro';
+
+<ArticleMeta module="16" slug="storage-partitioned-joins" minutes={12} lab="m16-dist-ops/src/lib.rs" />
+
+Classic Hive bucketing is brittle: both tables must have the exact same fixed bucket count, every bucket file must exist, and partition evolution breaks everything. Modern open table formats like **Apache Iceberg** solve this with **Storage-Partitioned Joins (SPJ)** (introduced in Spark 3.3+ via DataSource V2 `KeyGroupedPartitioning`), allowing engines to eliminate join shuffles using **arbitrary Iceberg partition transforms**—`identity`, `bucket(N, col)`, `truncate(W, col)`, `days(ts)`, `months(ts)`—even when partitions are missing or partially skewed on one side!
+
+## How Iceberg Storage-Partitioned Join works
+
+Instead of requiring identical file-count/bucket-ID grids, Iceberg exposes its logical partition metadata directly to Spark's physical planner via the `SupportsReportPartitioning` DataSource V2 API:
+
+1. **Report `KeyGroupedPartitioning`**: Both `orders` and `lineitem` Iceberg scans report their partition keys (for example, `days(event_ts), bucket(64, tenant_id)`) and exact list of populated partition tuples `(day, bucket_id)` from Iceberg manifest files.
+2. **Align partition keys on the driver**:
+   - Suppose `orders` has 32 populated partition tuples and `lineitem` has 28 (4 days had no lineitems).
+   - Classic bucketing would fail or misalign splits!
+   - Under SPJ (`spark.sql.sources.v2.bucketing.pushPartValues.enabled=true`), the driver computes the **intersection** (for inner joins) or **union** (for outer joins) of partition tuples across both tables, pushing the exact aligned partition list back into both scans so Task `k` receives the **exact matching partition tuple** from both sides (or an empty split if one side is missing that partition in an outer join).
+3. **Skip the `Exchange` completely**: Because every task `k` now holds 100% of matching keys for its partition tuple, the planner drops both `ShuffleExchange` operators and runs a local `SortMergeJoin` or `ShuffledHashJoin` straight on top of the Iceberg scans!
+
+<StoragePartitionedJoinLab />
+
+## Handling skew and partial-key matches inside SPJ
+
+Real Iceberg tables rarely have uniform partition sizes—Black Friday's `days(ts)` partition might be 50 GB while a quiet Tuesday is 200 MB. SPJ handles this cleanly with **partially clustered distribution** (`spark.sql.sources.v2.bucketing.partiallyClusteredDistribution.enabled=true`):
+
+- Instead of forcing all 50 GB of Black Friday into a single task, SPJ **splits the oversized partition's files across multiple tasks** on the larger table and **replicates the smaller table's matching partition splits** into those tasks—giving you **automatic, zero-shuffle skew splitting** straight from table metadata!
+- **One-sided shuffle fallback**: If `orders` is partitioned by `(days(ts), bucket(64, cid))` and `lineitem` is partitioned only by `days(ts)`, SPJ can still keep `orders` unshuffled or align on the common `days(ts)` prefix when joining on both columns.
+
+## Self-check questions
+
+<details>
+<summary>1. How does Iceberg Storage-Partitioned Join improve on classic Hive bucketing when one table is missing several partitions?</summary>
+SPJ pushes the aligned intersection (for inner joins) or union (for outer joins) of populated Iceberg partition tuples to both DataSource V2 scans, ensuring tasks stay aligned (and skipping unmatched inner-join partitions completely) with zero shuffle.
+</details>
+
+<details>
+<summary>2. What Iceberg partition transforms can participate in a Storage-Partitioned Join?</summary>
+Deterministic transforms supported by Iceberg's `KeyGroupedPartitioning`—including `identity`, `bucket(N, col)`, `truncate(W, col)`, `years`, `months`, `days`, and `hours`—provided both tables use compatible transforms on the join keys.
+</details>
+
+<details>
+<summary>3. How does SPJ prevent OOMs or stragglers when a single Iceberg partition (like a holiday date) is 100x larger than others?</summary>
+With `partiallyClusteredDistribution` enabled, Spark splits the large table's oversized partition across multiple tasks and replicates the smaller table's matching partition splits to each of those tasks without shuffling.
+</details>
+
+<details>
+<summary>4. Why does SPJ require `spark.sql.sources.v2.bucketing.enabled=true` and DataSource V2?</summary>
+Because DataSource V1 only exposed fixed integer bucket IDs, whereas DataSource V2's `KeyGroupedPartitioning` lets table formats like Iceberg report rich, arbitrary partition-value tuples and receive pushed aligned split groups from the optimizer.
+</details>
+
+<details>
+<summary>5. What happens if an Iceberg table evolved its partition spec mid-history (e.g., from `bucket(16, id)` to `bucket(64, id)`)?</summary>
+Because older files follow a different partition spec than newer files, SPJ cannot assume uniform single-spec co-location across the mixed snapshot unless the query filters strictly to one spec or compacts/migrates the older partitions.
+</details>
+
+## Further reading
+
+- Apache Spark SPIP: *Storage Partitioned Join in DataSource V2* (SPARK-37375).
+- Apache Iceberg Spark Storage-Partitioned Join configuration guide.
+- DataSource V2 `KeyGroupedPartitioning` and `PartiallyClusteredDistribution` specs.

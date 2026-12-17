@@ -2,15 +2,72 @@
 title: "Query gateways and sessions"
 description: "Kyuubi, Thrift servers and Flight SQL, managing sessions and engines on behalf of clients."
 level: I
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 14
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="query-gateways-and-sessions" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import GatewaySessionLab from '../../../components/visuals/scheduling/GatewaySessionLab.astro';
+
+<ArticleMeta module="17" slug="query-gateways-and-sessions" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+BI tools (Tableau, Superset, Power BI), Python notebooks, and microservices do not want to submit Kubernetes pods or manage Spark Driver lifecycles—they just want a **standard JDBC/ODBC or Arrow Flight SQL endpoint** where they open a session, send `SELECT ...`, and stream results back in milliseconds.
+
+**Query Gateways**—such as **Apache Kyuubi**, **Spark Thrift Server**, **Trino Gateway**, and **Arrow Flight SQL / ADBC servers**—sit between clients and execution engines, managing authentication, session state, engine lifecycles, and result-set transport.
+
+## Why Spark's built-in Thrift Server hits a wall—and how Kyuubi fixes it
+
+Spark ships with a built-in **Spark Thrift Server (STS)**, which wraps a single long-lived Spark Driver with a HiveServer2 JDBC endpoint. Under real multi-tenant production traffic, a single STS fails fast:
+- **Single-driver SPOF & blast radius**: One analyst running a huge `.collect()` or Python UDF OOMs the single STS Driver JVM, killing **all 80 connected BI users simultaneously**!
+- **No per-tenant OS/RBAC isolation**: Every user runs inside the exact same JVM and Kubernetes ServiceAccount.
+
+**Apache Kyuubi** solves this with a **two-tier Gateway + Engine architecture**:
+1. **Stateless Kyuubi Server tier** (HA behind a load balancer): Handles TLS, Kerberos/OAuth/LDAP authentication, JDBC/REST/Arrow Flight SQL client connections, and session routing—never executing a single Spark task itself!
+2. **Configurable Engine Share Levels (`kyuubi.engine.share.level`)**:
+   - `CONNECTION` / `USER`: Launches a dedicated Spark/Trino/Flink engine per user or session (maximum isolation; ~15s cold start, auto-shuts down after idle TTL).
+   - `GROUP`: Shares one warm engine per department/team (balances isolation with instant query start).
+   - `SERVER`: Shares one pool across all clients (lowest overhead, highest density).
+
+<GatewaySessionLab />
+
+## Transport evolution: HiveServer2 Thrift vs. Arrow Flight SQL / ADBC
+
+Fetching 5 million result rows from a gateway to a Python/BI client exposes a huge hidden bottleneck:
+- **Legacy JDBC / HiveServer2 Thrift**: Serializes results row-by-row over Thrift RPC, allocates millions of Java/Python objects, and typically bottlenecks at **10–40 MB/s**—turning a 2-second query into a 90-second result download!
+- **Arrow Flight SQL & ADBC**: Streams results straight out of the engine in **columnar Arrow IPC `RecordBatch`es over parallel gRPC streams** (even letting the client fetch partitions directly from worker endpoints via `GetFlightInfo` + `DoGet`), hitting **1–5+ GB/s** with near-zero client CPU!
+
+## Self-check questions
+
+<details>
+<summary>1. Why is running a single shared Spark Thrift Server risky for multi-tenant enterprise BI workloads?</summary>
+Because all client sessions share one Driver JVM process; a single user's OOM, GC storm, or heavy broadcast crashes the Driver and drops every other user's active queries and sessions simultaneously.
+</details>
+
+<details>
+<summary>2. How does Apache Kyuubi's `USER` vs. `GROUP` engine share level trade off cold-start latency against isolation?</summary>
+`USER` spawns an isolated engine per user (preventing noisy-neighbor crashes at the cost of ~15s cold startup on first query), while `GROUP` multiplexes a team's sessions onto a warm shared engine for ~100 ms query starts.
+</details>
+
+<details>
+<summary>3. Why can Arrow Flight SQL / ADBC download a 10-million-row result set $20\times$–$50\times$ faster than legacy JDBC/Thrift?</summary>
+Because Flight SQL streams raw columnar Arrow IPC buffers over gRPC (and supports parallel multi-endpoint `DoGet` reads) without row-by-row serialization, object allocation, or forcing all rows through a single gateway bottleneck.
+</details>
+
+<details>
+<summary>4. What session state does a query gateway maintain on behalf of a connected client?</summary>
+Authentication identity, active catalog/database (`USE db`), session-level SQL configs (`SET spark.sql.shuffle.partitions=...`), temporary views, and open result-set cursors.
+</details>
+
+<details>
+<summary>5. Why do Trino deployments also use a gateway (like Trino Gateway) even though Trino already has a multi-tenant Coordinator?</summary>
+To route queries across multiple independent Trino clusters (for blue/green zero-downtime upgrades, BI-vs-ETL cluster isolation, and automatic failover if one cluster's coordinator goes down).
+</details>
+
+## Further reading
+
+- Apache Kyuubi Architecture & Engine Share Levels documentation.
+- Apache Arrow Flight SQL & ADBC (Arrow Database Connectivity) specification.
+- Trino Gateway multi-cluster routing architecture.

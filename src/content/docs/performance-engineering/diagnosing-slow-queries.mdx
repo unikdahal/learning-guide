@@ -2,15 +2,68 @@
 title: "Diagnosing slow queries"
 description: "A systematic checklist from plan shape to I/O, skew and spilling."
 level: I
-status: planned
 module: "21"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="21" slug="diagnosing-slow-queries" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import SlowQueryChecklistLab from '../../../components/visuals/perf/SlowQueryChecklistLab.astro';
+
+<ArticleMeta module="21" slug="diagnosing-slow-queries" minutes={18} lab="m21-perf/src/lib.rs" />
+
+When a production query suddenly slows from 4 seconds to 11 minutes, ad-hoc guessing ("let's double cluster size!") burns budget without fixing the root cause. Follow a **strict top-down diagnostic checklist** that eliminates order-of-magnitude bottlenecks before micro-tuning CPU instructions:
+
+### The 5-step slow-query triage checklist
+
+1. **Step 1 — Plan Shape (10x–1000x impact)**:
+   - Inspect `EXPLAIN ANALYZE`. Is there an accidental `CrossJoin` / `NestedLoopJoin`? Is the hash join building on the huge fact table? Did a correlated subquery fail to decorrelate? Did a `Sort` fail to fuse into `TopK`?
+2. **Step 2 — Scan & I/O Pruning (5x–100x impact)**:
+   - How many files, manifests, and Parquet row groups were scanned vs pruned? Are you scanning 2,000 tiny 2 MB files (compaction needed) or reading all 80 columns because of `SELECT *`?
+3. **Step 3 — Data Skew & Straggler Tasks (2x–50x impact)**:
+   - Compare `min / median / max` task duration across partitions. A single `NULL` or default sentinel key (`user_id = 0`) landing on one hash partition turns a 64-core cluster into a 1-core machine! Fix via salting, `NULL` filtering before join, or Spark AQE skew join splitting.
+4. **Step 4 — Memory Pressure & Spilling (2x–10x impact)**:
+   - Check `spilled_bytes` and GC pause time. Fix by flipping join build side, switching to broadcast join for small dimensions, increasing shuffle partitions, or trimming unused projected columns before the join/sort.
+5. **Step 5 — CPU & Microarchitecture (1.2x–3x impact)**:
+   - Only once Steps 1–4 are clean, capture a CPU flame graph and TMA profile to optimize hot expression kernels, hash tables, or string decoding.
+
+<SlowQueryChecklistLab />
+
+## Check your understanding
+
+<details>
+<summary>Why should you always inspect Plan Shape and I/O Pruning *before* capturing a CPU flame graph?</summary>
+
+A bad join order, accidental cross join, or missing partition pruning causes 10x–1000x slowdowns that no low-level CPU kernel optimization can ever overcome.
+</details>
+
+<details>
+<summary>What classic data anomaly causes 1 out of 200 shuffle tasks to take 95% of a stage's wall time?</summary>
+
+Extreme key skew—frequently caused by millions of `NULL`s or a sentinel default ID (`0`, `-1`, `'unknown'`) hashing to the exact same partition.
+</details>
+
+<details>
+<summary>How can reducing projected columns *before* a `HashJoin` eliminate disk spilling?</summary>
+
+Fewer carried payload columns shrink the build-side `RecordBatch` byte size inside the hash table, keeping it inside the `MemoryPool` budget.
+</details>
+
+<details>
+<summary>What symptom points to small-file metadata overhead rather than CPU saturation?</summary>
+
+Low executor CPU utilization paired with high wall time spent in file opening, S3 GET requests, and Parquet footer reads.
+</details>
+
+<details>
+<summary>If a query builds a hash table on a 10 GB table and probes with a 5 MB table, what single plan change fixes it?</summary>
+
+Swapping join build/probe sides (or using a Broadcast Hash Join on the 5 MB table), which cuts build memory by 2,000x.
+</details>
+
+## Further reading
+
+- Databricks & Apache Spark Performance Tuning Guide
+- DuckDB & DataFusion Query Troubleshooting Guides

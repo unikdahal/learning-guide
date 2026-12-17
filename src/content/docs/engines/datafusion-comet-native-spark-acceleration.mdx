@@ -2,15 +2,68 @@
 title: "DataFusion Comet: native Spark acceleration"
 description: "Translating Spark plans to native DataFusion operators, JVM interop through Arrow, and fallbacks."
 level: A
-status: planned
 module: "19"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="19" slug="datafusion-comet-native-spark-acceleration" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import CometLab from '../../../components/visuals/engines/CometLab.astro';
+
+<ArticleMeta module="19" slug="datafusion-comet-native-spark-acceleration" minutes={20} lab="m19-engines/src/lib.rs" />
+
+**Apache DataFusion Comet** is an open-source native accelerator plugin for Apache Spark that brings Photon-class Rust/DataFusion vectorized execution to unmodified Spark SQL and DataFrame jobs—without locking you into a proprietary runtime.
+
+### Plan translation and native execution
+
+Comet hooks into Spark via `SparkSessionExtensions`, registering a physical-plan optimization rule (`CometSparkSessionExtensions`). After Catalyst finishes logical optimization and physical planning, Comet walks the `SparkPlan` bottom-up:
+1. It checks whether each operator (`Scan`, `Filter`, `Project`, `HashAggregate`, `HashJoin`, `Sort`, `Expand`, `Window`) and all of its expressions and data types are supported with **exact Spark semantics** (including Spark's `Cast`, `ANSI` mode, and `NaN` rules).
+2. Supported subtrees are serialized into a compact **Protobuf plan** and wrapped inside a `CometNativeExec` Spark operator.
+3. On each Spark executor, `CometNativeExec` invokes the native Rust library over **JNI**, where Comet translates the Protobuf plan into a DataFusion `ExecutionPlan` containing Spark-compatible expressions (`spark_cast`, `spark_murmur3_hash`, etc.).
+
+### Zero-copy Arrow C Data Interface & fallback cost
+
+Data crosses the JVM/Rust boundary via the **Arrow C Data Interface** (`ArrowArray` and `ArrowSchema` struct pointers), avoiding Java serialization overhead. Even better, Comet's **native Parquet reader** and **native shuffle** (`CometShuffleExchangeExec`) keep entire stages inside native Rust memory from disk scan through shuffle write—so rows never touch the JVM heap at all.
+
+The main performance trap in any hybrid accelerator is **fallback thrashing**: if an unsupported expression sits in the middle of a pipeline, Comet must convert Arrow columnar batches into JVM `UnsafeRow`s (`CometColumnarToRowExec`), run one JVM operator, and convert back (`CometRowToColumnarExec`). Comet's `spark.comet.explainFallback.enabled=true` diagnostic logs the exact reason for every fallback so engineers can eliminate unnecessary boundary crossings.
+
+<CometLab />
+
+## Check your understanding
+
+<details>
+<summary>How does DataFusion Comet pass a translated Spark physical subtree from the JVM to the native Rust engine?</summary>
+
+It serializes supported `SparkPlan` subtrees into a Protobuf representation and passes it over JNI to the Rust native library, which builds a DataFusion `ExecutionPlan`.
+</details>
+
+<details>
+<summary>What mechanism allows Comet to exchange columnar data between Spark JVM and Rust without expensive serialization?</summary>
+
+The Apache Arrow C Data Interface (`ArrowArray` / `ArrowSchema` memory pointers passed directly across JNI).
+</details>
+
+<details>
+<summary>Why is fallback thrashing dangerous for hybrid Spark accelerators like Comet and Gluten?</summary>
+
+Repeatedly converting between native Arrow columnar batches and JVM `UnsafeRow`s (`ColumnarToRow` / `RowToColumnar`) can cost more CPU than the native speedup saves.
+</details>
+
+<details>
+<summary>Why does Comet implement Spark-specific Rust expressions instead of blindly reusing default DataFusion expressions?</summary>
+
+Spark has distinct semantics for casts, overflow, decimal rounding, Murmur3 shuffle hashing, and NaN comparisons that must match JVM Spark results.
+</details>
+
+<details>
+<summary>How can an engineer diagnose why a specific Spark operator fell back to the JVM in Comet?</summary>
+
+By enabling `spark.comet.explainFallback.enabled=true`, which prints the exact unsupported expression or type reason for every non-native node.
+</details>
+
+## Further reading
+
+- Apache DataFusion Comet Documentation (datafusion.apache.org/comet)
+- Apache Arrow C Data Interface Specification

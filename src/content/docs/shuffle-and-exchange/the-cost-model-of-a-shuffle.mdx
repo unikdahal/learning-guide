@@ -2,15 +2,82 @@
 title: "The cost model of a shuffle"
 description: "Bytes, connections, files and disk, and where real shuffles bottleneck."
 level: A
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 15
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="the-cost-model-of-a-shuffle" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ShuffleCostModelLab from '../../../components/visuals/shuffle/ShuffleCostModelLab.astro';
+
+<ArticleMeta module="15" slug="the-cost-model-of-a-shuffle" minutes={13} lab="m15-shuffle/src/lib.rs" />
+
+When a distributed query spends 4 minutes in a shuffle stage, engineers often look only at **total shuffle bytes** ("it shuffled 200 GB") and assume it's a network bandwidth problem. Yet 200 GB divided by a 20-node cluster's aggregate 25 Gbps NICs (~60 GB/s total) should take **3.3 seconds**, not 4 minutes!
+
+Where did the other 236 seconds go? To diagnose and optimize real shuffles—or to build a cost-based optimizer that models exchanges accurately—you need a **four-term shuffle cost model**: bytes, blocks/IOPS, connections/RPCs, and skew.
+
+## The four terms of a real shuffle cost model
+
+For a shuffle of $S$ compressed bytes across $M$ mappers, $R$ reducers, and $N$ worker nodes:
+
+$$T_{\text{shuffle}} \approx \max\Bigl(T_{\text{cpu-serde}},\; T_{\text{disk-bw}},\; T_{\text{net-bw}},\; T_{\text{iops-rpc}}\Bigr) \times \text{SkewFactor}$$
+
+1. **Bandwidth term ($T_{\text{net-bw}}, T_{\text{disk-bw}}$)**:
+   - Proportional to compressed bytes $S$ divided by aggregate cluster NIC or NVMe throughput.
+   - Dominates when average block size $\bar{b} = S / (M \cdot R)$ is **large** ($\ge 512\text{ KB}$).
+2. **Small-block IOPS & RPC term ($T_{\text{iops-rpc}}$)**:
+   - Proportional to the **number of logical blocks** $M \times R$ (and open file handles / Netty fetch requests).
+   - Dominates whenever $\bar{b} < 64\text{ KB}$: 2,000 mappers $\times$ 2,000 reducers = 4,000,000 random disk seeks and RPC chunk headers, capping NVMe/EBS at its IOPS ceiling while NIC utilization sits at 5%!
+3. **CPU serialization, sorting & compression term ($T_{\text{cpu-serde}}$)**:
+   - Proportional to raw uncompressed bytes $S_{\text{raw}}$ for hashing, radix/merge sorting by `partitionId`, serialization, and LZ4/Zstd compression + decompression.
+   - Frequently dominates on modern 100 Gbps cloud networks with row-oriented JVM formats.
+4. **Skew & straggler multiplier ($\text{SkewFactor}$)**:
+   - A stage finishes only when its slowest single reducer finishes: $\text{SkewFactor} = \max_r(\text{bytes}_r) / \text{avg}_r(\text{bytes}_r)$. A single 20x hot partition multiplies stage wall-clock time by $20\times$ regardless of how fast the network is!
+
+<ShuffleCostModelLab />
+
+## How to diagnose which term is killing your job
+
+Check four numbers in your query profiler (Spark UI / Trino UI / DataFusion metrics):
+
+| Symptom in profiler | Bottleneck term | Primary fix |
+|---|---|---|
+| High `Shuffle Write/Read Bytes`, low GC, healthy block sizes | **Network / Disk Bandwidth** | Enable Zstd-1, push filters/agg before shuffle, switch to broadcast or bucketed join |
+| Tiny `Shuffle Read Size / Records` per fetch, huge `Fetch Wait Time`, high disk IOPS | **Small-block IOPS ($M \times R$)** | Coalesce partitions (AQE), reduce `shuffle.partitions`, or enable Push-Based Shuffle / Celeborn |
+| High CPU in `UnsafeRow` / `Kryo` / `LZ4`, low NIC utilization | **CPU Serde / Sort** | Switch to native columnar shuffle (Comet / Velox / Arrow IPC), increase `bypassMergeThreshold` |
+| Median task = 6s, Max task = 190s | **Skew Multiplier** | Enable AQE skew splitting or salt the hot key |
+
+## Self-check questions
+
+<details>
+<summary>1. Why can a 200 GB shuffle on a 60 GB/s cluster take 4 minutes instead of 3.3 seconds?</summary>
+Because bandwidth is only one term of the shuffle cost model; small-block random IOPS ($M \times R$ tiny fetches), CPU serialization/compression, or a single skewed straggler task can dominate wall-clock time while NIC utilization stays low.
+</details>
+
+<details>
+<summary>2. What is the average shuffle block size formula, and what threshold typically signals small-block IOPS trouble?</summary>
+$\bar{b} = S / (M \times R)$. When $\bar{b}$ drops below ~64–128 KB, random seek latency and RPC framing overhead begin dominating sequential disk and network bandwidth.
+</details>
+
+<details>
+<summary>3. Why does a cost-based optimizer that models shuffle purely as `c * bytes` often pick the wrong partition count?</summary>
+Because a pure byte-linear model ignores the quadratic $M \times R$ block-count overhead and per-task scheduling fixed costs, failing to penalize excessive over-partitioning.
+</details>
+
+<details>
+<summary>4. How does increasing compression from LZ4 to Zstd-1 affect the four terms of the shuffle cost model?</summary>
+It reduces the bandwidth term ($T_{\text{net-bw}}, T_{\text{disk-bw}}$) by shrinking $S$, slightly increases the CPU term ($T_{\text{cpu-serde}}$), and leaves the $M \times R$ block count unchanged.
+</details>
+
+<details>
+<summary>5. Why is `Fetch Wait Time` in Spark UI sometimes a misleading indicator of network congestion?</summary>
+`Fetch Wait Time` measures how long a reducer waits for a remote block to arrive—which can be caused by remote disk IOPS saturation, remote executor GC pauses, or Netty server thread starvation even when network links are mostly idle.
+</details>
+
+## Further reading
+
+- Ousterhout et al., *Making Sense of Performance in Data Analytics Frameworks*, NSDI 2015.
+- Zhang et al., *Riffle: Optimized Shuffle Service for Large-Scale Data Analytics*, EuroSys 2018.
+- Apache Spark SQL Shuffle Metrics documentation (`shuffleReadMetrics`, `fetchWaitTime`).

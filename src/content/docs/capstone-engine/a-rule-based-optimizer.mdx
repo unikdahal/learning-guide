@@ -2,15 +2,70 @@
 title: "A rule-based optimizer"
 description: "Predicate pushdown, projection pruning and constant folding."
 level: A
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 14
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="a-rule-based-optimizer" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import RboLab from '../../../components/visuals/capstone/RboLab.astro';
+
+<ArticleMeta module="20" slug="a-rule-based-optimizer" minutes={18} lab="m20-capstone/src/lib.rs" />
+
+An unoptimized SQL query is almost always catastrophically slow: a naive translation of `SELECT o.id FROM orders o JOIN customers c ON o.cid = c.id WHERE c.tier = 'VIP' AND o.amount > 100 + 50` would read all 40 columns of both tables, join every row, and only then filter and drop 39 columns. A **Rule-Based Optimizer (RBO)** applies semantics-preserving algebraic rewrites to a `LogicalPlan` until a **fixed point** is reached (no rule changes the plan further).
+
+### The three highest-impact RBO rules
+
+1. **Constant Folding & Expression Simplification**:
+   - Evaluates constant subexpressions at compile time (`100 + 50 -> 150`, `DATE '2026-01-01' + INTERVAL '30 days' -> '2026-01-31'`).
+   - Simplifies tautologies (`x AND true -> x`, `x AND false -> false`), letting downstream rules prune entire dead subtrees.
+2. **Predicate Pushdown**:
+   - Splits `AND` predicates into conjuncts (`a AND b`) and pushes each conjunct as low down the plan tree as legally possible—through `Projection` (rewriting column aliases), through `Inner Join` to the specific child table that owns its columns, and all the way into `TableScan.filters` for Parquet row-group pruning!
+   - **Correctness guard**: Never push a filter on the nullable side of a `LEFT OUTER JOIN` *below* the join if it turns `NULL` into `FALSE`, because that would silently convert an outer join into an inner join!
+3. **Projection Pruning**:
+   - Walks the plan top-down collecting the minimal set of columns referenced by each parent operator and writes `TableScan.projection` so Parquet reads only required columns.
+
+### Why run rules to a fixed point?
+
+Rules unlock each other: **Constant Folding** turns `WHERE region = 'US' AND 1 = 0` into `false` -> **Predicate Pushdown** eliminates the scan -> **Projection Pruning** drops now-unused join columns. Running the rule loop until `changed == false` (capped at e.g. 16 iterations) guarantees rules compose cleanly.
+
+<RboLab />
+
+## Check your understanding
+
+<details>
+<summary>Why must Predicate Pushdown be careful with filters on the right side of a `LEFT OUTER JOIN`?</summary>
+
+Pushing a filter like `right.col = 5` below a `LEFT OUTER JOIN` removes non-matching right rows before the join instead of after, keeping unmatched left rows with NULLs that the original `WHERE` clause would have discarded.
+</details>
+
+<details>
+<summary>How does Constant Folding help Parquet row-group pruning?</summary>
+
+Expressions like `order_date >= DATE '2026-01-01' + INTERVAL '7 days'` only become simple literal bounds (`order_date >= '2026-01-08'`) after constant folding.
+</details>
+
+<details>
+<summary>In which direction does Projection Pruning traverse the `LogicalPlan` tree?</summary>
+
+Top-down: starting from the root `SELECT` list, propagating the exact set of needed columns down to every child operator and finally into `TableScan.projection`.
+</details>
+
+<details>
+<summary>Why do RBO engines run their rule list in a fixed-point loop?</summary>
+
+Because applying one rule (like constant folding or filter pushdown) often exposes new opportunities for earlier rules to simplify the plan further.
+</details>
+
+<details>
+<summary>What simple safety cap prevents an accidental infinite loop in a custom RBO rule?</summary>
+
+A maximum pass limit (e.g., `max_passes = 16`) combined with structural equality checks (`plan_after == plan_before`).
+</details>
+
+## Further reading
+
+- Apache DataFusion `datafusion-optimizer` Rule Implementations
+- Hector Garcia-Molina et al., Database Systems: The Complete Book (Ch. 16 Query Optimization)

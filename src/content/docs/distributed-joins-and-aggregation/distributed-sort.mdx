@@ -2,15 +2,86 @@
 title: "Distributed sort"
 description: "Range partitioning with sampling, and global ordering of outputs."
 level: A
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="distributed-sort" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DistSortLab from '../../../components/visuals/distributed/DistSortLab.astro';
+
+<ArticleMeta module="16" slug="distributed-sort" minutes={12} lab="m16-dist-ops/src/lib.rs" />
+
+Sorting 500 GB globally across a cluster (`SELECT * FROM events ORDER BY event_ts, event_id`) looks deceptive: you cannot sort each partition locally and concatenate them (partition 0 might contain `2026-12-31` while partition 1 contains `2026-01-01`), and you certainly cannot funnel all 500 GB onto a single coordinator node to sort it in one thread!
+
+Distributed engines solve global sorting with **TeraSort-style Sampled Range Partitioning**: sample the key distribution first, divide the key space into `P` balanced contiguous intervals, range-shuffle rows into those `P` partitions, and sort each partition locally in parallel.
+
+## The four phases of distributed global sort
+
+1. **Phase 1 — Distributed reservoir sampling (`RangePartitioner`)**:
+   - The engine runs a fast lightweight job over the input partitions, drawing a bounded **reservoir sample** of sort keys (e.g., 20 samples per target partition, capped at ~1M keys total) plus each partition's exact row count so uneven input splits are weighted properly!
+   - If the dataset is already tiny, sampling is skipped and everything goes to 1 partition.
+2. **Phase 2 — Compute `P - 1` quantile splitters on the coordinator**:
+   - Sort the collected sample on the driver and pick `P - 1` weighted quantile boundaries `[b_0, b_1, ..., b_{P-2}]` that split the dataset into `P` nearly equal-sized intervals.
+   - Broadcast this tiny boundary array (typically a few kilobytes!) to all mappers.
+3. **Phase 3 — Range-partitioned shuffle (`Exchange(range(k))`)**:
+   - Each mapper binary-searches every row's sort key against the broadcast boundaries (`boundaries.partition_point(|&b| b < key)`) to assign partition ID `p` in `0..P-1`, then shuffles rows via sort-based shuffle.
+4. **Phase 4 — Local parallel external sort**:
+   - Each of the `P` reducers sorts its own ~`TotalSize / P` slice independently using external merge sort / radix sort.
+   - Because every key in partition `i` is $\le$ every key in partition `i + 1`, the concatenated sequence of partitions `0, 1, ..., P-1` is **100% globally sorted**!
+
+```rust
+// Excerpt from lab/crates/m16-dist-ops/src/lib.rs
+pub fn compute_range_splitters(sample: &[i64], num_partitions: usize) -> Vec<i64> {
+    let mut sorted = sample.to_vec();
+    sorted.sort_unstable();
+    let mut splitters = Vec::with_capacity(num_partitions - 1);
+    for i in 1..num_partitions {
+        let idx = (i * sorted.len()) / num_partitions;
+        splitters.push(sorted[idx.min(sorted.len() - 1)]);
+    }
+    splitters
+}
+```
+
+<DistSortLab />
+
+## Two critical optimizations: Top-K pushdown and duplicate-key skew
+
+- **Distributed Top-K (`ORDER BY ts DESC LIMIT 100`)**: Never run a full 500 GB range-partitioned global sort when `LIMIT K` is present! Instead, each mapper maintains a tiny **bounded `K`-element min-heap** (`TakeOrderedAndProjectExec`), emitting at most `100` rows per mapper. The final merge sorts at most `M * 100` rows on a single node in milliseconds—cutting network shuffle by **$100{,}000\times$**!
+- **Duplicate sort-key skew**: If 40% of rows share the exact same timestamp (`2026-01-01 00:00:00`), naive binary-search range boundaries place all 40% into one partition. Adding a secondary tie-breaker (or handling equal-boundary buckets via random tie-breaking across adjacent partitions that share the same boundary value) restores balance without breaking global sort order!
+
+## Self-check questions
+
+<details>
+<summary>1. Why does distributed global sort require an extra sampling pass before the shuffle?</summary>
+Because without sampling the input key distribution first, the engine cannot choose `P - 1` range boundaries that divide the data into roughly equal-sized partitions; guessing uniform min-to-max intervals would cause massive skew on non-uniform keys.
+</details>
+
+<details>
+<summary>2. Why must the sampling pass weight samples by each input partition's actual size?</summary>
+If input files vary widely in size (e.g., 1 MB vs 500 MB), taking a fixed unweighted number of rows from each file over-represents keys from tiny files and skews the resulting quantile boundaries.
+</details>
+
+<details>
+<summary>3. Why is `ORDER BY amount DESC LIMIT 50` orders of magnitude cheaper than `ORDER BY amount DESC` without a `LIMIT`?</summary>
+With `LIMIT 50`, each worker computes a local Top-50 using a tiny 50-element heap and shuffles at most `50` rows per worker to a single final merger, completely avoiding a full-dataset range shuffle and external sort.
+</details>
+
+<details>
+<summary>4. What is the difference between `SORT BY` (local sort) and `ORDER BY` (global sort) in Spark SQL?</summary>
+`SORT BY` only sorts rows *within* each partition (zero shuffle, no global order across partitions), whereas `ORDER BY` inserts a range-partitioned shuffle so the entire dataset is globally ordered across partitions `0..P-1`.
+</details>
+
+<details>
+<summary>5. How can a range partitioner stay balanced when a single duplicate sort key makes up 30% of the entire table?</summary>
+When multiple consecutive quantile splitters equal the same hot key `v`, the partitioner can distribute rows with key `v` evenly across all partitions bounded by `v` without violating the global ordering invariant `partition[i] <= partition[i + 1]`.
+</details>
+
+## Further reading
+
+- O'Malley, *Terabyte Sort on Apache Hadoop* (TeraSort sampled range partitioning), Yahoo! 2008.
+- Xin et al., *CloudSort / GraySort with Apache Spark* (100 TB sort benchmark), Databricks 2014.
+- `lab/crates/m16-dist-ops/src/lib.rs` (`compute_range_splitters` implementation and tests).

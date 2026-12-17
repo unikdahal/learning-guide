@@ -2,15 +2,72 @@
 title: "The Cascades framework"
 description: "Memo, groups, expressions, transformation and implementation rules, and top-down search."
 level: E
-status: planned
 module: "13"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="13" slug="the-cascades-framework" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import CascadesMemoLab from '@components/visuals/cbo/CascadesMemoLab.astro';
+
+<ArticleMeta module="13" slug="the-cascades-framework" minutes={14} lab="m13-cbo/src/lib.rs" />
+
+Bottom-up System R / `DPhyp` DP is phenomenal for **join ordering**, yet it treats logical rewrites (like eager aggregation or CTE materialization) as a separate phase outside the cost search. What if you want a **unified, extensible, top-down cost-based optimizer** where *every* algebraic transformation—join commutativity, associativity, eager aggregation, index selection, physical property enforcement—competes inside one single cost search?
+
+That architecture is **Goetz Graefe's Cascades Framework (1995)**, the backbone of **Microsoft SQL Server, CockroachDB, Greenplum Orca, Apache Calcite (`VolcanoPlanner`), and TiDB/RisingWave**.
+
+## The Memo: compact representation of exponential plan spaces
+
+Instead of duplicating entire plan trees for every equivalent rewrite, Cascades stores all logically equivalent subplans inside a **Memo** data structure:
+
+- **Group (`G0`, `G1`, ...)**: Represents a set of logically equivalent expressions (all producing the exact same relation).
+- **Group Expression (MExpr)**: An operator whose children are **Group IDs** rather than concrete trees—for example, `Join(G1, G2)` and `Join(G2, G1)` both live inside `G3` without copying `G1` or `G2`!
+- **Deduplication hash table**: Before inserting any newly rewritten expression into the Memo, Cascades hashes `(op, child_group_ids)` so duplicate expressions discovered via different rule sequences merge into the exact same group in $O(1)$.
+
+## Transformation Rules vs. Implementation Rules
+
+Cascades cleanly separates two kinds of rules:
+1. **Transformation Rules (Logical → Logical)**: Explore algebraic equivalences within the same Group—e.g., `Join(A, B) → Join(B, A)` (commutativity), `Join(Join(A, B), C) → Join(A, Join(B, C))` (associativity), or `Agg(Join(A, B)) → Agg(Join(Agg(A), B))` (eager aggregation).
+2. **Implementation Rules (Logical → Physical)**: Map a logical expression to concrete physical operators—e.g., `Join(G1, G2) → HashJoin(G1, G2)` or `SortMergeJoin(G1, G2)` or `BroadcastHashJoin(G1, G2)`.
+
+## Top-down search with Branch-and-Bound pruning
+
+Starting from the root Group and a **required physical property** (e.g., `Sorted(date)`), Cascades runs a task stack (`OptimizeGroup`, `OptimizeExpr`, `ApplyRule`, `OptimizeInputs`) carrying a **cost upper bound (`upper_bound`)**:
+- As soon as a partial physical expression's accumulated cost exceeds the best complete plan already found for that `(Group, RequiredProperty)` pair, Cascades **prunes the entire remaining subtree immediately**—avoiding wasted exploration of dominated plans!
+
+<CascadesMemoLab />
+
+## Check your understanding
+
+<details>
+<summary>1. How does the Cascades Memo avoid exponential memory blowup when storing thousands of equivalent plans?</summary>
+Every operator inside the Memo points to **Group IDs** (equivalence classes) instead of concrete subtrees, so all plans sharing a subexpression reuse the exact same Group without duplicating it.
+</details>
+
+<details>
+<summary>2. What is the difference between a Transformation Rule and an Implementation Rule in Cascades?</summary>
+A Transformation Rule rewrites a logical operator into another logically equivalent logical operator (expanding the logical search space), while an Implementation Rule maps a logical operator to a concrete physical execution algorithm (like `HashJoin` or `IndexScan`).
+</details>
+
+<details>
+<summary>3. How does top-down Branch-and-Bound pruning speed up Cascades optimization?</summary>
+Once Cascades finds a complete physical plan for a Group with cost `C`, it passes `C` as an upper bound when optimizing other expressions in that Group—immediately aborting any candidate whose partial cost already exceeds `C`.
+</details>
+
+<details>
+<summary>4. Why does Cascades handle rules like "eager aggregation" more cleanly than a standalone heuristic optimizer?</summary>
+Because eager aggregation is not always a win; Cascades keeps *both* the original `Agg(Join(A, B))` and the rewritten `Agg(Join(Agg(A), B))` in the same Memo Group and lets the cost model pick whichever actually costs less!
+</details>
+
+<details>
+<summary>5. What is a common engineering challenge when building a Cascades optimizer?</summary>
+Rule explosion and duplicate derivation cycles (e.g., applying join commutativity + associativity repeatedly) require careful rule-suppression bitmasks (preventing a rule from firing twice on the same expression) and tight pruning bounds to keep planning latency low.
+</details>
+
+## Further reading
+
+- Goetz Graefe, *The Cascades Framework for Query Optimization* (IEEE Data Engineering Bulletin, 1995).
+- Yongwen Xu, *Efficiency in the Columbia Database Query Optimizer* (1998 — canonical Cascades implementation thesis).
+- CockroachDB Blog & Greenplum Orca Paper (SIGMOD, 2014), *Orca: A Modular Query Optimizer Architecture for Big Data*.

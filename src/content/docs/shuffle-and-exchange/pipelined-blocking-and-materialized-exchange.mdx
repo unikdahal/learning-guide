@@ -2,15 +2,78 @@
 title: "Pipelined, blocking and materialized exchange"
 description: "Streaming between stages vs writing everything first, fault tolerance vs latency."
 level: A
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="pipelined-blocking-and-materialized-exchange" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ExchangeModeLab from '../../../components/visuals/shuffle/ExchangeModeLab.astro';
+
+<ArticleMeta module="15" slug="pipelined-blocking-and-materialized-exchange" minutes={12} lab="m15-shuffle/src/lib.rs" />
+
+When an `Exchange` splits a distributed plan into an upstream producer stage and a downstream consumer stage, the engine must choose **when the consumer starts** and **whether intermediate bytes touch durable storage**. That choice defines the deepest architectural divide in distributed SQL engines: **pipelined (streaming) exchange** versus **materialized (blocking) exchange**.
+
+## Comparing the three exchange execution modes
+
+| Mode | Consumer start time | Intermediate storage | Failure recovery | Typical engines |
+|---|---|---|---|---|
+| **Pipelined (Streaming)** | Immediately (co-scheduled with producer) | In-memory network buffers only (0 disk I/O) | Abort & restart entire query on worker failure | Trino (default), Presto, Impala, StarRocks |
+| **Materialized (Blocking)** | Only after 100% of producer stage completes | Full shuffle files on local NVMe or remote shuffle | Fine-grained task retry (re-run only failed partition) | Apache Spark, MapReduce, Tez, Trino FTE |
+| **Hybrid / Spooling** | Pipelined within memory-safe sub-DAGs; blocking at heavy joins | Selective materialization at stage checkpoints | Checkpoint-level retry | Flink Batch (hybrid shuffle), Presto-on-Spark, DuckDB-style distributed prototypes |
+
+## Why pipelined exchange wins on interactive latency
+
+In a 4-stage interactive BI query scanning 50 GB and returning `LIMIT 100`, a pipelined engine co-schedules all 4 stages simultaneously. As soon as Stage 1 produces its first 8,192-row Arrow batch, it pushes that batch straight over TCP/HTTP into Stage 2's in-memory buffer, which streams into Stage 3 and Stage 4.
+- **Zero disk write amplification**: Intermediate data never touches SSD or object storage.
+- **Sub-second Time-To-First-Row (TTFR)**: `LIMIT` queries can short-circuit and cancel upstream stages within 50 ms.
+- **The cost**: All stages must hold memory and CPU slots **simultaneously** (gang scheduling). If the cluster is congested or a single worker dies at minute 14 of a 15-minute ETL job, the entire query fails and restarts from zero.
+
+## Why materialized exchange wins on batch scale and adaptivity
+
+In a 2-hour, 100 TB ETL pipeline running on 500 spot instances, the probability that *at least one* worker gets preempted mid-query approaches 100%. Materializing every exchange stage boundary buys three massive advantages:
+
+1. **Task-level fault tolerance**: Losing a worker only loses the tasks currently running on it; completed upstream stages sit safely materialized and never re-run.
+2. **Wave scheduling without deadlocks**: A 100 TB query can run on a tiny 10-node cluster by executing Stage 1 to completion, freeing 100% of memory, then executing Stage 2—whereas gang-scheduled pipelining would deadlock or OOM.
+3. **Adaptive Query Execution (AQE)**: Because Stage 1 finishes completely before Stage 2 launches, the driver observes exact partition byte sizes and can coalesce, split skew, or switch join strategies.
+
+<ExchangeModeLab />
+
+## The convergence toward hybrid / adaptive exchange
+
+Modern engines are converging from both sides: **Trino** added Fault-Tolerant Execution (`retry-policy=TASK`) using an S3/HDFS/local spooling exchange manager for heavy ETL, while **Apache Flink** introduced **Hybrid Shuffle** that pipelines in-memory when downstream tasks have available slots and spills seamlessly to disk when slots are scarce or failures occur.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does a pipelined exchange require gang scheduling of upstream and downstream stages?</summary>
+Because both producer and consumer stages must run concurrently so consumers can drain in-memory network buffers as producers emit batches; if consumers aren't scheduled, producers block on backpressure.
+</details>
+
+<details>
+<summary>2. Why can a materialized-exchange engine run a 50-stage query on a very small cluster without deadlocking?</summary>
+Because it executes one stage at a time, materializing outputs to shuffle storage and releasing all memory and CPU slots before launching the next stage.
+</details>
+
+<details>
+<summary>3. Why can pipelined engines finish `SELECT ... LIMIT 50` orders of magnitude faster than materialized engines?</summary>
+Because rows stream end-to-end immediately; as soon as the final stage collects 50 rows, it cancels all upstream stages without scanning or materializing the rest of the dataset.
+</details>
+
+<details>
+<summary>4. How does Trino Fault-Tolerant Execution (FTE) add task-level recovery to a traditionally pipelined MPP engine?</summary>
+By replacing in-memory HTTP streaming exchanges with a materialized spooling exchange manager that writes stage outputs to resilient storage (like S3 or local spool disks) so failed tasks can be retried independently.
+</details>
+
+<details>
+<summary>5. Why is AQE much harder to implement cleanly in a pure pipelined engine?</summary>
+Because downstream consumers have already started processing early batches before the upstream producer finishes, leaving no clean barrier where exact total partition sizes are known before committing to a join strategy.
+</details>
+
+## Further reading
+
+- Trino Fault-Tolerant Execution (`ExchangeManager`) architecture documentation.
+- Apache Flink Hybrid Shuffle design (FLIP-235).
+- Graefe, *Volcano — An Extensible and Parallel Query Evaluation System*, IEEE TKDE 1994.

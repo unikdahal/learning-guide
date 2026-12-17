@@ -2,15 +2,69 @@
 title: "Sketches as statistics"
 description: "HyperLogLog and other sketches for distinct counts and frequencies in statistics collection."
 level: A
-status: planned
 module: "13"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="13" slug="sketches-as-statistics" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SketchesStatsLab from '@components/visuals/cbo/SketchesStatsLab.astro';
+
+<ArticleMeta module="13" slug="sketches-as-statistics" minutes={12} lab="m13-cbo/src/lib.rs" />
+
+Collecting exact `COUNT(DISTINCT col)` across a 50-billion-row data lake table requires a massive distributed hash table or sort—far too expensive to run on every ingestion commit. Worse, if a table consists of 10,000 Parquet files, you **cannot** add per-file exact NDVs together (`NDV(A ∪ B) ≠ NDV(A) + NDV(B)`).
+
+**Streaming mergeable sketches** solve both problems simultaneously: they compute accurate statistics in a **single $O(1)$-memory streaming pass** per file as data is written, and their compact binary blobs (4 KB–32 KB) **merge associatively** across partitions and files in microseconds!
+
+## The three essential statistics sketches
+
+1. **HyperLogLog (HLL / Theta Sketch) — Distinct Counts (`NDV`)**:
+   - Hashes each value, uses the top $p$ bits to index $m = 2^p$ registers, and records the maximum number of leading zeros in the remaining bits.
+   - At $p = 12$ ($m = 4{,}096$ registers, just **4 KB**!), HLL estimates NDV across billions of rows with standard error $\approx 1.04 / \sqrt{m} \approx \mathbf{1.63\%}$.
+   - **Mergeable**: Merging two files' HLL sketches is simply taking the element-wise `max(reg_a[i], reg_b[i])`! Apache Iceberg stores Theta/HLL sketches directly in **Puffin** statistics files so query engines compute exact partition-pruned NDVs without touching Parquet data.
+2. **Count-Min Sketch (CMS) — Heavy Hitters & Join Skew**:
+   - A $d \times w$ matrix of counters indexed by $d$ independent hash functions; querying a key returns $\min_j \text{table}[j][h_j(k)]$.
+   - Never underestimates frequency, fits in 16–64 KB, and merges by simple element-wise addition—ideal for detecting skewed join keys across partitions.
+3. **KLL Sketch / t-digest — Streaming Quantiles & Histograms**:
+   - Builds approximate equi-depth histogram boundaries in a single pass with ~16 KB RAM and mathematically guaranteed rank error $\epsilon$ (KLL), replacing expensive full-column sorting during `ANALYZE`.
+
+<SketchesStatsLab />
+
+## Why mergeability unlocks partition-aware optimization
+
+When a query filters `WHERE event_date BETWEEN '2026-12-01' AND '2026-12-07'`, table-wide NDV is stale and wrong for that 7-day slice. When each daily partition stores its own 4 KB HLL sketch in the catalog, the optimizer simply **merges the 7 sketches** in `< 50 microseconds` to get an exact NDV for that exact date range!
+
+## Check your understanding
+
+<details>
+<summary>1. Why can't you compute table-wide NDV by summing the exact NDVs of each Parquet file?</summary>
+Because the same distinct keys can appear in multiple Parquet files; summing per-file NDVs double-counts shared keys, potentially overestimating NDV by 100×.
+</details>
+
+<details>
+<summary>2. How do two HyperLogLog sketches merge across two table partitions?</summary>
+By taking the element-wise maximum of each register (`merged[i] = max(a[i], b[i])`), which is commutative, associative, and produces the exact same sketch as scanning both partitions together.
+</details>
+
+<details>
+<summary>3. How much memory does an HLL sketch with precision $p = 12$ ($4{,}096$ registers) use, and what is its standard error?</summary>
+About **4 KB** (1 byte or 6 bits per register) with a standard error of $1.04 / \sqrt{4096} \approx \mathbf{1.63\%}$ regardless of whether the table has 1 million or 100 billion rows.
+</details>
+
+<details>
+<summary>4. What error guarantee does a Count-Min Sketch provide for key frequencies?</summary>
+It **never underestimates** a key's true frequency (errors are strictly one-sided overestimates caused by hash collisions), making it safe for detecting heavy-hitter skew.
+</details>
+
+<details>
+<summary>5. Why does Apache Iceberg store Theta / HLL sketches in Puffin files rather than only scalar NDV integers?</summary>
+Because sketches can be merged dynamically at query-planning time over *only* the surviving partitions/files after partition pruning, yielding accurate slice-specific NDV estimates.
+</details>
+
+## Further reading
+
+- Philippe Flajolet et al., *HyperLogLog: the analysis of a near-optimal cardinality estimation algorithm* (AofA, 2007).
+- Graham Cormode and S. Muthukrishnan, *An Improved Data Stream Summary: The Count-Min Sketch* (Journal of Algorithms, 2005).
+- Apache DataSketches & Apache Iceberg Puffin Specification.

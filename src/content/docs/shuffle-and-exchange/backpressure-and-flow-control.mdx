@@ -2,15 +2,75 @@
 title: "Backpressure and flow control"
 description: "Keeping fast producers from overwhelming slow consumers in pipelined exchanges."
 level: A
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="backpressure-and-flow-control" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import BackpressureLab from '../../../components/visuals/shuffle/BackpressureLab.astro';
+
+<ArticleMeta module="15" slug="backpressure-and-flow-control" minutes={12} lab="m15-shuffle/src/lib.rs" />
+
+In a pipelined distributed query, a scan stage reading compressed Parquet from local NVMe can easily pump **800 MB/s** per node into an exchange, while a downstream consumer running a complex regex, JSON parse, or hash-join probe can only drain **250 MB/s**. That 550 MB/s mismatch accumulates **33 GB per minute**! Without strict **backpressure and flow control**, receiver queues balloon until the consumer node crashes with `OutOfMemoryError` or triggers the Linux OOM killer.
+
+## Two mechanisms for flow control across the network
+
+### 1. TCP-level backpressure (coarse, dangerous when multiplexed)
+The simplest approach lets the receiver stop calling `read()` on a TCP socket when its queue fills. The OS kernel's TCP receive window shrinks to zero (`ZeroWindow`), stalling the sender's `write()` call.
+
+**Why pure TCP backpressure fails in real engines**: Modern engines multiplex **dozens or hundreds of logical exchange channels** (multiple tasks, multiple queries, or multiple partitions) over a **single shared TCP connection** (e.g., Netty or HTTP/2 / gRPC streams) to avoid opening $100{,}000$ sockets. If Partition 7 is slow and stalls the shared TCP socket, **Head-of-Line (HoL) blocking** freezes Partitions 0..6 and unrelated queries sharing that connection—and can even cause a **distributed deadlock**!
+
+### 2. Application-level credit-based flow control (Flink, Trino, Velox)
+To isolate backpressure per logical channel without stalling shared TCP connections, production engines implement **credit-based flow control** (or pull-based HTTP paging):
+
+1. **Bounded receiver buffer pool**: Each receiving channel is granted a fixed budget of `C` buffer credits (e.g., 8 buffers $\times$ 8 MB = 64 MB).
+2. **Sender tracks credits**: The producer can only transmit a batch on logical channel `k` if `credits[k] > 0`, decrementing `credits[k]` on every send.
+3. **Consumer returns credits on drain**: As the downstream operator consumes a batch and frees its memory, it piggybacks a `CreditGrant(+1)` frame back to the sender.
+4. **Pause without blocking the socket**: When `credits[k] == 0`, the sender simply pauses scheduling channel `k` while continuing to send batches for other channels over the exact same TCP connection.
+
+<BackpressureLab />
+
+## Avoiding backpressure deadlocks in diamond DAGs
+
+Consider a **self-join** or **CTE diamond DAG** where Stage A feeds **both** the build side and the probe side of a downstream HashJoin in Stage B:
+- The HashJoin refuses to pull a single row from its **probe** input until the **build** input sends EOF.
+- If Stage A pushes into a shared output buffer that fills up on the **probe** branch first, backpressure freezes Stage A—so Stage A can never finish sending the **build** branch!
+- **Result**: Classic **pipeline deadlock**.
+
+Engines prevent diamond deadlocks by detecting shared producers feeding blocking binary operators (like hash joins or merge joins) and inserting a **disk spool / materialized buffer** on at least one branch so the producer can always make forward progress.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does relying solely on TCP flow control break when multiple exchange channels share one TCP connection?</summary>
+Because stopping reads on the shared socket causes Head-of-Line (HoL) blocking: one slow partition freezes all other healthy partitions and queries multiplexed over that same connection.
+</details>
+
+<details>
+<summary>2. How does credit-based flow control cap receiver memory usage?</summary>
+The receiver announces a fixed number of available buffer credits; the sender may never have more unacknowledged buffers in flight than its remaining credit count, bounding receiver memory to `credits * buffer_size`.
+</details>
+
+<details>
+<summary>3. How does Trino implement backpressure over HTTP without explicit credit frames?</summary>
+Trino uses pull-based HTTP paging (`GET /v1/task/.../results/...` with `X-Trino-Max-Size`): consumers only issue the next HTTP fetch when their local exchange buffer has free capacity, naturally throttling producers.
+</details>
+
+<details>
+<summary>4. How can backpressure cause a deadlock in a self-join (diamond DAG)?</summary>
+If a single producer feeds both the build and probe inputs of a hash join and the probe buffer fills up before the build finishes, backpressure stalls the producer so the build input can never complete.
+</details>
+
+<details>
+<summary>5. What is the risk of setting the per-channel flow-control buffer too small (e.g., 1 buffer of 64 KB)?</summary>
+If the buffer is smaller than the network's Bandwidth-Delay Product ($\text{bandwidth} \times \text{RTT}$), the sender spends most of its time stalled waiting for credit acknowledgments, under-utilizing the NIC.
+</details>
+
+## Further reading
+
+- Apache Flink Credit-Based Network Flow Control (FLINK-7282).
+- Trino `HttpPageBufferClient` and `PartitionedOutputBuffer` backpressure design.
+- RFC 7540 / HTTP/2 per-stream `WINDOW_UPDATE` flow control (used underneath gRPC / Arrow Flight).

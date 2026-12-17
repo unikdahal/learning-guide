@@ -2,15 +2,83 @@
 title: "Push-based shuffle"
 description: "Mappers pushing blocks to merge locations, as in Spark's Magnet, and what it fixes."
 level: A
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="push-based-shuffle" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import PushBasedShuffleLab from '../../../components/visuals/shuffle/PushBasedShuffleLab.astro';
+
+<ArticleMeta module="15" slug="push-based-shuffle" minutes={13} lab="m15-shuffle/src/lib.rs" />
+
+Even with sort-based shuffle, traditional **pull-based shuffle** hits a physical wall at petabyte scale: `M` mappers write `M` mapper-major files, and `R` reducers still perform $M \times R$ tiny random reads across the cluster. If a single executor holding 500 map outputs gets preempted, hundreds of reducers throw `FetchFailedException` and stall while map tasks re-run.
+
+**Push-based shuffle**—pioneered at LinkedIn as **Magnet** (upstreamed into Apache Spark 3.2+) and taken even further by dedicated disaggregated shuffle services like **Apache Celeborn** and **Apache Uniffle**—flips the data-movement matrix from mapper-major to **reducer-major** *before* the reduce stage even starts.
+
+## How Magnet (Spark push-based shuffle) works
+
+Instead of letting map outputs sit passively on mapper disks waiting for `R` reducers to pull tiny 32 KB slivers:
+
+1. **Assign merger locations**: Before the map stage starts, the driver selects a set of remote **External Shuffle Service (ESS)** hosts (mergers) and assigns each reduce partition `r` to a designated merger host.
+2. **Best-effort asynchronous push**: As soon as a map task finishes writing its local `.data` + `.index` file (preserving full fallback safety), a background pusher thread on the mapper asynchronously **pushes** each partition's block over the network to that partition's assigned merger host.
+3. **Sequential append-merging**: On the merger host, incoming blocks for partition `r` from all `M` mappers are **appended sequentially into a single merged partition file** (`merged_shuffle_<id>_<r>.data`), along with a tiny chunk-offset index and a roaring bitmap recording exactly which `mapId`s were successfully merged.
+4. **Sequential reduce-side fetch**: When reducer `r` starts, instead of issuing 2,000 tiny 32 KB random fetches to 2,000 mappers, it issues a **handful of large sequential chunk reads** (e.g., 2 MB–16 MB chunks) from the single merged file! For any straggler mappers whose pushes didn't finish in time (the "unmerged" tail), the reducer simply falls back to pulling those few remaining blocks directly from the original mappers using the bitmap.
+
+```rust
+// Excerpt from lab/crates/m15-shuffle/src/lib.rs
+pub fn push_block(&mut self, map_id: usize, block: &[u8]) {
+    if !block.is_empty() {
+        self.merged_bytes.extend_from_slice(block);
+        self.merged_map_ids.push(map_id);
+    }
+}
+```
+
+<PushBasedShuffleLab />
+
+## What push-based shuffle fixes (and its new trade-offs)
+
+### What it fixes
+- **Eliminates $M \times R$ random disk seeks**: Turns 4,000,000 tiny 32 KB random reads into a few thousand multi-megabyte sequential reads—dramatically cutting HDD/SSD IOPS saturation and network RPC overhead.
+- **Locality for reducers**: The scheduler can place reduce task `r` directly on the merger host holding `merged_shuffle_<id>_<r>.data`, turning the reduce fetch into a **100% local sequential disk read**!
+- **Resilience to mapper loss**: Because Magnet keeps the original mapper copy *and* writes the merged remote copy (or Celeborn replicates pushed blocks 2x across independent shuffle workers), losing a single compute executor no longer triggers cascading stage recomputation.
+
+### The trade-offs you pay
+- **Write amplification (Magnet)**: Magnet writes shuffle data twice (once locally on the mapper, once remotely on the merger) to guarantee best-effort fallback. Pure remote shuffle services (like **Apache Celeborn** or **Uniffle**) eliminate the local mapper write entirely by pushing directly from mapper memory buffers to dedicated stateless-compute-decoupled shuffle workers!
+- **Straggler push coordination and backpressure**: If a hot partition's merger host slows down, push buffers must apply backpressure or drop/defer pushes so mappers don't stall waiting for a slow merger.
+
+## Self-check questions
+
+<details>
+<summary>1. How does push-based shuffle change the physical layout of shuffle data on disk?</summary>
+It transposes shuffle data from mapper-major files (one file per mapper containing all `R` partitions) into reducer-major merged files (one sequential file per reduce partition containing blocks from all `M` mappers).
+</details>
+
+<details>
+<summary>2. How does Spark's Magnet guarantee correctness if some mapper pushes fail or arrive too late?</summary>
+Every merged partition tracks a bitmap of which `mapId`s were successfully merged; when the reducer starts, it fetches the merged file for merged mappers and falls back to normal pull-based fetches from original mapper disks for any missing `mapId`s.
+</details>
+
+<details>
+<summary>3. Why can push-based shuffle reduce network traffic during the reduce phase to nearly zero?</summary>
+Because the scheduler knows which merger host holds the merged file for partition `r` and can schedule reduce task `r` on that exact host for local sequential reads.
+</details>
+
+<details>
+<summary>4. How do dedicated remote shuffle services like Apache Celeborn improve on Spark's built-in Magnet for cloud/Kubernetes deployments?</summary>
+They push directly from mapper memory to dedicated shuffle workers (avoiding local mapper disk writes and local NVMe requirements) and survive compute-pod autoscaling or spot preemption without losing shuffle data.
+</details>
+
+<details>
+<summary>5. What happens when a reduce partition is heavily skewed under push-based shuffle?</summary>
+Every mapper pushes large blocks for that hot partition to the same merger host, risking merger disk or NIC saturation; production services mitigate this by splitting oversized merged files across multiple merger workers or capping per-partition merged file sizes.
+</details>
+
+## Further reading
+
+- Shen et al., *Magnet: Push-based Shuffle Service for Large-scale Data Processing*, VLDB 2020.
+- Apache Spark Push-Based Shuffle (`SPARK-30602`) design specification.
+- Apache Celeborn (formerly RSS) architecture documentation for disaggregated push-based shuffle.

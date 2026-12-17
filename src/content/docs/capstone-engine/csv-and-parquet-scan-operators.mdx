@@ -2,15 +2,74 @@
 title: "CSV and Parquet scan operators"
 description: "Reading files into batches with projection."
 level: I
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="csv-and-parquet-scan-operators" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ScanProjLab from '../../../components/visuals/capstone/ScanProjLab.astro';
+
+<ArticleMeta module="20" slug="csv-and-parquet-scan-operators" minutes={18} lab="m20-capstone/src/lib.rs" />
+
+Every query begins at leaf scan operators. Supporting both **CSV** (for quick debugging and tiny unit tests) and **Parquet** (for real analytical performance) immediately exposes why columnar storage dominates modern analytics.
+
+### Projection pushdown: CSV vs Parquet
+
+Suppose a table has 20 columns and a query only selects 3 (`SELECT cust_id, order_date, amount`).
+- In **`CsvScanExec`**, rows are stored contiguously on disk separated by commas and newlines. The reader *must* read every byte of every line from disk and tokenize delimiters to locate columns 0, 4, and 17—only skipping UTF-8-to-primitive parsing for unused columns.
+- In **`ParquetScanExec`**, each column chunk lives at an independent byte offset recorded in the Parquet footer. Passing a `ProjectionMask::roots(&parquet_schema, projection_indices)` to `ParquetRecordBatchStreamBuilder` issues **HTTP/file range reads solely for those 3 column chunks**, skipping 85% of disk I/O, decompression, and decoding completely!
+
+```rust
+let builder = ParquetRecordBatchStreamBuilder::new(file).await?;
+let mask = ProjectionMask::roots(builder.parquet_schema(), projection_indices);
+let stream = builder
+    .with_projection(mask)
+    .with_batch_size(8192)
+    .build()?;
+```
+
+### Row-group pruning with Parquet statistics
+
+Before opening a single row group, `ParquetScanExec` inspects each row group's `ColumnChunkMetaData::statistics()` (`min_bytes`, `max_bytes`, `null_count`). If the query includes `WHERE amount > 500` and a row group's `max(amount) <= 500`, `with_row_groups(...)` skips that entire row group in microseconds.
+
+<ScanProjLab />
+
+## Check your understanding
+
+<details>
+<summary>Why can Parquet skip reading unprojected columns from disk while CSV cannot?</summary>
+
+Parquet stores each column in separate byte ranges indexed by the file footer, whereas CSV interleaves all columns of each row on the same line.
+</details>
+
+<details>
+<summary>What does `ProjectionMask` control in `parquet-rs`?</summary>
+
+It restricts the Parquet reader to fetch, decompress, and decode only the leaf columns referenced by the query.
+</details>
+
+<details>
+<summary>How does row-group pruning avoid decoding Parquet pages that cannot match a filter?</summary>
+
+It evaluates the query predicate against each row group's footer min/max and null-count statistics and drops row groups proven to have zero matching rows.
+</details>
+
+<details>
+<summary>Why should scan operators emit `RecordBatch`es aligned to the engine's configured `batch_size`?</summary>
+
+Oversized row groups (e.g., 1 million rows) would thrash CPU caches downstream; slicing them into 8,192-row batches keeps the entire pipeline cache-resident.
+</details>
+
+<details>
+<summary>What extra step is required when a Parquet file has multiple row groups and you want parallel scanning?</summary>
+
+Assign disjoint ranges of row groups (or files) across `0..num_partitions` so multiple Tokio tasks decode concurrently.
+</details>
+
+## Further reading
+
+- parquet-rs Async Reader Documentation (docs.rs/parquet)
+- Apache Parquet File Format Specification

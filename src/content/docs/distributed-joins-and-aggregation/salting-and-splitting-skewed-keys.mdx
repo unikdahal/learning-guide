@@ -2,15 +2,94 @@
 title: "Salting and splitting skewed keys"
 description: "Manual and automatic techniques for spreading hot keys."
 level: A
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="salting-and-splitting-skewed-keys" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import SaltingSkewLab from '../../../components/visuals/distributed/SaltingSkewLab.astro';
+
+<ArticleMeta module="16" slug="salting-and-splitting-skewed-keys" minutes={12} lab="m16-dist-ops/src/lib.rs" />
+
+When a single hot key (`tenant_id = 'mega_corp'`) carries 20 GB of fact rows, no hash function on earth can split it across multiple reducers—every deterministic hash maps `'mega_corp'` to one bucket. To break the hot key apart, you must either **augment the join key with a synthetic salt** (manual or semi-automatic salting) or **split the shuffled partition by mapper ranges** (automatic AQE skew splitting).
+
+## Technique 1: Full key salting (manual SQL / DataFrame)
+
+Pick a salt factor $K$ (for example, $K = 16$):
+1. **Salt the skewed fact table**: Assign each fact row a random integer salt `s = floor(rand() * K)` in `0..K-1`, creating composite join key `(join_key, s)`. Now the 20 GB hot key hashes evenly across **16 different partitions** (1.25 GB each!).
+2. **Explode (replicate) the matching dimension table $K$ times**: Cross-join or `EXPLODE(sequence(0, K-1))` on the dimension side so every dimension key appears with **all $K$ salts** `(join_key, 0), (join_key, 1), ..., (join_key, K-1)`.
+3. **Join on `(join_key, s)`**: Every fact row lands in exactly one salted bucket and sees 100% of its matching dimension rows—producing the exact same result set with zero duplicates!
+
+```rust
+// Excerpt from lab/crates/m16-dist-ops/src/lib.rs
+for &(k, attr) in dim {
+    for s in 0..salt_factor {
+        dim_map.entry((k, s)).or_default().push(attr);
+    }
+}
+for (idx, &(k, payload)) in fact.iter().enumerate() {
+    let salt = idx % salt_factor;
+    if let Some(attrs) = dim_map.get(&(k, salt)) {
+        for &attr in attrs {
+            out.push((k, payload, attr));
+        }
+    }
+}
+```
+
+## Technique 2: Selective (isolated) skew salting
+
+Full salting replicates the **entire** dimension table $K\times$. If the dimension table is 20 GB and only **3 keys** are hot, replicating all 20 GB by $16\times$ creates a 320 GB explosion! **Selective salting** avoids that:
+1. Identify the hot key set `H` (from stats, a top-K heavy-hitter sample, or domain knowledge).
+2. **Only salt rows where `key IN H`** (assigning random salt `0..K-1`), leaving all non-hot rows with fixed salt `0`.
+3. **Only replicate dimension rows where `key IN H`** across `0..K-1`, keeping all other dimension rows un-replicated with salt `0`!
+
+## Technique 3: Automatic AQE skew splitting (zero SQL changes)
+
+As covered in Module 14, Spark AQE (`spark.sql.adaptive.skewJoin.enabled=true`) automates selective splitting without touching SQL: after both shuffle map stages complete, it inspects exact `bytesByPartitionId`, splits only the skewed partition(s) by upstream **mapper ranges**, and replicates only the matching partition from the other side.
+
+<SaltingSkewLab />
+
+## Choosing the right salt factor $K$
+
+If $K$ is too small (e.g., $K = 2$ on a 20 GB hot key), each split is still 10 GB and remains a straggler. If $K$ is too large (e.g., $K = 500$), replicating the dimension side $500\times$ overwhelms shuffle bandwidth and memory. Aim for:
+
+$$K \approx \left\lceil \frac{\text{HotKeySize}}{\text{TargetPartitionSize (64–256 MB)}} \right\rceil$$
+
+while verifying that $K \times \text{MatchingDimSize}$ stays comfortably bounded.
+
+## Self-check questions
+
+<details>
+<summary>1. Why must the non-skewed side be replicated $K$ times when the skewed side is salted with `0..K-1`?</summary>
+Because each skewed row receives a random salt in `0..K-1`, so the matching key on the other side must be present in every one of those $K$ salted buckets to guarantee zero missed join matches.
+</details>
+
+<details>
+<summary>2. How does selective salting avoid blowing up shuffle volume when the non-skewed table is also large (e.g., 20 GB)?</summary>
+It only applies random salts `0..K-1` and $K\times$ replication to the small set of identified hot keys, while leaving the 99.9% of normal keys with a constant salt `0` (zero replication).
+</details>
+
+<details>
+<summary>3. Why does manual salting still remain useful even when Spark AQE skew splitting is enabled?</summary>
+AQE skew splitting only works on supported sort-merge join patterns (not full outer joins, not skewed aggregations without join, and not when a single upstream mapper produced the entire hot key); manual salting works on any join, aggregation, or engine.
+</details>
+
+<details>
+<summary>4. How do you salt a skewed `GROUP BY hot_key` aggregation?</summary>
+Add a random salt `0..K-1`, run a **first-stage `GROUP BY (hot_key, salt)`** to spread the hot key across $K$ reducers and compute $K$ partial aggregates, then run a **second-stage `GROUP BY hot_key`** to merge those $K$ tiny partial results.
+</details>
+
+<details>
+<summary>5. Why is `NULL` skew better fixed by filtering or `COALESCE` before the join rather than salting?</summary>
+In an inner join, `NULL` never matches—simply adding `WHERE key IS NOT NULL` drops it at the scan for zero cost; in a left outer join, separating `NULL` rows (or assigning unique negative surrogate keys to `NULL`s) spreads them evenly without replicating the right table!
+</details>
+
+## Further reading
+
+- `lab/crates/m16-dist-ops/src/lib.rs` (`salted_skew_join` implementation and tests).
+- Xu et al., *Handling Data Skew in Parallel Joins in Shared-Nothing Systems* (PRPQ / partial redistribution & partial broadcast), SIGMOD 2008.
+- Apache Spark `OptimizeSkewedJoin` vs. manual salting patterns.

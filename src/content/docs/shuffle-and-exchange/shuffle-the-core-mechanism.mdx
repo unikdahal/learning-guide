@@ -2,15 +2,83 @@
 title: "Shuffle: the core mechanism"
 description: "Map-side partitioning, writing outputs, reduce-side fetching, the many-to-many data movement."
 level: I
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="shuffle-the-core-mechanism" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ShuffleCoreLab from '../../../components/visuals/shuffle/ShuffleCoreLab.astro';
+
+<ArticleMeta module="15" slug="shuffle-the-core-mechanism" minutes={13} lab="m15-shuffle/src/lib.rs" />
+
+If you strip away SQL syntax, optimizers, and catalogs, **the shuffle is the physical heartbeat of every distributed analytical engine**. Whenever `M` upstream map tasks must redistribute rows across `R` downstream reduce tasks so that equal keys land together, the cluster executes an **all-to-all many-to-many data movement** of up to $M \times R$ logical blocks.
+
+Understanding the exact lifecycle of a byte from a mapper's CPU register to a reducer's hash table explains why shuffle is simultaneously the #1 bottleneck and #1 failure source in large-scale analytics.
+
+## Phase 1: Map-side write (partition, serialize, compress, spill)
+
+Each of the `M` map tasks runs independently on its input split:
+
+1. **Compute target partition**: For every output row (or columnar batch), evaluate `p = partitioner(row.key)` where $0 \le p < R$.
+2. **Buffer and sort/group in memory**: Append `(p, serialized_row)` into an in-memory buffer (e.g., `UnsafeShuffleWriter` or `ExternalSorter`).
+3. **Spill if memory fills**: When the execution memory pool hits its limit, sort the buffer by `p`, compress blocks with LZ4 or Zstd, and spill a temporary run to local NVMe/SSD.
+4. **Merge and register**: When the map task finishes its split, merge any spilled runs into the final shuffle output file(s) and send a tiny `MapStatus(executorLocation, bytesByPartitionId[0..R-1])` RPC to the coordinator (`MapOutputTrackerMaster`).
+
+## Phase 2: Coordination (metadata exchange)
+
+The coordinator never touches a single byte of shuffle data! It only stores the $M \times R$ metadata matrix (compressed using a roaring bitmap or approximate byte-size buckets so 10,000 mappers $\times$ 2,000 reducers takes only a few megabytes of driver heap). Once all `M` mappers report `MapStatus`, the reduce stage begins.
+
+## Phase 3: Reduce-side fetch (pull, decompress, deserialize)
+
+Each reduce task `r` ($0 \le r < R$) asks the coordinator: *"Which executors hold non-empty blocks for partition `r`?"* Then `ShuffleBlockFetcherIterator` takes over:
+
+1. **Group fetches by host**: Combine all blocks residing on the same remote executor into batched `OpenBlocks` / `FetchShuffleBlocks` requests to amortize RPC round-trips.
+2. **Bound in-flight network memory**: Limit concurrent remote bytes in flight (e.g., `spark.reducer.maxSizeInFlight = 48m`) and max concurrent requests per host so a reducer doesn't OOM while pulling from 5,000 mappers.
+3. **Stream decompress and deserialize**: As each remote block arrives over Netty/TCP (or local disk read for co-located blocks), decompress it, deserialize rows (or Arrow batches), and feed them straight into the reducer's hash join, aggregate, or external sort.
+
+<ShuffleCoreLab />
+
+## The quadratic $M \times R$ scaling cliff
+
+Notice what happens when you scale a job up to `M = 2,000` mappers and `R = 2,000` reducers:
+- Total logical shuffle blocks = $2{,}000 \times 2{,}000 = \mathbf{4{,}000{,}000}$ blocks!
+- If the total shuffle size is 200 GB, the **average block size is just 50 KB**.
+- Fetching 4 million 50 KB blocks turns sequential NVMe/HDD storage into millions of tiny random seeks, saturates Netty RPC threads, and triggers `FetchFailedException` timeouts under load.
+
+That exact $M \times R$ small-block explosion is the direct motivation for sort-based shuffle, coalescing, and push-based shuffle (Magnet / Celeborn) covered in the next three articles.
+
+## Self-check questions
+
+<details>
+<summary>1. Does shuffle data flow through the Spark driver or query coordinator?</summary>
+No. Only tiny `MapStatus` metadata (executor locations and per-partition byte sizes) goes through the coordinator; all actual shuffle bytes move directly peer-to-peer between executors (or via a dedicated shuffle service).
+</details>
+
+<details>
+<summary>2. Why does a reducer cap `maxSizeInFlight` when fetching shuffle blocks from remote mappers?</summary>
+Without an in-flight byte cap, a reducer pulling concurrently from thousands of mappers would buffer gigabytes of raw network responses in memory at once and crash with an OOM error before processing them.
+</details>
+
+<details>
+<summary>3. What happens to the average shuffle block size when both `M` (mappers) and `R` (reducers) double while total data stays constant?</summary>
+The number of logical blocks quadruples ($4\times$), cutting the average block size to one-quarter ($1/4$), which dramatically increases random disk I/O and RPC overhead.
+</details>
+
+<details>
+<summary>4. Why do shuffle writers compress blocks with fast codecs like LZ4 or Zstd before writing to disk?</summary>
+Because shuffle is both disk-I/O-bound and network-bandwidth-bound; spending a tiny fraction of CPU cycles on LZ4/Zstd compression typically cuts disk writes and network transfer bytes by $2\times$ to $4\times$.
+</details>
+
+<details>
+<summary>5. What triggers a `FetchFailedException` and how does a materialized-stage engine recover from it?</summary>
+If an executor holding map outputs dies, gets preempted, or times out during a reducer fetch, the reducer throws `FetchFailedException`; the scheduler marks those lost map outputs invalid and re-runs only the missing map tasks before retrying the reducer.
+</details>
+
+## Further reading
+
+- Apache Spark `ShuffleBlockFetcherIterator` and `SortShuffleWriter` architecture.
+- Zhang et al., *Riffle: Optimized Shuffle Service for Large-Scale Data Analytics*, EuroSys 2018.
+- Nicolae et al., *High-Throughput Data Shuffling in Distributed Analytical Engines* surveys.

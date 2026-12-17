@@ -2,15 +2,76 @@
 title: "Exchange in MPP engines"
 description: "How Trino and similar engines stream data between stages, and how this differs from batch engines."
 level: A
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 17
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="exchange-in-mpp-engines" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import MppExchangeLab from '../../../components/visuals/shuffle/MppExchangeLab.astro';
+
+<ArticleMeta module="15" slug="exchange-in-mpp-engines" minutes={12} lab="m15-shuffle/src/lib.rs" />
+
+If you come from Apache Spark, the first time you inspect a **Trino (Presto)**, **Impala**, or **StarRocks** execution plan, something feels upside down: there are **no `.data` shuffle files**, no map-stage completion barriers, and no `ExternalShuffleService` daemons. Instead, all stages of the query spin up concurrently and stream columnar `Page`s directly from worker RAM to worker RAM over long-lived HTTP/gRPC connections.
+
+## How Trino's streaming exchange works under the hood
+
+In Trino's classic MPP (Massively Parallel Processing) execution model:
+
+1. **Co-scheduled stages (fragments)**: The coordinator schedules all stages of the query DAG onto the worker fleet simultaneously. Each worker runs one or more `Task`s per stage.
+2. **In-memory `PartitionedOutputBuffer`**: As an upstream task processes a columnar `Page`, its `PartitionedOutputOperator` hashes the partitioning columns, splits rows into `R` per-destination serialized pages, and enqueues them into a bounded in-memory output buffer (`sink.max-buffer-size`, default 32 MB).
+3. **Pull-based HTTP paging (`HttpPageBufferClient`)**: Each downstream task runs an async HTTP client for every upstream task, issuing non-blocking `GET /v1/task/{taskId}/results/{bufferId}/{token}` requests with an `X-Trino-Max-Size` byte cap.
+4. **Acknowledge-and-free**: When the downstream task receives page token `k`, its next request for `k + 1` implicitly acknowledges token `k`, allowing the upstream task to free those bytes from its `PartitionedOutputBuffer` immediately!
+5. **Natural backpressure**: If a downstream consumer slows down, it stops issuing `GET` requests -> the upstream `PartitionedOutputBuffer` hits 32 MB -> the upstream task pauses pulling from its scan/operators automatically.
+
+<MppExchangeLab />
+
+## Key architectural differences: MPP vs. Batch engines
+
+| Architectural dimension | MPP Streaming (Trino / Impala / StarRocks) | Batch Materialized (Spark / Celeborn) |
+|---|---|---|
+| **Data plane transport** | Worker-to-worker RAM over HTTP/gRPC | Local NVMe / Remote Shuffle disk files |
+| **Scheduling model** | Concurrent gang scheduling of all stages | Stage-by-stage wave scheduling |
+| **Memory profile** | All stages' hash tables + exchange buffers resident concurrently | Only current stage's memory resident |
+| **Latency (short queries)** | 50–300 ms (zero disk barrier) | 1–5 s (stage barrier + file I/O) |
+| **Failure handling** | Worker crash aborts query (unless FTE spooling is enabled) | Re-run only lost tasks from materialized upstream outputs |
+| **Skew behavior** | Backpressure propagates upstream and stalls healthy pipelines | Isolated to reduce stage; AQE splits skewed partitions |
+
+## Scaling limits of all-to-all MPP streams
+
+With $W$ workers running both upstream and downstream stages, an all-to-all hash exchange opens up to $W^2$ logical HTTP/gRPC streams. At $W = 32$ workers, $W^2 = 1{,}024$ streams is effortless. At $W = 500$ workers, $W^2 = 250{,}000$ concurrent exchange channels strain connection pools, memory buffers ($500 \times 32\text{ MB}$), and coordinator heartbeat tracking—which is why very large MPP deployments either cap per-query worker concurrency (`hash-partition-count`) or switch heavy batch queries to materialized spooling exchanges.
+
+## Self-check questions
+
+<details>
+<summary>1. How does Trino's `PartitionedOutputBuffer` know when it is safe to free a page it already sent to a downstream worker?</summary>
+Each HTTP fetch carries a monotonically increasing sequence token; when the downstream worker requests token `k + 1` (or sends an explicit `DELETE` on completion), the upstream buffer knows token `k` was received and frees its memory.
+</details>
+
+<details>
+<summary>2. Why can a skewed partition in a downstream MPP stage slow down completely unrelated partitions upstream?</summary>
+Because in a pipelined MPP exchange, the slow downstream worker stops draining its queue, filling the upstream worker's shared `PartitionedOutputBuffer` and applying backpressure that stalls the upstream worker from producing pages for *other* partitions too.
+</details>
+
+<details>
+<summary>3. Why do MPP engines achieve much lower Time-To-First-Row (TTFR) than classic Spark on interactive queries?</summary>
+Because all stages run concurrently and stream in-memory columnar pages directly over the network without waiting for upstream stages to write full shuffle files to disk.
+</details>
+
+<details>
+<summary>4. What happens to memory usage in a 6-join MPP query compared to a stage-by-stage batch engine?</summary>
+Because all 6 join stages are co-scheduled simultaneously, all 6 hash-join build tables and exchange buffers must fit in cluster memory at the same time, whereas a batch engine frees earlier stages' memory as each stage completes.
+</details>
+
+<details>
+<summary>5. Why does Trino cap `query.hash-partition-count` (default 100) rather than scaling it linearly with huge cluster sizes?</summary>
+To keep the $W \times P$ exchange stream count, per-buffer memory overhead, and small-page HTTP fragmentation bounded even on multi-hundred-node clusters.
+</details>
+
+## Further reading
+
+- Sethi et al., *Presto: SQL on Everything*, ICDE 2019 (Section IV: Distributed Execution & Exchange).
+- Kornacker et al., *Impala: A Modern, Open-Source SQL Engine for Hadoop*, CIDR 2015.
+- Trino `ExchangeClient` and `PartitionedOutputBuffer` source code.

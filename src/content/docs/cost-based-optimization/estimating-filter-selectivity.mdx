@@ -2,15 +2,69 @@
 title: "Estimating filter selectivity"
 description: "Equality, range, and conjunction estimates from histograms and distinct counts."
 level: I
-status: planned
 module: "13"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="13" slug="estimating-filter-selectivity" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import FilterSelectivityLab from '@components/visuals/cbo/FilterSelectivityLab.astro';
+
+<ArticleMeta module="13" slug="estimating-filter-selectivity" minutes={11} lab="m13-cbo/src/lib.rs" />
+
+**Selectivity** $s \in [0, 1]$ is the fraction of input rows expected to survive a filter predicate $P$: $\widehat{| \sigma_P(T) |} = s(P) \cdot |T|$. Every join-order and access-path decision downstream depends on how accurately the optimizer computes $s(P)$ from column statistics.
+
+## Standard selectivity formulas
+
+1. **Equality (`col = c`)**:
+   - First check the **MCV list**: if `c` is an MCV with frequency $f_c$, return $s = f_c$ directly!
+   - Otherwise, subtract the null fraction and MCV mass and spread the remaining mass uniformly over the remaining distinct values:
+     $$s = \frac{1 - \text{null\_frac} - \sum f_{\text{mcv}}}{\max(1, \text{NDV} - |\text{MCV}|)}$$
+   - In the simple uniform non-null case, this reduces to the classic **$1 / \text{NDV}$**.
+2. **Range (`col > a` or `a <= col <= b`)**:
+   - With an **equi-depth histogram** of $B$ buckets (each holding $1/B$ of non-MCV rows), sum `1/B` for every bucket completely inside `[a, b]`, and use **linear interpolation** inside the boundary bucket(s):
+     $$\text{partial} = \frac{1}{B} \cdot \frac{b - \text{bucket\_lo}}{\text{bucket\_hi} - \text{bucket\_lo}}$$
+   - Add the exact frequencies of any MCVs that fall inside `[a, b]`.
+3. **Boolean Combinations (assuming independence)**:
+   - **Conjunction (`A AND B`)**: $s(A \land B) = s(A) \cdot s(B)$
+   - **Disjunction (`A OR B`)**: $s(A \lor B) = s(A) + s(B) - s(A) \cdot s(B)$
+   - **Negation (`NOT A`)**: $s(\neg A) = 1 - \text{null\_frac} - s(A)$
+4. **Unknown predicates (UDFs, `LIKE '%foo%'`, `col1 + col2 > 10`)**:
+   - When histograms cannot evaluate an opaque predicate, optimizers fall back to **magic constants** (System R's famous `0.1` for equality, `0.33` for open ranges, or `0.005` for `LIKE`)—a major source of estimation error!
+
+<FilterSelectivityLab />
+
+## Check your understanding
+
+<details>
+<summary>1. How does an optimizer estimate `col = 'VIP'` when `'VIP'` is NOT in the MCV list?</summary>
+It subtracts `null_frac` and the total frequency of all MCVs from `1.0`, then divides that remaining tail probability by `NDV - len(MCV)`.
+</details>
+
+<details>
+<summary>2. How does linear interpolation work on an equi-depth histogram for `price < 75` when bucket 3 spans `[50, 100]`?</summary>
+Buckets 1 and 2 contribute full bucket mass (`2/B`), and bucket 3 contributes `(75 - 50) / (100 - 50) = 0.5` of its bucket mass (`0.5/B`).
+</details>
+
+<details>
+<summary>3. Why is `s(A OR B)` computed as `s(A) + s(B) - s(A) * s(B)` instead of `s(A) + s(B)`?</summary>
+To avoid double-counting rows that satisfy *both* `A` and `B` (the inclusion-exclusion principle), which would otherwise allow selectivity to exceed `1.0`.
+</details>
+
+<details>
+<summary>4. Why do filters like `LOWER(email) = 'a@b.com'` or `price * 1.1 > 100` often produce terrible selectivity estimates?</summary>
+Because column histograms are indexed on raw `email` and `price`, not on arbitrary expressions; unless the optimizer simplifies `price * 1.1 > 100` to `price > 90.91` or has expression statistics, it falls back to a crude magic constant.
+</details>
+
+<details>
+<summary>5. Why does `col IS NULL` usually have a very accurate selectivity estimate?</summary>
+Because `null_frac` is stored directly in column metadata, so `s(col IS NULL) = null_frac` without needing any histogram interpolation or uniformity assumption.
+</details>
+
+## Further reading
+
+- Patricia G. Selinger et al., *Access Path Selection in a Relational Database Management System* (SIGMOD, 1979).
+- PostgreSQL Source Code, `src/backend/utils/adt/selfuncs.c` (`eqsel`, `scalarineqsel`).
+- Hector Garcia-Molina, Jeffrey Ullman, and Jennifer Widom, *Database Systems: The Complete Book*, Chapter 16.

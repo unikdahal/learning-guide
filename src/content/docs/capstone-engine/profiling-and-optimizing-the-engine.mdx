@@ -2,15 +2,69 @@
 title: "Profiling and optimizing the engine"
 description: "Finding and fixing the biggest bottlenecks with profilers."
 level: A
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 19
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="profiling-and-optimizing-the-engine" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import CapstoneProfileLab from '../../../components/visuals/capstone/CapstoneProfileLab.astro';
+
+<ArticleMeta module="20" slug="profiling-and-optimizing-the-engine" minutes={18} lab="m20-capstone/src/lib.rs" />
+
+Once all 22 TPC-H queries return exact results, the fun truly begins: **making your engine 5x–20x faster** by measuring instead of guessing. Always compile with `--release` and `debug = "line-tables-only"` (already configured in our `lab/Cargo.toml`) so `perf` / `samply` / `cargo flamegraph` maps every CPU sample back to exact Rust source lines without sacrificing LLVM optimizations.
+
+### The three classic capstone bottlenecks (and how to fix them)
+
+1. **Bottleneck 1: `HashAggregateExec` / `HashJoinExec` key hashing & allocation (often 40–60% of CPU)**
+   - *Symptom in flame graph*: Huge plateaus in `alloc::alloc`, `RowConverter`, or `SipHash`.
+   - *Fix*: Switch from cryptographic `SipHash` (`std::collections::HashMap`) to fast non-cryptographic **`ahash` / `fxhash`**, add a specialized fast path for single `Int64`/`UInt64` keys bypassing `RowConverter`, and reuse hash-table scratch buffers across batches.
+2. **Bottleneck 2: Parquet decoding & late filtering (20–35% of CPU)**
+   - *Symptom*: Wide frames in `parquet::arrow::array_reader` decoding columns that get immediately discarded by `FilterExec`.
+   - *Fix*: Enable **Parquet page-level late materialization** (`RowFilter` pushed into `ParquetRecordBatchStreamBuilder`) so non-filter columns are decoded *only* for rows passing the predicate!
+3. **Bottleneck 3: Excessive batch copying & small batch sizes**
+   - *Symptom*: High time in `memcpy` / `filter_record_batch` / `concat_batches`.
+   - *Fix*: Tune `batch_size` to `8192`, coalesce tiny batches before stateful operators, and replace `StringArray` with **`StringViewArray`** on string-heavy queries (TPC-H Q9, Q13, Q16).
+
+Always re-verify all 22 TPC-H correctness tests after every optimization!
+
+<CapstoneProfileLab />
+
+## Check your understanding
+
+<details>
+<summary>Why does our `lab/Cargo.toml` set `debug = "line-tables-only"` under `[profile.release]`?</summary>
+
+It preserves full LLVM release optimizations while keeping DWARF line symbols so `perf` and flame graphs show readable Rust function names and line numbers.
+</details>
+
+<details>
+<summary>Why is Rust's default `std::collections::HashMap` slower than `hashbrown` + `ahash` inside a query engine?</summary>
+
+`std::collections::HashMap` defaults to SipHash-1-3 for HashDoS resistance, which is 3x–5x slower per key than non-cryptographic `ahash`/`fxhash`.
+</details>
+
+<details>
+<summary>What does Parquet late materialization (`RowFilter`) save compared to decoding all projected columns first?</summary>
+
+It decodes only the filter column(s), builds a `RowSelection` of matching rows, and skips decoding all other projected columns for filtered-out rows.
+</details>
+
+<details>
+<summary>Why should you never optimize a query engine before capturing a flame graph?</summary>
+
+Intuition frequently guesses the wrong hotspot; a 20-second `cargo flamegraph` or `samply` capture pinpoints the exact function burning >40% of CPU.
+</details>
+
+<details>
+<summary>What memory allocation mistake commonly slows down per-batch Rust operators?</summary>
+
+Allocating fresh `Vec` hash buffers or scratch arrays inside the `poll_next` loop on every batch instead of reusing pre-allocated buffers across batches.
+</details>
+
+## Further reading
+
+- Brendan Gregg, Flame Graphs (Communications of the ACM 2016)
+- samply & cargo-flamegraph Rust Profiling Tools

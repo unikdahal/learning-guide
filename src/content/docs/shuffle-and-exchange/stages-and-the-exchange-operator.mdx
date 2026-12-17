@@ -2,15 +2,79 @@
 title: "Stages and the exchange operator"
 description: "Where plans split into stages, and the exchange operator as the boundary."
 level: I
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="stages-and-the-exchange-operator" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import StagesExchangeLab from '../../../components/visuals/shuffle/StagesExchangeLab.astro';
+
+<ArticleMeta module="15" slug="stages-and-the-exchange-operator" minutes={12} lab="m15-shuffle/src/lib.rs" />
+
+When Goetz Graefe introduced the **Exchange** operator in Volcano (1990), he gave distributed query engines one of their cleanest abstractions: **encapsulate all parallelism, network I/O, and data redistribution inside a single operator**, so every other operator (`Scan`, `Filter`, `Project`, `HashJoin`, `HashAggregate`, `Sort`) can remain blissfully single-threaded and partition-local.
+
+Wherever the physical planner inserts an `Exchange` operator, the execution plan splits into **stages** (also called *fragments* in Trino/Impala/Doris).
+
+## How physical requirements trigger `Exchange` insertion
+
+Every physical operator declares two metadata contracts:
+1. **`requiredChildDistribution`**: What partitioning invariant its inputs must satisfy (e.g., `ClusteredDistribution(k)` for a hash join or final `GROUP BY`, `OrderedDistribution(ts)` for global `ORDER BY`, `SinglePartition` for global `LIMIT`, or `UnspecifiedDistribution` for `Filter`/`Project`).
+2. **`outputPartitioning`**: What partitioning invariant the operator's output already satisfies.
+
+During physical planning (for example, Spark's `EnsureRequirements` rule or DataFusion's `EnforceDistribution`), the planner walks the tree bottom-up. Whenever a child's `outputPartitioning` does **not** satisfy the parent's `requiredChildDistribution`, the planner inserts an `Exchange` operator between them.
+
+- **No Exchange needed (same stage, narrow dependency)**: `Scan -> Filter -> Project -> PartialAgg` all run inside a single fused pipeline (one stage) with zero network movement.
+- **Exchange inserted (stage boundary, wide dependency)**: `PartialAgg -> Exchange(hash(k)) -> FinalAgg` cuts the DAG into two stages.
+
+## Materialized stages vs. pipelined fragments
+
+Not all engines execute across an `Exchange` the same way:
+
+| Execution model | How stages communicate | Fault tolerance | Latency | Examples |
+|---|---|---|---|---|
+| **Stage-by-stage materialized (batch)** | Upstream stage writes full shuffle files to disk/remote storage; downstream stage starts only after upstream finishes | High: lost task retries only its own partition without restarting the query | Higher (stage barriers) | Apache Spark, MapReduce, Tez, Trino FTE |
+| **Pipelined streaming fragments** | Upstream fragments push in-memory record batches directly over TCP/gRPC into downstream fragments concurrently | Low: a single worker crash usually aborts and restarts the entire query | Lowest (sub-second interactive) | Classic Trino/Presto, Impala, StarRocks, ClickHouse |
+
+<StagesExchangeLab />
+
+## Eliminating unnecessary stages
+
+Because every `Exchange` adds serialization, network traffic, and (in batch engines) disk materialization, minimizing stage count is a primary optimization goal:
+- **Co-partitioned / bucketed tables**: If `orders` and `lineitem` are both already bucketed into 64 hash buckets on `orderkey`, `outputPartitioning` already satisfies `ClusteredDistribution(orderkey)`—**zero Exchanges**, single-stage join!
+- **Join-then-aggregate on the same key**: Joining on `customer_id` produces output already `HashPartitioned(customer_id)`, so a subsequent `GROUP BY customer_id` executes in the **exact same stage** with no second shuffle.
+
+## Self-check questions
+
+<details>
+<summary>1. What problem did Graefe's Volcano `Exchange` operator solve for parallel query engines?</summary>
+It isolated all inter-node networking, partitioning, and thread synchronization inside one dedicated operator, allowing every relational operator (`Filter`, `Join`, `Aggregate`) to execute partition-locally without distributed awareness.
+</details>
+
+<details>
+<summary>2. How does a physical planner decide whether to insert an `Exchange` between two operators?</summary>
+It checks whether the child operator's `outputPartitioning` satisfies the parent operator's `requiredChildDistribution`; an `Exchange` is inserted only when the requirement is not already met.
+</details>
+
+<details>
+<summary>3. Why does a join on `k` followed by `GROUP BY k` require only one shuffle instead of two?</summary>
+Because the join's output is already hash-partitioned on `k`, which satisfies the `ClusteredDistribution(k)` requirement of the downstream aggregation directly inside the same stage.
+</details>
+
+<details>
+<summary>4. What is the fundamental trade-off between materialized stages (Spark) and pipelined fragments (Trino)?</summary>
+Pipelined fragments minimize interactive latency by streaming batches over memory/network without disk barriers, whereas materialized stages provide fine-grained task-level fault recovery and enable adaptive re-planning at stage boundaries.
+</details>
+
+<details>
+<summary>5. Why does a `Filter` or `Project` never introduce a new stage boundary?</summary>
+Because they are row-local operators with `UnspecifiedDistribution` requirements; they preserve their input's partitioning and execute fused inside the current stage's pipeline.
+</details>
+
+## Further reading
+
+- Graefe, *Encapsulation of Parallelism in the Volcano Query Processing System*, SIGMOD 1990.
+- Apache Spark `EnsureRequirements` (`org.apache.spark.sql.execution.exchange.EnsureRequirements`).
+- Apache DataFusion `EnforceDistribution` physical optimizer rule.

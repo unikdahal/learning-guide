@@ -2,15 +2,68 @@
 title: "Estimating join cardinality"
 description: "Key-based estimation, the containment assumption, and error propagation through join trees."
 level: A
-status: planned
 module: "13"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="13" slug="estimating-join-cardinality" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import JoinCardinalityLab from '@components/visuals/cbo/JoinCardinalityLab.astro';
+
+<ArticleMeta module="13" slug="estimating-join-cardinality" minutes={12} lab="m13-cbo/src/lib.rs" />
+
+Single-table filter estimation is only the warm-up. The real challenge in a Cost-Based Optimizer is estimating the output row count of a **join** $L \bowtie_{L.a = R.b} R$, and then feeding that estimate into the *next* join above it—five, ten, or fifteen levels deep!
+
+## The classic containment formula
+
+Suppose `orders` ($|L| = 1{,}000{,}000$, $\text{NDV}(L.a) = 10{,}000$) joins `customers` ($|R| = 200{,}000$, $\text{NDV}(R.b) = 50{,}000$). Under the **containment of value sets** assumption (every key in the smaller distinct set exists in the larger distinct set) and uniform key distribution:
+
+$$|L \bowtie_{L.a = R.b} R| \approx \frac{|L| \cdot |R|}{\max(\text{NDV}(L.a),\; \text{NDV}(R.b))}$$
+
+Why $\max$ and not $\min$? Pick any row in $L$: its key $k$ matches a specific row in $R$ with probability $1 / \text{NDV}(R.b)$ if $\text{NDV}(L.a) \le \text{NDV}(R.b)$ (every key of $L$ is contained in $R$'s key domain). Multiplying by $|L| \cdot |R|$ gives $|L| \cdot |R| / \text{NDV}(R.b)$. By symmetry when $\text{NDV}(L.a) > \text{NDV}(R.b)$, dividing by $\max(\text{NDV}(L.a), \text{NDV}(R.b))$ handles both cases cleanly!
+
+- **Foreign-key → Primary-key sanity check**: If $R.b$ is a primary key ($\text{NDV}(R.b) = |R|$) and every $L.a$ references $R.b$, then $\max(\text{NDV}(L.a), |R|) = |R|$, so the formula collapses to $|L| \cdot |R| / |R| = |L|$—exact!
+
+<JoinCardinalityLab />
+
+## Why errors explode exponentially in deep join trees
+
+Ioannidis & Christodoulakis (1991) proved a sobering theorem: **estimation errors propagate exponentially** with the number of joins!
+1. **Lost histograms after the first join**: Base tables have histograms and MCV lists, but the *intermediate result* of $A \bowtie B$ has no precomputed histogram—only a rough scalar row count and heuristic NDV (`min(NDV(A), NDV(B))`).
+2. **Broken containment after filters**: If you filter `customers` to `country = 'IN'` and `orders` to `currency = 'EUR'`, their key sets may barely overlap—violating containment so the true join emits 100 rows while the optimizer predicts 500,000!
+3. **Skewed MCV-to-MCV collisions**: If both sides have a hot key (`'UNKNOWN'` at 10% of rows), the true Cartesian product on that single key explodes 100× above the uniform formula unless the optimizer explicitly matches MCV lists across both sides.
+
+## Check your understanding
+
+<details>
+<summary>1. What does the containment-of-value-sets assumption mean in the join cardinality formula?</summary>
+It assumes that the smaller set of distinct join keys is a subset of the larger set of distinct join keys (e.g., every foreign key in `orders` appears among the primary keys of `customers`).
+</details>
+
+<details>
+<summary>2. Why does the formula divide by `max(NDV(L), NDV(R))` instead of `min(NDV(L), NDV(R))`?</summary>
+Because under containment, each row from the smaller-NDV side has probability `1 / max(NDV)` of matching any given row on the larger-NDV side; dividing by `min(NDV)` would wrongly overestimate matches when one table only covers a fraction of the other's key space.
+</details>
+
+<details>
+<summary>3. When does the formula `|L| * |R| / max(NDV(L), NDV(R))` severely OVERESTIMATE join size?</summary>
+When filters on `L` and `R` select nearly disjoint key ranges (e.g., `orders` from 2026 joined with `customers` who churned in 2020), violating the containment assumption.
+</details>
+
+<details>
+<summary>4. When does the uniform join formula severely UNDERESTIMATE join size?</summary>
+When both tables have matching heavy-hitter (skewed) keys—such as 10% of both tables sharing `key = 0`—causing a massive local many-to-many blowup that uniform `1 / NDV` completely misses.
+</details>
+
+<details>
+<summary>5. Why do join cardinality errors grow so much faster at depth 5 than at depth 1?</summary>
+Because intermediate join outputs lack fresh histograms and exact distinct counts, so each level's estimation error multiplies into the next level's inputs—compounding exponentially.
+</details>
+
+## Further reading
+
+- Yannis E. Ioannidis and Stavros Christodoulakis, *On the Propagation of Errors in the Size of Join Results* (SIGMOD, 1991).
+- PostgreSQL Source Code, `eqjoinsel_inner` (`src/backend/utils/adt/selfuncs.c`) — MCV-to-MCV join matching.
+- Guy Lohman, *Is Query Optimization a "Solved" Problem?* (ACM SIGMOD Blog, 2014).

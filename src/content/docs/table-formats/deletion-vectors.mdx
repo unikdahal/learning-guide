@@ -2,15 +2,72 @@
 title: "Deletion vectors"
 description: "Bitmap-based deletes in Delta and Iceberg v3, and why they replace position delete files."
 level: A
-status: planned
 module: "18"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="18" slug="deletion-vectors" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DeletionVectorLab from '../../../components/visuals/table-formats/DeletionVectorLab.astro';
+
+<ArticleMeta module="18" slug="deletion-vectors" minutes={18} lab="m18-table-formats/src/lib.rs" />
+
+Iceberg v2 position delete files solved immutable-storage updates, but they suffered from two structural bottlenecks at scale. First, a single data file could accumulate dozens of separate position delete Parquet files across successive `DELETE` or `MERGE` commits, forcing readers to open, decompress, and merge multiple delete files for every data file. Second, storing the full `file_path` string repeatedly—even with Parquet dictionary encoding—added metadata bloat and decoding overhead.
+
+**Deletion Vectors (DVs)**, pioneered in Delta Lake and standardized in **Iceberg v3** (stored inside Puffin binary blobs), replace Parquet position delete files with compact **64-bit Roaring Bitmaps** mapped 1-to-1 to each data file.
+
+### Why Roaring Bitmaps win on both space and CPU
+
+A 64-bit Roaring Bitmap splits row indices into 16-bit chunks and picks the most compact container per 65,536-row block: a sorted `u16` array for sparse deletes, a fixed 8 KB bitset for dense deletes, or run-length intervals for contiguous deleted ranges. The result is dramatic:
+
+- **1-to-1 invariant**: In Iceberg v3 and Delta Lake, each data file has **at most one** active Deletion Vector at any snapshot. When a second delete hits the same file, the writer merges the tiny bitmaps in memory and writes a single replacement DV blob.
+- **Sub-nanosecond vectorized filtering**: Instead of decoding Parquet pages and running a sorted merge, a native engine loads the Roaring Bitmap into L1/L2 cache and converts it directly into an Arrow boolean selection mask (or skips entire Parquet pages whose row range is 100% set in the bitmap).
+- **Compact storage**: 50,000 scattered deletes occupy roughly 60–100 KB in a Roaring Bitmap, and multiple data files' DVs can be packed into a single shared Puffin/bin file with byte-range offsets recorded in the manifest/log.
+
+```text
+Manifest Entry (Iceberg v3):
+  data_file: s3://bucket/data/part-0042.parquet
+  dv_blob:   s3://bucket/data/dv-991.puffin [offset=4096, length=1840, cardinality=1420]
+```
+
+<DeletionVectorLab />
+
+## Check your understanding
+
+<details>
+<summary>What invariant makes Deletion Vectors much simpler for readers than Iceberg v2 position delete files?</summary>
+
+At most one active Deletion Vector exists per data file in any snapshot, eliminating multi-file delete merging at read time.
+</details>
+
+<details>
+<summary>What data structure underpins Deletion Vectors in both Delta Lake and Iceberg v3?</summary>
+
+64-bit Roaring Bitmaps, which adaptively store sparse arrays, dense bitsets, or runs per 65,536-row chunk.
+</details>
+
+<details>
+<summary>How do Deletion Vectors avoid creating thousands of tiny object-store files when many data files have deletes?</summary>
+
+Multiple Deletion Vectors are packed into a single shared binary file (a Puffin file in Iceberg v3), and each manifest entry records the exact byte offset and length.
+</details>
+
+<details>
+<summary>How can a vectorized Parquet reader exploit a Deletion Vector beyond row-by-row masking?</summary>
+
+If a Parquet page's entire row-index range is marked deleted in the bitmap, the reader can skip decoding that page entirely.
+</details>
+
+<details>
+<summary>What happens when a second DELETE statement removes more rows from a data file that already has a Deletion Vector?</summary>
+
+The writer reads the existing compact bitmap, computes the bitwise OR with the newly deleted positions, and writes a single updated Deletion Vector.
+</details>
+
+## Further reading
+
+- Apache Iceberg v3 Specification: Deletion Vectors in Puffin Files
+- Delta Lake Protocol: Deletion Vectors Specification
+- Daniel Lemire et al., Roaring Bitmaps: Implementation of an Optimized Software Library

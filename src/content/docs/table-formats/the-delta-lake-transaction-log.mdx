@@ -2,15 +2,80 @@
 title: "The Delta Lake transaction log"
 description: "JSON log entries, checkpoints, and how readers reconstruct table state."
 level: I
-status: planned
 module: "18"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="18" slug="the-delta-lake-transaction-log" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DeltaLogLab from '../../../components/visuals/table-formats/DeltaLogLab.astro';
+
+<ArticleMeta module="18" slug="the-delta-lake-transaction-log" minutes={18} lab="m18-table-formats/src/lib.rs" />
+
+While Apache Iceberg organizes table state as a 3-tier tree rooted at a catalog pointer, **Delta Lake** models table state as an ordered, append-only **Write-Ahead Log (WAL)** stored right next to the data files inside the `_delta_log/` directory.
+
+### Log entries and actions
+
+Every atomic commit writes a zero-padded 20-digit JSON file (`00000000000000000000.json`, `00000000000000000001.json`, ...) containing newline-delimited JSON **actions**:
+
+- `protocol`: Minimum reader/writer protocol versions and enabled table features (such as `deletionVectors` or `columnMapping`).
+- `metaData`: Table schema, partition columns, and configuration properties.
+- `add`: Adds a Parquet data file path, size, partition values, and per-column min/max `stats` JSON.
+- `remove`: Logically tombstones a data file (with a deletion timestamp for `VACUUM` retention).
+- `commitInfo`: Audit metadata (operation type, user, timestamp, read version).
+
+```json
+{"add":{"path":"part-0001.parquet","size":134217728,"modificationTime":1760000000000,"dataChange":true,"stats":"{"numRecords":1200000,"minValues":{"ts":"2026-01-01"},"maxValues":{"ts":"2026-01-02"}}"}}
+```
+
+### Checkpoints and V2 multi-part checkpoints
+
+Replaying 50,000 individual JSON files on every query would destroy planning latency. By default, every **10 commits** (configurable via `delta.checkpointInterval`), Delta writes a **Parquet checkpoint** (`00000000000000000010.checkpoint.parquet`) that materializes the reconciled set of active `add` actions and writes a small `_last_checkpoint` pointer file.
+
+To reconstruct table state at the latest version, a reader:
+1. Reads `_last_checkpoint` to locate the latest checkpoint version $C$.
+2. Lists `_delta_log/` starting strictly after $C$ to find incremental JSON files $C+1 \dots N$.
+3. Reconciles the Parquet checkpoint with the small tail of JSON files (applying `remove` tombstones against earlier `add` entries) to produce the exact active file list and column statistics.
+
+For massive tables with millions of files, **Delta V2 Checkpoints** split checkpoints into sidecar Parquet files so writers and readers can parallelize log reconstruction.
+
+<DeltaLogLab />
+
+## Check your understanding
+
+<details>
+<summary>How does Delta Lake guarantee atomic version ordering in `_delta_log/`?</summary>
+
+Writers create the next sequential 20-digit JSON file (`N+1.json`) using atomic put-if-absent semantics (or a coordinating DynamoDB/catalog log store on object stores without conditional put).
+</details>
+
+<details>
+<summary>What is the purpose of `_last_checkpoint`?</summary>
+
+It acts as a fast hint telling readers the highest checkpoint version so they do not need to list the entire `_delta_log/` directory from version 0.
+</details>
+
+<details>
+<summary>How does a reader reconcile an `add` action in a checkpoint with a `remove` action in a subsequent JSON commit?</summary>
+
+By grouping actions by file path and keeping only files whose latest action up to the target snapshot version is `add`.
+</details>
+
+<details>
+<summary>Why are Delta checkpoints written in Parquet instead of JSON?</summary>
+
+Parquet checkpoints compress file paths and column statistics tightly and allow engines to push partition and min/max filters directly into checkpoint scanning.
+</details>
+
+<details>
+<summary>What is the structural trade-off between Iceberg's manifest tree and Delta's flat log + checkpoints?</summary>
+
+Delta's log is simpler to inspect and stream incrementally, while Iceberg's hierarchical manifest list prunes whole groups of manifests without scanning a unified checkpoint.
+</details>
+
+## Further reading
+
+- Michael Armbrust et al., Delta Lake: High-Performance ACID Table Storage over Cloud Object Stores (VLDB 2020)
+- Delta Lake Transaction Log Protocol Specification

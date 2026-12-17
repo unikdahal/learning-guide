@@ -2,15 +2,76 @@
 title: "The Apache Iceberg metadata tree"
 description: "Metadata files, manifest lists, manifests and data files, and how a reader walks them."
 level: I
-status: planned
 module: "18"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="18" slug="the-apache-iceberg-metadata-tree" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import IcebergTreeLab from '../../../components/visuals/table-formats/IcebergTreeLab.astro';
+
+<ArticleMeta module="18" slug="the-apache-iceberg-metadata-tree" minutes={12} lab="m18-table-formats/src/lib.rs" />
+
+Apache Iceberg achieves $O(\log N)$-style metadata planning across millions of Parquet files using a **three-tier immutable metadata tree** rooted in a single atomic catalog pointer. Because every file in the tree is write-once immutable, readers never acquire locks and commits never overwrite existing metadata in place.
+
+## The four layers from Catalog to Data Files
+
+1. **Catalog Pointer (Atomic Root)**:
+   - A catalog (REST Catalog, Nessie, Polaris, AWS Glue, Hive Metastore, or JDBC) stores **one single pointer** per table: `current-metadata-location -> s3://bucket/db/orders/metadata/v42.metadata.json`.
+   - Committing a new transaction is a **single Compare-And-Swap (CAS)** updating that pointer from `v42` to `v43`!
+2. **Table Metadata File (`v42.metadata.json`)**:
+   - A small JSON document containing the table's UUID, schema history (with integer Field IDs), partition specs, sort orders, and the list of **Snapshots**—each pointing to one **Manifest List** Avro file.
+3. **Manifest List (`snap-88123-...avro`) — 1 per Snapshot**:
+   - An Avro file containing **one row per Manifest File** belonging to that snapshot, along with **partition-level summary bounds** (`lower_bound`, `upper_bound`, `contains_null`) for each manifest!
+   - A reader evaluates partition predicates against this single tiny file first, **skipping 80%–99% of manifest files without ever opening them**.
+4. **Manifest Files (`m-01.avro`, `m-02.avro`, ...) — Lists of Data/Delete Files**:
+   - Each manifest is an Avro file listing hundreds to thousands of Parquet/ORC data files (or delete files), storing each file's exact URI, partition tuple, record count, file size, and **per-column `lower_bounds`, `upper_bounds`, `null_value_counts`, and `value_counts`**.
+   - Surviving manifests are read in parallel to prune individual Parquet files *before* issuing a single Parquet footer `GET` request!
+
+<IcebergTreeLab />
+
+## How a commit adds data without rewriting the whole tree
+
+Suppose an hourly job appends 10 new Parquet files to a 500,000-file Iceberg table:
+1. Write the 10 new Parquet data files to S3.
+2. Write **1 new small Manifest File** listing just those 10 files (reusing all existing manifest files untouched!).
+3. Write **1 new Manifest List** referencing all existing manifests + the 1 new manifest.
+4. Write `v43.metadata.json` pointing to the new Snapshot and Manifest List.
+5. Perform a **single atomic CAS** in the Catalog from `v42` -> `v43`.
+
+If another writer raced and committed `v43` first, the CAS fails cleanly—the losing writer simply reads `v43`, checks for conflicts (optimistic concurrency control), writes a fresh Manifest List + `v44.metadata.json` without re-writing the 10 Parquet data files, and retries the CAS!
+
+## Self-check questions
+
+<details>
+<summary>1. What makes an Apache Iceberg commit atomic across 10,000 newly written Parquet files?</summary>
+The commit prepares all data files, manifests, manifest list, and new `metadata.json` out-of-band, then atomically swaps the single `current-metadata-location` pointer in the Catalog via Compare-And-Swap (CAS).
+</details>
+
+<details>
+<summary>2. Why does Iceberg separate the Manifest List from individual Manifest Files instead of storing every data file in one giant JSON file?</summary>
+Splitting file listings into multiple Manifest Files lets incremental commits reuse unchanged manifests (structural sharing) and lets readers prune entire manifests via partition summaries in the Manifest List before reading file-level entries.
+</details>
+
+<details>
+<summary>3. Why are Manifest Lists and Manifest Files encoded in Apache Avro rather than JSON?</summary>
+Avro is a compact, splittable binary format with schema support that parses orders of magnitude faster than JSON and supports efficient parallel reading across hundreds of thousands of file entries.
+</details>
+
+<details>
+<summary>4. What happens during optimistic concurrency control (OCC) when two append-only jobs race to commit to the same Iceberg table?</summary>
+The second job's Catalog CAS fails because the pointer already moved to `v43`; it validates that the concurrent append does not conflict, writes a new Manifest List combining both commits' manifests (reusing its already-written Parquet files), and retries CAS to `v44`.
+</details>
+
+<details>
+<summary>5. Why do frequent 1-minute streaming commits eventually degrade Iceberg planning latency unless compacted?</summary>
+Each tiny commit adds a new small manifest file; after thousands of commits, the Manifest List points to thousands of tiny manifests that must be opened and merged—which is why Iceberg provides `rewrite_manifests` maintenance jobs to compact them.
+</details>
+
+## Further reading
+
+- Apache Iceberg Table Format V2/V3 Specification (`metadata.json`, Manifest Lists, Manifests).
+- `lab/crates/m18-table-formats/src/lib.rs` (`prune_manifest_tree` implementation).
+- Iceberg REST Catalog OpenAPI specification (atomic multi-table commits).

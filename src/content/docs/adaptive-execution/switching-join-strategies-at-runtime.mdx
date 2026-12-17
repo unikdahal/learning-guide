@@ -2,15 +2,71 @@
 title: "Switching join strategies at runtime"
 description: "Converting sort-merge joins to broadcast joins when one side turns out small."
 level: A
-status: planned
 module: "14"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="14" slug="switching-join-strategies-at-runtime" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import RuntimeJoinSwitchLab from '../../../components/visuals/adaptive/RuntimeJoinSwitchLab.astro';
+
+<ArticleMeta module="14" slug="switching-join-strategies-at-runtime" minutes={12} lab="m14-adaptive/src/lib.rs" />
+
+One of the highest-impact decisions in distributed SQL is choosing between a **broadcast hash join (BHJ)** and a **sort-merge join (SMJ)** (or shuffled hash join). At compile time, the optimizer often plays it safe: if a dimension table is 500 MB on disk and has a selective filter `region = 'APAC' AND active = true` whose combined selectivity is uncertain, the optimizer conservatively plans a sort-merge join—forcing both the filtered dimension table **and** a 200 GB fact table to shuffle across the network and sort by join key.
+
+At runtime, once the dimension table's map stage finishes, the driver discovers the filtered output is actually **4 MB**. Switching from sort-merge join to broadcast hash join at that boundary eliminates the sort on both sides and avoids network-shuffling the 200 GB fact table.
+
+## How runtime join switching executes
+
+When `DemoteBroadcastHashJoin` or `DynamicJoinSelection` runs after a leaf stage completes:
+
+1. **Check exact materialized size**: If a completed `ShuffleQueryStageExec` has `sizeInBytes` at or below `spark.sql.autoBroadcastJoinThreshold` (default 10 MB, often tuned to 64–128 MB), the driver marks that side as broadcast-eligible.
+2. **Collect and broadcast**: The driver collects the small stage's shuffle blocks into a `HashedRelation` and broadcasts it to all executors.
+3. **Avoid network shuffle on the large probe side**:
+   - If the probe side's shuffle stage has **not yet started**, AQE removes its `ShuffleExchange` entirely, so the probe side scans straight from storage into the broadcast hash join.
+   - If the probe side's shuffle stage **already finished** (because both leaf stages ran in parallel), AQE replaces the network shuffle read with a **local shuffle reader** (`OptimizeShuffleWithLocalRead`): each executor reads only the shuffle files already sitting on its own local disk, avoiding all cross-node network traffic and eliminating the expensive external sort!
+
+<RuntimeJoinSwitchLab />
+
+## Handling the reverse failure: demoting a bad broadcast
+
+What if the static optimizer was *too optimistic* and planned a broadcast join for a table that actually turns out to be 800 MB? If a broadcast build exceeds the memory budget, executors OOM or the driver crashes with `OutOfMemoryError`.
+
+Engines defend against this in two ways:
+- **Runtime size guard**: Before broadcasting, if the materialized stage exceeds the broadcast threshold or has a high fraction of empty/skewed buckets, AQE demotes the join back to a **shuffled hash join** or **sort-merge join**.
+- **Fallback to shuffled hash join**: When the build side is slightly above the broadcast threshold (say 50 MB total across 50 partitions = 1 MB per partition) and much smaller than the probe side, switching to a **shuffled hash join** still beats sort-merge join by avoiding sorting the huge probe side.
+
+## Self-check questions
+
+<details>
+<summary>1. What happens to the large probe side if its shuffle map stage already completed before AQE switched the join to broadcast?</summary>
+AQE wraps the completed probe stage in a local shuffle reader so each executor reads only its own local shuffle files without any cross-node network transfer or sorting.
+</details>
+
+<details>
+<summary>2. Why can a small shuffle stage still be unsafe to broadcast at runtime?</summary>
+Because serialized shuffle bytes (often LZ4/Zstd compressed) can expand $3\times$ to $8\times$ when deserialized into an in-memory `HashedRelation` hash table with Java/Rust object and pointer overhead.
+</details>
+
+<details>
+<summary>3. Which join types restrict which side can be chosen as the broadcast build side?</summary>
+A left outer, left semi, or left anti join can only broadcast the right side; a right outer join can only broadcast the left side; a full outer join cannot use a broadcast hash join at all.
+</details>
+
+<details>
+<summary>4. When is switching to a shuffled hash join better than keeping a sort-merge join?</summary>
+When the build side is too large to broadcast to every executor, yet each individual partition's build slice fits comfortably in executor memory and is much smaller than the probe side—eliminating sorting on both inputs.
+</details>
+
+<details>
+<summary>5. Why does runtime join switching often cascade into further optimizations?</summary>
+Removing the sort-merge join eliminates the sort requirement and can also trigger Dynamic Partition Pruning (DPP) or runtime Bloom filters once the small broadcast side is materialized.
+</details>
+
+## Further reading
+
+- Apache Spark `DynamicJoinSelection` and `OptimizeShuffleWithLocalRead` rules.
+- DuckDB and Velox adaptive join build-side switching discussions.
+- Graefe, *Executing Hash Joins in Modern Analytical Engines*, Foundations and Trends in Databases.

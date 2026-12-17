@@ -2,15 +2,67 @@
 title: "Choosing join algorithms and distribution"
 description: "Hash vs merge vs nested loop, broadcast vs shuffle, and the costs that drive the choice."
 level: A
-status: planned
 module: "13"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="13" slug="choosing-join-algorithms-and-distribution" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import JoinAlgoDistLab from '@components/visuals/cbo/JoinAlgoDistLab.astro';
+
+<ArticleMeta module="13" slug="choosing-join-algorithms-and-distribution" minutes={12} lab="m13-cbo/src/lib.rs" />
+
+Choosing the join *order* is only half the battle. For every join $L \bowtie R$, the physical optimizer must make **two coupled decisions**:
+1. **Local Join Algorithm**: Hash Join vs. Sort-Merge Join vs. (Index) Nested-Loop Join.
+2. **Distributed Data Movement**: Broadcast (replicate small side) vs. Hash-Shuffle (repartition both sides) vs. Co-located (zero shuffle!).
+
+## Local join algorithm decision matrix
+
+- **Hash Join (the analytical default)**: $O(|L| + |R|)$ CPU, zero sort required, excels on unsorted equi-joins whenever the smaller build side fits in RAM (or spills cleanly in partitioned Grace/Hybrid mode).
+- **Sort-Merge Join**: $O(|L| \log |L| + |R| \log |R|)$ if unsorted, **$O(|L| + |R|)$ streaming with $O(1)$ memory** if both inputs are already sorted (or if downstream `ORDER BY`/`Window` needs that exact sort order anyway!). Also degrades gracefully under extreme memory pressure without random hash-table cache misses.
+- **Nested-Loop Join / Index NLJ**: Mandatory for non-equi joins (`a.ts BETWEEN b.start AND b.end`) when no range-join specialization exists, or unbeatable for OLTP point lookups when the outer side has 5 rows and the inner side has a B-tree index on the join key.
+
+## Distributed movement: Broadcast vs. Shuffle vs. Co-located
+
+Suppose a cluster has $P$ worker nodes, $|S|$ is the smaller side (say, 32 MB), and $|L|$ is the larger side (4,096 MB):
+- **Co-located (0 MB network)**: Both tables are *already* hash-partitioned (bucketed) on the join key with the same partition count—zero network traffic!
+- **Broadcast Hash Join ($P \cdot |S|$ network)**: Sends a full copy of $S$ to all $P$ nodes ($8 \times 32 = 256\text{ MB}$), and **never moves a single byte of the 4,096 MB large table $L$!**
+  - *Constraint*: $|S|$ must fit comfortably inside each worker's memory cap (e.g., `spark.sql.autoBroadcastJoinThreshold`, typically 10–64 MB), and broadcast is **illegal** for the preserved side of an outer join (you cannot broadcast the *left* side of a `LEFT OUTER JOIN` without duplicating unmatched left rows across all $P$ workers!).
+- **Shuffle / Repartition Join ($|S| + |L|$ network)**: Hash-partitions *both* tables by join key across the network ($32 + 4096 = 4,128\text{ MB}$), scaling smoothly to arbitrary multi-terabyte joins.
+
+<JoinAlgoDistLab />
+
+## Check your understanding
+
+<details>
+<summary>1. Why does Broadcast Hash Join beat Shuffle Hash Join when joining a 32 MB dimension table with a 4 GB fact table on 8 nodes?</summary>
+Broadcast moves `8 × 32 MB = 256 MB` over the network and leaves the 4 GB fact table completely local, whereas a shuffle join has to serialize and transmit `4,128 MB` across the network (16× more traffic).
+</details>
+
+<details>
+<summary>2. Why can't you broadcast the LEFT (preserved) side of a `LEFT OUTER JOIN` across $P$ workers?</summary>
+Each worker only sees a $1/P$ slice of the right table; if an unmatched left row is broadcast to all $P$ workers, every worker thinks it has zero matches and emits a NULL-padded duplicate—producing $P$ copies instead of 1!
+</details>
+
+<details>
+<summary>3. When can a Sort-Merge Join beat a Hash Join even on an analytical equi-join?</summary>
+When both inputs are already sorted on the join key (from bucketed/sorted storage or an upstream join), when a downstream `ORDER BY`/`GROUP BY`/`WINDOW` requires that exact sort order, or when both inputs are huge and memory is very tight.
+</details>
+
+<details>
+<summary>4. How does storage-level bucketing (co-located partitioning) eliminate network shuffle completely?</summary>
+When both tables are pre-partitioned on disk by the exact same hash function and bucket count on the join key, matching keys already reside on the same worker node, letting the join run purely locally with zero network exchange.
+</details>
+
+<details>
+<summary>5. What happens if the optimizer broadcasts a table that was estimated at 8 MB but actually contains 2 GB?</summary>
+Every worker node simultaneously allocates a 2 GB broadcast hash table in memory, causing cluster-wide OOM crashes or driver bottlenecks—which is why engines like Spark AQE enforce runtime broadcast thresholds.
+</details>
+
+## Further reading
+
+- Apache Spark SQL, *Join Strategy Hints & Broadcast vs. Sort-Merge Join Selection*.
+- Trino Documentation, *Distributed Join Types (`PARTITIONED` vs. `BROADCAST`)*.
+- Donovan A. Schneider and David J. DeWitt, *A Performance Evaluation of Four Parallel Join Algorithms in a Shared-Nothing Multiprocessor Environment* (SIGMOD, 1989).

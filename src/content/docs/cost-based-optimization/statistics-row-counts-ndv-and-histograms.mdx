@@ -2,15 +2,67 @@
 title: "Statistics: row counts, NDV and histograms"
 description: "What engines collect, how, and how stale statistics hurt."
 level: I
-status: planned
 module: "13"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 2
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="13" slug="statistics-row-counts-ndv-and-histograms" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import StatsHistogramLab from '@components/visuals/cbo/StatsHistogramLab.astro';
+
+<ArticleMeta module="13" slug="statistics-row-counts-ndv-and-histograms" minutes={12} lab="m13-cbo/src/lib.rs" />
+
+A cost-based optimizer never reads the entire table during planning—planning must finish in milliseconds! Instead, it relies on compact **catalog statistics** collected ahead of time (`ANALYZE TABLE`, Iceberg manifest/Puffin stats, or Parquet file footers).
+
+## What statistics engines store per column
+
+1. **Table row count ($|T|$) and byte width**: Baseline size for scan I/O and memory footprint.
+2. **Null fraction (`null_frac`)**: Fraction of rows that are `NULL` (critical because `NULL` never matches `=` or `>` predicates and skips join probes).
+3. **Number of Distinct Values (`NDV`)**: Tells the planner how selective `col = literal` is and how large a `GROUP BY col` hash table will grow.
+4. **Min / Max bounds**: Enables range interpolation and Parquet row-group pruning.
+5. **Most Common Values (MCVs) + Histograms**:
+   - **Equi-width histogram**: Divides `[min, max]` into equal value-range intervals. Fast to build, but terrible on skewed data (99% of rows land in one giant bucket!).
+   - **Equi-depth (equi-height) histogram**: Places bucket boundaries at quantiles so **every bucket holds roughly the same number of rows** ($|T| / B$). Gives high resolution where data is dense!
+   - **MCV + Equi-depth (PostgreSQL / Oracle / SQL Server)**: Extracts the top $K$ heaviest values into an exact `(value, frequency)` list first, then builds an equi-depth histogram over the remaining tail—accurately modeling both Zipfian hot keys and smooth range queries.
+
+<StatsHistogramLab />
+
+## How stale statistics destroy query plans
+
+Suppose a daily `events` table was last analyzed when `max(event_date) = '2026-12-01'`. Today is `2026-12-18`, and an analyst queries `WHERE event_date >= '2026-12-17'`:
+- The optimizer compares `'2026-12-17'` against the stale histogram `max = '2026-12-01'`, concludes **0 or 1 row will match** (the classic *ascending-key out-of-bounds problem*), and picks a nested-loop join or tiny broadcast join—crashing or slowing down by 500× when 10 million actual rows arrive!
+
+## Check your understanding
+
+<details>
+<summary>1. Why do equi-depth histograms outperform equi-width histograms on skewed analytical columns?</summary>
+Equi-depth histograms adjust bucket boundaries so each bucket holds the same number of rows, giving fine-grained resolution in dense regions instead of dumping 95% of rows into a single wide bucket.
+</details>
+
+<details>
+<summary>2. Why does PostgreSQL store a separate Most Common Values (MCV) list alongside an equi-depth histogram?</summary>
+Heavy-hitter values (like `status = 'COMPLETED'` at 85% of rows) skew bucket interpolation; recording exact frequencies for the top MCVs lets the optimizer answer equality predicates on hot keys with near-zero error while keeping the histogram smooth for the remaining tail.
+</details>
+
+<details>
+<summary>3. What is the "ascending-key problem" with stale statistics?</summary>
+On append-only timestamp or auto-increment ID columns, newly inserted rows fall strictly above the stale histogram's `max` bound—causing the optimizer to estimate ~1 row for queries targeting "today's data" and pick disastrous plans.
+</details>
+
+<details>
+<summary>4. How do databases collect statistics on multi-terabyte tables without scanning every single row?</summary>
+By reading a bounded random sample of blocks/pages (e.g., PostgreSQL's `default_statistics_target` block sampling, reservoir sampling) or aggregating incremental column statistics from Parquet/Iceberg file footers and Puffin sketch files.
+</details>
+
+<details>
+<summary>5. Why is `null_frac` tracked separately from `NDV`?</summary>
+Because `NULL` fails standard equality/range predicates (`col = x`, `col > x`) and inner-join keys; knowing that 70% of a column is `NULL` immediately shrinks estimated non-null rows by 3.3×.
+</details>
+
+## Further reading
+
+- Yannis Ioannidis, *The History of Histograms (abridged)* (VLDB, 2003).
+- PostgreSQL Documentation, *Row Estimation Examples (`pg_stats`, `most_common_vals`, `histogram_bounds`)*.
+- Apache Iceberg Specification, *Puffin Format & Table Statistics*.

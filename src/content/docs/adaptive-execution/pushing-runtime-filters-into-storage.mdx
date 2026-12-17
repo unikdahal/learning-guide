@@ -2,15 +2,74 @@
 title: "Pushing runtime filters into storage"
 description: "Using runtime filters for file, row-group and page pruning, not just row filtering."
 level: A
-status: planned
 module: "14"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="14" slug="pushing-runtime-filters-into-storage" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import StoragePushdownRfLab from '../../../components/visuals/adaptive/StoragePushdownRfLab.astro';
+
+<ArticleMeta module="14" slug="pushing-runtime-filters-into-storage" minutes={12} lab="m14-adaptive/src/lib.rs" />
+
+Applying a runtime filter right above the table scan saves join CPU and shuffle traffic, but the engine still has to **read and decompress** the probe table from object storage or NVMe first. The real 10x–100x leap happens when the runtime filter is pushed **all the way into the storage reader** so entire files, row groups, and column pages are never fetched across the network at all.
+
+## The four-level storage pruning hierarchy
+
+Modern columnar formats (Parquet, ORC, Vortex) and table formats (Iceberg, Delta Lake) expose metadata at four nested granularities. A runtime filter can short-circuit work at every level:
+
+1. **File-level pruning (Table metadata / Iceberg manifests)**: Iceberg manifest files store per-file `lower_bounds` and `upper_bounds` for every column. Comparing a runtime min/max or IN-list filter against manifest bounds skips entire Parquet files before opening a single HTTP connection to S3/GCS/ADLS.
+2. **Row-group pruning (Parquet footer zone maps & Bloom filters)**: After reading a Parquet file's footer, the reader checks each row group's `ColumnChunk` min/max statistics—and, if present, its Parquet Bloom filter page—against the runtime filter. Non-overlapping row groups are skipped completely (zero column-chunk `GET` range requests).
+3. **Page-level pruning (Column Index & Offset Index)**: Parquet v2 `ColumnIndex` stores per-page min/max statistics inside a row group. Even if a row group overlaps the runtime filter, the reader can skip individual 64 KB–1 MB pages whose min/max range misses the filter, avoiding decompression and decoding of those pages.
+4. **Dictionary & row-level late materialization**: For surviving pages, the reader evaluates the runtime filter on the dictionary page or decoded key column first, and **only fetches and decodes payload columns** for rows that actually survive.
+
+```rust
+// Excerpt from lab/crates/m14-adaptive/src/lib.rs
+pub fn overlaps_row_group(&self, rg_min: i64, rg_max: i64) -> bool {
+    self.count > 0 && rg_max >= self.min && rg_min <= self.max
+}
+```
+
+<StoragePushdownRfLab />
+
+## Why physical data clustering dictates pushdown payoff
+
+Storage pushdown only skips files and row groups when keys are **clustered or correlated with storage order**.
+
+- **Best case (sorted / Z-ordered / time-partitioned join keys)**: Each row group covers a narrow disjoint key interval (e.g., `order_date` or `customer_id` clustered). A 5% runtime filter skips ~95% of row groups and cuts object-storage I/O by 20x.
+- **Worst case (randomly distributed UUIDs or hash-scattered keys)**: Every row group's `[min, max]` spans the entire key domain, so min/max pruning skips **0%** of row groups. In that scenario, only **Parquet Bloom filter pages** (for point-key lookups) or **dictionary / row-level late materialization** can save decoding and downstream compute.
+
+## Self-check questions
+
+<details>
+<summary>1. What is the difference between row-level runtime filtering and row-group runtime pruning?</summary>
+Row-level filtering still reads and decompresses the key column from storage before dropping rows in memory; row-group pruning uses footer min/max statistics or Parquet Bloom filters to skip reading the entire row group's bytes from storage.
+</details>
+
+<details>
+<summary>2. Why does pushing a runtime min/max filter into Parquet fail to skip row groups on random UUID join keys?</summary>
+Because random UUIDs are uniformly scattered across every row group, making every row group's `[min, max]` interval span nearly the full 128-bit domain and overlap almost any runtime min/max bound.
+</details>
+
+<details>
+<summary>3. How does Parquet's `ColumnIndex` improve runtime filter pushdown inside a surviving row group?</summary>
+It stores per-page min/max bounds so the reader can skip non-overlapping data pages inside a row group and avoid decompressing and decoding them, even when the enclosing row group overlaps.
+</details>
+
+<details>
+<summary>4. Why must file-level pruning happen on the coordinator or split planner rather than inside worker scan tasks?</summary>
+Pruning at split-planning time using Iceberg/Delta manifest bounds avoids even creating and scheduling scan tasks for non-matching files, saving both scheduler overhead and footer-read RPCs.
+</details>
+
+<details>
+<summary>5. What happens to payload columns (like large JSON or text columns) when a runtime filter only prunes at the row level?</summary>
+With late materialization, the scanner evaluates the runtime filter on the join-key column first and only issues range reads and decompression for payload column chunks/pages that contain at least one surviving row.
+</details>
+
+## Further reading
+
+- Apache Parquet Page Index (`ColumnIndex` / `OffsetIndex`) specification.
+- Apache DataFusion & Spark Comet dynamic filter pushdown into Parquet readers.
+- Apache Iceberg manifest column-level min/max statistics and split pruning.

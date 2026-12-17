@@ -2,15 +2,71 @@
 title: "Choosing an exchange strategy by query shape"
 description: "Matching exchange mode to query shape, size and runtime conditions."
 level: E
-status: planned
 module: "15"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 16
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="15" slug="choosing-an-exchange-strategy-by-query-shape" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ExchangeStrategyLab from '../../../components/visuals/shuffle/ExchangeStrategyLab.astro';
+
+<ArticleMeta module="15" slug="choosing-an-exchange-strategy-by-query-shape" minutes={13} lab="m15-shuffle/src/lib.rs" />
+
+No single exchange strategy is optimal for every SQL query. Choosing the wrong exchange—such as running a full materialized sort-merge shuffle for a 12 MB dimension lookup, or running a pipelined hash exchange for a 4-hour 50 TB ETL job on spot VMs—wastes $5\times$–$50\times$ in latency, cloud compute bills, or failed retries.
+
+An expert query-engine architect matches **five physical exchange strategies** directly to the query's data sizes, existing storage layout, latency SLA, and failure domain.
+
+## The five-way exchange decision matrix
+
+| Query shape & runtime conditions | Optimal exchange strategy | Why it wins |
+|---|---|---|
+| Both tables already co-partitioned / bucketed / Iceberg SPJ on join key | **Zero Exchange (Co-located)** | 0 network bytes, 0 shuffle disk writes, single-stage execution |
+| Small filtered side ($\le 10\text{–}128\text{ MB}$) joining huge fact table | **Broadcast Exchange** | Zero shuffle on the large probe side; $O(\log N)$ torrent/P2P distribution |
+| Interactive BI / ad-hoc query ($< 60\text{s}$), low-to-medium shuffle, stable cluster | **Pipelined Streaming Exchange** | Zero disk materialization, sub-second TTFR, fast `LIMIT` short-circuiting |
+| Large batch ETL (100 GB–100 TB), spot instances, skew/estimation uncertainty | **Materialized Sort / Push Shuffle (AQE)** | Task-level fault recovery, AQE coalescing & skew splitting, bounded memory |
+| Global `ORDER BY` or range-bounded window / AS-OF join | **Sampled Range-Partitioned Exchange** | Produces globally ordered partitions in parallel without a single-node bottleneck |
+
+<ExchangeStrategyLab />
+
+## Multi-operator query shapes: thinking across the whole DAG
+
+The sharpest exchange optimizations look beyond a single operator to **chains of operators**:
+
+1. **Star-schema multi-way join**: Broadcast all 3–5 small dimensions into the fact table's scan stage -> the **entire 5-table join executes in 1 stage with 0 fact-table shuffles**, followed by a single partial+final aggregation exchange!
+2. **Join + `GROUP BY` on the same key**: If `orders JOIN customers ON orders.cid = customers.cid` is hash-shuffled on `cid`, then `GROUP BY orders.cid` requires **no second exchange**. Even better, if the query groups by `(cid, order_month)`, `cid` is a subset of the grouping keys—so the aggregation still runs with **zero extra shuffle**!
+3. **Skewed join + downstream aggregation**: Splitting a skewed join partition across `K` sub-tasks breaks hash co-location for that hot key; a downstream `GROUP BY` on that key needs a partial+final aggregation boundary to re-merge the `K` partial results cleanly.
+
+## Self-check questions
+
+<details>
+<summary>1. Why is eliminating an exchange (via co-partitioning or bucketing) always superior to optimizing the exchange itself?</summary>
+Because even the fastest compressed Arrow/Celeborn shuffle still pays serialization, network transfer, and coordination costs; co-located execution drops all of those to zero.
+</details>
+
+<details>
+<summary>2. When should an engine prefer a materialized exchange over a pipelined exchange even if the cluster has plenty of memory?</summary>
+When the query runs on preemptible/spot nodes where task-level fault recovery is critical, or when cardinality estimates are highly uncertain and AQE stage barriers are needed to prevent OOMs and skew stragglers.
+</details>
+
+<details>
+<summary>3. Why can a 5-table star-schema join execute with zero fact-table shuffles?</summary>
+By broadcasting each filtered dimension table to all workers scanning the fact table, allowing all four dimension joins to execute locally inside the fact table's single scan stage.
+</details>
+
+<details>
+<summary>4. What happens if a query joins on `a` and then runs `GROUP BY b` (a different key)?</summary>
+Because the join's output is hash-partitioned on `a` (not `b`), it does not satisfy `ClusteredDistribution(b)`, so the planner must insert a second hash exchange on `b` (preceded by map-side partial aggregation on `b`).
+</details>
+
+<details>
+<summary>5. Why does a global `ORDER BY` require a range-partitioned exchange instead of a hash-partitioned exchange?</summary>
+Hash partitioning scatters key ranges randomly across all partitions, whereas range partitioning ensures every key in partition `i` is $\le$ every key in partition `i + 1`, yielding global order once each partition sorts locally.
+</details>
+
+## Further reading
+
+- Zhou et al., *Incorporating Partitioning and Parallel Plans into the SCOPE Optimizer*, ICDE 2010.
+- Apache Spark `EnsureRequirements` and `CostBasedJoinReorder` interaction.
+- Trino `DistributionType` (`PARTITIONED` vs `REPLICATED`) and `task.retry-policy`.

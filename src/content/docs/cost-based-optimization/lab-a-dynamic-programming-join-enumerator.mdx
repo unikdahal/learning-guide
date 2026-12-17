@@ -2,15 +2,92 @@
 title: "Lab: a dynamic programming join enumerator"
 description: "Implement DP join ordering with a simple cost model and compare with a greedy heuristic."
 level: A
-status: planned
 module: "13"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 16
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="13" slug="lab-a-dynamic-programming-join-enumerator" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import DpJoinRustLab from '@components/visuals/cbo/DpJoinRustLab.astro';
+
+<ArticleMeta module="13" slug="lab-a-dynamic-programming-join-enumerator" minutes={18} lab="m13-cbo/src/lib.rs" />
+
+In this Module 13 capstone lab (`lab/crates/m13-cbo/src/lib.rs`), you build and benchmark a working **bitmask Dynamic Programming bushy join enumerator** alongside an **$O(n^3)$ Greedy Operator Ordering (GOO)** heuristic in Rust, and prove empirically where exact DP beats greedy!
+
+## The Rust bitmask DP implementation
+
+Every subset of up to 16 relations is a single `u32` bitmask (`1 << i`). Iterating over subset sizes `2..=n`, the inner loop enumerates all non-empty proper submasks `sub` of `mask` in a single branchless bit-twiddling idiom (`sub = (sub - 1) & mask`):
+
+```rust
+let mut sub = (mask - 1) & mask;
+while sub > 0 {
+    let comp = mask ^ sub;
+    if sub < comp {
+        if let (Some(p1), Some(p2)) = (best.get(&sub), best.get(&comp)) {
+            if let Some(sel) = connecting_selectivity(sub, comp, edges) {
+                let out_rows = (p1.rows * p2.rows * sel).max(1.0);
+                let total_cost = p1.cost + p2.cost + join_cost(p1.rows, p2.rows, out_rows);
+                if best.get(&mask).is_none_or(|cur| total_cost < cur.cost) {
+                    best.insert(mask, JoinPlan { mask, rows: out_rows, cost: total_cost, expr: format!("({} ⋈ {})", p1.expr, p2.expr) });
+                }
+            }
+        }
+    }
+    sub = (sub - 1) & mask;
+}
+```
+
+Notice three crucial details:
+1. **`if sub < comp`**: Avoids evaluating symmetric duplicates `(S1, S2)` and `(S2, S1)` twice since our hash-join cost model automatically puts the smaller side on the build side!
+2. **`connecting_selectivity(sub, comp, edges)`**: Skips disconnected pairs completely so the enumerator never generates expensive Cartesian products on connected join graphs.
+3. **Differential comparison against `greedy_join_order`**: Our unit test verifies `dp.cost <= greedy.cost` on a 4-table chain where bushy pairing `(A ⋈ B) ⋈ (C ⋈ D)` beats greedy left-deep!
+
+<DpJoinRustLab />
+
+## Running and extending the Rust lab
+
+Run the crate's test suite locally:
+
+```bash
+cd lab && cargo test -p m13-cbo --locked
+```
+
+### Stretch exercises
+1. **Add `DPccp` connected-subgraph enumeration**: Replace the `sub = (sub - 1) & mask` loop with Moerkotte & Neumann's `EmitCsg` / `EmitCmp` bitmask neighborhood recursion and benchmark planning time on a 12-table chain query!
+2. **Add Interesting Orders**: Change `best` from `HashMap<u32, JoinPlan>` to `HashMap<(u32, Option<SortKey>), JoinPlan>`, add a `SortMergeJoin` option that preserves sort order, and test a query with `ORDER BY` on a join key.
+3. **Inject synthetic cardinality error**: Perturb each edge's `selectivity` by 10× during planning, then evaluate the chosen plan's *true* cost under the unperturbed selectivities—reproducing Leis et al.'s JOB findings directly in Rust!
+
+## Check your understanding
+
+<details>
+<summary>1. What does the bitmask idiom `sub = (sub - 1) & mask` enumerate?</summary>
+It iterates cleanly over every non-empty proper subset (submask) of the bits set in `mask` in descending numeric order, without wasting iterations on bits outside `mask`.
+</details>
+
+<details>
+<summary>2. Why does the DP loop check `if sub < comp`?</summary>
+Because `(sub, comp)` and `(comp, sub)` represent the exact same unordered split of `mask`; checking `sub < comp` cuts redundant work in half when the cost function already chooses the smaller input as the hash-join build side.
+</details>
+
+<details>
+<summary>3. Why must the outer DP loop iterate by increasing subset size (`for size in 2..=n`)?</summary>
+So that when computing `best[mask]` of size `k`, both strictly smaller subproblems `best[sub]` and `best[comp]` (each of size `< k`) have already been solved and stored in `best`.
+</details>
+
+<details>
+<summary>4. What happens if a query's join graph is disconnected (contains an intentional cross-join)?</summary>
+Because `connecting_selectivity` returns `None` for disconnected pairs, `best` will have no entry for `full_mask` unless you add a fallback pass that joins connected components via Cartesian products as a last resort.
+</details>
+
+<details>
+<summary>5. Why is `dp_join_order` guaranteed never to have higher estimated cost than `greedy_join_order` under the same cost model?</summary>
+Because `dp_join_order` exhaustively searches every valid connected bushy join tree—including whatever tree `greedy_join_order` constructs—and retains the global minimum!
+</details>
+
+## Further reading
+
+- Guido Moerkotte, *Building Query Compilers*, Chapter 3 (Bitmask DP & `DPccp`).
+- `lab/crates/m13-cbo/src/lib.rs` in this course's Rust workspace.
+- PostgreSQL `src/backend/optimizer/path/joinrels.c` (`standard_join_search`).

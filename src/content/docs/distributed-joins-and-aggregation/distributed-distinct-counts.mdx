@@ -2,15 +2,90 @@
 title: "Distributed distinct counts"
 description: "Exact and approximate COUNT(DISTINCT) at scale, and multiple distinct aggregates."
 level: A
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="distributed-distinct-counts" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DistDistinctLab from '../../../components/visuals/distributed/DistDistinctLab.astro';
+
+<ArticleMeta module="16" slug="distributed-distinct-counts" minutes={13} lab="m16-dist-ops/src/lib.rs" />
+
+Nothing brings a distributed SQL cluster to its knees faster than a dashboard query with **three `COUNT(DISTINCT)` expressions** over 500 million events:
+
+```sql
+SELECT country,
+       COUNT(DISTINCT user_id)    AS uniq_users,
+       COUNT(DISTINCT session_id) AS uniq_sessions,
+       COUNT(DISTINCT device_id)  AS uniq_devices
+FROM page_views
+GROUP BY country;
+```
+
+Why is `COUNT(DISTINCT)` so much harder than `SUM` or `COUNT`? Because exact distinct counting is **holistic**: a mapper cannot collapse `user_id`s into an integer count locally, because `user_id = 42` might appear on Mapper 1 **and** Mapper 99! Worse, if a single group (`country = 'US'`) has 100 million distinct users, shuffling only by `country` sends all 100 million users to **one single reducer**!
+
+## Strategy 1: Two-stage exact single `COUNT(DISTINCT)` (avoiding group skew)
+
+For a single `COUNT(DISTINCT user_id) GROUP BY country`, modern engines (Spark, Trino, DataFusion) do **not** shuffle by `country` alone! They execute a **four-operator, two-shuffle plan**:
+
+1. **Stage 1 (deduplicate `(country, user_id)`)**: Partial `HashAggregate(country, user_id)` -> **`Exchange(hash(country, user_id))`** -> Final deduplicating `HashAggregate(country, user_id)`.
+   - Notice the magic: shuffling by `(country, user_id)` spreads the huge `'US'` group evenly across **all `R` reducers**! Zero `'US'` skew!
+2. **Stage 2 (count distincts per `country`)**: Partial `COUNT(user_id) GROUP BY country` on each reducer -> **`Exchange(hash(country))`** -> Final `SUM(partial_count) GROUP BY country`.
+
+## Strategy 2: Multiple `COUNT(DISTINCT)` columns via the `Expand` operator
+
+What about our 3-column query (`user_id`, `session_id`, `device_id`)? You cannot hash-partition by `(country, user_id, session_id, device_id)` simultaneously to deduplicate each column independently. Spark and Trino solve this using the **`Expand` operator** (`RewriteDistinctAggregates`):
+
+1. **Multiply every input row by `K = 3`**, tagging each copy with a group ID `gid` (`0`, `1`, `2`) and nulling out the other distinct columns:
+   - `(country, gid=0, user_id, NULL, NULL)`
+   - `(country, gid=1, NULL, session_id, NULL)`
+   - `(country, gid=2, NULL, NULL, device_id)`
+2. Run **one single two-stage deduplicating shuffle** keyed on `(country, gid, distinct_val)`!
+3. In Stage 2, count rows per `(country, gid)` and pivot `gid=0, 1, 2` back into the three output columns.
+
+The catch is obvious: with $K = 6$ distinct columns on 500M rows, `Expand` inflates input to **3 billion rows** before deduplication!
+
+## Strategy 3: Approximate `COUNT(DISTINCT)` via HyperLogLog++
+
+Whenever a 0.5%–1.5% relative error is acceptable (analytics dashboards, funnel metrics, DAU/MAU), **`APPROX_COUNT_DISTINCT` (HyperLogLog / HLL++)** turns a holistic nightmare into a **trivially algebraic two-phase aggregation**:
+
+- Every group maintains a **fixed-size register array** (typically $2^{12} = 4{,}096$ or $2^{14} = 16{,}384$ 6-bit registers $\approx 3\text{–}12\text{ KB}$ per group—even for **1 billion distinct users**!).
+- **Exact mergeability**: Merging two HLL sketches is just a **register-wise `max(reg_a[i], reg_b[i])`**—$O(1)$ space, zero `Expand` row inflation, and a single standard two-phase shuffle!
+
+<DistDistinctLab />
+
+## Self-check questions
+
+<details>
+<summary>1. Why does Spark shuffle by `(country, user_id)` instead of `country` in Stage 1 of `SELECT country, COUNT(DISTINCT user_id) GROUP BY country`?</summary>
+Shuffling by `(country, user_id)` distributes deduplication of huge groups like `country = 'US'` evenly across all reducers instead of bottlenecking one reducer on `'US'`, and then Stage 2 merges tiny per-reducer partial counts by `country`.
+</details>
+
+<details>
+<summary>2. How does the `Expand` operator allow a single shuffle to compute three different `COUNT(DISTINCT)` columns in one query?</summary>
+It emits 3 tagged copies of each row (`gid = 0, 1, 2`), keeping only one distinct column non-null per copy, so all three columns can be deduplicated simultaneously under one `(group_key, gid, val)` hash shuffle.
+</details>
+
+<details>
+<summary>3. Why can a query with 8 `COUNT(DISTINCT)` columns blow up memory and shuffle I/O dramatically?</summary>
+Because the `Expand` operator multiplies the input row stream by $8\times$ before the partial deduplication hash table and shuffle, inflating CPU, memory, and shuffle volume linearly with the number of distinct columns.
+</details>
+
+<details>
+<summary>4. How are two HyperLogLog sketches from different mappers merged in the final aggregation stage?</summary>
+By taking the element-wise maximum of each corresponding register (`merged[i] = max(hll_a[i], hll_b[i])`), which is commutative, associative, idempotent, and fixed-size.
+</details>
+
+<details>
+<summary>5. What is a common alternative when you need exact `COUNT(DISTINCT)` across multiple rollups (like daily -> weekly -> monthly DAU)?</summary>
+Store **Roaring Bitmaps** (for dense integer IDs) or **Theta / HLL sketches** as pre-aggregated columns in your warehouse/lakehouse table, then merge bitmaps or sketches at query time in milliseconds.
+</details>
+
+## Further reading
+
+- Flajolet et al., *HyperLogLog: the analysis of a near-optimal cardinality estimation algorithm*, AofA 2007.
+- Heule, Nunkesser, and Hall, *HyperLogLog in Practice* (HLL++), EDBT 2013.
+- `lab/crates/m16-dist-ops/src/lib.rs` (`multi_distinct_expand` implementation and tests).

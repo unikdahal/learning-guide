@@ -2,15 +2,72 @@
 title: "Hash join"
 description: "Inner, outer, semi and anti hash joins."
 level: A
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="hash-join" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import CapstoneJoinLab from '../../../components/visuals/capstone/CapstoneJoinLab.astro';
+
+<ArticleMeta module="20" slug="hash-join" minutes={22} lab="m20-capstone/src/lib.rs" />
+
+`HashJoinExec` is the workhorse relational join operator in analytical engines. Our capstone implementation supports **Inner**, **Left/Right/Full Outer**, **Left/Right Semi**, and **Left/Right Anti** joins—every join type required across all 22 TPC-H queries (including decorrelated `EXISTS` and `NOT EXISTS` subqueries).
+
+### Build phase and vectorized probe phase
+
+1. **Build phase**: Consume the entire build-side stream into a single concatenated `RecordBatch` (or indexed chunk list), hash all build join keys into a compact open-addressing hash table mapping `hash -> chain_head` (using a flat `next: Vec<u32>` collision chain so duplicate keys incur zero per-key `Vec` allocations!), and allocate an optional **`visited: BooleanBufferBuilder`** bitmap (1 bit per build row).
+2. **Probe phase**: Stream probe-side `RecordBatch`es one at a time. Hash the probe join keys, walk the matching build chain, verify exact key equality (remembering SQL rule: **`NULL = NULL` is NEVER a match** in equi-joins!), and collect matched `(build_idx, probe_idx)` index vectors (`UInt32Array`).
+3. **Materialization**: Call `arrow::compute::take` using `build_indices` and `probe_indices` to gather output columns in vectorized passes.
+
+### Handling Outer, Semi, and Anti semantics cleanly
+
+| Join Type | Probe-side match behavior | End-of-probe build-side emit |
+| --- | --- | --- |
+| **INNER** | Emit all `(b, p)` matches | None |
+| **LEFT OUTER** (build = left) | Emit `(b, p)` and mark `visited[b] = true` | Emit all `b` where `!visited[b]` with `NULL` right columns |
+| **LEFT SEMI** (build = left) | Mark `visited[b] = true` (emit at most once) | Emit all `b` where `visited[b]` |
+| **LEFT ANTI** (build = left) | Mark `visited[b] = true` | Emit all `b` where `!visited[b]` |
+
+For joins with residual non-equi predicates (e.g., `ON a.id = b.id AND a.ts < b.ts`), evaluate the residual `PhysicalExpr` on the candidate joined batch *before* marking `visited[b] = true` so outer/anti semantics remain 100% exact!
+
+<CapstoneJoinLab />
+
+## Check your understanding
+
+<details>
+<summary>Why must a SQL equi-join ignore `NULL` join keys?</summary>
+
+In SQL three-valued logic, `NULL = NULL` evaluates to `UNKNOWN`, not `TRUE`, so null keys must never produce inner-join matches (though outer joins still emit them with nulls on the opposite side).
+</details>
+
+<details>
+<summary>Why use a flat `next: Vec<u32>` index chain for duplicate keys instead of `HashMap<Key, Vec<u32>>`?</summary>
+
+A flat index array eliminates millions of tiny heap `Vec` allocations and keeps hash-table memory contiguous and cache-friendly.
+</details>
+
+<details>
+<summary>What data structure tracks unmatched build-side rows for Left/Full Outer and Anti joins?</summary>
+
+A 1-bit-per-row `visited` bitmap (`BooleanBuffer` / `Vec<u64>`) set whenever a build row satisfies both the equi-key and any residual join filter.
+</details>
+
+<details>
+<summary>How does `arrow::compute::take` materialize joined output columns?</summary>
+
+Given `UInt32Array` index vectors (`build_indices` and `probe_indices`), `take` gathers the corresponding values from each Arrow array in a vectorized pass.
+</details>
+
+<details>
+<summary>Why are Semi and Anti joins essential for TPC-H?</summary>
+
+Query optimizers decorrelate `WHERE EXISTS (...)` into a `LEFT SEMI` join and `WHERE NOT EXISTS (...)` into a `LEFT ANTI` join (such as TPC-H Q4, Q21, Q22).
+</details>
+
+## Further reading
+
+- Apache DataFusion `HashJoinExec` & `JoinHashMap` Implementation
+- Stefan Manegold et al., Optimizing Main-Memory Join on Modern Hardware

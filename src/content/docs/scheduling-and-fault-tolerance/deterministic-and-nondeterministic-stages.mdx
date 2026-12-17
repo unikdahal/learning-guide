@@ -2,15 +2,80 @@
 title: "Deterministic and nondeterministic stages"
 description: "Why recomputation is only safe when outputs are deterministic, and the correctness bugs otherwise."
 level: A
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="deterministic-and-nondeterministic-stages" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DeterminismLab from '../../../components/visuals/scheduling/DeterminismLab.astro';
+
+<ArticleMeta module="17" slug="deterministic-and-nondeterministic-stages" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+Lineage-based partial recomputation rests on a subtle, unforgiving mathematical assumption: **if you re-run Map Task 7 a second time, it must assign the exact same rows to the exact same reduce partitions as Attempt 0**. When that assumption breaks—a **nondeterministic stage**—a routine executor failure can silently produce **duplicate rows, missing rows, and wrong financial totals** without raising a single error!
+
+## How a nondeterministic retry silently corrupts data
+
+Consider a classic real-world bug: a pipeline does `df.repartition(10)` (round-robin partitioning) followed by a downstream shuffle or write:
+
+1. Suppose Map Task 0 reads 4 rows `[A, B, C, D]` from an upstream unordered shuffle (whose fetch arrival order depends on network timing!).
+2. In **Attempt 0**, the rows arrive in order `[A, B, C, D]`:
+   - Round-robin sends `A, C` to **Reducer 0** and `B, D` to **Reducer 1**.
+   - Reducer 0 finishes and writes `[A, C]` to the output table!
+3. Before Reducer 1 finishes, **Executor holding Map Task 0 dies** (`FetchFailedException`).
+4. Map Task 0 **retries (Attempt 1)**. Because network packet arrival order differs slightly, the rows arrive as `[B, A, D, C]`:
+   - Round-robin now sends `B, D` to **Reducer 0** and `A, C` to **Reducer 1**!
+   - Reducer 1 runs and writes `[A, C]` to the output table!
+5. **Final output table**: `[A, C, A, C]` — **`A` and `C` are duplicated, and `B` and `D` vanished silently!**
+
+## The three hidden sources of stage nondeterminism
+
+Engineers think of `RAND()` or `CURRENT_TIMESTAMP()` as nondeterministic, but the nastiest production bugs come from **implicit ordering nondeterminism**:
+
+1. **Unordered upstream shuffle fetch + order-dependent operator**: `RoundRobinPartitioning`, `LIMIT`, `zipWithIndex`, or `monotonically_increasing_id()` sitting directly on top of a shuffle whose blocks arrive in arbitrary network order! (Spark explicitly inserts a local `Sort` before `RoundRobinPartitioning` in modern versions specifically to make round-robin deterministic!)
+2. **Nondeterministic expressions**: `RAND()`, `UUID()`, `INPUT_FILE_NAME()` on mutable tables, or floating-point `SUM` order sensitivity across parallel merges.
+3. **Mutable external sources**: Re-reading a live Hive directory or database table that received concurrent writes between Attempt 0 and Attempt 1.
+
+<DeterminismLab />
+
+## How engines defend against nondeterministic corruption (`DeterministicLevel`)
+
+Apache Spark classifies every RDD/stage into three determinism levels (`DeterministicLevel`):
+- **`DETERMINATE`**: Same input order and exact same output rows on every retry -> **safe** to recompute only the missing map/reduce tasks.
+- **`UNORDERED`**: Same multiset of rows, but arrival order may vary (e.g., `ShuffleRDD`) -> safe for hash partitioning, **unsafe** for round-robin or `LIMIT` unless sorted first.
+- **`INDETERMINATE`**: Output rows or partition assignments can change completely on retry -> if a downstream stage hits `FetchFailedException`, Spark **refuses partial retry** and rolls back to recompute **100% of the indeterminate stage and all downstream stages** (or fails fast if the stage already emitted partial results!).
+
+## Self-check questions
+
+<details>
+<summary>1. How can a partial retry of `repartition(N)` (round-robin) on top of an unordered shuffle cause both duplicate rows and missing rows?</summary>
+Because network fetch order changes on retry, round-robin assigns different rows to Reducer 0 and Reducer 1 than in Attempt 0; if Reducer 0 already succeeded before the failure and Reducer 1 runs on the new attempt, some rows appear in both reducers while others appear in neither.
+</details>
+
+<details>
+<summary>2. How does modern Apache Spark make `RoundRobinPartitioning` deterministic even after an unordered shuffle?</summary>
+By inserting a local sort on the binary row bytes before applying round-robin assignment so that regardless of network arrival order, every retry processes rows in the exact same deterministic order.
+</details>
+
+<details>
+<summary>3. What must the DAG Scheduler do when a lost shuffle output belongs to an `INDETERMINATE` stage?</summary>
+It cannot safely recompute only the lost map tasks; it must invalidate all outputs of the indeterminate stage and recompute the entire stage (and any downstream stages that consumed partial outputs from it) from scratch.
+</details>
+
+<details>
+<summary>4. Why does reading from an immutable Iceberg snapshot eliminate one major source of stage nondeterminism?</summary>
+Because every retry of a failed scan task reads the exact same pinned snapshot ID and immutable Parquet files, preventing concurrent writers from altering input rows between Attempt 0 and Attempt 1.
+</details>
+
+<details>
+<summary>5. Why is `HashPartitioning` safe on top of an `UNORDERED` shuffle while `LIMIT 100` is not?</summary>
+`HashPartitioning` routes each row purely by `hash(row.key) mod P`, independent of arrival order; `LIMIT 100` depends strictly on which 100 rows arrive first, which varies across retries.
+</details>
+
+## Further reading
+
+- Apache Spark `SPARK-23243` & `SPARK-25341`: *Shuffle + Repartition on an RDD could lead to incorrect answers* (DeterministicLevel design).
+- `lab/crates/m17-scheduling/src/lib.rs` (`maps_to_rerun` deterministic vs. nondeterministic behavior).
+- Apache Spark `DeterministicLevel` (`DETERMINATE`, `UNORDERED`, `INDETERMINATE`).

@@ -2,15 +2,76 @@
 title: "Reading Iceberg from a native engine"
 description: "iceberg-rust, planning file scans, applying deletes, and integration with DataFusion."
 level: A
-status: planned
 module: "18"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 16
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="18" slug="reading-iceberg-from-a-native-engine" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import IcebergRustScanLab from '../../../components/visuals/table-formats/IcebergRustScanLab.astro';
+
+<ArticleMeta module="18" slug="reading-iceberg-from-a-native-engine" minutes={20} lab="m18-table-formats/src/lib.rs" />
+
+For years, reading an Apache Iceberg table meant spinning up a JVM—even if your execution engine was written in C++ or Rust. Today, **`iceberg-rust`** provides a pure-Rust, zero-JVM implementation of the Iceberg specification that integrates directly with **Apache DataFusion**, `arrow-rs`, and `parquet-rs` (via `object_store` and `opendal`).
+
+### The native scan planning pipeline
+
+When DataFusion executes a SQL query against an Iceberg `TableProvider`, the pipeline flows through four clean, asynchronous stages:
+
+1. **Catalog resolution**: `iceberg-rust` fetches the table metadata from a REST/Polaris, Glue, or HMS catalog and resolves the target snapshot (or time-travel snapshot ID).
+2. **Distributed / async manifest pruning**: The `TableScan` pushes DataFusion `Expr` filters down into Iceberg `Predicate` expressions, pruning manifest lists via partition summaries and manifest entries via per-column `lower_bounds` / `upper_bounds` and `null_value_counts`.
+3. **FileScanTask emission**: Planning yields a stream of `FileScanTask` structs—each pairing one Parquet data file path, projected field IDs, row-group predicate pushdown hints, and any attached delete files or v3 Deletion Vectors.
+4. **Vectorized Arrow execution**: DataFusion's `IcebergTableScan` physical operator fans `FileScanTask`s across Tokio worker partitions, streaming Parquet row groups straight into Arrow `RecordBatch`es, mapping Parquet `field_id`s to the target Iceberg schema, and applying position/equality/DV delete masks before passing batches downstream.
+
+```rust
+// Conceptual iceberg-rust + DataFusion registration
+let catalog = RestCatalog::new(RestCatalogConfig::builder().uri(url).build());
+let provider = IcebergTableProvider::try_new(Arc::new(catalog), namespace, "orders").await?;
+ctx.register_table("orders", Arc::new(provider))?;
+let df = ctx.sql("SELECT region, SUM(amount) FROM orders WHERE order_date >= '2026-01-01' GROUP BY 1").await?;
+```
+
+### Handling deletes and schema evolution natively
+
+Because `iceberg-rust` resolves columns by **field ID** rather than Parquet column index, schema evolution (renamed columns, widened types, missing columns filled with NULL/defaults) happens at zero-copy Arrow projection time. Delete files are applied lazily per `FileScanTask`—using Roaring Bitmap bitmasks for v3 Deletion Vectors or sorted row-position filters for v2 position deletes—keeping memory bounded even on terabyte-scale tables.
+
+<IcebergRustScanLab />
+
+## Check your understanding
+
+<details>
+<summary>What is a `FileScanTask` in `iceberg-rust`?</summary>
+
+A self-contained unit of scan work bundling a Parquet data file path, projected field IDs, pushed-down predicates, and the exact delete files/DVs applicable to that file.
+</details>
+
+<details>
+<summary>How does DataFusion integrate with `iceberg-rust`?</summary>
+
+Through `IcebergTableProvider` implementing DataFusion's `TableProvider` trait, which translates DataFusion SQL filter expressions into Iceberg manifest/file predicates and produces a custom `ExecutionPlan`.
+</details>
+
+<details>
+<summary>Why is field-ID projection essential when `parquet-rs` decodes historical Iceberg files?</summary>
+
+Older Parquet files may have renamed, reordered, or missing columns; matching by Iceberg `field_id` ensures every Arrow array aligns with the current table schema.
+</details>
+
+<details>
+<summary>At which stage are Iceberg partition and min/max statistics evaluated?</summary>
+
+During `TableScan::plan_files()`, before any Parquet data file footer is opened over the network.
+</details>
+
+<details>
+<summary>What makes a native Rust Iceberg reader faster to start than a JVM-based reader?</summary>
+
+Zero JVM startup/JIT warm-up, direct async HTTP range reads via `opendal`/`object_store`, and zero-copy Arrow `RecordBatch` streaming without JNI serialization.
+</details>
+
+## Further reading
+
+- Apache Iceberg Rust (github.com/apache/iceberg-rust)
+- Apache DataFusion TableProvider & Custom ExecutionPlan Guide

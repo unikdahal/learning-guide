@@ -2,15 +2,86 @@
 title: "Coalescing shuffle partitions"
 description: "Merging small post-shuffle partitions to avoid task overhead."
 level: I
-status: planned
 module: "14"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="14" slug="coalescing-shuffle-partitions" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import CoalescePartitionsLab from '../../../components/visuals/adaptive/CoalescePartitionsLab.astro';
+
+<ArticleMeta module="14" slug="coalescing-shuffle-partitions" minutes={11} lab="m14-adaptive/src/lib.rs" />
+
+In distributed SQL engines, choosing the post-shuffle partition count `N` before running a query is a classic catch-22. Set `spark.sql.shuffle.partitions` too low (say 32) on a 500 GB join and each reducer chokes on 16 GB, spilling to disk or OOMing. Set it high (say 2,000) to protect large queries, and every selective filter or small aggregation spawns 2,000 reduce tasks that each read 50 KB—spending 98% of wall-clock time on task serialization, scheduler RPCs, and tiny random shuffle fetches.
+
+Post-shuffle partition coalescing resolves this tension by **oversubscribing the map-side partition count** and **merging adjacent small partitions at the reduce side** once exact partition byte sizes are known.
+
+## How contiguous coalescing works
+
+Suppose a map stage writes 200 logical shuffle partitions with exact byte sizes `[0, 10, 20, 25, 40, 0, 15, 60]` MB and the engine targets `advisoryPartitionSizeInBytes = 64 MB`. The coalescing algorithm walks partition IDs in order:
+
+1. **Skip empty partitions** (0 bytes) so no empty reduce tasks are launched.
+2. **Accumulate contiguous partitions** `[startPartitionId, endPartitionId)` while the running sum stays within the target byte budget.
+3. **Flush a coalesced reducer specification** whenever adding the next partition would exceed the target budget (with a guard `minPartitionSize` to avoid tiny trailing slivers).
+
+```rust
+// Excerpt from lab/crates/m14-adaptive/src/lib.rs
+for (idx, &bytes) in partition_bytes.iter().enumerate() {
+    if bytes == 0 {
+        continue;
+    }
+    if !current.is_empty() && acc.saturating_add(bytes) > target_bytes {
+        groups.push(std::mem::take(&mut current));
+        acc = 0;
+    }
+    current.push(idx);
+    acc = acc.saturating_add(bytes);
+}
+```
+
+Why must coalesced partitions be **contiguous**? Because in sort-based shuffle, every mapper stores partitions `0, 1, ..., R-1` sequentially in a single `.data` file. A reducer reading contiguous partitions `[p_start, p_end)` fetches **one contiguous byte range** from each mapper instead of issuing separate random seeks for disjoint partition IDs.
+
+## Coalescing across multi-input operators (joins)
+
+For a sort-merge join between two shuffled inputs `L` and `R`, both sides must be coalesced with the **exact same partition boundaries** so that matching keys land in the same reduce task. The coalescer sums `L.bytesByPartitionId[i] + R.bytesByPartitionId[i]` for every partition index `i` and cuts identical `[start, end)` ranges across both inputs.
+
+<CoalescePartitionsLab />
+
+## Guardrails: don't under-parallelize the cluster
+
+Naive coalescing can hurt CPU-bound stages. If a 128-core cluster processes a 128 MB post-shuffle dataset with a 64 MB target, coalescing collapses 200 partitions down to **2 tasks**, leaving 126 cores idle! Production engines guard against this with a `minPartitionNum` floor (typically set to default parallelism or total cluster cores) so coalescing removes tiny-task overhead without starving available CPU cores.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does coalescing only merge contiguous partition IDs instead of bin-packing arbitrary partitions?</summary>
+Because sort-based shuffle writes partitions sequentially in each mapper's `.data` file. Merging contiguous IDs `[start, end)` lets a reducer fetch one sequential byte range per mapper instead of scattered random reads.
+</details>
+
+<details>
+<summary>2. How does coalescing preserve correctness for a two-way sort-merge join?</summary>
+It computes coalesced `[start, end)` intervals using the combined byte sizes of both join inputs at each partition index and applies the exact same interval boundaries to both sides.
+</details>
+
+<details>
+<summary>3. What happens when coalescing is configured without a minimum partition count on a large cluster?</summary>
+Small-but-CPU-heavy stages (such as complex UDFs or regex parsing after a selective filter) can collapse to 1 or 2 tasks, leaving almost all cluster cores idle and making the query slower than before.
+</details>
+
+<details>
+<summary>4. Does post-shuffle coalescing require rewriting shuffle files on disk?</summary>
+No. The map outputs remain untouched; `CoalescedPartitionSpec(startReducerIndex, endReducerIndex)` simply instructs each reduce task to fetch a range of partition IDs from the existing shuffle files.
+</details>
+
+<details>
+<summary>5. Why do engines still recommend setting initial shuffle partitions high when coalescing is enabled?</summary>
+Because coalescing can only merge small partitions together—it cannot easily increase parallelism across evenly distributed oversized partitions (skew splitting targets isolated outliers, not globally under-partitioned shuffles).
+</details>
+
+## Further reading
+
+- Apache Spark `CoalesceShufflePartitions` physical optimization rule.
+- `lab/crates/m14-adaptive/src/lib.rs` (`coalesce_shuffle_partitions` implementation and unit tests).
+- Trino / Presto adaptive exchange partition sizing and fault-tolerant execution documentation.

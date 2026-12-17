@@ -2,15 +2,79 @@
 title: "Dynamic partition pruning"
 description: "Pruning fact-table partitions using dimension filters at runtime."
 level: I
-status: planned
 module: "14"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="14" slug="dynamic-partition-pruning" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DynamicPartitionPruningLab from '../../../components/visuals/adaptive/DynamicPartitionPruningLab.astro';
+
+<ArticleMeta module="14" slug="dynamic-partition-pruning" minutes={11} lab="m14-adaptive/src/lib.rs" />
+
+Star-schema fact tables in data lakes are almost always partitioned by a surrogate or date key—such as `orders` partitioned by `date_key` across 5 years (1,825 daily partitions, 50 TB total). Yet analysts rarely filter `orders.date_key` directly. Instead, they filter the dimension table:
+
+```sql
+SELECT f.store_id, SUM(f.net_sales)
+FROM fact_sales f
+JOIN dim_date d ON f.date_key = d.date_key
+WHERE d.fiscal_year = 2026 AND d.is_holiday = true
+GROUP BY f.store_id;
+```
+
+Static partition pruning cannot help here because `WHERE d.fiscal_year = 2026 AND d.is_holiday = true` lives on `dim_date`, not on `fact_sales`. Without **Dynamic Partition Pruning (DPP)**, the engine lists and scans all 1,825 partitions of `fact_sales` (50 TB) just to keep 12 holiday dates (~330 GB).
+
+## How Dynamic Partition Pruning works
+
+DPP bridges the dimension filter to the fact table's partition directory/metadata scan at runtime:
+
+1. **Detect the star-schema join pattern**: The optimizer sees an equijoin between a partitioned fact table `F` on its partition column `F.part_col` and a filtered dimension table `D` on `D.key`.
+2. **Inject a dynamic pruning subquery**: The planner attaches a `DynamicPruningExpression` (a hidden semi-join subquery returning the distinct surviving `D.key` values) directly onto `F`'s `FileSourceScanExec`.
+3. **Reuse the broadcast build**: When `D` is broadcast-joined (the common case for dimension tables), the engine **does not scan `D` twice**. It reuses the exact same `BroadcastExchange` result produced for the `BroadcastHashJoin`, extracts the distinct partition keys from the broadcast relation, and filters `F`'s partition list before launching any fact-table scan tasks!
+4. **Skip untouched partitions**: Out of 1,825 partitions, only the 12 matching partition directories (or Iceberg partition manifests) are listed, opened, and scheduled.
+
+<DynamicPartitionPruningLab />
+
+## When DPP fails to trigger (and how to spot it)
+
+Engineers frequently wonder why a query still scans the full fact table even with DPP enabled (`spark.sql.optimizer.dynamicPartitionPruning.enabled=true`). Four classic blockers prevent DPP:
+
+- **Partition key mismatch or expression wrapping**: Joining on `CAST(f.date_key AS STRING) = d.date_str` or `TRUNC(f.dt, 'month') = d.month_start` hides the raw partition column unless the engine supports Iceberg hidden partition transforms.
+- **No selective filter on the dimension side**: If `dim_date` has no selective predicate, pruning yields all 1,825 partitions and adds overhead for zero savings (optimizers check a pruning-benefit ratio heuristic).
+- **Non-broadcast join without subquery reuse**: If the dimension side is too large to broadcast, running a separate subquery to compute pruning keys requires scanning the dimension side twice, so engines gate it behind a cost threshold.
+- **Unpartitioned or hidden-bucketed fact table**: DPP prunes *partition directories/manifests*; for non-partitioned sort keys, rely on runtime filter storage pushdown instead.
+
+## Self-check questions
+
+<details>
+<summary>1. How does Dynamic Partition Pruning differ from Static Partition Pruning?</summary>
+Static partition pruning evaluates literal predicates on the fact table's partition column at compile time, whereas DPP evaluates filters on a joined dimension table at runtime and uses the resulting join keys to skip fact-table partitions.
+</details>
+
+<details>
+<summary>2. How does Spark avoid scanning the dimension table twice when using DPP with a broadcast hash join?</summary>
+By reusing the materialized `BroadcastExchange` from the hash join itself (`reuseBroadcastOnly`), extracting the distinct join keys from the broadcast side to prune fact partitions before launching fact scan tasks.
+</details>
+
+<details>
+<summary>3. Why can wrapping a partition column in a function like `DATE_FORMAT(f.date_key, 'yyyy-MM')` disable DPP?</summary>
+Because the optimizer cannot invert an arbitrary scalar expression on the partition column to map dimension keys back to exact partition directory values (unless the table format supports invertible partition transforms, as in Apache Iceberg).
+</details>
+
+<details>
+<summary>4. What happens if a dimension filter evaluates to 0 matching rows under DPP?</summary>
+The dynamic pruning set is empty, so 0 partitions of the fact table are scanned and the query finishes almost instantaneously.
+</details>
+
+<details>
+<summary>5. Why does DPP require synchronizing the start of the fact scan behind the dimension build?</summary>
+Because the driver/coordinator needs the exact set of surviving dimension keys before it can filter the fact table's partition list and decide which scan tasks to schedule.
+</details>
+
+## Further reading
+
+- Apache Spark `PartitionPruning` optimizer rule (SPARK-11150).
+- Apache Iceberg Dynamic Partition Pruning and hidden partition transforms.
+- Trino Dynamic Partition Pruning with Hive and Iceberg connectors.

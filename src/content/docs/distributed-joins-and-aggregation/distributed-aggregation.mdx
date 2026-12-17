@@ -2,15 +2,84 @@
 title: "Distributed aggregation"
 description: "Partial aggregation before the shuffle, final aggregation after."
 level: I
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="distributed-aggregation" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DistAggregationLab from '../../../components/visuals/distributed/DistAggregationLab.astro';
+
+<ArticleMeta module="16" slug="distributed-aggregation" minutes={12} lab="m16-dist-ops/src/lib.rs" />
+
+If a 1-billion-row `orders` table runs `SELECT country, SUM(amount), AVG(amount) FROM orders GROUP BY country`, shipping all 1 billion rows across the network just so 200 reducers can add them up would be pure waste. Because almost every standard SQL aggregate is **algebraically decomposable**, distributed engines execute `GROUP BY` in **two phases**: **partial (map-side) aggregation before the shuffle**, followed by **final (reduce-side) aggregation after the shuffle**.
+
+## Algebraic decomposition: partial state vs. final state
+
+Not every SQL aggregate combines directly with itself:
+- **Self-decomposable (distributive)**: `SUM` merges via `SUM`, `MIN` via `MIN`, `MAX` via `MAX`, `COUNT` merges partial counts via **`SUM`** (not `COUNT`!).
+- **Algebraic (fixed-size intermediate state)**:
+  - `AVG(x)` decomposes into partial state `(sum, count)` on the map side; the final stage merges `(SUM(partial_sum), SUM(partial_count))` and divides `total_sum / total_count` at the very end! (Averaging averages is mathematically wrong unless every partition has identical row counts!)
+  - `STDDEV` / `VARIANCE` decompose into fixed-size Welford / Chan parallel-moments state `(count, mean, m2)` that merges in $O(1)$ space with full numerical stability.
+- **Holistic (cannot compress to fixed size)**: Exact `MEDIAN`, exact `PERCENTILE_CONT`, and exact `COUNT(DISTINCT)` cannot be reduced to a constant-size partial state without keeping all distinct values or using approximate sketches (t-digest, KLL, HyperLogLog).
+
+## How two-phase execution slashes shuffle traffic
+
+Suppose `M = 100` mappers scan `500,000,000` rows with `G = 5,000` distinct groups:
+
+1. **Phase 1 — Partial `HashAggregate` (local per mapper)**: Each mapper collapses its 5M local rows into at most `5,000` partial accumulator rows.
+2. **Shuffle `Exchange(hash(group_key))`**: Instead of shuffling `500,000,000` rows, the cluster shuffles at most $M \times G = 100 \times 5{,}000 = \mathbf{500{,}000}$ partial rows—a **$1{,}000\times$ network and disk reduction**!
+3. **Phase 2 — Final `HashAggregate` (per reducer)**: Each reducer receives all partial states for its assigned hash bucket of group keys, merges the partial accumulators, and evaluates the final output expression (e.g., `sum / count`).
+
+```rust
+// Excerpt from lab/crates/m16-dist-ops/src/lib.rs
+for part in partitions {
+    let mut local: HashMap<u64, i64> = HashMap::new();
+    for &(k, v) in part {
+        *local.entry(k).or_insert(0) += v;
+    }
+    shuffled_partials.extend(local);
+}
+```
+
+<DistAggregationLab />
+
+## When two-phase aggregation backfires (and the 3-stage trick)
+
+- **High-cardinality groups ($G \approx N$)**: As we saw in Module 14 (*Adaptive aggregation*), when `GROUP BY session_id` has almost 1 group per row, partial aggregation shrinks nothing while burning hash-table RAM—so adaptive engines bypass partial aggregation and stream straight to the shuffle.
+- **Extreme group skew**: Even with partial aggregation, if `G = 1` (global ungrouped `COUNT(*)`) or 1 hot group dominates, all `M` partial states land on a single reducer; engines use **tree aggregation** (intermediate merge layer) or **salted two-stage aggregation** when `M` is huge (e.g., 50,000 mappers).
+
+## Self-check questions
+
+<details>
+<summary>1. Why can you NOT compute `AVG(x)` in a two-phase distributed aggregation by taking `AVG(partial_avg)` in the final stage?</summary>
+Because partitions generally have different row counts; averaging partition averages weights small partitions equally with large partitions, producing the wrong answer. Instead, partial aggregation emits `(sum, count)` and final aggregation computes `SUM(sum) / SUM(count)`.
+</details>
+
+<details>
+<summary>2. What is the worst-case number of rows shuffled in a two-phase aggregation with `M` mappers, `G` distinct groups, and `N` total input rows?</summary>
+At most $\min(N,\; M \times G)$ rows—each of the `M` mappers can emit at most one partial accumulator per distinct group it observes.
+</details>
+
+<details>
+<summary>3. Why does a partial `COUNT(x)` merge using `SUM` in the final stage instead of `COUNT`?</summary>
+Because each mapper emits an integer count of non-null rows it saw locally; summing those partial counts gives the total row count, whereas counting them would merely count the number of mappers!
+</details>
+
+<details>
+<summary>4. When can a distributed `GROUP BY` skip the shuffle entirely and run in a single phase?</summary>
+When the input is already hash-partitioned (or co-located/bucketed) on the grouping keys—or on a **subset** of the grouping keys—so all rows for every group already sit in the same partition.
+</details>
+
+<details>
+<summary>5. Why is exact `MEDIAN(x)` classified as a holistic aggregate?</summary>
+Because there is no fixed-size partial summary from each partition that can be merged to compute the exact global median; computing it exactly requires shuffling and sorting (or multi-round quantile selection over) the full values.
+</details>
+
+## Further reading
+
+- Gray et al., *Data Cube: A Relational Aggregation Operator Generalizing Group-By, Cross-Tab, and Sub-Totals* (distributive, algebraic, holistic taxonomy), DMKD 1997.
+- `lab/crates/m16-dist-ops/src/lib.rs` (`two_phase_distributed_sum` tests).
+- Chan, Golub, and LeVeque, *Updating Formulae and a Pairwise Algorithm for Computing Sample Variances* (parallel variance merge).

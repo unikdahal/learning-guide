@@ -2,15 +2,89 @@
 title: "Manifest-level pruning"
 description: "Partition summaries and column statistics in manifests for skipping files before opening them."
 level: I
-status: planned
 module: "18"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="18" slug="manifest-level-pruning" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ManifestPruningLab from '../../../components/visuals/table-formats/ManifestPruningLab.astro';
+
+<ArticleMeta module="18" slug="manifest-level-pruning" minutes={12} lab="m18-table-formats/src/lib.rs" />
+
+Reading a Parquet file's footer from S3 costs an HTTP `GET` round-trip (~15–40 ms) plus footer parsing CPU. If a table has **10,000 Parquet files** and your query filters `WHERE order_date BETWEEN '2026-12-14' AND '2026-12-16' AND customer_id = 48291`, opening 10,000 S3 files just to discover that 9,980 of them don't contain `customer_id = 48291` wastes minutes before the first row is even processed!
+
+**Manifest-level pruning** eliminates almost all of those files **inside the query planner on the driver** using metadata already cached in Iceberg's Avro manifests—never issuing a single S3 request for skipped files.
+
+## Two-stage pruning inside the Iceberg planner
+
+Given a filter predicate `P`, Iceberg's `InclusiveMetricsEvaluator` prunes in two nested passes:
+
+1. **Pass 1 — Manifest List partition-summary pruning**:
+   - Each entry in the Manifest List holds `partitions[k].lower_bound`, `upper_bound`, `contains_null`, and `contains_nan` aggregated across all data files in that manifest.
+   - Iceberg projects `P` through the table's hidden partition transforms (e.g., `order_ts >= '2026-12-14 00:00:00'` -> `days(order_ts) >= 2026-12-14`) and skips any manifest whose partition summary cannot overlap.
+   - Result: 90% of manifests are **never even downloaded or opened**!
+2. **Pass 2 — Manifest Entry per-file column-bound pruning**:
+   - Inside each surviving manifest, every `DataFile` row carries per-column `lower_bounds[field_id]`, `upper_bounds[field_id]`, `null_value_counts[field_id]`, and `value_counts[field_id]`.
+   - For `customer_id = 48291`, any file where `48291 < lower_bound` or `48291 > upper_bound`—or where `null_value_counts == value_counts` (all-null column)—is pruned immediately!
+   - For `IS NULL`, any file with `null_value_counts == 0` is pruned immediately!
+
+```rust
+// Excerpt from lab/crates/m18-table-formats/src/lib.rs
+for m in manifests {
+    if m.max_partition_day < day_lo || m.min_partition_day > day_hi {
+        continue;
+    }
+    manifests_read += 1;
+    for f in &m.entries {
+        let day_ok = f.partition_day >= day_lo && f.partition_day <= day_hi;
+        let key_ok = f.max_key >= key_lo && f.min_key <= key_hi;
+        if day_ok && key_ok {
+            surviving_files.push(f.path.clone());
+        }
+    }
+}
+```
+
+<ManifestPruningLab />
+
+## Three gotchas that silently disable manifest pruning
+
+1. **Unsorted / unclustered writes**: If `customer_id` is randomly scattered across all 1,000 files in a day's partition, every file has `[min=1, max=9_999_999]` and column-bound pruning skips **0% of files**! Sorting or Z-ordering / Hilbert-clustering files during writes or compaction (`rewrite_data_files`) tightens `[min, max]` intervals and unlocks 95%+ file skipping.
+2. **Wide tables exceeding default metrics column limit**: By default, Iceberg only collects column min/max bounds for the **first 100 columns** (`write.metadata.metrics.max-inferred-column-defaults = 100`) and truncates string bounds to 16 characters (`truncate(16)`). A filter on column #145 gets **zero** manifest pruning unless you explicitly configure metrics for that column!
+3. **NaN values in floating-point columns**: Because IEEE-754 `NaN` breaks total ordering, if a file has `nan_value_counts > 0`, strict inequalities must handle `NaN` carefully so `InclusiveMetricsEvaluator` never falsely skips a matching file.
+
+## Self-check questions
+
+<details>
+<summary>1. What is the difference between Manifest List pruning and Manifest Entry pruning in Apache Iceberg?</summary>
+Manifest List pruning uses partition-level summary bounds to skip opening entire Avro manifest files; Manifest Entry pruning uses per-file column `lower_bounds`/`upper_bounds` and null counts inside surviving manifests to skip opening individual Parquet files.
+</details>
+
+<details>
+<summary>2. Why does manifest column-bound pruning skip almost 0% of files on an unsorted table even when column metrics are populated?</summary>
+Because when keys are randomly distributed across every file, each file's `[lower_bound, upper_bound]` interval spans nearly the full domain, overlapping almost any point or range predicate.
+</details>
+
+<details>
+<summary>3. Why does Iceberg cap default column metrics collection at 100 columns and truncate string bounds to 16 characters?</summary>
+To keep Avro manifest files compact and fast to parse on the driver; storing full un-truncated min/max bounds for 500 wide JSON/text columns would bloat manifests to gigabytes and slow down query planning.
+</details>
+
+<details>
+<summary>4. How does Iceberg prune files for a predicate like `WHERE error_code IS NULL`?</summary>
+It checks each file's `null_value_counts[field_id]` in the manifest and skips every data file where `null_value_counts == 0`.
+</details>
+
+<details>
+<summary>5. How does manifest-level pruning complement Parquet row-group pruning?</summary>
+Manifest pruning skips entire Parquet files on the driver with zero S3 `GET` requests, while Parquet footer/page pruning narrows reads even further inside the few surviving files that workers actually open.
+</details>
+
+## Further reading
+
+- Apache Iceberg `InclusiveMetricsEvaluator` & `ManifestFilterManager` source code.
+- `lab/crates/m18-table-formats/src/lib.rs` (`prune_manifest_tree` implementation and unit tests).
+- Iceberg `write.metadata.metrics.*` configuration guide.

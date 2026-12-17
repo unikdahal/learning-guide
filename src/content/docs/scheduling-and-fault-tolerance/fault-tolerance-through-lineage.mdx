@@ -2,15 +2,69 @@
 title: "Fault tolerance through lineage"
 description: "Recomputing lost data from its inputs, the model behind Spark's RDDs."
 level: I
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="fault-tolerance-through-lineage" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import LineageRecoveryLab from '../../../components/visuals/scheduling/LineageRecoveryLab.astro';
+
+<ArticleMeta module="17" slug="fault-tolerance-through-lineage" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+Before Apache Spark, distributed fault tolerance meant **data replication**: write every intermediate result to HDFS with $3\times$ disk and network replication so that if a node died, another node already held a copy. That worked—but replicating every intermediate dataset across the network made iterative analytics and multi-stage SQL painfully slow.
+
+Spark's breakthrough in 2012 (Resilient Distributed Datasets, or **RDDs**) replaced expensive eager replication with **lazy lineage**: record the coarse-grained deterministic transformation graph (**lineage DAG**) that built each partition, and if a partition is lost when a node crashes, **recompute only the lost partition from its parent inputs**!
+
+## Narrow vs. wide lineage recovery
+
+The cost of lineage recomputation depends entirely on whether the lost partition sits behind **narrow** or **wide** dependencies:
+
+- **Narrow lineage (fast, surgical recovery)**:
+  - Suppose `Scan(S3) -> Filter -> Project -> MapPartitions` runs across 200 partitions, and Executor 7 dies while holding Partition 42 and Partition 118.
+  - Because each output partition depends on **exactly one** input split, the scheduler launches **2 tasks** on healthy nodes to re-read Split 42 and Split 118 and replay the narrow chain. The other 198 partitions are untouched—only **1% of the stage** is recomputed!
+- **Wide lineage (expensive if upstream shuffle is lost)**:
+  - If Partition 42 of a reduce stage is lost, its parent is a `ShuffleExchange` depending on **all `M` upstream mappers**.
+  - As long as those `M` upstream map outputs still sit materialized on surviving executors (or a remote shuffle service), recomputing Partition 42 only re-fetches and re-runs **that 1 reduce task**.
+  - Only if the upstream map outputs themselves were also lost (e.g., the dead executor held map outputs too) does recomputation walk backward into the upstream map stage!
+
+<LineageRecoveryLab />
+
+## Why coarse-grained lineage works for SQL (and not for OLTP)
+
+Lineage recovery is cheap because SQL and DataFrame operators apply **the exact same bulk transformation** (`filter`, `join`, `aggregate`) to millions of rows at once—so the lineage graph is tiny (a few dozen bytes of metadata per operator). By contrast, fine-grained OLTP row updates mutate individual cells randomly; logging lineage per row would be as big as the data itself, which is why OLTP databases use **Write-Ahead Logging (WAL) + replication** while analytical engines use **lineage + immutable storage**.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does Spark's lineage model avoid $3\times$ network replication of intermediate datasets?</summary>
+Because immutable transformations are recorded as a compact lineage DAG; during normal failure-free execution, zero replication I/O is paid, and lost partitions are recomputed on demand from durable inputs or surviving shuffle files.
+</details>
+
+<details>
+<summary>2. How many tasks must be recomputed if 2 out of 200 partitions fail in a purely narrow pipeline (`Scan -> Filter -> Project`)?</summary>
+Only those exact 2 lost partitions (1% of the stage), because each narrow child partition depends on at most one parent partition.
+</details>
+
+<details>
+<summary>3. What stops lineage recomputation from walking all the way back to S3 when a reduce task crashes?</summary>
+Materialized shuffle outputs from the completed upstream map stage: as long as those map outputs remain intact, the failed reduce task simply re-fetches its partition blocks and re-runs without touching upstream stages.
+</details>
+
+<details>
+<summary>4. Why must transformations in a lineage graph be deterministic for surgical partition recomputation to be safe?</summary>
+If recomputing a lost partition yields different rows or different hash-bucket assignments than the original run, the recovered partition will be inconsistent with the surviving sibling partitions.
+</details>
+
+<details>
+<summary>5. When does pure lineage recomputation become too expensive, requiring explicit checkpointing instead?</summary>
+In very long iterative DAGs (such as 50-iteration graph algorithms, PageRank, or streaming stateful pipelines) where a late failure could trigger a deep multi-stage cascade all the way back to iteration 0.
+</details>
+
+## Further reading
+
+- Zaharia et al., *Resilient Distributed Datasets: A Fault-Tolerant Abstraction for In-Memory Cluster Computing*, NSDI 2012.
+- Apache Spark `Dependency` (`NarrowDependency`, `OneToOneDependency`, `ShuffleDependency`).
+- Armbrust et al., *Spark SQL: Relational Data Processing in Spark*, SIGMOD 2015.

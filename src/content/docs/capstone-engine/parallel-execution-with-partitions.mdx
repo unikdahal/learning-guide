@@ -2,15 +2,65 @@
 title: "Parallel execution with partitions"
 description: "Running operators across threads."
 level: A
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 16
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="parallel-execution-with-partitions" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ParallelExecLab from '../../../components/visuals/capstone/ParallelExecLab.astro';
+
+<ArticleMeta module="20" slug="parallel-execution-with-partitions" minutes={18} lab="m20-capstone/src/lib.rs" />
+
+A single-threaded Rust engine leaves 90%+ of a modern 16-core laptop or 64-core server completely idle. Because our `ExecutionPlan::execute(partition, ctx)` trait was designed for partitioned streams from Day 1, scaling across all CPU cores requires just **one new physical operator: `RepartitionExec`**.
+
+### Three partitioning schemes
+
+1. **`RoundRobinBatch(N)`**: Distributes incoming `RecordBatch`es round-robin across `N` output channels—ideal for parallelizing stateless `FilterExec` / `ProjectionExec` pipelines after a single-file scan.
+2. **`Hash(exprs, N)`**: Computes a fast 64-bit hash (`ahash` / `fxhash`) of the join or group-by key columns for every row, splits each batch into `N` sub-batches via `take`, and routes partition `h % N` to worker `h % N`. Every row with the same key is guaranteed to reach the same `HashJoinExec` or `Final HashAggregateExec` worker with **zero mutex contention**!
+3. **`CoalescePartitionsExec`**: Spawns `N` Tokio tasks pulling all upstream partitions concurrently into one bounded `tokio::sync::mpsc::channel` to collect final query results.
+
+### Bounded channels and avoiding deadlocks
+
+Every cross-thread queue inside `RepartitionExec` must use a **bounded channel** (e.g., capacity 2–4 batches per partition) so fast producers cannot flood RAM with thousands of unconsumed batches. Take special care with **diamond plans or build-then-probe joins**: spawn each partition's producer task independently on the Tokio runtime so a consumer waiting on build-side completion never deadlocks a shared producer loop.
+
+<ParallelExecLab />
+
+## Check your understanding
+
+<details>
+<summary>Why does `RepartitionExec(Hash(key, N))` allow `HashAggregateExec` and `HashJoinExec` to run across `N` threads with zero locks?</summary>
+
+Because all rows sharing the same hash key are routed to the exact same partition worker, so each worker owns a completely private hash table.
+</details>
+
+<details>
+<summary>When do you use `RoundRobinBatch(N)` partitioning instead of `Hash(key, N)`?</summary>
+
+When downstream operators are stateless (`Filter`, `Project`, `Partial HashAggregate`) and you only want balanced CPU parallelism without key hashing overhead.
+</details>
+
+<details>
+<summary>Why must inter-partition channels inside `RepartitionExec` be bounded rather than unbounded?</summary>
+
+Unbounded channels allow a fast Parquet scan to buffer the entire table in RAM if downstream joins or sorts consume slower, causing OOM crashes.
+</details>
+
+<details>
+<summary>What role does `CoalescePartitionsExec` play at the root of a parallel plan?</summary>
+
+It spawns concurrent Tokio tasks for all `N` child partitions and merges their output batches into a single stream for the client.
+</details>
+
+<details>
+<summary>What causes parallel speedup to fall short of linear `N`-core scaling?</summary>
+
+Key skew (one hot partition doing most of the work), memory bandwidth saturation, and serial single-partition phases like final `GlobalLimit` or `Sort`.
+</details>
+
+## Further reading
+
+- Apache DataFusion `RepartitionExec` & Partitioning Architecture
+- Goetz Graefe, Encapsulation of Parallelism in the Volcano Query Processing System (SIGMOD 1990)

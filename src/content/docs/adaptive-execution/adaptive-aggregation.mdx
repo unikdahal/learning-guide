@@ -2,15 +2,96 @@
 title: "Adaptive aggregation"
 description: "Changing aggregation strategy based on observed reduction."
 level: A
-status: planned
 module: "14"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="14" slug="adaptive-aggregation" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import AdaptiveAggLab from '../../../components/visuals/adaptive/AdaptiveAggLab.astro';
+
+<ArticleMeta module="14" slug="adaptive-aggregation" minutes={12} lab="m14-adaptive/src/lib.rs" />
+
+Distributed SQL engines default to **two-phase (partial + final) hash aggregation**: each worker first builds a local hash table to collapse duplicate keys before shuffling, and then reducers merge the partial aggregates. When grouping by `country` (200 distinct values across 1 billion rows), partial aggregation is a miracle—it shrinks shuffle volume by $5{,}000{,}000\times$.
+
+Now consider `GROUP BY user_session_id` where 98% of rows are already unique. Partial hash aggregation hashes every row, allocates a massive local hash table, thrashes CPU caches, spills to disk, and emits **980 million rows** into the shuffle—saving only 2% of network traffic while **doubling** CPU and memory cost! **Adaptive aggregation** monitors the live reduction ratio at runtime and abandons partial aggregation when it stops paying for itself.
+
+## Measuring reduction ratio at runtime
+
+A partial hash aggregator tracks two counters after a warm-up window (for example, `min_probe_rows = 65_536` rows or once the local hash table fills its L2/L3 cache budget):
+
+$$\text{Distinct Ratio} = \frac{\text{distinct\_groups}}{\text{input\_rows}}, \qquad \text{Reduction} = 1 - \frac{\text{distinct\_groups}}{\text{input\_rows}}$$
+
+```rust
+// Excerpt from lab/crates/m14-adaptive/src/lib.rs
+pub fn decide_partial_agg(
+    input_rows: u64,
+    distinct_groups: u64,
+    min_probe_rows: u64,
+    abandon_ratio: f64,
+) -> PartialAggDecision {
+    if input_rows < min_probe_rows || input_rows == 0 {
+        return PartialAggDecision::KeepAggregating;
+    }
+    let ratio = (distinct_groups as f64) / (input_rows as f64);
+    if ratio > abandon_ratio {
+        PartialAggDecision::BypassToStreaming
+    } else {
+        PartialAggDecision::KeepAggregating
+    }
+}
+```
+
+When `distinct_groups / input_rows` exceeds a threshold (commonly `0.75` to `0.85` in Velox, Trino, and DuckDB/Presto):
+
+1. **Flush the existing partial hash table** downstream to the shuffle exchange.
+2. **Switch the operator into streaming pass-through mode**: every subsequent incoming batch converts each row directly into a trivial 1-row partial accumulator (e.g., `(key, count=1, sum=val)`) and streams it straight to the shuffle without hashing or allocating hash-table memory.
+3. **Final aggregation remains unchanged**: because the reducer already merges partial accumulators, receiving single-row partial accumulators is 100% semantically identical.
+
+<AdaptiveAggLab />
+
+## Beyond pass-through: hybrid cache-resident partial aggregation
+
+Wait—what if a high-cardinality `GROUP BY` has **Zipfian skew** (a few hot keys repeat millions of times while millions of cold keys appear once)? Pure pass-through loses the benefit of collapsing the hot keys, whereas a full hash table explodes on the cold keys.
+
+Engines like **Velox** and **Oracle / DB2** solve this with a **fixed-size cache-resident hash table (heavy-hitter cache)**:
+- Keep a small hash table that fits inside L2/L3 cache (e.g., 16K–64K slots).
+- Hot keys hit the table and aggregate in place.
+- When a cold key misses and the table is full, **do not resize or spill**—simply emit the cold key directly in streaming pass-through mode (or evict cold entries with clock/LRU).
+
+This captures 90% of the network reduction on skewed workloads while guaranteeing **zero hash-table spills** and flat memory usage on unique-key workloads.
+
+## Self-check questions
+
+<details>
+<summary>1. Why can two-phase partial aggregation make a high-cardinality `GROUP BY` slower than single-phase aggregation?</summary>
+Because when almost every input row has a distinct group key, partial aggregation pays full hashing, memory allocation, cache-miss, and disk-spill costs while barely reducing the number of rows sent over the shuffle.
+</details>
+
+<details>
+<summary>2. Why is abandoning partial aggregation mid-stream safe without changing the downstream final aggregator?</summary>
+Because the downstream final aggregator already expects partial accumulator states; flushing the current hash table and then emitting each remaining row as a 1-row partial state produces the exact same mathematical result.
+</details>
+
+<details>
+<summary>3. Why must an adaptive aggregator wait for a minimum warm-up sample (e.g., 64K rows) before deciding to abandon?</summary>
+On the first few hundred rows, almost every key looks unique even for a moderate-cardinality column (say 5,000 groups across 10M rows). Abandoning too early would miss massive downstream reduction.
+</details>
+
+<details>
+<summary>4. How does a fixed-size heavy-hitter partial hash table handle Zipfian-skewed high-cardinality keys?</summary>
+It keeps hot keys resident in a small L2/L3-cache-sized table to collapse them locally, while streaming cold keys directly downstream without growing or spilling the hash table.
+</details>
+
+<details>
+<summary>5. Does Spark's `HashAggregateExec` have a different fallback when memory runs out?</summary>
+Yes: Spark's `TungstenAggregationIterator` falls back from hash-based aggregation to external sort-based aggregation (`SortAggregate`) when memory is exhausted, whereas engines like Velox and Trino can dynamically abandon partial aggregation altogether.
+</details>
+
+## Further reading
+
+- Velox `HashAggregation` adaptive partial-aggregation abandonment (`abandonPartialAggregationMinRows`, `abandonPartialAggregationMinPct`).
+- Trino `task.max-partial-aggregation-memory` and adaptive partial aggregation.
+- `lab/crates/m14-adaptive/src/lib.rs` (`decide_partial_agg` implementation).

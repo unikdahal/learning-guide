@@ -2,15 +2,74 @@
 title: "Skew in distributed joins"
 description: "Hot keys, straggler tasks, and how to recognize skew in metrics."
 level: A
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="skew-in-distributed-joins" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import SkewMetricsLab from '../../../components/visuals/distributed/SkewMetricsLab.astro';
+
+<ArticleMeta module="16" slug="skew-in-distributed-joins" minutes={12} lab="m16-dist-ops/src/lib.rs" />
+
+You launch a Spark or Trino join across 200 partitions on a 50-node cluster. Within 12 seconds, the progress bar rockets to **199 / 200 tasks complete**—and then sits frozen at 99.5% for the next **18 minutes** while 49 nodes sit completely idle burning cloud dollars. That signature "99% cliff" is the hallmark of **join skew**.
+
+## Three root causes of join skew in production
+
+1. **Nulls and sentinel default keys**: Billions of anonymous web events carry `user_id IS NULL`, `customer_id = 0`, `tenant = 'unknown'`, or `''`. Every single one hashes to the exact same partition! (Even worse: in an inner join, `NULL = NULL` never matches, yet naive engines still shuffle all `NULL`s to partition `0` before discarding them unless `IS NOT NULL` is pushed down!)
+2. **Power-law / Zipfian real-world entities**: In B2B SaaS, ad-tech, or e-commerce, the top 0.01% of enterprise tenants or viral products routinely generate 20%–50% of all fact rows.
+3. **Many-to-many join-key amplification (product skew)**: Even if a key has only 50,000 rows on the left and 50,000 rows on the right (barely a few MB of input!), their join emits **2.5 billion output rows** inside a single reduce task—turning a balanced input stage into a catastrophic output straggler!
+
+## How to recognize skew immediately in stage metrics
+
+Never diagnose skew from total stage runtime alone—inspect the **Summary Metrics percentile table** (`Min / 25th / Median / 75th / Max`) in Spark UI / Ember or Trino's stage task breakdown:
+
+| Metric | Healthy balanced stage | Classic input skew | Join-explosion (product) skew |
+|---|---|---|---|
+| **Task Duration (Median vs Max)** | 7s vs 11s (~1.5x) | 8s vs 240s (**30x**) | 8s vs 480s (**60x**) |
+| **Shuffle Read Size (Median vs Max)** | 45 MB vs 52 MB | 40 MB vs **18 GB** | 45 MB vs 60 MB (looks balanced!) |
+| **Output Rows / Spill (Disk)** | 0 MB spill | 15 GB spill on 1 task | 0 MB input skew, **100 GB output/spill** on 1 task |
+
+<SkewMetricsLab />
+
+## Why skew hurts more than just one slow task
+
+A single skewed task cascades across the entire cluster:
+- **Wasted cluster slot-time**: With 199 tasks done in 8 seconds and 1 task taking 240 seconds, ~97% of the stage's reserved executor-seconds sit completely idle (unless Dynamic Resource Allocation scales idle executors down quickly).
+- **Spill & GC thrashing on the victim executor**: The straggler task saturates its executor's execution memory pool and local NVMe disk, slowing down any other tasks or queries co-scheduled on that same host.
+- **Downstream stage skew propagation**: Unless re-partitioned, the skewed output of Join 1 flows directly into Join 2 and final file writes, creating a single giant 50 GB Parquet file!
+
+## Self-check questions
+
+<details>
+<summary>1. Why can a `NULL` join key cause severe shuffle skew in an `INNER JOIN` even though `NULL = NULL` never matches?</summary>
+If the optimizer fails to push an `IS NOT NULL` filter below the shuffle (for example, on an outer join or complex join expression), every `NULL` row hashes to the exact same partition ID and piles up on one reducer before being dropped.
+</details>
+
+<details>
+<summary>2. How can you distinguish input-key skew from many-to-many join-explosion (product) skew in Spark UI metrics?</summary>
+Input skew shows a huge spike in **Max Shuffle Read Size / Records** compared to Median; product skew shows relatively balanced Shuffle Read Size across tasks, but an enormous spike in **Max Task Duration**, **Spill**, and **Output Records** on one task.
+</details>
+
+<details>
+<summary>3. Why is the `Max / Median` task-duration ratio a better skew indicator than `Max / Mean`?</summary>
+Because an extreme outlier drags the mean upward, masking how fast the typical task actually ran; comparing `Max` against `Median` (50th percentile) cleanly exposes the true straggler multiplier.
+</details>
+
+<details>
+<summary>4. Why does adding more shuffle partitions (e.g., increasing from 200 to 2,000) fail to fix hot-key skew?</summary>
+Because every row with the exact same hot key (`customer_id = 'enterprise_1'`) still hashes to the exact same single partition modulo 2,000—increasing `P` only makes the other 1,999 partitions smaller without shrinking the hot partition!
+</details>
+
+<details>
+<summary>5. What happens to downstream Parquet output files if a skewed join writes directly to storage without repartitioning?</summary>
+The straggler task writes one massive multi-gigabyte Parquet file while the other 199 tasks write tiny files, baking the skew permanently into the lakehouse table for all future readers.
+</details>
+
+## Further reading
+
+- Dean and Barroso, *The Tail at Scale*, CACM 2013.
+- Kwon et al., *SkewTune: Mitigating Skew in MapReduce Applications*, SIGMOD 2012.
+- Apache Spark UI Stage Summary Metrics & SQL Metrics guide.

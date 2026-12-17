@@ -2,15 +2,84 @@
 title: "Distributed window functions"
 description: "Partitioning by window keys, and windows without partition keys."
 level: A
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="distributed-window-functions" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DistWindowLab from '../../../components/visuals/distributed/DistWindowLab.astro';
+
+<ArticleMeta module="16" slug="distributed-window-functions" minutes={12} lab="m16-dist-ops/src/lib.rs" />
+
+SQL window functions (`ROW_NUMBER()`, `LAG()`, `SUM(...) OVER (PARTITION BY ... ORDER BY ...)`) are among the most expressive tools in analytics—and also one of the easiest ways to accidentally collapse a 100-node cluster into a **single-threaded OOM crash**. Everything hinges on how the window's `PARTITION BY` and `ORDER BY` clauses map onto distributed exchanges.
+
+## How a distributed window operator executes
+
+For `SUM(amount) OVER (PARTITION BY account_id ORDER BY event_ts)`:
+
+1. **Hash Exchange on `PARTITION BY` keys**: The planner inserts `Exchange(hash(account_id))` so every row belonging to the same `account_id` lands in the exact same reduce task.
+2. **Local sort within each partition**: Each task sorts its rows by `(account_id, event_ts)`—grouping all rows of each `account_id` contiguously in ascending timestamp order.
+3. **Streaming frame evaluation**: As the window operator scans each `account_id` group, it evaluates `ROW_NUMBER`, `LAG`/`LEAD`, or sliding `ROWS/RANGE BETWEEN` frames in linear time without cross-node communication.
+
+## The silent killer: omitting `PARTITION BY`
+
+Now look at what happens when a developer writes:
+
+```sql
+SELECT event_id,
+       ROW_NUMBER() OVER (ORDER BY event_ts) AS global_seq
+FROM events;
+```
+
+Notice there is **no `PARTITION BY` clause**! To compute `global_seq`, the physical planner (`EnsureRequirements`) must satisfy `SinglePartition`: it inserts an `Exchange(SinglePartition)` that **funnels all 80 GB of `events` onto ONE single executor task**, leaving 99% of your cluster idle and almost certainly spilling or OOM-crashing that executor!
+
+- **How to avoid it**: If you only need unique monotonic IDs (not strictly gapless 1..N), use `monotonically_increasing_id()` (zero shuffle!). If you need true global `ROW_NUMBER()` over sorted data, engines like Spark/Trino can compute it in parallel via **range-partitioned sort + partition-count prefix sum** (count rows per range partition `0..P-1`, compute prefix offsets `offset[p] = sum(count[0..p-1])`, and add `offset[p] + local_row_num` with zero single-node bottleneck!).
+
+<DistWindowLab />
+
+## Multiple windows in one query: minimizing shuffles
+
+Suppose a query computes three window functions:
+- `W1`: `OVER (PARTITION BY user_id ORDER BY ts)`
+- `W2`: `OVER (PARTITION BY user_id ORDER BY amount DESC)`
+- `W3`: `OVER (PARTITION BY user_id, country ORDER BY ts)`
+
+A smart planner reorders window evaluation to **bundle compatible shuffles**:
+- `W1` and `W2` share `PARTITION BY user_id` -> **1 hash shuffle on `user_id`**, followed by a local re-sort by `(user_id, amount DESC)` for `W2` (no second network shuffle!).
+- `W3` partitions by `(user_id, country)`: since data is *already* hash-partitioned on the subset `user_id`, `W3` also needs **zero extra shuffle**—just a local sort!
+
+## Self-check questions
+
+<details>
+<summary>1. Why does `ROW_NUMBER() OVER (ORDER BY ts)` without a `PARTITION BY` clause trigger a `SinglePartition` bottleneck?</summary>
+Because without `PARTITION BY`, the entire table forms a single logical window partition, so standard window operators pull all rows to one single task to sort and number them sequentially.
+</details>
+
+<details>
+<summary>2. Why can `OVER (PARTITION BY a, b ORDER BY c)` run immediately after `OVER (PARTITION BY a ORDER BY d)` with zero extra shuffle?</summary>
+Because data already hash-partitioned on `a` necessarily co-locates every `(a, b)` group in the same partition; the engine only needs a local sort by `(a, b, c)` without moving data across the network.
+</details>
+
+<details>
+<summary>3. How can a distributed engine optimize `SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM t) WHERE rn <= 5`?</summary>
+By pushing down a **partitioned Top-K (`WindowGroupLimitExec`)** operator before the shuffle: each mapper keeps only the top 5 rows per `k` locally before shuffling, dramatically shrinking shuffle and sort volume!
+</details>
+
+<details>
+<summary>4. What happens if one `PARTITION BY` key (e.g., `tenant_id = 'default'`) holds 30% of the table during a window function?</summary>
+All 30% hashes to a single reducer task; unlike an inner join, you cannot naively salt a window's `PARTITION BY` key without breaking frame ordering across the salted splits.
+</details>
+
+<details>
+<summary>5. Why does a `RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` frame require buffering an entire partition key group in memory (or spilling)?</summary>
+Because emitting the very first row of a `PARTITION BY` group requires knowing the aggregate over *every* row in that group up to the final row.
+</details>
+
+## Further reading
+
+- Leis et al., *Efficient Processing of Window Functions in Analytical SQL Queries*, VLDB 2015.
+- Apache Spark `WindowExec` and `WindowGroupLimitExec` (SPARK-37099 Top-K window pushdown).
+- Trino `WindowOperator` and `TopNRankingOperator`.

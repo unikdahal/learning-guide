@@ -2,15 +2,71 @@
 title: "Shuffle sort-merge join"
 description: "Shuffling then sorting partitions, and why it is the default for large joins in Spark."
 level: I
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="shuffle-sort-merge-join" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ShuffleSortMergeJoinLab from '../../../components/visuals/distributed/ShuffleSortMergeJoinLab.astro';
+
+<ArticleMeta module="16" slug="shuffle-sort-merge-join" minutes={12} lab="m16-dist-ops/src/lib.rs" />
+
+When joining two 500 GB tables in Apache Spark—where neither side fits comfortably in a broadcast or even in per-partition hash-table memory—**Shuffle Sort-Merge Join (SMJ)** is the workhorse that finishes reliably at 3 AM without crashing. It trades extra CPU for **rock-solid, bounded-memory execution** that spills gracefully to disk at arbitrary scale.
+
+## The three phases of Shuffle Sort-Merge Join
+
+1. **Hash shuffle (co-partition by join key)**: Both `Left` and `Right` are hash-partitioned into the exact same `P` partitions (`hash(join_key) mod P`).
+2. **External sort within each partition**: Each reduce task `p` sorts `Left[p]` and `Right[p]` by `join_key` using `UnsafeExternalRowSorter` (off-heap TimSort / radix prefix sort with multi-way disk merge when memory fills).
+3. **Linear two-pointer streaming merge**: Once both sorted streams are ready, the merge loop advances two cursors `i` (left) and `j` (right) in lockstep:
+   - If `L[i].key < R[j].key`, advance `i`.
+   - If `L[i].key > R[j].key`, advance `j`.
+   - If `L[i].key == R[j].key`, buffer the contiguous group of equal keys from the right side (`ExternalAppendOnlyUnsafeRowArray`, which itself spills to disk if a hot key has millions of duplicates!) and emit the Cartesian match for every equal key on the left.
+
+<ShuffleSortMergeJoinLab />
+
+## Why Spark chose SMJ as its default for large joins
+
+1. **Graceful degradation under skew & bad stats**: Even if a single partition is 20 GB on a 4 GB executor, external merge sort spills sorted runs to local NVMe and streams the merge cleanly—slow, yes, but **it completes instead of OOM-crashing**.
+2. **All join types supported uniformly**: Inner, Left/Right/Full Outer, Left Semi, and Left Anti joins all map cleanly onto the exact same two-pointer scan.
+3. **Preserves sort order for downstream operators**: The output of `SortMergeJoin(a)` is already **sorted by `a` within each partition**! If the query immediately follows with a second join on `a`, a `Window(PARTITION BY a ORDER BY a)`, or a `SortAggregate(a)`, the planner eliminates the redundant sort completely!
+4. **AQE skew splitting compatibility**: Spark's `OptimizeSkewedJoin` rule specifically targets `SortMergeJoinExec` because sorted/shuffled stage boundaries expose exact per-partition byte maps before either reduce-side sort even begins.
+
+## When SMJ is the wrong choice
+
+On modern vectorized engines (or when `Build` is $10\times$ smaller than `Probe` and fits in per-partition RAM), sorting a 500 GB probe side just to match a 10 GB build side wastes massive CPU and spill I/O. In those cases, **Shuffle Hash Join** (or **AQE runtime broadcast conversion**) runs $2\times$–$5\times$ faster.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does Shuffle Sort-Merge Join rarely crash with OutOfMemoryError even on multi-terabyte joins?</summary>
+Because both the external merge sort and the duplicate-key match buffer (`ExternalAppendOnlyUnsafeRowArray`) spill deterministically to disk whenever task execution memory runs low, while the merge scan itself streams in $O(1)$ memory.
+</details>
+
+<details>
+<summary>2. What happens inside the two-pointer merge when the same join key appears 500,000 times on both the left and right sides?</summary>
+The merge operator buffers all 500,000 matching rows of that key from the right stream (spilling to disk if needed) and replays that buffer once for each of the 500,000 matching left rows, producing a $500{,}000 \times 500{,}000$ Cartesian explosion!
+</details>
+
+<details>
+<summary>3. How can a Sort-Merge Join save work for a downstream join on the exact same key?</summary>
+Because its output is already hash-partitioned and sorted by the join key, a chained Sort-Merge Join on the same key can skip both the shuffle and the sort on that input branch.
+</details>
+
+<details>
+<summary>4. Does Shuffle Sort-Merge Join sort the data on the map side or the reduce side in Spark?</summary>
+On the **reduce side**: the map-side sort shuffle only sorts by `partitionId` (not by `join_key`), and each reduce task runs `SortExec` on its fetched partition right before the merge loop.
+</details>
+
+<details>
+<summary>5. Why is Sort-Merge Join often slower than Shuffle Hash Join when joining a 5 GB table with a 200 GB table?</summary>
+Because SMJ pays $O(N \log N)$ sort and potential disk-spill costs on the entire 200 GB probe side, whereas SHJ hashes only the 5 GB build side and streams the 200 GB probe side in $O(N)$ with zero sorting.
+</details>
+
+## Further reading
+
+- Apache Spark `SortMergeJoinExec` and `ExternalAppendOnlyUnsafeRowArray`.
+- Balkesen et al., *Multi-Core, Main-Memory Joins: Sort vs. Hash Revisited*, VLDB 2013.
+- Graefe, *Implementing Sorting in Database Systems*, ACM Computing Surveys 2006.

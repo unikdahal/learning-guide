@@ -2,15 +2,70 @@
 title: "Hash aggregation"
 description: "GROUP BY with partial and final phases."
 level: A
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="hash-aggregation" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import CapstoneAggLab from '../../../components/visuals/capstone/CapstoneAggLab.astro';
+
+<ArticleMeta module="20" slug="hash-aggregation" minutes={20} lab="m20-capstone/src/lib.rs" />
+
+`HashAggregateExec` is often the single hottest CPU operator in analytical queries (TPC-H Q1, Q3, Q18; ClickBench). Implementing it cleanly teaches both **two-phase parallel reduction** and **vectorized accumulator design**.
+
+### Partial and Final aggregation phases
+
+1. **Partial phase** (runs independently on every partition):
+   - Updates local accumulators per group key (`SUM`, `COUNT`, `MIN`, `MAX`).
+   - For **`AVG`**, emits two intermediate state columns: `(partial_sum, partial_count)`—because `AVG(AVG(a), AVG(b))` is mathematically wrong when partition sizes differ!
+2. **Repartition by group key**: Hash-partitions the compact partial batches so all rows for a given group key land on the same final worker.
+3. **Final phase**: Merges partial accumulator states (`final_sum = sum(partial_sum)`, `final_count = sum(partial_count)`) and evaluates final expressions (`avg = final_sum / final_count`).
+
+### Vectorized group-index hashing (avoiding per-row `Vec<ScalarValue>`)
+
+A naive Rust `HashMap<Vec<ScalarValue>, Vec<Box<dyn Accumulator>>>` allocates millions of tiny heap objects and destroys throughput. Instead, modern Arrow engines use **dense integer `group_id` indexing**:
+1. Hash the batch's group-by columns in one vectorized pass (using `arrow::row::RowConverter` for multi-column keys or direct `u64` hashing for single integer keys).
+2. Map each row `i` in the batch to a compact `group_id: usize` inside an open-addressing hash table (`hashbrown::RawTable`).
+3. Store accumulator states in **flat contiguous `Vec`s** indexed by `group_id` (`sums: Vec<i64>`, `counts: Vec<u64>`), updating them with tight cache-friendly loops (`sums[gid] += val`).
+
+<CapstoneAggLab />
+
+## Check your understanding
+
+<details>
+<summary>Why must partial aggregation for `AVG(x)` emit `(sum, count)` rather than a partial average?</summary>
+
+The average of partition averages is incorrect whenever partitions have different row counts; summing partial sums and dividing by the sum of partial counts is exact.
+</details>
+
+<details>
+<summary>Why is `HashMap<Vec<ScalarValue>, Box<dyn Accumulator>>` slow in Rust?</summary>
+
+It allocates a heap `Vec` and boxed trait objects for every group and key lookup, causing massive allocator contention and L3 cache misses.
+</details>
+
+<details>
+<summary>How does dense `group_id` indexing make vectorized aggregation dramatically faster?</summary>
+
+Each distinct group is assigned a sequential integer ID `0..G`, allowing all accumulator states (`sums`, `counts`, `mins`) to live in flat contiguous `Vec` arrays indexed directly by `group_id`.
+</details>
+
+<details>
+<summary>What happens in `HashAggregateExec` when a query has no `GROUP BY` clause (e.g., `SELECT COUNT(*), SUM(x) FROM t`)?</summary>
+
+It skips hashing entirely and updates a single global accumulator slot (group 0) per partition before merging across partitions.
+</details>
+
+<details>
+<summary>What makes two-phase aggregation effective on low-cardinality group keys like `country` or `status`?</summary>
+
+The partial phase collapses millions of rows per partition down to a few dozen group rows before any cross-thread repartitioning occurs.
+</details>
+
+## Further reading
+
+- Apache DataFusion `GroupsAccumulator` Vectorized Aggregation Blog
+- hashbrown `RawTable` Documentation

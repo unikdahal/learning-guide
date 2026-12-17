@@ -2,15 +2,73 @@
 title: "Independence and correlation"
 description: "The independence assumption, correlated columns, and multi-column statistics."
 level: A
-status: planned
 module: "13"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 5
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="13" slug="independence-and-correlation" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import CorrelationTrapLab from '@components/visuals/cbo/CorrelationTrapLab.astro';
+
+<ArticleMeta module="13" slug="independence-and-correlation" minutes={12} lab="m13-cbo/src/lib.rs" />
+
+Almost every classic query optimizer makes one convenient—and routinely false—statistical assumption: **column independence**. Given `WHERE city = 'Hyderabad' AND zip = '500032'`, an optimizer with only single-column histograms computes:
+
+$$s(\text{city} = \text{'Hyderabad'} \land \text{zip} = \text{'500032'}) = s(\text{city}) \cdot s(\text{zip}) = 0.02 \times 0.02 = 0.0004$$
+
+In reality, every row with `zip = '500032'` is *already* in Hyderabad (`zip → city` is a functional dependency!). The true selectivity is **0.02 (20,000 rows)**, not **0.0004 (400 rows)**—an instant **50× underestimate** on a single table before any join even starts!
+
+Real-world schemas are full of correlated columns:
+- `(make, model)` in vehicle tables (`make = 'Toyota' AND model = 'Camry'`)
+- `(country, state, city, zip)` in address tables
+- `(order_date, ship_date)` in logistics tables (`ship_date` is almost always 1–5 days after `order_date`)
+- `(category, sub_category, sku)` in retail catalogs.
+
+<CorrelationTrapLab />
+
+## How modern engines fix correlation
+
+1. **Multi-column Extended Statistics (`CREATE STATISTICS`)**:
+   - PostgreSQL 10+ supports explicit multi-column stats on `(c1, c2, ...)`:
+     - **`dependencies`**: Stores the degree of functional dependency $d(c_1 \to c_2) \in [0, 1]$, blending independence and full dependence cleanly.
+     - **`ndistinct`**: Stores joint $\text{NDV}(c_1, c_2)$ so `GROUP BY city, zip` doesn't multiply $\text{NDV}(\text{city}) \times \text{NDV}(\text{zip})$.
+     - **`mcv`**: Multi-column Most Common Value tuples `(val1, val2, freq)` for exact skewed joint frequencies.
+2. **Exponential Backoff (SQL Server CE 2014+)**:
+   - When multi-column stats aren't present, instead of multiplying all $k$ selectivities blindly ($s_1 \cdot s_2 \cdot s_3$), damp less selective predicates via $s_1 \cdot s_2^{1/2} \cdot s_3^{1/4} \cdots$ (ordered from most selective to least selective)—mitigating wild underestimates without requiring manual `CREATE STATISTICS`.
+3. **Sample-based runtime estimation**:
+   - Evaluate the actual `WHERE` predicate against a tiny 1,000-row in-memory sample of the table at planning time—capturing arbitrary multi-column correlations and complex expressions directly!
+
+## Check your understanding
+
+<details>
+<summary>1. Why does the independence assumption consistently UNDERESTIMATE cardinality on positively correlated columns like `make` and `model`?</summary>
+Because multiplying `sel(make) * sel(model)` treats `model = 'Camry'` as filtering out 98% of Toyotas, when in reality knowing `model = 'Camry'` already implies `make = 'Toyota'` with ~100% probability.
+</details>
+
+<details>
+<summary>2. How does SQL Server's exponential backoff reduce correlation blowups without multi-column statistics?</summary>
+It sorts conjunct selectivities from smallest to largest and raises successive terms to shrinking fractional powers (`s1 * s2^(1/2) * s3^(1/4)`), preventing multiple correlated filters from collapsing the estimate toward zero.
+</details>
+
+<details>
+<summary>3. What three kinds of multi-column extended statistics does PostgreSQL's `CREATE STATISTICS` support?</summary>
+Functional `dependencies`, joint `ndistinct` counts (crucial for multi-column `GROUP BY`), and multi-column `mcv` (Most Common Value) lists.
+</details>
+
+<details>
+<summary>4. Why don't databases automatically build multi-column statistics for every subset of columns on a 100-column table?</summary>
+Because a 100-column table has $\binom{100}{2} = 4{,}950$ pairs and $\binom{100}{3} = 161{,}700$ triples—collecting and storing all combinations would explode catalog size and `ANALYZE` time.
+</details>
+
+<details>
+<summary>5. How can a 50× correlation underestimate on a base table cause an OOM crash downstream?</summary>
+If the optimizer thinks a filtered table outputs 400 rows instead of 20,000 (or 40,000 instead of 2,000,000), it may choose a Broadcast Hash Join or Nested-Loop Join that blows out executor memory or runs 100× too slow.
+</details>
+
+## Further reading
+
+- PostgreSQL Documentation, *Multivariate Statistics (`CREATE STATISTICS`)*.
+- Joe Sack / Microsoft Research, *Optimizing Your Query Plans with the SQL Server Cardinality Estimator (Exponential Backoff)*.
+- Ihab F. Ilyas et al., *CORDS: Automatic Discovery of Correlations and Soft Functional Dependencies* (SIGMOD, 2004).

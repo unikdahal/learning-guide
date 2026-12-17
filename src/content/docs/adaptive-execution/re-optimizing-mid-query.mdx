@@ -2,15 +2,78 @@
 title: "Re-optimizing mid-query"
 description: "Checkpoints for re-planning, materialization points, and research systems that re-optimize."
 level: E
-status: planned
 module: "14"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="14" slug="re-optimizing-mid-query" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import MidQueryReoptLab from '../../../components/visuals/adaptive/MidQueryReoptLab.astro';
+
+<ArticleMeta module="14" slug="re-optimizing-mid-query" minutes={14} lab="m14-adaptive/src/lib.rs" />
+
+Spark AQE can swap a sort-merge join to a broadcast join or coalesce partitions, but it **does not** reorder a 6-way join tree mid-flight once the wrong join order is already underway. What if join 1 of a 5-way query was estimated at 10,000 rows, actually produces 80 million rows, and the remaining three joins are now in the worst possible order? **Mid-query re-optimization** tackles this harder problem: pausing execution at strategic checkpoints, feeding observed exact cardinalities back into the full cost-based optimizer, and generating a brand-new plan for the rest of the query.
+
+## The anatomy of mid-query re-optimization
+
+Every mid-query re-optimization system must answer three architectural questions:
+
+1. **Where do we checkpoint without wasting work?**
+   - **Natural materialization points (free checkpoints)**: Hash-join build tables, sort runs, and shuffle exchanges already buffer their full input before producing output. Checking actual vs. estimated row counts here costs almost nothing.
+   - **Artificial materialization points (checkpoint operators)**: Inserting an explicit spool/buffer mid-pipeline lets the engine re-optimize earlier, but adds memory/disk materialization cost even when the initial plan was already optimal.
+2. **When is an error large enough to trigger re-optimization?**
+   - Calling the optimizer on a 1.3x cardinality miss wastes planning time for the same plan. Classic systems (such as **LEO** and **POP — Progressive Optimization**) attach a **validity range** `[low_rows, high_rows]` to every checkpoint: as long as the observed cardinality stays inside the range where the current plan remains optimal, execution proceeds untouched. Only when the runtime count crosses a validity boundary does the engine pause and re-optimize.
+3. **What happens to partially produced results?**
+   - **Restart-and-reuse (POP / Spark AQE)**: Completed materialized sub-plans are registered as temporary materialized views with exact stats; the optimizer re-plans the remaining DAG referencing those views.
+   - **Tuple-level routing (Eddies / SkinnerDB / Cuttlefish)**: Rather than re-compiling a static tree, the engine routes micro-batches dynamically across operators using reinforcement learning (UCT / multi-armed bandits) to discover the fastest join order while executing!
+
+<MidQueryReoptLab />
+
+## Notable research and production systems
+
+| System | Re-optimization mechanism | Strength | Trade-off |
+|---|---|---|---|
+| **Kabra & DeWitt (1998)** | Statistics collector at pipeline-breaking operators | Pioneered zero-waste re-planning at materialization points | Limited to post-materialization subtrees |
+| **POP (IBM DB2, 2004)** | Validity ranges (`CHECK` operators) + partial-plan reuse | Only re-optimizes when optimality range is violated | Can discard pipelined work if `CHECK` trips late |
+| **Eddies (2000)** | Per-tuple adaptive routing across state modules (SteMs) | Adapts continuously even within a single table scan | High per-tuple routing overhead; hurts vectorization |
+| **SkinnerDB (2019)** | Regret-bounded MCTS over join orders on micro-batches | Provably near-optimal join order with zero stats | Complex state sharing across candidate join orders |
+| **SQL Server IQP / Oracle Adaptive Plans** | Pre-compiled switchable sub-plans (collector + switch) | Zero mid-query re-compilation latency | Only switches among pre-chosen alternatives |
+
+## Why most production engines stay conservative
+
+Full mid-query join reordering is rare in distributed cloud engines for a practical reason: **predictability and tail-latency risk**. Re-running a full Cascades/System-R optimizer mid-query, rewriting distributed state, and potentially discarding in-flight work creates hard-to-debug execution traces and subtle memory-management bugs. Production systems therefore capture ~80% of the benefit using bounded, deterministic adaptation at natural stage boundaries (Spark AQE, SQL Server Adaptive Joins, Oracle Adaptive Plans) while keeping full re-optimization for targeted checkpoints.
+
+## Self-check questions
+
+<details>
+<summary>1. What is a validity range in Progressive Optimization (POP)?</summary>
+It is the cardinality interval `[low, high]` for an intermediate result within which the optimizer's currently chosen physical plan remains optimal; re-optimization is only triggered if the observed runtime count falls outside this interval.
+</details>
+
+<details>
+<summary>2. Why are natural pipeline-breakers (hash builds, sorts, shuffles) preferred as re-optimization checkpoints?</summary>
+Because the engine is already forced to materialize the full intermediate result at those operators anyway, so inspecting exact counts and reusing the materialized result incurs zero extra materialization cost.
+</details>
+
+<details>
+<summary>3. Why did tuple-at-a-time Eddies struggle to carry over directly into modern vectorized columnar engines?</summary>
+Per-tuple dynamic routing breaks tight SIMD loops, branch prediction, and cache locality; modern descendants like SkinnerDB instead switch join orders at the granularity of thousands of rows (micro-batches).
+</details>
+
+<details>
+<summary>4. How do Oracle Adaptive Plans and SQL Server Adaptive Joins avoid mid-query re-compilation?</summary>
+The compile-time optimizer embeds both candidate sub-plans (e.g., nested-loop join and hash join) behind an adaptive switch operator with a runtime row-count collector, flipping the switch once the threshold is crossed without calling the optimizer again.
+</details>
+
+<details>
+<summary>5. What is the danger of re-optimizing after already emitting partial output rows to the client?</summary>
+Once rows have been streamed to the client or a non-idempotent sink, restarting or switching join orders risks emitting duplicate rows unless the engine tracks exactly which key ranges were already produced.
+</details>
+
+## Further reading
+
+- Kabra and DeWitt, *Efficient Mid-Query Re-Optimization of Sub-Optimal Query Execution Plans*, SIGMOD 1998.
+- Markl et al., *Robust Query Processing through Progressive Optimization* (POP), SIGMOD 2004.
+- Trummer et al., *SkinnerDB: Regret-Bounded Query Evaluation via Reinforcement Learning*, SIGMOD 2019.

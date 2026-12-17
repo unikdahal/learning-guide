@@ -2,15 +2,77 @@
 title: "Task scheduling and locality"
 description: "Assigning tasks to executors, data locality, and delay scheduling."
 level: I
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 3
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="task-scheduling-and-locality" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import LocalityDelayLab from '../../../components/visuals/scheduling/LocalityDelayLab.astro';
+
+<ArticleMeta module="17" slug="task-scheduling-and-locality" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+Once the DAG Scheduler hands a `TaskSet` of 400 tasks to the **Task Scheduler**, the scheduler must decide **which executor core runs which task**. Grabbing the very first free core in the cluster maximizes instant utilization, but if the data (an HDFS block, a cached Parquet file on local NVMe, or a Magnet merged shuffle file) sits on Node 7 and you launch the task on Node 42, you pay an unnecessary cross-rack network transfer.
+
+**Data locality** and **delay scheduling** solve the tension between *moving compute to data* and *keeping cluster cores busy*.
+
+## The five locality levels (best to worst)
+
+Schedulers rank candidate placements in strict preference order:
+
+1. **`PROCESS_LOCAL`**: The data is already in memory inside the exact same executor JVM/process (e.g., cached DataFrame or local broadcast block). Zero I/O!
+2. **`NODE_LOCAL`**: The data sits on the same physical host (another executor process on the host, local HDFS DataNode, or local ephemeral NVMe cache). Zero network hops!
+3. **`NO_PREF`**: The task has no locality preference (e.g., reading cold Parquet from disaggregated S3/GCS object storage with no warm local cache).
+4. **`RACK_LOCAL`**: Data is on a different host within the same top-of-rack switch (1 fast switch hop).
+5. **`ANY`**: Data is on a different rack or remote location (cross-spine network transfer).
+
+## Delay scheduling: waiting briefly to win locality
+
+First introduced by Zaharia et al. (EuroSys 2010), **delay scheduling** is remarkably simple and effective:
+
+- When a free slot opens on Executor `E`, the scheduler first tries to assign a `PROCESS_LOCAL` task for `E`.
+- If none exists, **do not immediately fall back to `ANY`**! Wait up to `spark.locality.wait` (default **3 seconds** per level) to see if a slot frees up on the node that *actually holds the data*.
+- If the timer expires without a local slot opening, relax the threshold by one level (`PROCESS_LOCAL -> NODE_LOCAL -> RACK_LOCAL -> ANY`) and launch the task on `E` so cores don't starve indefinitely.
+
+<LocalityDelayLab />
+
+## Why locality still matters on disaggregated cloud storage (S3/GCS)
+
+Wait—if your table lives in S3 or GCS, isn't every split `NO_PREF`? On a **cold read**, yes! That's why setting `spark.locality.wait=0s` on purely cold S3 workloads avoids wasted waiting.
+
+However, modern cloud warehouses (Snowflake, Databricks Photon, Trino with RubiX/Alluxio, ClickHouse Cloud) **restore `NODE_LOCAL` locality via consistent hashing**: the split scheduler hashes each Parquet file path (`hash(file_uri) mod N`) to a preferred worker node and sets that node as the split's preferred location. Repeat queries hit the **exact same worker's warm local NVMe SSD cache** instead of re-downloading from S3!
+
+## Self-check questions
+
+<details>
+<summary>1. What is the difference between `PROCESS_LOCAL` and `NODE_LOCAL` placement?</summary>
+`PROCESS_LOCAL` runs the task in the exact same executor process where the data is already cached in memory; `NODE_LOCAL` runs it on the same physical host (reading from local NVMe/HDFS or a sibling process) without crossing the network.
+</details>
+
+<details>
+<summary>2. How does delay scheduling avoid both poor locality and cluster starvation?</summary>
+It waits only a short bounded window (e.g., 3 seconds) for a local slot to free up; if a local slot opens in time, it wins zero-network locality, and if not, the timer expires and relaxes locality so idle cores stay utilized.
+</details>
+
+<details>
+<summary>3. Why can a high `spark.locality.wait` (e.g., 30 seconds) actually hurt performance on short queries?</summary>
+Because if a few executors are busy running long tasks, waiting 30 seconds for a local slot on those busy nodes takes longer than simply transferring a 64 MB split over a 25 Gbps link in 20 milliseconds!
+</details>
+
+<details>
+<summary>4. How do cloud-native engines achieve `NODE_LOCAL` scan speeds when authoritative data lives in S3/GCS?</summary>
+By using consistent hashing of file paths to route scans of the same immutable Parquet files to the same worker nodes, hitting each worker's local ephemeral NVMe cache on warm queries.
+</details>
+
+<details>
+<summary>5. Why does push-based shuffle (Magnet) restore `NODE_LOCAL` locality for reduce tasks?</summary>
+Because the driver knows exactly which External Shuffle Service merger host holds `merged_shuffle_<id>_<r>.data`, so the Task Scheduler assigns reduce task `r` directly to that host as a preferred location.
+</details>
+
+## Further reading
+
+- Zaharia et al., *Delay Scheduling: A Simple Technique for Achieving Locality and Fairness in Cluster Scheduling*, EuroSys 2010.
+- Apache Spark `TaskSetManager` locality levels and `spark.locality.wait`.
+- Trino `NodeSelectionStrategy` (`SOFT_AFFINITY` consistent hashing for local SSD caching).

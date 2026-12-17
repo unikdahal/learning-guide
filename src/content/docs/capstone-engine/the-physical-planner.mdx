@@ -2,15 +2,71 @@
 title: "The physical planner"
 description: "Translating logical plans into executable operators."
 level: A
-status: planned
 module: "20"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="20" slug="the-physical-planner" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import PhysPlannerLab from '../../../components/visuals/capstone/PhysPlannerLab.astro';
+
+<ArticleMeta module="20" slug="the-physical-planner" minutes={18} lab="m20-capstone/src/lib.rs" />
+
+The **Physical Planner** bridges the declarative world (`LogicalPlan`) and the executable world (`ExecutionPlan`). While a logical plan says *"join `orders` and `customers` on `cust_id` and return the top 10 by `amount`,"* the physical planner must make concrete algorithmic and hardware decisions:
+- **Which join algorithm and build side?** Build the hash table on the smaller input (`customers`), probe with the larger stream (`orders`).
+- **Sort vs Top-K?** Recognize `Limit(fetch=10)` directly above `Sort` and lower the pair into a single **`TopKExec`** (bounded min-heap) instead of sorting millions of rows!
+- **Two-phase vs single-phase aggregation?** Lower `Aggregate` into `Partial HashAggregateExec -> RepartitionExec(Hash) -> Final HashAggregateExec` when running across multiple partitions.
+- **Logical `Expr` -> `PhysicalExpr`**: Resolve every column name `"orders.amount"` into a zero-overhead integer column index `ColumnExpr(2)` against the exact input `Schema` of that operator.
+
+```rust
+// Conceptual physical lowering of Sort + Limit -> TopKExec
+(LogicalPlan::Limit { skip: 0, fetch: Some(k), input }, _)
+  if matches!(input.as_ref(), LogicalPlan::Sort { .. }) => {
+    Ok(Arc::new(TopKExec::new(child_exec, sort_exprs, *k)))
+}
+```
+
+### Enforcing physical properties
+
+Production physical planners (like DataFusion's `EnforceDistribution` and `EnforceSorting` passes) run a second verification pass over the lowered `ExecutionPlan` tree: if an operator requires hash-partitioned inputs (like a parallel `HashJoinExec`) or a single partition (like `GlobalLimitExec`), the planner inserts `RepartitionExec` or `CoalescePartitionsExec` automatically.
+
+<PhysPlannerLab />
+
+## Check your understanding
+
+<details>
+<summary>Why does the physical planner resolve column names into integer indices (`ColumnExpr(usize)`)?</summary>
+
+At runtime, looking up a column in a `RecordBatch` by integer index is an O(1) slice index instead of a repeated string hash lookup per batch.
+</details>
+
+<details>
+<summary>What optimization occurs when the physical planner sees `Limit(K)` directly above `Sort`?</summary>
+
+It fuses them into a bounded `TopKExec` operator using a K-element heap instead of performing a full O(N log N) sort.
+</details>
+
+<details>
+<summary>How does the physical planner choose the build side of a `HashJoinExec`?</summary>
+
+It inspects estimated input row counts/bytes from statistics and places the smaller relation on the build side to minimize hash-table memory and spill risk.
+</details>
+
+<details>
+<summary>Why is `Aggregate` lowered into two physical phases (`Partial` and `Final`) in a parallel engine?</summary>
+
+Each partition first reduces rows locally in parallel (shrinking data volume dramatically) before hash-repartitioning intermediate accumulator states for the final merge.
+</details>
+
+<details>
+<summary>What physical operator is inserted when a single-partition operator (like `GlobalLimitExec`) sits above a 16-partition scan?</summary>
+
+A `CoalescePartitionsExec` (or `SortPreservingMergeExec` if ordering must be preserved) that merges the 16 streams into 1.
+</details>
+
+## Further reading
+
+- Goetz Graefe, The Cascades Framework for Query Optimization (1995)
+- Apache DataFusion `DefaultPhysicalPlanner` Implementation

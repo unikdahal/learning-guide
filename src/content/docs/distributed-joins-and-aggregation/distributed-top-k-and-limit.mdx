@@ -2,15 +2,72 @@
 title: "Distributed top-K and limit"
 description: "Local top-K then global merge, and limit handling across partitions."
 level: I
-status: planned
 module: "16"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="16" slug="distributed-top-k-and-limit" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import DistTopKLab from '../../../components/visuals/distributed/DistTopKLab.astro';
+
+<ArticleMeta module="16" slug="distributed-top-k-and-limit" minutes={11} lab="m16-dist-ops/src/lib.rs" />
+
+When an analyst runs `SELECT * FROM events ORDER BY revenue DESC LIMIT 50` over a 500-million-row table, a naive execution plan—range-shuffling and sorting all 500 million rows only to throw away 499,999,950 of them—is a textbook performance disaster. Distributed engines split `LIMIT` queries into two distinct fast paths: **bounded-heap Top-K pushdown** (for ordered limits) and **progressive partition-by-partition scanning** (for unordered limits).
+
+## Ordered `ORDER BY ... LIMIT K`: local heap then global merge
+
+Instead of sorting `N / P` rows in each of the `P` partitions:
+
+1. **Per-partition bounded `K`-heap (`LocalTopK`)**: Each scan task maintains a tiny binary heap of size at most `K` (for `ORDER BY x DESC LIMIT 50`, a 50-element **min-heap** so the smallest of the top 50 sits at the root!).
+   - For each incoming row, compare against the heap root in $O(1)$.
+   - Only when a row beats the root do we replace the root and sift down in $O(\log K)$.
+   - Total CPU drops from $O(N \log N)$ to $O(N \log K)$, and memory stays pinned at $O(K)$ (a few kilobytes!).
+2. **Tiny global merge (`SinglePartition` or tree merge)**: Each of the `P` partitions emits **at most `K` rows** into the shuffle—for `P = 200` and `K = 50`, only `10,000` rows cross the network instead of `100,000,000`! One final merge task combines those `P * K` candidates and emits the exact global top `K`.
+
+## Unordered `LIMIT K`: progressive partition probing
+
+What if there is **no `ORDER BY`** (`SELECT * FROM events WHERE status = 'ERR' LIMIT 100`)?
+- Launching all 2,000 scan tasks simultaneously wastes huge cluster resources if Partition 0 already contains 50,000 matching rows!
+- Spark's `CollectLimitExec` / `GlobalLimitExec` uses **progressive exponential probing**: launch 1 partition first; if it returns fewer than `K` rows, launch 2 partitions, then 4, then 8, stopping the instant `K` rows have been gathered.
+- Pipelined MPP engines (Trino, Impala) achieve a similar win naturally: as soon as the final `LimitOperator` emits `K` rows, the coordinator cancels all running upstream scan tasks immediately.
+
+<DistTopKLab />
+
+## When Top-K pushdown breaks down: large `LIMIT` + `OFFSET`
+
+If a pagination query asks for `ORDER BY id LIMIT 100 OFFSET 500000`, every partition must retain `K + OFFSET = 500,100` rows in its local heap! Once `K + OFFSET` approaches the partition size, the heap no longer fits in L2/L3 cache and loses its advantage over a full range-partitioned sort—which is why deep pagination in analytical lakes should use **keyset pagination** (`WHERE id > last_seen_id ORDER BY id LIMIT 100`) instead of `OFFSET`.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does a distributed `ORDER BY x DESC LIMIT 50` use a *min*-heap rather than a *max*-heap inside each partition?</summary>
+Because keeping the smallest of the current top 50 at the root allows every incoming row to be rejected in a single $O(1)$ comparison (`row.x <= heap.min()`) without touching the rest of the heap.
+</details>
+
+<details>
+<summary>2. How many rows cross the network for `ORDER BY x LIMIT 100` across 500 partitions with Top-K pushdown?</summary>
+At most $500 \times 100 = 50{,}000$ rows, regardless of whether the input table has 10 million or 10 billion rows.
+</details>
+
+<details>
+<summary>3. Why does Spark probe partitions exponentially (1, 2, 4, 8...) for an unordered `LIMIT 100` instead of launching all partitions at once?</summary>
+Because if the first partition already yields 100 rows, the engine avoids scheduling and scanning the remaining thousands of partitions; if the predicate is highly selective, exponential growth still reaches full cluster parallelism quickly.
+</details>
+
+<details>
+<summary>4. Why does `ORDER BY ts LIMIT 50 OFFSET 1000000` degrade distributed Top-K performance?</summary>
+Because each partition must retain `LIMIT + OFFSET = 1,000,050` candidate rows to guarantee no global rank in `[1_000_001, 1_000_050]` is missed, blowing up local heap memory and shuffle volume.
+</details>
+
+<details>
+<summary>5. Can Top-K pushdown be pushed *below* a `LEFT OUTER JOIN`?</summary>
+Generally no for arbitrary joins, unless the `ORDER BY` key comes strictly from the left (preserved) table and the join is guaranteed 1-to-1 or 1-to-0 (foreign-key uniqueness); otherwise a single left row could fan out into multiple output rows or duplicate keys.
+</details>
+
+## Further reading
+
+- Apache Spark `TakeOrderedAndProjectExec` and `GlobalLimitExec` / `LocalLimitExec`.
+- Apache DataFusion `SortExec` with `fetch` (bounded Top-K heap pushdown).
+- Trino `TopN` and `PartialTopN` physical operators.

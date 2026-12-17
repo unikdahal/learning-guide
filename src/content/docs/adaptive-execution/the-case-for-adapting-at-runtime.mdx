@@ -2,15 +2,79 @@
 title: "The case for adapting at runtime"
 description: "Estimates are wrong, runtime facts are exact, and the points in a query where it is safe to change course."
 level: I
-status: planned
 module: "14"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="14" slug="the-case-for-adapting-at-runtime" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import RuntimeAdaptCaseLab from '../../../components/visuals/adaptive/RuntimeAdaptCaseLab.astro';
+
+<ArticleMeta module="14" slug="the-case-for-adapting-at-runtime" minutes={12} lab="m14-adaptive/src/lib.rs" />
+
+Every cost-based optimizer operates on guesses. Even with fresh single-column histograms and HyperLogLog NDV sketches, the moment a query combines correlated predicates, UDFs, JSON path expressions, or three joins in a row, cardinality estimates routinely miss reality by $10\times$ to $10{,}000\times$. A static optimizer locks in a single physical plan before scanning a single byte, then watches helplessly as a supposedly tiny hash-join build side spills 40 GB to disk or 1,000 shuffle tasks process 12 KB each.
+
+Adaptive query execution flips that contract: instead of betting everything on compile-time estimates, the engine observes **exact runtime facts**—actual row counts, byte sizes, key distributions, and reduction ratios—at safe execution boundaries and rewrites the remaining plan on the fly.
+
+## Why static estimates break even with perfect base-table stats
+
+A static optimizer can know the exact row count of every base table and still pick a catastrophic plan:
+
+1. **Correlated predicates**: `country = 'IN' AND currency = 'INR'` multiplies two independent selectivities under the independence assumption, underestimating the surviving rows by an order of magnitude.
+2. **Opaque expressions and UDFs**: Regexes, string parses, and external functions have no histogram, forcing magic fallback constants such as 0.1 or 0.05.
+3. **Compounding join errors**: A $3\times$ underestimate at join 1 becomes $10\times$ at join 2 and $100\times$ at join 3, flipping the optimal join algorithm from broadcast hash join to sort-merge join or vice versa.
+4. **Stale or missing stats on streaming and lakehouse tables**: Rapidly appended Parquet or Iceberg partitions often lack up-to-date column statistics at query time.
+
+## Safe points to change course
+
+You cannot arbitrarily swap physical operators mid-row without breaking correctness or discarding completed work. Engines change plans at **safe adaptation points** where intermediate state is either already materialized or trivially transferable:
+
+| Adaptation point | What is known exactly | Safe plan changes |
+|---|---|---|
+| **Stage / shuffle boundary** | Exact per-partition byte size and row count of completed map outputs | Coalesce partitions, split skewed partitions, switch sort-merge to broadcast join |
+| **Hash-join build completion** | Exact build-side key set, min/max, and cardinality | Push runtime min/max, IN-list, or Bloom filters into probe scan |
+| **Partial-agg batch boundary** | Observed distinct-group-to-input-row reduction ratio | Abandon map-side hash aggregation and stream directly to shuffle |
+| **Materialization checkpoint** | Exact intermediate table size and sample distribution | Re-invoke optimizer on the unexecuted sub-DAG |
+
+The key invariant is **zero duplicate output and zero lost rows**. At a shuffle boundary, every upstream map task has already written its immutable output files; rewriting the downstream DAG only changes how reducers read those completed blocks.
+
+<RuntimeAdaptCaseLab />
+
+## The two costs of runtime adaptation
+
+Runtime adaptation is not free. First, it requires **materialization or synchronization barriers**: waiting for a map stage or broadcast build to finish before launching downstream consumers sacrifices pipelining. Second, re-planning and metadata collection add driver-side latency (typically a few milliseconds to tens of milliseconds per stage boundary). For sub-50 ms OLTP point lookups, adaptive overhead can exceed the entire query runtime; for multi-second analytical queries with joins and shuffles, trading 20 ms of driver re-planning to avoid a 4-minute skew straggler is an overwhelming win.
+
+## Self-check questions
+
+<details>
+<summary>1. Why do single-column histograms fail to prevent catastrophic join plan errors?</summary>
+Because multi-column predicates and multi-way joins violate the attribute-independence assumption. Even exact base-table histograms cannot predict how correlated predicates or join-key skew compound across multiple operators.
+</details>
+
+<details>
+<summary>2. Why is a shuffle stage boundary the cleanest point for runtime re-planning?</summary>
+Because all upstream map outputs are already materialized to disk or shuffle storage, so the driver has exact per-partition byte and row counts and can rewrite the unstarted downstream stage without invalidating or duplicating any emitted rows.
+</details>
+
+<details>
+<summary>3. What is the main execution trade-off of introducing adaptation barriers?</summary>
+Barriers break streaming pipelining: downstream operators must wait for the upstream boundary to finish materializing before starting, which can increase latency on tiny, fast queries where static plans would already have finished.
+</details>
+
+<details>
+<summary>4. Can an engine adapt inside a single pipeline without a shuffle barrier?</summary>
+Yes, for local decisions that do not alter output semantics—such as adaptive partial aggregation switching from hash aggregation to streaming pass-through, or a hash-join build side pushing a runtime Bloom filter to a concurrent probe scan.
+</details>
+
+<details>
+<summary>5. When is static compilation still preferable to adaptive execution?</summary>
+For short, low-latency OLTP queries and well-indexed point lookups running in single-digit milliseconds, where stage materialization and driver re-planning latency would dominate total runtime.
+</details>
+
+## Further reading
+
+- Deshpande, Ives, and Raman, *Adaptive Query Processing*, Foundations and Trends in Databases (2007).
+- Apache Spark SQL Adaptive Query Execution design documentation (SPARK-23128).
+- Neumann and Radke, *Adaptive Optimization of Very Large Join Queries*, SIGMOD 2018.

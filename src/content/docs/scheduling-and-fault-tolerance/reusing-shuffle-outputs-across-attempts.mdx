@@ -2,15 +2,87 @@
 title: "Reusing shuffle outputs across attempts"
 description: "Preserving completed, deterministic shuffle outputs so retries skip finished work, and the correctness conditions."
 level: E
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 9
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="reusing-shuffle-outputs-across-attempts" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ShuffleReuseAttemptLab from '../../../components/visuals/scheduling/ShuffleReuseAttemptLab.astro';
+
+<ArticleMeta module="17" slug="reusing-shuffle-outputs-across-attempts" minutes={13} lab="m17-scheduling/src/lib.rs" />
+
+Suppose a 500-mapper stage completes **460 map tasks**, and then 2 executors get preempted—taking 40 map outputs with them—or the Driver itself crashes and fails over in a Driver High Availability (HA) setup using a Remote Shuffle Service like Celeborn. Should Attempt 1 throw away all 460 healthy map outputs and re-scan 4 TB from S3, or **reuse the 460 completed shuffle outputs** and run only the 40 missing tasks?
+
+Reusing completed shuffle outputs across stage attempts (and even across driver failover attempts!) can cut retry recovery time by **$10\times$–$20\times$**—provided every strict **correctness precondition** is enforced.
+
+## How stage-attempt shuffle reuse works
+
+Inside Spark's `ShuffleMapStage` + `MapOutputTrackerMaster`:
+
+1. **Per-map `MapStatus` registration**: Each map task `m` in `0..M-1` registers its `MapStatus(location, sizes)` independently as soon as it finishes.
+2. **Surgical invalidation on failure**: When Executor 13 dies, `unregisterAllMapOutput(Exec13)` clears **only** the `MapStatus` slots pointing to Executor 13—leaving the other 460 slots intact!
+3. **`findMissingPartitions()` on Attempt 1**: When `DAGScheduler` launches Stage Attempt 1, it calls `stage.findMissingPartitions()`, which scans `MapOutputTrackerMaster` and returns **only the 40 `null` map indices** instead of all 500!
+4. **Cross-driver recovery (Driver HA + Remote Shuffle)**: When a Spark Driver fails over to a standby driver while shuffle blocks live in Apache Celeborn or an external persistent store, re-attaching surviving deterministic shuffle stages requires persisting the canonical stage fingerprint (SQL plan hash + input snapshot ID + shuffle ID + `MapStatus` map) in a durable state store (e.g., etcd / RocksDB / S3) so the recovered driver skips every already-completed stage!
+
+```rust
+// Excerpt from lab/crates/m17-scheduling/src/lib.rs
+pub fn maps_to_rerun(
+    total_maps: usize,
+    surviving_completed: &HashSet<usize>,
+    deterministic: bool,
+) -> Vec<usize> {
+    if !deterministic {
+        return (0..total_maps).collect();
+    }
+    (0..total_maps)
+        .filter(|m| !surviving_completed.contains(m))
+        .collect()
+}
+```
+
+<ShuffleReuseAttemptLab />
+
+## The four strict correctness conditions for safe reuse
+
+Reusing shuffle outputs across attempts is **only** sound when all four invariants hold:
+
+1. **Deterministic stage output (`DeterministicLevel.DETERMINATE` or safe `UNORDERED`)**: If the stage is `INDETERMINATE` (e.g., `RAND()`, unordered `LIMIT`), Attempt 1's 40 re-run tasks could disagree with Attempt 0's 460 surviving tasks—violating set consistency!
+2. **Pinned immutable input snapshot**: Source tables must be read at an immutable snapshot (such as an Iceberg `snapshot_id`); if new files landed in a mutable Hive directory between Attempt 0 and Attempt 1, the 40 re-run mappers would read a different table version than the 460 reused mappers!
+3. **Identical partitioning & hash seed**: Both attempts must use the exact same partition count `R`, hash function, and type casts.
+4. **Zombie-task fencing (epoch / attempt ID)**: If a slow zombie task from Attempt 0 wakes up after Attempt 1 already overwrote map `m`'s shuffle output, the shuffle service must reject the stale attempt's registration using a monotonically increasing `(stageAttemptId, taskAttemptId)` fence!
+
+## Self-check questions
+
+<details>
+<summary>1. How does Spark's `ShuffleMapStage.findMissingPartitions()` avoid re-running all 500 mappers on Stage Attempt 1?</summary>
+It queries `MapOutputTrackerMaster` for the stage's `shuffleId` and schedules tasks only for map indices whose `MapStatus` entry is missing or was invalidated when an executor died.
+</details>
+
+<details>
+<summary>2. Why must an `INDETERMINATE` stage discard all 460 surviving map outputs and re-run all 500 mappers on Attempt 1?</summary>
+Because its output depends on non-reproducible state (like random numbers or arrival order); mixing Attempt 0's 460 outputs with Attempt 1's 40 outputs can silently duplicate or lose rows.
+</details>
+
+<details>
+<summary>3. Why can reading a mutable raw Parquet directory break correctness when reusing shuffle outputs across attempts?</summary>
+If another job appended or overwrote files between Attempt 0 and Attempt 1, the 40 re-run mappers would see newer data than the 460 reused mappers, producing a torn, inconsistent join or aggregate!
+</details>
+
+<details>
+<summary>4. What is a zombie task during a stage retry, and how does shuffle fencing neutralize it?</summary>
+A zombie task is a stalled Attempt 0 task that finishes after Attempt 1 has already taken over; tagging every shuffle registration and block write with `(stageAttemptId, taskAttemptId)` ensures the coordinator and shuffle service ignore stale writes.
+</details>
+
+<details>
+<summary>5. Why do Remote Shuffle Services like Celeborn make cross-attempt and Driver-HA shuffle reuse dramatically more effective?</summary>
+Because shuffle outputs survive both compute-executor loss and driver restarts in an external storage tier, allowing retries or a recovered driver to skip nearly 100% of completed shuffle stages.
+</details>
+
+## Further reading
+
+- Apache Spark `ShuffleMapStage.findMissingPartitions()` and `SPARK-25299` (stage rollback on indeterminate outputs).
+- Apache Celeborn `ShuffleManager` stage-attempt fencing & push-state tracking.
+- `lab/crates/m17-scheduling/src/lib.rs` (`maps_to_rerun` unit tests).

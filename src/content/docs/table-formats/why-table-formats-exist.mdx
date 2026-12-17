@@ -2,15 +2,78 @@
 title: "Why table formats exist"
 description: "Directories of files lack atomicity, schemas and statistics. What table formats add on top."
 level: B
-status: planned
 module: "18"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="18" slug="why-table-formats-exist" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import TableFormatGapLab from '../../../components/visuals/table-formats/TableFormatGapLab.astro';
+
+<ArticleMeta module="18" slug="why-table-formats-exist" minutes={11} lab="m18-table-formats/src/lib.rs" />
+
+For ten years, data lakes defined a "table" as **a directory of Parquet files on S3/HDFS** (the classic Hive table model). A partition was a subdirectory like `/orders/dt=2026-12-17/`, and to plan a query, the engine asked the Hive Metastore for partition paths and then ran thousands of `S3 LIST` calls to discover every file inside those directories.
+
+That directory-based model works fine for immutable, single-writer append-only batch dumps—and **breaks catastrophically** the moment you need concurrent readers/writers, row-level `UPDATE`/`DELETE`, safe schema evolution, or millisecond query planning across 100,000 files.
+
+## The five fatal flaws of raw file directories
+
+1. **No atomic commits (partial reads & dirty data)**:
+   - Object stores (S3, GCS, ADLS) have **no atomic directory rename**! When a Spark job writes 500 Parquet files to overwrite a partition, concurrent Trino readers see a half-deleted, half-written mess—or crash with `FileNotFoundException`!
+2. **Slow `LIST` metadata bottlenecks**:
+   - Planning a query across 50,000 files in a Hive directory requires 50+ paginated `S3 LIST` HTTP calls (1,000 keys per call) and opening thousands of Parquet footers just to check min/max stats.
+3. **Fragile positional schema evolution**:
+   - Dropping a column and adding a new column with the same name—or reordering columns—silently corrupts reads across older Parquet files because Hive matches columns by name/position rather than immutable **field IDs**.
+4. **No row-level `UPDATE`, `DELETE`, or `MERGE`**:
+   - Deleting 1 GDPR user across 100 daily partitions requires rewriting 100 entire directories non-atomically.
+5. **Leaky physical partitioning**:
+   - Users must manually write `WHERE dt = '2026-12-17'` in addition to `WHERE event_ts >= TIMESTAMP '2026-12-17'` because Hive treats partition directories as separate physical columns!
+
+<TableFormatGapLab />
+
+## What open table formats (Iceberg, Delta Lake, Hudi) add on top
+
+Open table formats place a **lightweight, ACID metadata layer** directly above immutable Parquet/ORC/Avro data files:
+
+| Capability | Raw Hive Directory | Open Table Format (Iceberg / Delta) |
+|---|---|---|
+| **File discovery** | Expensive `S3 LIST` across directories | Read immutable manifest/log listing exact active files (0 `LIST` calls) |
+| **Atomicity & isolation** | None (partial writes visible) | ACID **Snapshot Isolation** via single atomic catalog pointer swap |
+| **Schema evolution** | Error-prone name/position matching | Safe **Field-ID** tracking (rename, add, drop, widen types with zero rewrite) |
+| **Statistics & pruning** | Must open every Parquet footer | Per-file partition + column min/max bounds stored inside manifests |
+| **Row mutations & time travel** | Full partition overwrite only | `MERGE`/`UPDATE`/`DELETE` + immutable historical snapshots |
+
+## Self-check questions
+
+<details>
+<summary>1. Why do concurrent readers see corrupt or missing files when a Spark job overwrites a raw Hive Parquet directory on S3?</summary>
+Because S3/object storage lacks atomic directory rename and multi-file transactions; deleting old files and uploading new ones takes seconds to minutes, exposing intermediate half-written states to concurrent readers.
+</details>
+
+<details>
+<summary>2. How do open table formats eliminate `S3 LIST` calls during query planning?</summary>
+They maintain an explicit, immutable list of active data files inside metadata manifests (Iceberg) or a transaction log (Delta Lake), so planners read exact file paths directly from metadata without listing object-storage buckets.
+</details>
+
+<details>
+<summary>3. Why does tracking columns by immutable integer Field IDs make schema evolution safe?</summary>
+Renaming a column or dropping `col_a` (ID 4) and adding a brand-new `col_a` (ID 9) never collides with older Parquet files, because readers bind columns by unique ID rather than recycled column names or positions.
+</details>
+
+<details>
+<summary>4. What is "hidden partitioning" in Apache Iceberg, and what Hive bug does it eliminate?</summary>
+Iceberg derives partition values automatically from a data column via transforms (like `days(event_ts)`); analysts simply filter `WHERE event_ts >= ...` and Iceberg prunes partitions automatically without requiring an extra manual `dt` partition column.
+</details>
+
+<details>
+<summary>5. Do open table formats replace Parquet?</summary>
+No! Iceberg and Delta Lake sit *above* file formats like Parquet, ORC, and Avro—storing immutable data in Parquet while managing table-level ACID transactions, schemas, snapshots, and file-level statistics on top.
+</details>
+
+## Further reading
+
+- Apache Iceberg Specification (`iceberg.apache.org/spec/`).
+- Armbrust et al., *Delta Lake: High-Performance ACID Table Storage over Cloud Object Stores*, VLDB 2020.
+- Blue (Netflix), *Apache Iceberg: Architectural Look Under the Covers*.

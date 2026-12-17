@@ -2,15 +2,82 @@
 title: "Handling skewed joins at runtime"
 description: "Detecting skewed partitions and splitting them."
 level: A
-status: planned
 module: "14"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="14" slug="handling-skewed-joins-at-runtime" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import SkewJoinSplitLab from '../../../components/visuals/adaptive/SkewJoinSplitLab.astro';
+
+<ArticleMeta module="14" slug="handling-skewed-joins-at-runtime" minutes={13} lab="m14-adaptive/src/lib.rs" />
+
+In real-world datasets, join keys are almost never uniform. A `NULL` customer ID, a default `"unknown"` tenant, or a single viral merchant can account for 30% of all rows in a fact table. Under standard hash partitioning, every row with that hot key hashes to the exact same partition `p`. While 199 reduce tasks finish in 4 seconds, task `p` processes 80 GB alone, spills repeatedly to disk, and drags the entire stage out to 15 minutes.
+
+Runtime skew-join optimization eliminates this straggler without manual key salting in SQL by detecting oversized partitions from exact shuffle statistics and splitting them transparently.
+
+## Step 1: Detecting skewed partitions
+
+Once both map stages of a sort-merge join finish, the driver inspects each side's `bytesByPartitionId` array. A partition `p` on side `A` is flagged as skewed if its size satisfies **both** criteria:
+
+$$\text{size}(p) > \max\bigl(\text{median}(\text{sizes}) \times \text{skewedPartitionFactor},\; \text{skewedPartitionThresholdInBytes}\bigr)$$
+
+Requiring both a relative factor (default `5.0` in Spark) and an absolute floor (default `256 MB`) prevents the engine from wasting work splitting a 2 MB partition just because the median partition is 200 KB.
+
+## Step 2: Splitting the skewed side and replicating the matching side
+
+You cannot split a skewed partition by re-hashing the hot key—every copy of that key hashes to the same bucket! Instead, the engine splits the skewed partition **by mapper range**:
+
+1. Inspect the per-mapper contribution to skewed partition `p` across all `M` upstream map tasks (`mapIndex = 0..M-1`).
+2. Group contiguous map tasks into `K` balanced sub-partitions (`PartialReducerPartitionSpec(p, startMapIndex, endMapIndex)`) so each sub-partition is close to `advisoryPartitionSizeInBytes`.
+3. **Replicate the corresponding partition `p` from the other join side** into each of those `K` reduce tasks.
+
+Because every row of `A`'s partition `p` appears in **exactly one** of the `K` sub-tasks, and every row of `B`'s partition `p` is visible to **all** `K` sub-tasks, the union of the `K` sub-joins produces the exact same output rows as the unsplit join—with zero duplicates and zero missed matches.
+
+<SkewJoinSplitLab />
+
+## Join-type constraints and double-sided skew
+
+Runtime skew splitting must respect outer-join semantics:
+
+- **Inner join**: Either side (or both sides, producing $K_A \times K_B$ sub-tasks) can be split safely.
+- **Left outer / left semi / left anti join**: Only the **left** side can be split. Splitting the right side would cause an unmatched left row to be emitted `K` times as a `NULL`-padded row.
+- **Right outer join**: Only the **right** side can be split.
+- **Full outer join**: Neither side can be split with simple replication without an extra deduplication pass.
+
+When **both** sides are heavily skewed on the same key (a many-to-many explosion), splitting creates a Cartesian grid of $K_A \times K_B$ tasks; engines cap the split factor to avoid task-count blowup.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does skew splitting require both a median multiplier and an absolute byte threshold?</summary>
+Without an absolute byte threshold, a 5 MB partition in a tiny stage whose median is 500 KB would be falsely flagged as skewed, wasting replication overhead for no latency benefit.
+</details>
+
+<details>
+<summary>2. How can an engine split a partition containing millions of rows with the exact same join key?</summary>
+By partitioning across upstream mapper ranges (`startMapIndex..endMapIndex`) rather than by key hash, while replicating the matching partition from the other join side to every sub-task.
+</details>
+
+<details>
+<summary>3. Why can you not split the right side of a left outer join using simple replication?</summary>
+Because if a left-side key has no match on the right side, replicating the left partition across `K` sub-tasks would emit `K` duplicate `NULL`-padded output rows instead of one.
+</details>
+
+<details>
+<summary>4. What happens if a single mapper produced the entire skewed partition?</summary>
+Mapper-range splitting cannot subdivide a single mapper's block further; in that case, the skew originates from upstream data layout and requires upstream repartitioning or key salting before the shuffle.
+</details>
+
+<details>
+<summary>5. How does skew splitting interact with partition coalescing?</summary>
+In Spark AQE, skew splitting runs first to break oversized outlier partitions into sub-partitions, and coalescing merges the remaining non-skewed small partitions, keeping the entire stage's task duration uniform.
+</details>
+
+## Further reading
+
+- Apache Spark `OptimizeSkewedJoin` rule (`org.apache.spark.sql.execution.adaptive.OptimizeSkewedJoin`).
+- `lab/crates/m14-adaptive/src/lib.rs` (`detect_and_split_skew` implementation).
+- Bruno et al., *Recurring Job Optimization and Skew Handling in Scope*, VLDB 2019.

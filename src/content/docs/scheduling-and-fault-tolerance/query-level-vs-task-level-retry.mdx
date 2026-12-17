@@ -2,15 +2,72 @@
 title: "Query-level vs task-level retry"
 description: "MPP engines restarting whole queries vs batch engines retrying tasks, and hybrid approaches such as fault-tolerant execution in Trino."
 level: A
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 10
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="query-level-vs-task-level-retry" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import RetryGranularityLab from '../../../components/visuals/scheduling/RetryGranularityLab.astro';
+
+<ArticleMeta module="17" slug="query-level-vs-task-level-retry" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+When a worker node crashes 24 minutes into a 30-minute analytical query, the engine's **retry granularity** decides whether you lose **1 minute** or **24 minutes**. Historically, distributed SQL engines split cleanly into two camps: **MPP engines** (classic Trino/Presto, Impala) did **query-level retry**, while **batch engines** (Spark, MapReduce, Tez) did **task-level retry**. Today, those two worlds have converged through hybrid fault-tolerant architectures.
+
+## Comparing the three retry models
+
+| Model | Unit of retry | Intermediate exchange | Failure-free latency | Behavior on 1 worker crash at 24/30 min |
+|---|---|---|---|---|
+| **Query-level retry (Classic MPP)** | Entire SQL query | Pure in-memory streaming | Lowest (zero disk I/O) | Discards all 24 min; restarts from 0 (total ~54 min) |
+| **Task-level retry (Spark / Batch)** | Single failed task (or missing map outputs) | Materialized local/remote shuffle | Higher (stage barriers + disk/RSS writes) | Retries only lost task (~1 min; total ~31 min) |
+| **Hybrid FTE (Trino `retry-policy=TASK`)** | Individual task inside materialized stage | Spooling `ExchangeManager` (S3/HDFS/local) | Moderate (buffer-and-spool) | Replays only failed task/stage (~3–4 min; total ~34 min) |
+
+## Why classic MPP engines chose query-level retry
+
+In a pipelined MPP engine (Trino default `retry-policy=NONE` or `QUERY`), all stages run simultaneously streaming pages directly from RAM to RAM. Because Stage 1 never saved its pages to disk and Stage 3 has already begun consuming partial results from Stage 2, there is **no clean state boundary** to replay just one crashed worker!
+- For **interactive BI queries lasting 2–15 seconds**, query-level retry is completely fine: the probability of a node dying during a 5-second query is tiny, and retrying a 5-second query transparently costs 5 seconds while keeping 99.99% of queries blazingly fast with zero disk writes.
+- For **2-hour ETL queries on 100 spot nodes**, query-level retry is catastrophic: if a node fails every 45 minutes on average, a 2-hour query with query-level retry **may literally never finish**!
+
+<RetryGranularityLab />
+
+## How Trino Fault-Tolerant Execution (FTE) bridges the gap
+
+Trino's **Fault-Tolerant Execution** (`retry-policy=TASK`) lets a single engine serve both worlds on a per-query or per-session basis:
+
+1. **Interactive BI session (`retry-policy=QUERY`)**: Streams purely in memory for sub-second dashboard latency.
+2. **Heavy ETL session (`retry-policy=TASK`)**: Switches the exchange layer to a **Spooling Exchange Manager** (backed by S3, GCS, Azure Blob, or fast local NVMe) that buffers each stage's partitioned outputs before the downstream stage consumes them—unlocking **task-level retry**, **dynamic task sizing (AQE-like)**, and **memory-safe wave execution** on the exact same Trino SQL engine!
+
+## Self-check questions
+
+<details>
+<summary>1. Why can a 2-hour ETL query with query-level retry fail to complete indefinitely on a large spot cluster?</summary>
+If the cluster's Mean Time Between Failures (e.g., 45 minutes across 100 spot nodes) is shorter than the query's runtime (2 hours), every attempt is likely to hit a worker preemption before finishing and discard all progress back to zero.
+</details>
+
+<details>
+<summary>2. Why can classic pipelined Trino NOT retry a single failed task without an Exchange Manager?</summary>
+Because upstream stages stream in-memory pages and immediately free them once acknowledged; without spooling intermediate stage outputs, there is nowhere for a retried downstream task to re-fetch its input partitions.
+</details>
+
+<details>
+<summary>3. What is the performance trade-off of enabling Trino's `retry-policy=TASK` on short 1-second BI queries?</summary>
+Spooling intermediate exchange data to S3/disk and waiting at stage barriers adds hundreds of milliseconds to seconds of latency, making tiny interactive queries noticeably slower than pure in-memory pipelining.
+</details>
+
+<details>
+<summary>4. Why must a query-level retry also guarantee idempotent output commits before restarting?</summary>
+If a query fails halfway through writing rows to a target table, retrying the whole query would duplicate already-written rows unless writes are staged atomically (such as Iceberg snapshot commits or staging directories).
+</details>
+
+<details>
+<summary>5. What extra benefit besides fault tolerance does Trino FTE gain from spooling stage boundaries?</summary>
+Just like Spark AQE, knowing exact materialized stage output sizes lets Trino dynamically size downstream reduce tasks and handle memory-heavy stages sequentially instead of gang-scheduling the entire DAG at once.
+</details>
+
+## Further reading
+
+- Trino Fault-Tolerant Execution (`retry-policy=TASK` & `ExchangeManager`) architecture guide.
+- Presto-on-Spark (running Presto's vectorized engine on Spark's fault-tolerant materialized shuffle).
+- Apache Flink Batch Execution Mode & Hybrid Shuffle recovery.

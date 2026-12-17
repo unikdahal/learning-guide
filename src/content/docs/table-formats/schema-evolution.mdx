@@ -2,15 +2,83 @@
 title: "Schema evolution"
 description: "Field IDs, adding, renaming and dropping columns safely."
 level: I
-status: planned
 module: "18"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="18" slug="schema-evolution" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import SchemaEvolutionLab from '../../../components/visuals/table-formats/SchemaEvolutionLab.astro';
+
+<ArticleMeta module="18" slug="schema-evolution" minutes={16} lab="m18-table-formats/src/lib.rs" />
+
+In raw Parquet or Hive tables, columns are resolved either by **name** or by **ordinal position**. Both break catastrophically under routine schema changes. Positional resolution silently swaps values when you drop a column and add a new one. Name-based resolution resurrects stale data ("zombie columns") if you drop `price` and later add a brand-new `price` column with different semantics, because old Parquet files still contain a column named `price`.
+
+Iceberg eliminates both failure modes by assigning every column—including nested struct fields, list elements, and map keys/values—a unique, immutable integer **field ID** stored both in `metadata.json` and inside every Parquet file's schema footer (`field_id`).
+
+### How field IDs make schema changes O(1) metadata operations
+
+Every schema operation updates the mapping between field IDs and logical names/types in `metadata.json` without rewriting a single byte of Parquet data:
+
+| Operation | Metadata change | Reader behavior on older files |
+| --- | --- | --- |
+| **Add column** | Assign fresh `last-column-id + 1` | Missing field ID returns `NULL` (or Iceberg v3 initial default) |
+| **Rename column** | Update name mapped to existing field ID | Reads old Parquet column via matching field ID |
+| **Drop column** | Remove field ID from active schema | Ignores field ID in old files; ID is never reused |
+| **Widen type** | Promote `int` to `long`, `float` to `double`, or widen `decimal(P, S)` precision | Upcasts decoded Arrow column on the fly |
+
+```json
+{
+  "type": "struct",
+  "schema-id": 2,
+  "fields": [
+    { "id": 1, "name": "order_id", "required": true, "type": "long" },
+    { "id": 4, "name": "net_amount_cents", "required": false, "type": "long" }
+  ]
+}
+```
+
+### Safe vs unsafe type changes
+
+Iceberg strictly enforces **projection-safe type promotions**: `int` to `long`, `float` to `double`, and `decimal(P, S)` to `decimal(P2, S)` where `P2 > P`. Narrowing (`long` to `int`), changing scale, or converting `string` to `int` is rejected at commit time because historical Parquet pages could overflow or fail parsing at read time. For Delta Lake, **Column Mapping (`delta.columnMapping.mode = 'name'`)** introduces a parallel physical-name / field-ID indirection layer to achieve the same rewrite-free renames and drops.
+
+<SchemaEvolutionLab />
+
+## Check your understanding
+
+<details>
+<summary>Why do zombie columns happen in name-based Parquet tables?</summary>
+
+If you drop a column named `status` and later add a new column also named `status`, readers match by name and silently read obsolete values from older Parquet files.
+</details>
+
+<details>
+<summary>How does Iceberg prevent zombie columns when a column is dropped and re-added with the same name?</summary>
+
+Dropped field IDs are never reused; the newly added column receives a strictly higher integer field ID, so old files lack that ID and yield NULL/default.
+</details>
+
+<details>
+<summary>Which numeric type promotions are allowed without rewriting data files?</summary>
+
+`int` to `long`, `float` to `double`, and `decimal(P, S)` to `decimal(P2, S)` with strictly larger precision and identical scale.
+</details>
+
+<details>
+<summary>Where are Iceberg field IDs stored so native readers can resolve columns unambiguously?</summary>
+
+In both the Iceberg table `metadata.json` schema definition and inside each Parquet file's embedded schema metadata (`field_id`).
+</details>
+
+<details>
+<summary>What Delta Lake table property enables rewrite-free column renames and drops?</summary>
+
+Delta Column Mapping (`delta.columnMapping.mode = 'name'` or `'id'`), which decouples logical column names from physical Parquet column names.
+</details>
+
+## Further reading
+
+- Apache Iceberg Specification: Schema Evolution and Field IDs
+- Delta Lake Protocol: Column Mapping Specification

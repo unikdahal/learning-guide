@@ -2,15 +2,75 @@
 title: "Checkpointing and materialization for recovery"
 description: "Trading write cost for recovery cost."
 level: A
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 8
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="checkpointing-and-materialization-for-recovery" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import CheckpointTradeoffLab from '../../../components/visuals/scheduling/CheckpointTradeoffLab.astro';
+
+<ArticleMeta module="17" slug="checkpointing-and-materialization-for-recovery" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+Pure lineage recovery is brilliant for a 3-stage SQL query—but what about a 25-iteration PageRank job, a 40-step feature-engineering pipeline, or a 6-hour ML training ETL on spot instances? Without breaking the lineage chain, two things go horribly wrong:
+
+1. **Unbounded recovery horizon**: Losing a single shuffle block at stage 24 can cascade all the way back to stage 1, throwing away hours of compute.
+2. **Driver planning & Catalyst stack blowup**: Long iterative DataFrame lineage trees grow exponentially in logical plan size, causing `StackOverflowError` or multi-minute Catalyst optimization pauses on the driver!
+
+**Checkpointing and explicit materialization** cut the lineage chain by persisting an intermediate dataset to durable storage (S3, GCS, HDFS, or Iceberg staging table), trading a bounded **write tax** during normal execution for a strictly bounded **recovery cost** when failures strike.
+
+## Reliable checkpointing vs. local checkpointing vs. caching
+
+| Mechanism | Truncates lineage? | Survives executor loss? | Storage target | Best use case |
+|---|---|---|---|---|
+| **`.cache()` / `.persist()`** | **No** (keeps full lineage) | Only if `MEMORY_AND_DISK_2` replicated | Executor RAM / local disk | Reusing a hot DataFrame across multiple actions in a short job |
+| **Local checkpoint (`.localCheckpoint()`)** | **Yes** | **No** (stored in executor BlockManager) | Executor local RAM/disk | Breaking Catalyst plan-size blowup when fault tolerance is not critical |
+| **Reliable checkpoint (`.checkpoint()` / temp Iceberg table)** | **Yes** | **Yes** (durable replicated storage) | S3 / GCS / ADLS / HDFS | Long iterative DAGs, spot fleets, breaking expensive nondeterministic stages |
+
+Notice the crucial trap with `.cache()`: **caching does NOT truncate lineage**! If an executor holding cached partitions dies, Spark still walks the full lineage DAG back to the source to rebuild them. Only **reliable checkpointing** (or writing to an intermediate Parquet/Iceberg table and reading it back) truly severs the lineage graph.
+
+<CheckpointTradeoffLab />
+
+## Choosing the optimal checkpoint interval (Young's Formula)
+
+Checkpointing after *every* stage wastes huge I/O writing gigabytes to S3 that may never be needed; never checkpointing risks losing hours of work. Classic systems theory (Young, 1974) gives the optimal checkpoint interval $T_{\text{opt}}$ as a function of checkpoint write time $C$ and Mean Time Between Failures ($\text{MTBF}$):
+
+$$T_{\text{opt}} \approx \sqrt{2 \cdot C \cdot \text{MTBF}}$$
+
+- If writing a checkpoint to S3 takes $C = 30\text{ seconds}$ and your spot cluster experiences a stage-breaking failure every $\text{MTBF} = 3{,}600\text{ seconds}$ (1 hour), $T_{\text{opt}} \approx \sqrt{2 \times 30 \times 3600} \approx \mathbf{465\text{ seconds}}$ (~every 8 minutes).
+- In practice, engineers place checkpoints at **narrow-to-wide choke points** where data has just been heavily filtered or aggregated (so $C$ is tiny!) and right after expensive joins or nondeterministic stages.
+
+## Self-check questions
+
+<details>
+<summary>1. Why does `.cache()` / `.persist()` NOT prevent a long lineage recomputation cascade if an executor dies?</summary>
+Because caching preserves the full parent lineage DAG so evicted or lost cache blocks can be recomputed; it never truncates lineage, and unless replicated off-executor, a dead executor loses its cached partitions.
+</details>
+
+<details>
+<summary>2. What two distinct problems does reliable checkpointing solve in long iterative Spark pipelines?</summary>
+It bounds fault-recovery recomputation to at most the stages since the last checkpoint, and it truncates the Catalyst logical/physical plan tree to prevent driver planning slowdowns and `StackOverflowError`.
+</details>
+
+<details>
+<summary>3. Why is writing an intermediate Iceberg or Parquet staging table often preferred over Spark's legacy `RDD.checkpoint()` in modern data engineering?</summary>
+An intermediate Iceberg/Parquet table uses columnar compression, preserves schema and column statistics for downstream pruning, enables cross-job debugging and restartability even if the Driver itself crashes, and integrates cleanly with orchestration tools.
+</details>
+
+<details>
+<summary>4. Where in a multi-stage SQL DAG is the cheapest place to insert a materialization checkpoint?</summary>
+Right after a highly selective filter or heavy aggregation where intermediate byte volume is smallest (minimizing checkpoint write cost $C$) and right after expensive multi-way joins or nondeterministic stages.
+</details>
+
+<details>
+<summary>5. What is the danger of using `.localCheckpoint()` on a cloud spot-instance cluster?</summary>
+Because `.localCheckpoint()` truncates the parent lineage while storing data only on ephemeral executor storage; if a spot executor is preempted, the lost partition **cannot be recomputed** and the entire job fails permanently!
+</details>
+
+## Further reading
+
+- Young, *A First Order Approximation to the Optimum Checkpoint Interval*, CACM 1974.
+- Apache Spark `RDDCheckpointData` and `Dataset.checkpoint(eager = true)` documentation.
+- Carbone et al., *State Management in Apache Flink* (Chandy-Lamport asynchronous barrier snapshotting), VLDB 2017.

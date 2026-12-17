@@ -2,15 +2,69 @@
 title: "Cold vs warm runs and cache effects"
 description: "Page cache, metadata caches and JIT warm-up, and how to control for them."
 level: I
-status: planned
 module: "21"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 4
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="21" slug="cold-vs-warm-runs-and-cache-effects" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ColdWarmLab from '../../../components/visuals/perf/ColdWarmLab.astro';
+
+<ArticleMeta module="21" slug="cold-vs-warm-runs-and-cache-effects" minutes={16} lab="m21-perf/src/lib.rs" />
+
+Run the exact same SQL query twice in a row on a Linux workstation: Run #1 takes **11.2 seconds**, Run #2 takes **1.4 seconds**—an 8x difference without changing a single line of code! Almost every misleading "Engine A beats Engine B by 5x" blog post accidentally compares a **cold run** of one engine against a **warm run** of the other.
+
+### Four hidden cache layers that warp query timings
+
+1. **OS Page Cache**: The Linux kernel caches every file block read from NVMe in free RAM. Run #1 hits NVMe SSD (~2–5 GB/s); Run #2 reads straight from DRAM (~40–100 GB/s).
+2. **Object-Store / Local NVMe Cache**: S3/GCS edge caches and engine-local SSD caches (Snowflake SSD cache, Dremio C3) dramatically reduce second-run latency.
+3. **Catalog & Parquet Footer Metadata Cache**: Engines cache Iceberg manifests, Delta `_delta_log` checkpoints, and Parquet footers in memory after the first query.
+4. **JVM / LLVM JIT Warm-Up**: Spark and Trino start in interpreted bytecode and take 3–5 runs before HotSpot C2 compiles hot loops to optimized native code (and allocates young/old GC arenas).
+
+### Controlling cold vs warm explicitly
+
+- **To measure true Cold Runs (I/O & startup bound)**: On Linux, flush the OS page cache cleanly between every iteration (`sync && echo 3 | sudo tee /proc/sys/vm/drop_caches`), restart the engine process (or clear its internal footer/buffer cache), and report cold runs separately.
+- **To measure true Warm Runs (CPU & memory-bandwidth bound)**: Execute 3–5 discarded warm-up runs first so OS page cache, metadata caches, and JVM JIT stabilize, then record the next 10 measured iterations.
+
+Always label every chart explicitly: **"Cold (dropped page cache)"** vs **"Warm (hot page cache, post-JIT)"**.
+
+<ColdWarmLab />
+
+## Check your understanding
+
+<details>
+<summary>Why does Run #2 of a local Parquet query frequently run 5x–10x faster than Run #1?</summary>
+
+The Linux OS page cache holds the Parquet file bytes in DRAM after Run #1, converting disk I/O into fast memory reads on Run #2.
+</details>
+
+<details>
+<summary>How do you force a true cold-cache benchmark run on Linux?</summary>
+
+Flush dirty pages and drop the OS page/dentry/inode caches via `sync && echo 3 | sudo tee /proc/sys/vm/drop_caches` and clear any engine-level metadata/SSD caches.
+</details>
+
+<details>
+<summary>Why do JVM engines like Spark and Trino require discarded warm-up iterations before measuring steady-state throughput?</summary>
+
+HotSpot C2 JIT compilation and code-cache optimization only kick in after hot methods cross invocation thresholds during initial runs.
+</details>
+
+<details>
+<summary>Which hardware bottleneck does a Cold benchmark primarily expose vs a Warm benchmark?</summary>
+
+Cold runs expose object-store/NVMe I/O, pruning, and metadata latency; Warm runs expose CPU decoding, hashing, SIMD efficiency, and DRAM bandwidth.
+</details>
+
+<details>
+<summary>What happens if you benchmark Engine A first on a 10 GB Parquet folder and immediately benchmark Engine B on the same folder without dropping caches?</summary>
+
+Engine A pays the cold disk-read penalty while Engine B inherits a warm OS page cache populated by Engine A—invalidating the comparison.
+</details>
+
+## Further reading
+
+- Linux Kernel Documentation: `/proc/sys/vm/drop_caches`
+- Andy Georges et al., Statistically Rigorous Java Performance Evaluation (OOPSLA 2007)

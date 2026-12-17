@@ -2,15 +2,71 @@
 title: "Lost shuffle outputs and stage retries"
 description: "What happens when an executor holding shuffle files dies, and the cascade of recomputation."
 level: A
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 6
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="lost-shuffle-outputs-and-stage-retries" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import LostShuffleCascadeLab from '../../../components/visuals/scheduling/LostShuffleCascadeLab.astro';
+
+<ArticleMeta module="17" slug="lost-shuffle-outputs-and-stage-retries" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+If you have operated Apache Spark on cloud spot instances without a remote shuffle service, you have watched this horror movie unfold in Spark UI: Stage 5 finishes 95% of its reduce tasks, a single executor pod gets preempted, and suddenly **Stage 5 aborts**, **Stage 4 re-runs**, **Stage 3 re-runs**, and your 15-minute job turns into a 45-minute failure loop ending in `Stage failed 4 times, most recent failure: FetchFailedException`.
+
+Understanding the exact mechanics of **lost shuffle outputs and stage retry cascades** explains why decoupled shuffle storage is non-negotiable for cloud-native Spark.
+
+## Anatomy of a `FetchFailedException` cascade
+
+Suppose Stage 1 (`M = 400` map tasks across 20 executors) finishes writing shuffle files to each executor's local disk, and Stage 2 (`R = 200` reduce tasks) starts fetching:
+
+1. **Executor 13 dies (spot preemption or OOM kill)**: The ~20 map outputs stored on Executor 13's local ephemeral disk vanish permanently.
+2. **Reducers hit `FetchFailedException`**: Every running reducer in Stage 2 needs a slice from those 20 lost mappers! Their Netty fetch clients fail to connect to Executor 13 and report `FetchFailed(bmAddress=Exec13, shuffleId=1, mapIndex=...)` to the driver.
+3. **Driver invalidates Executor 13's `MapStatus` entries**: `MapOutputTrackerMaster.unregisterAllMapOutput(Exec13)` marks those ~20 map outputs missing across **all shuffles** that Executor 13 participated in.
+4. **Stage 2 aborts and Stage 1 retries**: The `DAGScheduler` aborts the current `TaskSet` of Stage 2 (Attempt 0), resubmits Stage 1 (Attempt 1) to recompute the ~20 missing map tasks, and once they finish, launches Stage 2 (Attempt 1).
+5. **The multi-stage cascade**: What if Stage 1 itself was a *reduce* stage reading from Stage 0, and Executor 13 *also* held Stage 0's shuffle files? Re-running those 20 tasks of Stage 1 hits `FetchFailedException` against Stage 0—cascading backward to Stage 0 as well!
+
+<LostShuffleCascadeLab />
+
+## Breaking the cascade in production
+
+Production platforms neutralize lost-shuffle cascades using three layers of defense:
+
+1. **Disaggregated Remote Shuffle Service (Celeborn / Uniffle)**: Shuffle files live on dedicated, stable shuffle nodes (with optional 2x replication), completely decoupled from compute executors. Losing Executor 13 invalidates **0 map outputs**—zero `FetchFailedException`, zero stage retries!
+2. **External Shuffle Service (YARN ESS / Magnet)**: On bare-metal or YARN clusters, a long-lived node daemon serves shuffle files independently of executor JVM OOM crashes (though full host/spot VM loss still loses local disk).
+3. **Node decommissioning & shuffle migration (`spark.decommission.enabled=true`)**: When cloud spot APIs give a 30–120 second preemption warning, Spark stops scheduling new tasks on the doomed executor and **migrates its local shuffle files to healthy peer executors** before shutdown!
+
+## Self-check questions
+
+<details>
+<summary>1. Why does losing a single executor during a reduce stage affect *all* 200 reduce tasks instead of just the tasks running on that executor?</summary>
+Because in an all-to-all shuffle, every reduce task needs to fetch its partition slice from every upstream mapper; if the dead executor stored 20 upstream map outputs on its local disk, all 200 reducers fail when trying to fetch those 20 blocks.
+</details>
+
+<details>
+<summary>2. How can losing one executor trigger a multi-stage recomputation cascade (Stage 2 -> Stage 1 -> Stage 0)?</summary>
+If the lost executor held local shuffle files from both Stage 1 and Stage 0, retrying the missing Stage 1 tasks causes them to hit `FetchFailedException` on Stage 0's missing files, forcing Stage 0 to recompute as well.
+</details>
+
+<details>
+<summary>3. Why does Spark abort a job after `spark.stage.maxConsecutiveAttempts` (default 4) `FetchFailed` retries?</summary>
+To prevent infinite retry loops when a persistent issue (such as a broken network switch, disk-full cluster, or aggressive spot-preemption storm) repeatedly destroys shuffle outputs faster than they can be recomputed.
+</details>
+
+<details>
+<summary>4. How does Spark's graceful decommissioning (`spark.storage.decommission.shuffleBlocks.enabled`) reduce stage retries on cloud spot instances?</summary>
+Upon receiving a spot termination notice, the executor pauses new work and proactively copies its local shuffle `.data` and `.index` blocks to surviving executors, updating `MapOutputTrackerMaster` before the VM shuts down.
+</details>
+
+<details>
+<summary>5. Why does a YARN External Shuffle Service (ESS) survive executor JVM OOMs but NOT cloud spot VM termination?</summary>
+Because ESS runs as a separate OS process on the same physical host (surviving an executor JVM crash), whereas cloud spot VM termination destroys the entire host and its ephemeral local NVMe disk.
+</details>
+
+## Further reading
+
+- Apache Spark `DAGScheduler.handleTaskCompletion` (`FetchFailed` handling) and `spark.decommission.enabled`.
+- Apache Celeborn & Uniffle fault-tolerance design for Kubernetes spot fleets.
+- `lab/crates/m17-scheduling/src/lib.rs` (`maps_to_rerun`).

@@ -2,15 +2,87 @@
 title: "Multi-tenancy and admission control"
 description: "Queues, quotas, admission policies, and isolating noisy neighbours."
 level: A
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 13
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="multi-tenancy-and-admission-control" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import AdmissionControlLab from '../../../components/visuals/scheduling/AdmissionControlLab.astro';
+
+<ArticleMeta module="17" slug="multi-tenancy-and-admission-control" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+Running one SQL query on a dedicated cluster is easy. Running **50 concurrent BI dashboards, 10 ad-hoc data-science notebooks, and 5 heavy nightly ETL pipelines** on the same shared cluster without one runaway Cartesian join crashing everyone else's queries is the hard engineering problem of **multi-tenancy and admission control**.
+
+## Why naive concurrency collapses a shared engine
+
+Suppose a shared Trino or Spark cluster has **512 GB** of total execution memory and 12 queries arrive simultaneously, each needing **128 GB** of hash-table memory:
+- **Without admission control**: All 12 queries start immediately, allocate 40–50 GB each, hit the 512 GB ceiling halfway through, and **all 12 queries crash with `ExceededGlobalMemoryLimit` or thrash to disk simultaneously**—delivering **zero** completed queries!
+- **With memory-aware admission control**: The coordinator admits **4 queries** ($4 \times 128 = 512\text{ GB}$), queues the remaining 8 in priority/FIFO order, completes the first 4 cleanly at full memory speed, and drains the queue smoothly with **zero OOM crashes**!
+
+```rust
+// Excerpt from lab/crates/m17-scheduling/src/lib.rs
+pub fn admit_queries(queue: &[(usize, u64)], cluster_mem_gb: u64) -> (Vec<usize>, Vec<usize>) {
+    let mut used = 0u64;
+    let mut admitted = Vec::new();
+    let mut waiting = Vec::new();
+    for &(qid, req) in queue {
+        if used.saturating_add(req) <= cluster_mem_gb {
+            used += req;
+            admitted.push(qid);
+        } else {
+            waiting.push(qid);
+        }
+    }
+    (admitted, waiting)
+}
+```
+
+<AdmissionControlLab />
+
+## The four pillars of multi-tenant isolation
+
+1. **Hierarchical Resource Groups / Queues (Trino Resource Groups, YARN CapacityScheduler, YuniKorn)**:
+   - Partition cluster capacity into logical queues: e.g., `bi_interactive` (40% soft memory, max 20 concurrent, 2 min timeout), `etl_batch` (50% soft memory, max 5 concurrent), `adhoc_exploratory` (10% cap, strict spill/row limits).
+   - **Elastic borrowing with preemption**: When `bi_interactive` is quiet at 2 AM, `etl_batch` borrows 90% of the cluster; when dashboards wake up at 9 AM, new slots route immediately back to `bi_interactive`.
+2. **Per-query memory & CPU guardrails**:
+   - Hard caps (`query.max-memory-per-node`, `query.max-execution-time`) kill a single runaway cross-join before it starves healthy tenants.
+3. **Fair-share intra-engine scheduling (Spark `FAIR` scheduler pools, Trino split-time fairness)**:
+   - Instead of `FIFO` (where one huge 10,000-task ETL job blocks a 4-task BI query for 10 minutes), **Weighted Fair Sharing** interleaves tasks from short BI queries immediately so interactive p95 latency stays under 2 seconds!
+4. **Workload separation (physical compute pools / virtual warehouses)**:
+   - When strict noisy-neighbor isolation matters (such as SLA-bound executive dashboards vs. experimental ML training), cloud disaggregated storage lets you spin up **separate stateless compute clusters (virtual warehouses)** over the exact same Iceberg/S3 tables—giving 100% hardware isolation with zero data duplication!
+
+## Self-check questions
+
+<details>
+<summary>1. Why can running 12 concurrent memory-heavy queries without admission control yield lower throughput than running 4 at a time?</summary>
+Because exceeding total cluster memory causes all 12 queries to spill heavily to disk or fail with OOM errors halfway through, wasting all their completed work, whereas admitting 4 at a time lets each finish cleanly in RAM.
+</details>
+
+<details>
+<summary>2. Why does FIFO task scheduling hurt interactive BI latency on a shared cluster, and how does Fair Scheduling fix it?</summary>
+Under FIFO, a single massive batch job grabs all cluster slots until its last task finishes, stalling tiny 1-second BI queries behind it; Fair Scheduling gives short queries immediate slice share of cluster cores.
+</details>
+
+<details>
+<summary>3. What is the advantage of virtual warehouses (separate stateless compute pools) over soft queues on a single shared cluster?</summary>
+Separate compute pools over disaggregated object storage provide 100% hardware isolation of CPU, RAM, GC pauses, and local NVMe caches between teams while still reading the exact same shared tables with zero data copying.
+</details>
+
+<details>
+<summary>4. How does a coordinator prevent a single runaway query with an accidental cross-join from taking down a multi-tenant cluster?</summary>
+By enforcing per-query hard limits—such as `query.max-memory`, `query.max-stage-count`, `query.max-execution-time`, and spill quotas—killing only the offending query cleanly.
+</details>
+
+<details>
+<summary>5. Why do admission controllers use both concurrency limits AND memory-reservation limits?</summary>
+Concurrency limits alone fail if 3 giant queries consume 100% of RAM, while memory limits alone fail if 500 tiny 100 MB queries saturate coordinator RPC threads and CPU context switching; combining both protects every resource dimension.
+</details>
+
+## Further reading
+
+- Trino Resource Groups (`resource-groups.json`) documentation.
+- Impala Admission Control & Query Queuing architecture.
+- Ghodsi et al., *Dominant Resource Fairness (DRF): Fair Allocation of Multiple Resource Types*, NSDI 2011.

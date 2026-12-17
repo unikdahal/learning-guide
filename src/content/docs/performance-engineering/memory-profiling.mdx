@@ -2,15 +2,67 @@
 title: "Memory profiling"
 description: "Heap profilers, tracking peak memory, and attributing allocations to operators."
 level: A
-status: planned
 module: "21"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 7
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="21" slug="memory-profiling" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import MemProfileLab from '../../../components/visuals/perf/MemProfileLab.astro';
+
+<ArticleMeta module="21" slug="memory-profiling" minutes={18} lab="m21-perf/src/lib.rs" />
+
+CPU bugs make queries slow; **memory bugs crash entire clusters with `SIGKILL` (OOMKilled)**. Worse, a query whose live hash table is only 400 MB can easily spike to **1,400 MB RSS** and get killed inside a 1 GB container if you do not profile **peak allocations, transient copies, and allocator fragmentation**.
+
+### Live heap vs Peak RSS vs `MemoryPool` accounting
+
+Three distinct numbers tell the real memory story:
+1. **Tracked `MemoryPool` bytes**: What your engine *thinks* operators are using (hash tables, sort buffers).
+2. **Allocator live heap (`jemalloc` / `dhat` / `heaptrack`)**: Actual live bytes allocated by Rust/C++—reveals **untracked allocations** (like Arrow `RecordBatch`es queued in unbounded channels, Parquet decompressor scratch buffers, or string builders).
+3. **Process RSS (Resident Set Size)**: Physical RAM pages mapped by the OS—includes allocator fragmentation and dirty freed pages not yet returned to the OS (`madvise(MADV_DONTNEED)`).
+
+### Using `dhat`, `heaptrack`, and `jemalloc`
+
+- **`dhat-rs` / `heaptrack`**: Record every allocation's call stack and pinpoint **exact peak-memory attribution** (which operator held bytes at `t_peak`) as well as **total allocation churn** (short-lived allocations burning CPU even if peak RAM is low).
+- **`jemalloc` with `prof:true`**: Production-safe sampling heap profiler (`jeprof --svg`) that lets you dump live heap flame graphs from running Rust/C++ query workers with `< 1%` overhead—and exposes `stats.active` vs `stats.resident` to diagnose allocator fragmentation.
+
+<MemProfileLab />
+
+## Check your understanding
+
+<details>
+<summary>Why can a query process hit 1.4 GB RSS and get OOM-killed when its hash table is only 400 MB?</summary>
+
+Untracked transient Arrow batch copies, deep channel queues, Parquet decompression buffers, and allocator fragmentation/unreturned pages add huge overhead above the tracked hash-table size.
+</details>
+
+<details>
+<summary>What is the difference between peak live heap and total allocation churn in `heaptrack` or `dhat`?</summary>
+
+Peak live heap determines whether you OOM; total allocation churn measures how many gigabytes of short-lived objects were allocated and freed, which burns CPU and allocator lock time.
+</details>
+
+<details>
+<summary>Why do production Rust query engines like DataFusion and InfluxDB 3.0 often switch from glibc `malloc` to `jemalloc` or `mimalloc`?</summary>
+
+They reduce multi-threaded lock contention, curb fragmentation across mixed batch sizes, return freed memory to the OS more predictably, and support low-overhead live heap profiling.
+</details>
+
+<details>
+<summary>What does a huge gap between `MemoryPool` tracked bytes and OS Process RSS reveal?</summary>
+
+A major memory consumer (such as unbounded queues, Parquet decoders, or expression scratch arrays) is allocating outside `MemoryPool` accounting.
+</details>
+
+<details>
+<summary>How can you attribute a memory spike to a specific SQL operator inside a complex 12-operator query?</summary>
+
+Capture a peak-heap call-stack profile with `heaptrack` / `jeprof` and inspect which `ExecutionPlan::poll_next` subtree owns the largest share of bytes at `t_peak`.
+</details>
+
+## Further reading
+
+- jemalloc Profiling & Tuning Documentation
+- heaptrack & dhat-rs Memory Profiling Guides

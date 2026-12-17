@@ -2,15 +2,75 @@
 title: "Evaluating adaptive features honestly"
 description: "Designing benchmarks that show when adaptive features help and when they cost more than they save."
 level: A
-status: planned
 module: "14"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 12
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="14" slug="evaluating-adaptive-features-honestly" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import EvalAdaptiveHonestLab from '../../../components/visuals/adaptive/EvalAdaptiveHonestLab.astro';
+
+<ArticleMeta module="14" slug="evaluating-adaptive-features-honestly" minutes={12} lab="m14-adaptive/src/lib.rs" />
+
+Vendor benchmarks for adaptive query execution almost always showcase cherry-picked queries: a 50x skewed join, a missing histogram, or a 10,000-partition tiny shuffle where turning AQE on magically yields a 10x speedup. Those wins are real—but they hide the other half of the engineering truth: **every adaptive feature adds synchronization, CPU, or memory overhead that can regress clean, well-estimated, or low-latency workloads**.
+
+Evaluating adaptive features honestly means testing **both** the disaster scenarios they rescue **and** the clean/adversarial scenarios where they hurt.
+
+## Four benchmark regimes every adaptive evaluation needs
+
+A credible evaluation suite must report p50, p95, and p99 latency plus total CPU-seconds (not just wall-clock time) across four distinct regimes:
+
+1. **Correlated / stale-stats analytical queries (expected win)**: Multi-join star/snowflake queries (such as Join Order Benchmark / IMDb) where static cardinality estimates are off by $10\times$–$1000\times$. Measure whether adaptive join switching and runtime filters prevent OOMs and cut p99 latency.
+2. **Heavy Zipfian skew workloads (expected win)**: Inject synthetic skew ($z = 1.2$ to $2.0$ or 20% `NULL` join keys) to verify skew detection thresholds, split balance, and replication overhead.
+3. **Uniform, well-estimated queries with fresh stats (overhead check)**: Standard TPC-H with full histograms. Here the static plan is already near-optimal—any slowdown measures the **pure tax** of adaptive barriers, Bloom-filter construction, and driver re-planning.
+4. **High-selectivity / short-latency / unselective-join adversarial cases (regression check)**:
+   - Unselective joins (95% match rate) where runtime Bloom filters burn CPU and filter almost nothing.
+   - Tiny 100 ms queries where AQE stage barriers add 60 ms of driver overhead.
+   - High-cardinality `GROUP BY` with a Zipfian tail to test adaptive partial-aggregation thresholds.
+
+<EvalAdaptiveHonestLab />
+
+## Avoiding the three classic benchmarking traps
+
+- **Trap 1: Comparing adaptive ON against a deliberately broken static config.** Comparing AQE coalescing against `shuffle.partitions = 2000` on a 100 MB dataset inflates the speedup; also compare against a tuned static baseline (`shuffle.partitions = 16`).
+- **Trap 2: Ignoring CPU-seconds and cluster cost.** Splitting a skewed partition into 16 sub-tasks and replicating a 400 MB matching partition 16 times can cut wall-clock latency by 4x while *increasing* total shuffle read bytes and CPU-seconds. In multi-tenant clusters, both metrics matter.
+- **Trap 3: Warm cache contamination.** Running adaptive OFF first and adaptive ON second lets the OS page cache or object-storage cache absorb I/O on the second run. Always alternate runs, drop caches (or randomize table prefixes), and report confidence intervals across at least 5–10 iterations.
+
+## The honest engineering verdict
+
+Adaptive execution is best understood as **tail-latency insurance with a small fixed premium**. On well-tuned queries with accurate statistics, expect -3% to +5% overhead; on messy production lakes with skew, stale stats, and ad-hoc BI joins, expect 2x–15x improvements and dramatically fewer 3 AM OOM pages.
+
+## Self-check questions
+
+<details>
+<summary>1. Why must an honest adaptive benchmark include uniform, well-estimated queries (like TPC-H with fresh stats)?</summary>
+Because when the static plan is already optimal, adaptive features cannot improve the plan—so any difference in latency or CPU directly measures the pure overhead (tax) of adaptive barriers, filter building, and re-planning.
+</details>
+
+<details>
+<summary>2. Why is wall-clock latency alone insufficient when evaluating skew-join splitting?</summary>
+Skew splitting replicates the non-skewed side's matching partition across all split sub-tasks, which reduces wall-clock straggler time but increases total network read bytes and CPU-seconds across the cluster.
+</details>
+
+<details>
+<summary>3. What is the adversarial workload for runtime Bloom filters?</summary>
+An unselective join where almost all probe rows match the build side (e.g., 90–100% match rate), causing the probe scan to pay Bloom-filter hashing and memory-lookup cost on every row while rejecting virtually none.
+</details>
+
+<details>
+<summary>4. Why is the Join Order Benchmark (JOB / IMDb) much better for testing adaptive execution than synthetic uniform TPC-H?</summary>
+JOB uses real-world IMDb data with strong column correlations, heavy key skew, and complex multi-table joins where static independence-based optimizers routinely make $100\times$–$10{,}000\times$ cardinality errors.
+</details>
+
+<details>
+<summary>5. How should you guard against OS page-cache bias when comparing adaptive ON vs. OFF?</summary>
+Alternate ON/OFF execution order across multiple iterations, clear or bypass caches (or read distinct dataset copies), separate cold-run and warm-run metrics, and report median and p95 with variance.
+</details>
+
+## Further reading
+
+- Leis et al., *How Good Are Query Optimizers, Really?* (Join Order Benchmark / IMDb), VLDB 2015.
+- Marcus et al., *Bao: Making Learned Query Optimization Practical* (evaluation methodology for tail latency vs. regressions), SIGMOD 2021.
+- Apache Spark AQE tuning and observability metrics (`SQLMetrics` in Spark UI).

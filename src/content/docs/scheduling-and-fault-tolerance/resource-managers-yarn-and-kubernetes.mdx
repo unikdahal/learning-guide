@@ -2,15 +2,74 @@
 title: "Resource managers: YARN and Kubernetes"
 description: "How engines obtain executors, and the Kubernetes model for Spark."
 level: I
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 11
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="resource-managers-yarn-and-kubernetes" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ResourceManagerLab from '../../../components/visuals/scheduling/ResourceManagerLab.astro';
+
+<ArticleMeta module="17" slug="resource-managers-yarn-and-kubernetes" minutes={12} lab="m17-scheduling/src/lib.rs" />
+
+A query engine does not own bare-metal servers directly—it asks a **Resource Manager** for CPU cores, RAM, and ephemeral disks to launch its worker processes. For a decade, **Apache Hadoop YARN** was the standard cluster manager for Spark; today, almost every modern cloud data platform has migrated to **Kubernetes (K8s)**—and that shift fundamentally changed how executors start, isolate dependencies, and store shuffle data.
+
+## YARN vs. Kubernetes for Spark
+
+| Dimension | Apache Hadoop YARN | Kubernetes (Spark on K8s) |
+|---|---|---|
+| **Unit of allocation** | Container (JVM process on shared host OS) | Pod (immutable OCI container image + isolated filesystem/network) |
+| **Dependency isolation** | Fragile (shared Python/Java libraries on hosts, zip archives) | Clean (each job ships its own Docker image with exact Python/Rust/JVM deps) |
+| **Elasticity & cloud fit** | Slow node-pool scaling, Hadoop-centric | Native cloud autoscaling (Karpenter / Cluster Autoscaler) + spot pools |
+| **External Shuffle Service** | Built-in `NodeManager` ESS daemon on every host | **No native node ESS** — must use Remote Shuffle (Celeborn/Uniffle) or PVC/decommissioning |
+| **Scheduling model** | CapacityScheduler / FairScheduler built for batch queues | Default `kube-scheduler` is service-oriented; batch platforms add **YuniKorn** or **Volcano** for gang/queue scheduling |
+
+## How Spark-on-Kubernetes launches and runs executors
+
+In native `spark-submit --master k8s://...` (or via the **Spark Kubernetes Operator**):
+
+1. **Driver Pod**: Kubernetes schedules a Driver Pod running the Spark image. The Driver carries a `ServiceAccount` with RBAC permission to create/delete executor pods in its namespace.
+2. **Dynamic Executor Pod requests**: `KubernetesClusterSchedulerBackend` talks directly to the **Kubernetes API Server**, creating executor pods in batches (`spark.kubernetes.allocation.batch.size`, default 5 pods per second) with exact `requests` and `limits` for CPU and memory (`executor.memory + memoryOverhead`).
+3. **Registration & execution**: Each executor pod boots, connects back to the Driver Pod's headless Kubernetes `Service`, and registers its cores with `TaskScheduler`.
+4. **Cleanup via OwnerReference**: Every executor pod has an `ownerReference` pointing to the Driver Pod—so when the Driver Pod terminates (cleanly or via crash), Kubernetes garbage-collects all executor pods automatically!
+
+<ResourceManagerLab />
+
+## Why batch schedulers (YuniKorn / Volcano) matter on Kubernetes
+
+Kubernetes' default `kube-scheduler` was built for long-lived web microservices, not multi-tenant SQL clusters: it has **no native concept of hierarchical fair-share queues or gang scheduling**. If 20 Spark jobs submit simultaneously on a tight K8s cluster, the default scheduler can allocate 20 Driver Pods that consume all available RAM, leaving **zero capacity for any executor pods**—a classic **driver-starvation deadlock**! Production Spark-on-K8s platforms pair Kubernetes with **Apache YuniKorn** or **Volcano** to provide hierarchical queues, min-member gang scheduling, and bin-packing.
+
+## Self-check questions
+
+<details>
+<summary>1. Why did Spark-on-Kubernetes create a shuffle-storage problem that didn't exist on YARN?</summary>
+YARN ran a long-lived `NodeManager` External Shuffle Service (ESS) daemon on every host that served local shuffle files even after an executor exited; Kubernetes pods are ephemeral and lack a built-in node-level ESS, requiring Remote Shuffle Services (Celeborn/Uniffle) or shuffle-tracking/decommissioning.
+</details>
+
+<details>
+<summary>2. How does Kubernetes prevent orphaned Spark executor pods if the Driver Pod crashes unexpectedly?</summary>
+Spark sets the Driver Pod as the Kubernetes `ownerReference` on every executor pod it creates, so the Kubernetes garbage collector automatically deletes all child executor pods whenever the Driver Pod is deleted.
+</details>
+
+<details>
+<summary>3. What is a "driver-starvation deadlock" on Kubernetes, and how do YuniKorn or Volcano prevent it?</summary>
+When many concurrent Spark apps launch Driver Pods that fill 100% of cluster memory, leaving no room for executor pods so no job can make progress; batch schedulers like YuniKorn/Volcano enforce gang scheduling (reserving Driver + minimum executors together) and queue caps.
+</details>
+
+<details>
+<summary>4. Why must Kubernetes container memory limits include `spark.executor.memoryOverhead` on top of `spark.executor.memory`?</summary>
+Because `spark.executor.memory` only sizes the JVM heap; off-heap Tungsten/Arrow/Comet buffers, Netty direct buffers, Python workers, and JVM metaspace live outside the heap, and exceeding the pod's cgroup memory limit triggers an immediate Linux kernel `OOMKilled` (exit code 137).
+</details>
+
+<details>
+<summary>5. Why does Kubernetes make running heterogeneous workloads (e.g., Spark 3.5 + Python 3.12 + Rust DataFusion Comet) much easier than YARN?</summary>
+Because every application packages its exact OS libraries, Python environment, native Rust/C++ binaries, and JVM version inside an immutable container image instead of fighting shared host installations.
+</details>
+
+## Further reading
+
+- Apache Spark Running on Kubernetes documentation (`spark.apache.org/docs/latest/running-on-kubernetes.html`).
+- Apache YuniKorn & Volcano batch scheduling on Kubernetes.
+- Kubeflow Spark Operator architecture.

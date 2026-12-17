@@ -2,15 +2,75 @@
 title: "Drivers, coordinators and workers"
 description: "Roles in distributed engines and what each process does."
 level: B
-status: planned
 module: "17"
-tableOfContents: false
+status: published
+pagefind: true
 sidebar:
   order: 1
-  attrs:
-    data-status: planned
 ---
-{/* Stub generated from syllabus/. Replace the body with the article and set status: published. */}
-import ArticlePlan from '@components/ArticlePlan.astro';
 
-<ArticlePlan module="17" slug="drivers-coordinators-and-workers" />
+import ArticleMeta from '../../../components/ArticleMeta.astro';
+import ClusterRolesLab from '../../../components/visuals/scheduling/ClusterRolesLab.astro';
+
+<ArticleMeta module="17" slug="drivers-coordinators-and-workers" minutes={11} lab="m17-scheduling/src/lib.rs" />
+
+Every distributed query engine—whether Apache Spark, Trino, Presto, Impala, or DataFusion Ballista—splits responsibilities cleanly into a **control plane** (the **Driver** or **Coordinator**) and a **data plane** (the **Workers** or **Executors**). Understanding where that boundary sits immediately tells you why a cluster scales horizontally—and where its single points of failure hide.
+
+## Control plane vs. data plane
+
+| Process | Primary responsibilities | What should NEVER happen here |
+|---|---|---|
+| **Driver / Coordinator** (1 per app or cluster) | SQL parsing, catalog/metadata resolution, logical & cost-based optimization, stage DAG construction, task scheduling, heartbeat monitoring, AQE re-planning, final result streaming | Heavy table scanning, gigabyte-scale `.collect()`, large unguarded broadcast hash-table builds |
+| **Worker / Executor** (10s to 1,000s of nodes) | Scanning storage splits, executing vectorized operators (filter/join/agg/sort), writing & serving shuffle blocks, spilling to local NVMe, reporting task metrics & heartbeats | Global planning, catalog metadata coordination, cross-query admission decisions |
+
+## Single-driver vs. multi-tenant coordinator architectures
+
+Engines organize the control plane in two distinct models:
+
+1. **Per-application Driver (Apache Spark)**:
+   - Each Spark application gets its own dedicated `Driver` JVM process (containing `SparkContext`, `DAGScheduler`, `TaskScheduler`, `MapOutputTrackerMaster`, and `BlockManagerMaster`).
+   - **Pro**: Fault isolation between jobs—if Job A's driver OOMs from a bad `.collect()`, Job B is completely untouched.
+   - **Con**: Cold startup overhead (seconds to spin up driver + executors) and driver single-point-of-failure for long-running sessions unless paired with Driver HA or a gateway.
+2. **Long-lived shared Coordinator (Trino / Presto / ClickHouse Keeper)**:
+   - One always-warm Coordinator (or a small fleet of peer coordinators) accepts SQL queries from hundreds of concurrent BI users, plans them in milliseconds, and dispatches tasks to a shared pool of always-warm Workers.
+   - **Pro**: Sub-second query start latency and centralized multi-tenant admission control.
+   - **Con**: The coordinator can become a CPU or heap bottleneck under thousands of concurrent queries or huge partition counts (which is why Trino/Presto added multi-coordinator and distributed split scheduling designs).
+
+<ClusterRolesLab />
+
+## Why the driver is the #1 scaling ceiling in Spark
+
+Even though workers do 99% of the data processing, the driver still tracks `MapStatus` arrays for every map task, serialized task closures, accumulator updates, and `SparkListener` event logs. Launching a single stage with `100,000` tiny tasks or collecting 5 GB of broadcast rows forces all metadata through one JVM heap—causing stop-the-world GC pauses on the driver that make healthy workers appear timed out!
+
+## Self-check questions
+
+<details>
+<summary>1. Why should a distributed engine keep large data movement off the Driver / Coordinator?</summary>
+Because there is only one Driver/Coordinator process; funneling gigabytes of data through its single NIC and heap turns a 100-node cluster into a 1-node bottleneck and risks crashing the entire query with a driver OOM.
+</details>
+
+<details>
+<summary>2. What is the main difference between Spark's per-application Driver and Trino's shared Coordinator?</summary>
+Spark spawns a dedicated Driver per application (giving strong job isolation at the cost of startup latency), whereas Trino runs a long-lived shared Coordinator serving many concurrent users with millisecond startup times.
+</details>
+
+<details>
+<summary>3. What metadata does Spark's `MapOutputTrackerMaster` on the driver store for shuffle stages?</summary>
+It stores each completed mapper's executor address and compressed per-partition byte-size array so downstream reducers know where to fetch non-empty blocks and AQE can inspect exact partition sizes.
+</details>
+
+<details>
+<summary>4. Why can long GC pauses on the driver cause healthy executors to be marked dead?</summary>
+Because executors send periodic heartbeats to the driver; if the driver freezes in a multi-second stop-the-world GC pause, it fails to process heartbeats on time and falsely declares healthy executors lost.
+</details>
+
+<details>
+<summary>5. What happens when a Worker/Executor crashes versus when the Driver crashes in standard Spark?</summary>
+Losing a Worker is handled transparently by rescheduling its tasks on surviving workers; losing the Driver terminates the entire Spark application unless an external orchestrator restarts it (or Driver HA recovers state).
+</details>
+
+## Further reading
+
+- Zaharia et al., *Resilient Distributed Datasets: A Fault-Tolerant Abstraction for In-Memory Cluster Computing*, NSDI 2012.
+- Sethi et al., *Presto: SQL on Everything*, ICDE 2019 (Coordinator & Worker architecture).
+- Apache Spark Cluster Mode Overview documentation.
