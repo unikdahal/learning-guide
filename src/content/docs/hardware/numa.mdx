@@ -98,6 +98,40 @@ two-socket servers and large instances, which is where analytical engines often 
 instance types frequently span sockets; `lscpu` or `numactl --hardware` tells you how many nodes a machine has.
 </Aside>
 
+## Worked example: why single-threaded table loading kills 2-socket scans
+
+Suppose you run an analytical server with **2 sockets** (32 cores and 100 GB/s DRAM bandwidth per socket = **200 GB/s aggregate**), connected by a 40 GB/s UPI/Infinity Fabric interconnect. You load a 64 GB Parquet table into memory on **Thread 0 (Socket 0)**, then run a 64-thread scan across both sockets:
+
+1. Because of Linux's **first-touch policy**, all 64 GB of pages land on Socket 0's DIMMs.
+2. Socket 0's 32 threads read their half (32 GB) locally at 100 GB/s.
+3. Socket 1's 32 threads must pull their 32 GB **across the 40 GB/s interconnect** while also competing for Socket 0's memory controllers!
+4. Socket 1's own 100 GB/s memory controllers sit **0% utilized**, and the entire 64-core machine caps out at ~65 GB/s—slower than running on 32 cores of Socket 0 alone!
+
+Simply loading the table in parallel with worker threads pinned to both sockets (or passing `numactl --interleave=all` for read-mostly tables) spreads pages 32 GB / 32 GB across both sockets and unlocks the full **~200 GB/s** immediately.
+
+## In real engines
+
+- **HyPer & DuckDB (Morsel-Driven NUMA Awareness)**: Both engines partition input storage into NUMA-local morsel queues. Each worker thread is pinned to a core on Socket $S$ and **prefers morsels residing on Socket $S$'s local RAM**. Only when Socket $S$ runs dry of local work will a thread steal a remote morsel from Socket $S'$—combining near-100% local memory bandwidth with automatic load balancing against skew.
+- **SAP HANA & Umbra**: Allocate hash-join build tables and buffer-pool partitions using explicit `numa_alloc_onnode` / `mbind` so every radix partition lives strictly on the NUMA node of the threads that will probe it.
+- **Spark / Trino on large bare-metal hosts**: Rather than stretching one giant JVM across 2–4 NUMA sockets (where GC pauses and cross-socket heap pointers degrade throughput), production deployments frequently run **one executor/worker container per NUMA socket** pinned via `numactl --cpunodebind=N --membind=N`.
+
+## In Rust: pinning & NUMA-aware worker setup
+
+When benchmarking or running a Rust query engine on a multi-socket Linux box, pin your process cleanly or bind per-socket worker pools so the OS scheduler never bounces threads across sockets mid-query:
+
+```bash
+# Inspect socket distances (10 = local, 20-21 = 1-hop remote)
+numactl --hardware
+
+# Option A: Run one engine instance pinned cleanly to NUMA node 0
+numactl --cpunodebind=0 --membind=0 ./target/release/query-engine
+
+# Option B: Spread a read-only shared table evenly across all memory controllers
+numactl --interleave=all ./target/release/query-engine
+```
+
+Inside Rust, pair `core_affinity` (pinning each worker thread to its assigned core) with parallel first-touch initialization—having each worker allocate and zero its own local `Vec`s so Linux places those pages on the worker's local DIMMs automatically.
+
 ## Costs and trade-offs
 
 **Locality versus balance.** Keeping every access local can leave one socket idle while the other has a backlog;

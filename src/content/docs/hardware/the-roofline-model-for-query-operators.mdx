@@ -123,6 +123,36 @@ comparisons, integer additions, hash computations. For a query operator, operati
 row is a perfectly good intensity, as long as the peak is measured for the same kind of operation.
 </Aside>
 
+## In real engines
+
+The Roofline Model prevents the most common wasted optimization in query engines: **optimizing CPU instructions on a memory-bandwidth-bound operator**!
+
+- **Scan + simple `SUM(x)` (Operational Intensity $\approx 0.125\text{ ops/byte}$)**: Sits far to the **left** of the roofline ridge point—strictly **DRAM bandwidth-bound**. Switching from scalar to AVX-512 adds zero speed! The *only* ways to move faster are **reading fewer bytes** (projection pushdown, Parquet dictionary/bit-packing compression, zone-map pruning) or **fusing** downstream operators so bytes are read from DRAM once instead of twice.
+- **Regex / JSON parsing / Decimal128 / Zstd decompression (Operational Intensity $\approx 4\text{–}20\text{ ops/byte}$)**: Sits to the **right** of the ridge point—**compute-bound**. Here, SIMD intrinsics (`simdjson`, AVX2 UTF-8 validation, vectorized hashing) and ILP unrolling deliver massive 4x–10x speedups.
+- **Why operator fusion (HyPer / Spark WSCG / DuckDB pipelines) wins on the Roofline**: Materializing an intermediate 8 GB column between `Filter` and `Aggregate` halves operational intensity by doubling DRAM traffic. Fusing them in registers or L1 cache keeps bytes on-chip and slides the operator rightward toward the compute roof!
+
+## In Rust: calculating your operator's operational intensity
+
+Before optimizing any Rust kernel, compute its arithmetic/operational intensity (`ops / byte_from_dram`) and compare it against your machine's ridge point (`Peak_GOps_per_sec / Peak_DRAM_GB_per_sec`, typically ~5–15 ops/byte on modern x86-64/ARM64):
+
+```rust
+/// Classify whether an operator is DRAM-bandwidth bound or CPU-compute bound.
+pub fn roofline_regime(
+    ops_per_row: f64,
+    dram_bytes_per_row: f64,
+    peak_gops_s: f64,
+    dram_gb_s: f64,
+) -> (&'static str, f64, f64) {
+    let intensity = ops_per_row / dram_bytes_per_row.max(1e-9);
+    let ridge = peak_gops_s / dram_gb_s;
+    let ceiling_gops = (intensity * dram_gb_s).min(peak_gops_s);
+    let regime = if intensity < ridge { "Memory-Bandwidth Bound" } else { "Compute Bound" };
+    (regime, intensity, ceiling_gops)
+}
+```
+
+If your kernel sits below the ridge point, stop tuning assembly and focus on **compression, pruning, late materialization, or pipeline fusion**.
+
 ## Costs and trade-offs
 
 **The model is a bound, not a prediction.** Real kernels sit below the roofline, sometimes far below, because of

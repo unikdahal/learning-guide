@@ -8,6 +8,7 @@ sidebar:
   order: 14
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import ShuffleNetworkLab from '@components/visuals/hardware/ShuffleNetworkLab.astro';
 import MeasuredChart from '@components/visuals/MeasuredChart.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -132,6 +133,32 @@ The second term matters when a protocol makes many small exchanges in sequence; 
 This is why distributed engines work hard to shuffle less: filter and aggregate before the exchange, broadcast
 a small table instead of repartitioning a large one, and compress what must move
 ([Module 15](../../shuffle-and-exchange/)).
+
+## Interactive lab: distributed shuffle cost & TCP Nagle trap
+
+<ShuffleNetworkLab />
+
+## In real engines
+
+In distributed engines, network shuffle is frequently the single largest contributor to both wall time and cloud cross-AZ egress bills:
+
+- **Apache Spark + Celeborn / Push-Based Shuffle**: Classic Spark pull-based shuffle creates $M \times R$ small random disk/network reads (`10,000 mappers * 2,000 reducers = 20 million` tiny RPCs!). Remote shuffle services like **Apache Celeborn** merge map outputs on the fly into contiguous 64 MB partition blocks, turning millions of small network reads into sequential high-throughput streams.
+- **Trino & Ballista (Arrow Flight)**: Trino pipelines compressed columnar `Page`s over HTTP/2 (`TCP_NODELAY` enabled) in 1–4 MB frames; Ballista streams raw **Arrow IPC** buffers over **Arrow Flight gRPC**, eliminating row-level Java/Protobuf serialization CPU entirely.
+- **Compression before the wire (LZ4 / Zstd)**: On a 10–25 Gbps NIC (~1.2–3.0 GB/s), LZ4 compresses columnar shuffle batches at >4 GB/s per core and shrinks wire traffic by 2.5x–4x—making compressed shuffles faster than uncompressed shuffles even on fast data-center networks.
+
+## In Rust: always set `TCP_NODELAY` and buffer frames
+
+Whenever you build a shuffle sender or RPC transport in Rust (`tokio::net::TcpStream`), disable Nagle's algorithm immediately and batch your own 64 KB–256 KB Arrow IPC frames explicitly so you never hit the 40 ms Nagle + Delayed-ACK stall:
+
+```rust
+use std::net::TcpStream;
+
+pub fn configure_shuffle_socket(stream: &TcpStream) -> std::io::Result<()> {
+    // Disable Nagle's algorithm: we batch Arrow IPC frames explicitly in user space.
+    stream.set_nodelay(true)?;
+    Ok(())
+}
+```
 
 ## Costs and trade-offs
 

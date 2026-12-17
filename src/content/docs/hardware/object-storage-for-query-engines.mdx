@@ -107,6 +107,40 @@ millions of small ranges can cost more in requests than in storage, which is one
 large. Prices change; check the provider's current pricing page rather than any number quoted in an article.
 </Aside>
 
+## In real engines
+
+Because S3/GCS/ADLS combine **30–80 ms time-to-first-byte (TTFB)** with **near-infinite aggregate bandwidth** when accessed concurrently, every cloud-native query engine is architected around request coalescing and massive async concurrency:
+
+- **Apache DataFusion (`object_store` crate)**: Implements automatic range coalescing (`coalesce_ranges`) with a default gap threshold (typically ~1 MB on object stores!) and fetches the Parquet footer + page index in **a single suffix `GET` request** (`Range: bytes=-65536`) instead of 3 sequential round trips.
+- **Snowflake & DuckDB HTTPFS**: DuckDB caches Parquet footers and metadata across queries and issues parallel HTTP range requests across multiple threads to saturate 10–100 Gbps cloud NICs, while Snowflake caches decrypted column chunks on local NVMe SSDs so repeated scans pay 100 µs instead of 50 ms.
+- **Apache Iceberg & Delta Lake manifest trees**: Both table formats exist specifically to avoid `LIST` operations on S3 (which return only 1,000 keys per 50 ms RPC and are non-atomic). Reading one manifest list + 2 pruned manifests replaces thousands of slow `ListObjectsV2` calls.
+
+## In Rust: async bounded concurrency for object-store scans
+
+Issuing 1 S3 GET at a time wastes 99% of your NIC; issuing 5,000 S3 GETs simultaneously triggers HTTP 503 `SlowDown` throttling and OOMs your memory pool. Production Rust engines stream ranges through `futures::stream::buffer_unordered(concurrency)` with a calibrated concurrency cap (typically 16–64 in-flight requests per host):
+
+```rust
+use futures::stream::{self, StreamExt};
+
+/// Fetch `ranges` from object storage with bounded concurrency (e.g. 32 in-flight GETs)
+/// to saturate NIC bandwidth without triggering S3 503 throttling or OOM.
+pub async fn fetch_chunks_bounded<F, Fut>(
+    ranges: Vec<(u64, u64)>,
+    concurrency: usize,
+    fetch_one: F,
+) -> Vec<Vec<u8>>
+where
+    F: Fn((u64, u64)) -> Fut,
+    Fut: std::future::Future<Output = Vec<u8>>,
+{
+    stream::iter(ranges)
+        .map(fetch_one)
+        .buffer_unordered(concurrency)
+        .collect()
+        .await
+}
+```
+
 ## Costs and trade-offs
 
 **Latency is fixed; throughput is designed.** Nothing an engine does makes a single request faster than its

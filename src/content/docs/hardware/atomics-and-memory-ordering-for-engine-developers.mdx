@@ -146,6 +146,45 @@ designs, and the measurements above rank them:
 The shared-counter experiment in the previous article is the extreme case: 14 ns per event with one shared atomic
 against well under a nanosecond with per-thread counters.
 
+## In real engines
+
+Query engines rarely need lock-free linked lists, but they rely heavily on **three exact atomic patterns**:
+
+- **Wait-free hash-join build (HyPer & Umbra)**: During the build phase of a parallel hash join, threads first append tuples into thread-local memory chunks (zero atomics!). Then, to publish the shared bucket directory (`AtomicPtr` / `AtomicU64` bucket heads), each thread performs a single `compare_exchange_weak` (`Ordering::Release` on success, `Ordering::Relaxed` on failure) to prepend its tuple to a bucket chain. Once the build barrier completes, the probe phase is **100% read-only**—zero atomics at all!
+- **DuckDB morsel dispatcher**: A single `AtomicUsize` cursor hands out 122,880-row morsels via `fetch_add(1, Ordering::Relaxed)`—one atomic instruction every ~100,000 rows costs less than 0.001% of CPU time.
+- **DataFusion `MemoryPool` & cancellation flags**: Query cancellation checks an `AtomicBool::load(Ordering::Relaxed)` once per batch, while `GreedyMemoryPool` uses a CAS loop (`Ordering::AcqRel`) to reserve/release bytes safely across concurrent operator tasks.
+
+## In Rust: choosing the minimal legal `Ordering`
+
+Defaulting blindly to `SeqCst` emits an unnecessary `mfence` / `dmb ish` barrier on every store on ARM64 (Apple Silicon, AWS Graviton). Use the exact ordering your protocol actually needs:
+
+```rust
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+pub struct SharedWorkQueue {
+    next_morsel: AtomicUsize,
+    cancelled: AtomicBool,
+}
+
+impl SharedWorkQueue {
+    /// No dependent memory publication needed: `Relaxed` is exact and fastest.
+    pub fn claim_morsel(&self) -> usize {
+        self.next_morsel.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Publisher uses `Release`; reader uses `Acquire` to observe all prior writes.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+```
+
+Whenever a flag publishes *other* non-atomic data (such as a newly built hash table or completed spill file), pair `Release` on the writer with `Acquire` on the reader—never `Relaxed`.
+
 ## Costs and trade-offs
 
 **Atomics are correct, not free.** Even uncontended, a read-modify-write costs as much as dozens of plain

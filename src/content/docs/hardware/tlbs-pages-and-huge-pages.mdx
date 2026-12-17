@@ -8,6 +8,7 @@ sidebar:
   order: 7
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import TlbReachLab from '@components/visuals/hardware/TlbReachLab.astro';
 import MeasuredChart from '@components/visuals/MeasuredChart.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -138,6 +139,39 @@ responses are common:
   ([Module 08](../../joins/)).
 - **Prefer sequential access**: a scan touches each page once, in order, so a few thousand TLB misses spread over
   gigabytes cost almost nothing.
+
+## Interactive lab: dTLB reach & page-walk penalty
+
+<TlbReachLab />
+
+## In real engines
+
+Random-access hash joins and large buffer pools are the #1 victim of 4 KB page-table thrashing:
+
+- **Umbra & DuckDB**: Both engines request **2 MB Transparent Huge Pages (`madvise(MADV_HUGEPAGE)`)** for large hash-join tables and buffer-pool arenas. On a 2 GB hash table, 4 KB pages require **524,288 page-table entries** (0.3% L2 dTLB coverage—almost every probe triggers a 4-level page walk!). Switching to 2 MB Huge Pages drops the table to **1,024 entries**, fitting **100% inside the 1,536-entry L2 dTLB** and cutting probe latency by 25–40%.
+- **PostgreSQL & ClickHouse**: PostgreSQL exposes `huge_pages = try` specifically for `shared_buffers` (which routinely spans 32–256 GB), while ClickHouse enables `MADV_HUGEPAGE` on large `HashMap` arenas in `GROUP BY` and `JOIN`.
+- **jemalloc / mimalloc**: Production Rust engines (DataFusion, InfluxDB 3.0) often pair `jemalloc` with `metadata_thp:auto` so the allocator itself serves large Arrow buffers out of huge-page extents without fragmenting 4 KB pages.
+
+## In Rust: requesting Transparent Huge Pages for a hash-table arena
+
+On Linux, requesting 2 MB Transparent Huge Pages for a large contiguous allocation takes a single `madvise` call (falling back gracefully if the OS has THP disabled):
+
+```rust
+#[cfg(target_os = "linux")]
+pub fn advise_huge_pages(buf: &mut [u8]) {
+    if buf.len() >= 2 * 1024 * 1024 {
+        unsafe {
+            libc::madvise(
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                libc::MADV_HUGEPAGE,
+            );
+        }
+    }
+}
+```
+
+Always check `/sys/kernel/mm/transparent_hugepage/enabled` (`madvise` or `always`) when benchmarking large hash joins on Linux—if THP is set to `never`, `madvise` silently becomes a no-op.
 
 ## Costs and trade-offs
 

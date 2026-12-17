@@ -198,6 +198,35 @@ Every later module leans on this map.
 - **Remote storage** is latency-bound per request and bandwidth-rich in aggregate, which shapes how lakehouse
   engines plan their reads ([Module 07](../../scans-and-pruning/)).
 
+## In real engines
+
+Every major architectural decision in modern query engines is an attempt to keep the hottest inner loop one level higher in this latency ladder:
+
+- **DuckDB & DataFusion batch sizing**: DuckDB fixes its `DataChunk` at **2,048 rows** (`2,048 * 8 B = 16 KB` per `i64` column) specifically so 2–3 active columns fit inside a 32–48 KB L1 data cache. Apache DataFusion defaults to **8,192 rows** (`64 KB` per `i64` column), targeting L2 cache residency across async stream handoffs.
+- **Snowflake & Dremio local NVMe caches**: Because S3 first-byte latency (~30–80 ms) is six orders of magnitude slower than DRAM (~80 ns), Snowflake virtual warehouses and Dremio's C3 cache pin hot Parquet column chunks on local NVMe SSDs (~100 µs) and use consistent hashing so repeated queries hit the same node's warm SSD tier.
+- **Umbra & ClickHouse string layouts**: A traditional `String` pointer forces an L3/DRAM chase on every comparison. Umbra's 16-byte German String (standardized as Arrow `StringView`) keeps strings up to 12 bytes inline inside the sequential scan buffer, staying in L1/L2 cache instead of bouncing to DRAM.
+
+## In Rust: sizing working sets against the hierarchy
+
+When designing an operator in Rust, you can predict whether a hash table or sort buffer will stay in L2/L3 before running a single benchmark by multiplying cardinality by entry size:
+
+```rust
+/// Estimate which memory tier holds an open-addressing hash table at 70% load factor.
+pub fn hash_table_tier(distinct_keys: usize, entry_bytes: usize) -> (&'static str, usize) {
+    let slots = ((distinct_keys as f64) / 0.70).ceil() as usize;
+    let total_bytes = slots.next_power_of_two() * entry_bytes;
+    let tier = match total_bytes {
+        0..=49_152 => "L1d (~1 ns / probe)",
+        49_153..=1_048_576 => "L2 (~4 ns / probe)",
+        1_048_577..=33_554_432 => "L3 (~15 ns / probe)",
+        _ => "DRAM (~80+ ns / probe — consider radix partitioning)",
+    };
+    (tier, total_bytes)
+}
+```
+
+A 100,000-key `GROUP BY` with 16-byte `(u64 key, i64 sum)` entries occupies `262,144 * 16 B = 4 MB`—comfortably inside L3. Grow the key to a 128-byte heap struct and the exact same 100,000 groups spill to 32+ MB of DRAM pointer chases, slowing the operator by 5x.
+
 ## Costs and trade-offs
 
 **Locality is the cheapest optimization.** Touching data in order and keeping working sets small speeds up

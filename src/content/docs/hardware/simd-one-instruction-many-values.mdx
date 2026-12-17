@@ -140,6 +140,29 @@ That list describes scans, filters, projections, arithmetic and many aggregation
 sorts less well, which is why research such as Polychroniou, Raghavan and Ross's "Rethinking SIMD Vectorization
 for In-Memory Databases" (SIGMOD 2015) has worked out vectorized forms of the harder operators.
 
+## In real engines
+
+SIMD turns CPU-bound scans, bit-unpacking, and string prefix checks into memory-bandwidth-bound loops:
+
+- **Parquet bit-packing & delta decoding (`parquet-rs`, Velox, DuckDB)**: Unpacking 5-bit or 11-bit integers one value at a time burns 6–8 instructions per value. Daniel Lemire's `FastPFor` / SIMD bit-unpacking kernels unpack 32–128 integers in a handful of AVX2/NEON shifts and masks, decoding at 10+ billion integers/second per core.
+- **Databricks Photon & ClickHouse masked evaluation**: When evaluating `WHERE a > 10 AND b < 50`, Photon computes 256-bit comparison masks (`vpcmpgtd`), combines them with a single `vpand`, and extracts a compact 8-bit mask with `vpmovmskb`—filtering 8 `i32` rows in 4 instructions with zero branches.
+- **Arrow `StringView` / Umbra prefix matching**: Comparing 4-byte string prefixes across 8 `StringView` entries loads into one 256-bit AVX2 register, letting engines reject 95%+ of non-matching strings in a single vector compare.
+
+## In Rust: verifying SIMD lane utilization
+
+Notice why **memory bandwidth** caps naive SIMD wins on `i64`: an AVX2 register holds only 4 `i64` values (32 bytes), and summing an L3/DRAM-resident `i64` slice already saturates DRAM bandwidth on a single scalar core. SIMD delivers its biggest 4x–16x wins on **compute-heavy kernels** operating on L1/L2-resident batches—like hashing, multi-predicate filtering, decimal multiplication, bit-unpacking, and UTF-8 validation:
+
+```rust
+/// Multi-predicate filter mask: high compute-to-byte ratio where SIMD shines.
+pub fn filter_range_mask(a: &[i32], b: &[i32], lo: i32, hi: i32, out_mask: &mut [u8]) {
+    for (((&x, &y), m)) in a.iter().zip(b.iter()).zip(out_mask.iter_mut()) {
+        *m = ((x >= lo) & (x <= hi) & (y != 0)) as u8;
+    }
+}
+```
+
+With `--release` and AVX2 enabled, LLVM lowers that safe zip loop into `vpcmpgtd` + `vpand` operating on 8 rows per cycle.
+
 ## Costs and trade-offs
 
 **Portability.** Code compiled for AVX2 crashes on a CPU without it. Binaries either target the lowest common

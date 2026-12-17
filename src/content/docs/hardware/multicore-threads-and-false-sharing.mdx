@@ -129,6 +129,41 @@ struct does it; the crossbeam crate's `CachePadded<T>` wraps a value for the sam
 processors uses 128 bytes, because adjacent-line prefetching can couple pairs of lines.
 </Aside>
 
+## In real engines
+
+Shared mutable state is the #1 enemy of linear 64-core scaling in analytical query engines:
+
+- **DuckDB thread-local `LocalSinkState`**: Every worker thread executing a `GROUP BY` or `HashJoin` build writes exclusively into its own **thread-local hash table** (`LocalSinkState`) with zero locks and zero cross-core cache-line invalidations. Only when all morsels finish does a brief combine/radix-merge phase reconcile thread-local states.
+- **Apache DataFusion partitioned execution**: DataFusion routes hash-partitioned streams (`RepartitionExec(Hash)`) so each Tokio task owns a private `HashAggregateExec` or `HashJoinExec` partition—eliminating shared hash-table contention completely. Even its `ExecutionPlan` runtime metrics (`Count`, `Time`) wrap `AtomicUsize` counters updated **once per 8,192-row batch** rather than once per row!
+- **ClickHouse two-level hash tables**: When cardinality grows large, ClickHouse splits every thread's aggregation hash table into 256 independent buckets so the final parallel merge assigns disjoint buckets to disjoint cores with zero lock contention or false sharing.
+
+## In Rust: eliminating false sharing with `#[repr(align(64))]`
+
+When you genuinely need a per-thread metrics or partition-counter array shared across threads, pad each slot to a full **64-byte cache line** (or 128 bytes on Apple Silicon / dual-line prefetchers) so adjacent threads never invalidate each other's L1d lines:
+
+```rust
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Guaranteed to occupy its own 64-byte cache line — zero false sharing!
+#[repr(align(64))]
+pub struct PaddedCounter {
+    pub value: AtomicU64,
+}
+
+impl PaddedCounter {
+    pub const fn new() -> Self {
+        Self { value: AtomicU64::new(0) }
+    }
+    #[inline]
+    pub fn add_batch(&self, rows: u64) {
+        // Update once per 8,192-row batch, never once per row.
+        self.value.fetch_add(rows, Ordering::Relaxed);
+    }
+}
+```
+
+Batching counter updates (1 atomic increment per 8,192 rows instead of 8,192 increments) plus `#[repr(align(64))]` turns a 16-core coherence bottleneck into zero measurable overhead.
+
 ## Costs and trade-offs
 
 **Per-thread state costs memory and a merge.** Eight threads with their own hash tables use up to eight times

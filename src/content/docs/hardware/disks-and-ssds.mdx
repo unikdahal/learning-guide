@@ -8,6 +8,7 @@ sidebar:
   order: 12
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import NvmeQueueDepthLab from '@components/visuals/hardware/NvmeQueueDepthLab.astro';
 import MeasuredChart from '@components/visuals/MeasuredChart.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -147,6 +148,46 @@ The lab's disk is a virtual device of unknown type, shared with other tenants an
 provider. A local NVMe SSD would show lower latency at depth 1 and much higher throughput at depth. Measure the
 storage you will actually run on, at the queue depths and request sizes your engine will use.
 </Aside>
+
+## Interactive lab: NVMe queue depth, block size & I/O path
+
+<NvmeQueueDepthLab />
+
+## In real engines
+
+Modern PCIe Gen4/Gen5 NVMe SSDs behave more like tiny parallel clusters than spinning disks—they contain 8–16 internal NAND flash channels that sit idle at Queue Depth 1:
+
+- **Umbra & LeanStore (`io_uring` + `O_DIRECT`)**: Bypass the Linux OS page cache completely (`O_DIRECT`) so the database's own buffer manager controls eviction policy (avoiding double-buffering and page-cache lock contention) and submit batches of 32–64 asynchronous reads per syscall via **`io_uring`**, saturating 6–12 GB/s NVMe arrays with minimal kernel CPU overhead.
+- **DuckDB & DataFusion out-of-core spilling**: When spilling hash-join partitions or external merge-sort runs to NVMe, both engines buffer writes into **256 KB–1 MB aligned Arrow/block chunks** instead of issuing 4 KB writes—cutting write amplification on SSD flash translation layers (FTLs) and sustaining sequential NVMe bandwidth.
+- **ClickHouse asynchronous Parquet/MergeTree readers**: Uses `pread` / `io_uring` read-ahead pipelines (`max_read_buffer_size = 1 MB`) so decompression on CPU overlaps cleanly with NVMe flash reads.
+
+## In Rust: avoiding tiny unbuffered syscalls
+
+Every `read()` syscall crosses the user/kernel boundary (~300–800 ns) and stalls the thread if unbatched. Always coalesce adjacent Parquet column-chunk ranges into 128 KB–1 MB reads and keep multiple reads in flight asynchronously:
+
+```rust
+use std::ops::Range;
+
+/// Coalesce nearby byte ranges separated by <= `max_gap` bytes into single NVMe/S3 reads.
+pub fn coalesce_ranges(mut ranges: Vec<Range<u64>>, max_gap: u64) -> Vec<Range<u64>> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_by_key(|r| r.start);
+    let mut merged = vec![ranges[0].clone()];
+    for r in ranges.into_iter().skip(1) {
+        let last = merged.last_mut().unwrap();
+        if r.start <= last.end.saturating_add(max_gap) {
+            last.end = last.end.max(r.end);
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
+}
+```
+
+On both NVMe and cloud object storage, coalescing two 64 KB reads separated by a 16 KB unused column into one 144 KB read is almost always faster than paying for two separate I/O operations.
 
 ## Costs and trade-offs
 

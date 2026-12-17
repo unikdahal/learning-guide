@@ -142,6 +142,40 @@ line, the line bounces between their caches. That effect, false sharing, is the 
 [Multicore, threads and false sharing](../multicore-threads-and-false-sharing/).
 </Aside>
 
+## In real engines
+
+Cache-line awareness separates a naive columnar reader from a production vectorized engine:
+
+- **Apache Arrow (`arrow-rs`) 64-byte buffer alignment**: Arrow aligns every value buffer and validity bitmap to **64-byte cache-line boundaries**. That guarantees an 8-lane AVX-512 load or a 64-byte cache-line fetch never straddles two cache lines (a *split load* that costs an extra cycle and doubles L1 port pressure).
+- **ClickHouse & DuckDB compact hash entries**: Both engines pack the 8-byte hash key, group state, and probe metadata tightly into power-of-two structs so a single 64-byte cache-line fill brings in the key, hash tag, and accumulator together—turning two random DRAM reads into one.
+- **Parquet dictionary & bit-packed pages**: Reading 8-bit dictionary codes instead of 32-byte raw strings packs **64 rows into a single 64-byte cache line** instead of 2 rows, multiplying effective L1/L2 cache capacity by 32x during filter scans.
+
+## In Rust: Struct-of-Arrays (SoA) vs Array-of-Structs (AoS)
+
+Even in pure Rust without Arrow, laying out a 64-byte row struct (`AoS`) versus separate column `Vec`s (`SoA`) changes cache-line utilization by 8x when a query touches only one field:
+
+```rust
+// AoS: scanning `amount` pulls 56 bytes of unused fields into every 64-byte cache line.
+#[repr(C)]
+pub struct OrderRow {
+    pub order_id: u64,
+    pub cust_id: u64,
+    pub amount: i64,
+    pub status: u64,
+    pub padding: [u64; 4], // 64 bytes total -> 1 amount per cache line
+}
+
+// SoA: scanning `amount` packs 8 i64 values into every 64-byte cache line (8x better!).
+pub struct OrderBatch {
+    pub order_id: Vec<u64>,
+    pub cust_id: Vec<u64>,
+    pub amount: Vec<i64>,
+    pub status: Vec<u64>,
+}
+```
+
+When `OrderBatch` spans 10 million rows, summing `amount` reads **80 MB** sequentially (8 values per cache line), whereas scanning `OrderRow` streams **640 MB** through the memory controller for the exact same sum.
+
 ## Costs and trade-offs
 
 **Layout is a performance decision.** Putting fields that are used together next to each other, and fields

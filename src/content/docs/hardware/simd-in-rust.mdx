@@ -8,6 +8,7 @@ sidebar:
   order: 6
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import RustSimdDispatchLab from '@components/visuals/hardware/RustSimdDispatchLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 <ArticleMeta module="02" slug="simd-in-rust" minutes={14} lab="m02-hardware/examples/simd.rs" />
@@ -173,6 +174,47 @@ are exactly the loops LLVM vectorizes well, so plain Rust, compiled with the rig
 the benefit. Hand-written intrinsics earn their cost in a few hot kernels, such as hashing, decoding compressed
 data or string search, where data-specific tricks like the signed compare above matter.
 </Aside>
+
+## Interactive lab: Rust SIMD routes, ISA lanes & portability
+
+<RustSimdDispatchLab />
+
+## In real engines
+
+Production Rust query engines cannot compile with `-C target-cpu=native` because a binary built on an AVX-512 build server will crash with `SIGILL` on an older AVX2 or ARM64 cloud instance. Instead, they converge on **runtime feature dispatch**:
+
+- **Apache Arrow (`arrow-rs`) & DataFusion**: `arrow-rs` keeps 95% of its compute kernels in **safe, auto-vectorizable slice loops** (written carefully with `chunks_exact` and zip iterators so LLVM emits SSE2/NEON/AVX2 cleanly) and layers explicit runtime-dispatched intrinsics (`is_x86_feature_detected!("avx2")`) only on proven hotspots like UTF-8 validation (`simdutf`), bitmask popcount, and hash kernels.
+- **ClickHouse (C++) & DuckDB**: Compile hot aggregation and filter kernels into multiple ISA-specialized object files (SSE4.2, AVX2, AVX-512) and pick the widest supported function pointer once at startup via `CPUID`.
+- **Polars**: Uses explicit `#[target_feature(enable = "avx2")]` dispatch wrappers combined with `multiversion` for null-bitmap and string-search kernels, achieving near-intrinsic throughput while shipping one portable PyPI wheel.
+
+## In Rust: the production runtime-dispatch template
+
+This pattern gives you **one portable binary**, zero `SIGILL` crashes, and full AVX2 throughput on modern x86-64 machines:
+
+```rust
+pub fn sum_i32_portable(xs: &[i32]) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPUID just confirmed AVX2 support on this host.
+            return unsafe { sum_i32_avx2(xs) };
+        }
+    }
+    sum_i32_scalar(xs)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_i32_avx2(xs: &[i32]) -> i64 {
+    // Inside #[target_feature(enable = "avx2")], LLVM auto-vectorizes this
+    // safe loop into 256-bit `vpaddd` / `vpaddq` instructions automatically!
+    xs.iter().map(|&v| v as i64).sum()
+}
+
+fn sum_i32_scalar(xs: &[i32]) -> i64 {
+    xs.iter().map(|&v| v as i64).sum()
+}
+```
 
 ## Costs and trade-offs
 

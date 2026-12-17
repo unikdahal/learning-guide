@@ -122,6 +122,39 @@ The loops that run slowly are the ones with a chain through them:
 - **Data-dependent control flow**, where each step decides what the next one does, combines both problems with
   branch mispredictions.
 
+## In real engines
+
+Out-of-order CPU cores have 4–6 execution ports sitting idle whenever a query kernel carries a loop-carried dependency chain:
+
+- **ClickHouse & DuckDB multi-accumulator reductions**: Summing a `Float64` column naively (`acc += col[i]`) serializes every addition behind the previous 4-cycle FP-add latency—capping throughput at 0.25 rows/cycle even though the core can retire 2 vector FP-adds per cycle! Production engines unroll into 4 independent accumulators (`acc0..acc3`), feeding all FP execution ports simultaneously (giving an immediate 4x speedup before SIMD even enters the picture).
+- **Hash-table probing in Velox & DataFusion**: Probing one key completely (`hash -> bucket -> key_eq -> payload`) before starting the next creates a 200-cycle serial dependency chain. Vectorized probing computes hashes for an entire 1,024-row batch in one loop, then probes buckets in a second loop—exposing dozens of independent instructions to the CPU's Reorder Buffer (ROB).
+
+## In Rust: breaking loop-carried dependency chains
+
+Because IEEE-754 floating-point addition is non-associative, `rustc` / LLVM is **forbidden** from splitting a single `f64` sum into multiple accumulators automatically unless you write them explicitly:
+
+```rust
+/// 4-way unrolled float sum: breaks the 4-cycle `addsd` loop-carried dependency
+/// so the CPU can execute 4 independent additions in parallel inside the ROB.
+pub fn sum_f64_ilp(xs: &[f64]) -> f64 {
+    let mut a0 = 0.0;
+    let mut a1 = 0.0;
+    let mut a2 = 0.0;
+    let mut a3 = 0.0;
+    let chunks = xs.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        a0 += c[0];
+        a1 += c[1];
+        a2 += c[2];
+        a3 += c[3];
+    }
+    (a0 + a1) + (a2 + a3) + rem.iter().sum::<f64>()
+}
+```
+
+Note the tiny semantic trade-off: `(a0 + a1) + (a2 + a3)` changes floating-point rounding in the last ULP compared to strict left-to-right summation—which is completely legal in SQL because SQL tables have no guaranteed row order.
+
 ## Costs and trade-offs
 
 **More chains need more registers.** Each independent accumulator lives in a register; past the number the
