@@ -8,393 +8,278 @@ pagefind: true
 sidebar:
   order: 5
 ---
-import Figure from '@components/Figure.astro';
-import CatalogLookup from '@components/visuals/CatalogLookup.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import CatalogTraceLab from '@components/visuals/frontend/CatalogTraceLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+
+<ArticleMeta module="04" slug="the-catalog" minutes={16} lab="m04-frontend/examples/catalog.rs" />
+
+Every step so far has quietly asked a question of something. [Binding](../name-resolution-and-binding/) asked
+whether `orders` exists and what columns it has. [Type checking](../type-checking-coercion-and-function-resolution/)
+asked which `>` functions exist and which casts are implicit. The view in
+[the previous article's example](../the-ast-is-not-a-plan/) only expanded because something knew `big_orders` was a
+view. That something is the **catalog**: the engine's database *about* its databases. In a single-process engine it
+is a hash map. In a lakehouse it is a network service, and then how the planner talks to it starts to show up in
+query latency.
 
 ## The question
 
-A parser can recognize `SELECT abs(amount) FROM orders WHERE amount > 100` without knowing whether
-`orders` exists. It cannot know what `amount` means, whether it is numeric, or whether scanning
-the table will read four rows or four billion. Those are metadata questions, not grammar questions.
+What does the catalog hold, what exactly does the planner ask it and when, and what happens when the answers are
+slow, stale or only estimates?
 
-The **catalog** is the metadata service a query engine consults to turn names into objects,
-obtain their types and definitions, and discover facts useful for planning. It need not be a
-separate server: it could be in-memory maps, transactional system tables, a remote metastore, or a
-collection of pluggable providers.
+## What the catalog holds
 
-Prerequisites: SQL selection and projection, basic SQL types and NULL semantics, and the
-distinction between a parsed expression and a bound expression. No familiarity with a particular
-metastore is required.
+Catalogs are organized as a hierarchy of namespaces: a **catalog** (sometimes called a database) contains
+**schemas**, and schemas contain **tables**, **views** and, in some engines, **functions**. A fully qualified name
+such as `datafusion.public.orders` walks that tree. Unqualified names are filled in from defaults: DataFusion's
+default catalog and schema are `datafusion` and `public`; PostgreSQL searches the schemas in `search_path`.
 
-## The idea
+For each object the catalog keeps what planning needs:
 
-Consider a session with a current catalog named `warehouse` and current schema named `sales`.
-The catalog contains two schemas, each with a relation called `orders`. The relation name is
-not globally unique. A schema here means a namespace; a *table schema* means the ordered
-collection of fields, their types and nullability.
+- **Tables:** column names, types and nullability, constraints, and where the data lives (heap files, a directory of
+  Parquet files, an Iceberg table's current metadata file).
+- **Views:** the definition, stored as a tree or as text (the [previous article](../the-ast-is-not-a-plan/) showed
+  why that choice matters).
+- **Functions, operators, types and casts:** the signatures that resolution chooses between. PostgreSQL keeps these
+  in the catalog too, which is what makes it extensible; DataFusion keeps functions in a registry on the session.
+- **Statistics:** row counts, null fractions, distinct counts, most common values, histograms or min/max ranges.
+  These are the inputs to cost-based optimization.
 
-<Figure caption="The frontend asks for metadata, then builds a typed plan. Actual records follow a different path during execution.">
-  <svg class="qe-diagram" width="340" viewBox="0 0 340 300" role="img" aria-label="Planner requests metadata from a catalog, receives definitions and statistics, produces a typed plan, and later executes against table storage">
-    <rect class="qe-node" x="75" y="8" width="190" height="38" rx="5" />
-    <text x="170" y="31" text-anchor="middle">Parsed SQL</text>
-    <path class="qe-edge" d="M170 46 V72 l-5 -7 m5 7 l5 -7" />
-    <rect class="qe-node qe-highlight" x="85" y="74" width="170" height="38" rx="5" />
-    <text x="170" y="97" text-anchor="middle">Planner</text>
-    <path class="qe-edge build" d="M115 112 V148 l-5 -7 m5 7 l5 -7" />
-    <path class="qe-edge build" d="M225 148 V112 l-5 7 m5 -7 l5 7" />
-    <text x="105" y="132" text-anchor="end">lookup</text>
-    <text x="235" y="132">metadata</text>
-    <g class="build"><rect class="qe-batch" x="55" y="150" width="230" height="52" rx="5" /></g>
-    <text x="170" y="171" text-anchor="middle">Catalog / providers</text>
-    <text x="170" y="187" text-anchor="middle">names · types · estimates</text>
-    <path class="qe-edge probe" d="M85 93 H20 V245 H65 l-7 -5 m7 5 l-7 5" />
-    <rect class="qe-node" x="67" y="226" width="115" height="38" rx="5" />
-    <text x="124" y="249" text-anchor="middle">Typed plan</text>
-    <path class="qe-edge emit" d="M182 245 H205 l-7 -5 m7 5 l-7 5" />
-    <rect class="qe-node" x="207" y="226" width="123" height="38" rx="5" />
-    <text x="268" y="249" text-anchor="middle">Execution</text>
-    <text x="268" y="287" text-anchor="middle" class="qe-muted">reads table data</text>
-  </svg>
-</Figure>
+## The catalog is itself data
 
-A catalog's interface can be understood as five families of requests:
+PostgreSQL takes this idea furthest: its catalog is ordinary tables in the `pg_catalog` schema, readable with SQL.
+In a freshly created PostgreSQL 16 database there are 64 system catalog tables, and they already describe 413
+relations, 3,108 columns, 613 types, 799 operators and 3,297 functions. When psql runs `\d orders`, it isn't calling
+a special API: run psql with `-E` and you can watch it send eight ordinary queries against `pg_class`,
+`pg_attribute`, `pg_index` and friends.
 
-| Request | Example response | Why the planner needs it |
-| --- | --- | --- |
-| Namespace lookup | `warehouse.sales` | Find the right scope |
-| Table lookup | Object 42, fields, provider | Construct a scan and bind columns |
-| View lookup | Stored query or logical plan | Expand or otherwise represent a derived relation |
-| Function lookup | `abs(BIGINT) → BIGINT` | Type and bind an expression |
-| Statistics lookup | Row count, null fraction, distribution | Estimate cardinality and compare plans |
+The SQL standard defines a portable view of the same information, `information_schema`. DataFusion implements it
+too, but switched off by default (`SessionConfig::with_information_schema(true)` turns it on), because answering it
+means visiting every table in the catalog, as we'll see.
 
-A storage provider also needs enough information to construct a physical scan: a location or
-handle, file format, partition information, or a connector. The planner should not have to
-discover a table's meaning by scanning all its records. Some systems fetch file metadata or
-infer a schema during registration, but that is not equivalent to executing the query.
+## Worked example: watching the planner ask
 
-### Identity, not just spelling
+DataFusion's catalog is a set of traits, so you can put your own implementation in the middle and log every call.
+The lab program `catalog` wraps an in-memory schema in a `LoggingSchema` that prints each request, registers it as
+schema `shop`, and plans a few queries. The calls below are its recorded output.
 
-One possible in-memory design is a map of catalog names to schema maps, each schema mapping
-relation names to descriptors. A descriptor contains a stable identity (where supported),
-schema or metadata version, fields, relation kind and a provider or view definition. Separate
-registries may hold functions and statistics. Stable identity and version are conceptual here;
-not every engine implements them identically.
+<CatalogTraceLab />
 
-A resolved expression can refer to a specific field in a particular relation instance, rather
-than looking up a string for every input row. In a self-join, two aliases of the same object
-must still have different binding identities. The catalog identifies the underlying object;
-the binder identifies the occurrence of that object in this query.
+Several things are visible in the trace.
 
-## Worked example
+**Lookups happen before planning, not during it.** For the join with a subquery, all three tables were requested
+before any plan was built, the subquery's table included. DataFusion's `SessionState::statement_to_plan` first walks
+the whole statement and collects every table reference, then fetches each one, then hands the fetched tables to
+the SQL planner, which runs synchronously from there. The reason is the API: catalog lookups are `async` (a schema
+may live behind a network call) while the planner is ordinary synchronous code, so the asynchronous part is done up
+front.
 
-Use this small educational catalog. All names are lowercase; a one-part relation name resolves
-only in the current schema, while a two-part name is schema-qualified. The catalog is fixed
-to `warehouse`. Real engines may have search paths, temporary objects, case-folding or other
-precedence rules.
+**The planner asks only for what it needs.** One call per *distinct* table: naming `orders` three times in a self-join
+cost one lookup. A CTE called `orders` caused no lookup at all, because CTE names are removed from the reference
+list first; that is the shadowing rule from the binding article, applied before the catalog is ever asked.
 
-| Relation | Object / version | Definition |
-| --- | --- | --- |
-| sales.orders | 42 / 7 | id BIGINT NOT NULL, amount BIGINT nullable, status VARCHAR NOT NULL |
-| archive.orders | 84 / 2 | id BIGINT NOT NULL, legacy_total VARCHAR nullable |
-| sales.paid_orders | 43 / 7 | SELECT id, amount FROM sales.orders WHERE status = 'paid' |
+**A missing table is a failed lookup.** `shop.orderz` produced one call that returned nothing, and planning stopped
+with `table 'datafusion.shop.orderz' not found`.
 
-The function registry contains the single modeled signature `abs(BIGINT) → BIGINT`. It is
-strict with respect to NULL; signed minimum-value overflow is outside the worked input and must
-be handled by a real implementation according to its dialect and settings. The actual
-`sales.orders` rows are:
+**`information_schema` is a scan of the catalog.** Listing columns meant listing table names, then fetching every
+table to read its schema. On a catalog with thousands of tables behind a network service, that query is expensive.
 
-| id | amount | status |
-| ---: | ---: | --- |
-| 1 | 80 | paid |
-| 2 | 120 | paid |
-| 3 | NULL | pending |
-| 4 | -20 | pending |
+**Lookups are sequential.** The second half of the lab gives each lookup a simulated 20 ms delay, standing in for a
+remote catalog service. Planning time grew by almost exactly one round trip per distinct table: 22.3 ms for one
+table, 44.0 ms for two, 65.7 ms for three, and 22.8 ms for one table named three times. The collected references are
+fetched one after another, each awaited before the next starts. That isn't a bug, and in an embedded engine it
+doesn't matter, but with a remote catalog the planner's latency floor becomes "number of tables × round-trip time".
 
-The stored view exposes only rows 1 and 2, and only the columns id and amount. Its schema is
-available to the binder independently of evaluating it.
+## Statistics: the catalog's estimates
 
-```sql
-SELECT abs(amount)
-FROM orders
-WHERE amount > 100;
+Statistics are the part of the catalog that is allowed to be wrong.
+
+**PostgreSQL** computes them with `ANALYZE`, which reads a random sample of the table and writes the results to
+`pg_statistic` (readable through the `pg_stats` view). Its sample size is 300 rows per unit of statistics target,
+so 30,000 rows at the default `default_statistics_target` of 100. Here is a 100,000-row table, `big(id, bucket,
+tag)`, where `bucket = id % 100` and `tag` is NULL for every tenth row and otherwise one of seven values:
+
+| Column | `null_frac` | `n_distinct` | What it means |
+| --- | ---: | ---: | --- |
+| `id` | 0 | -1 | negative means "a fraction of the rows": every row is distinct |
+| `bucket` | 0 | 100 | exactly 100 distinct values |
+| `tag` | 0.10053334 | 7 | about 10% NULL; 7 distinct values, each listed with its frequency |
+
+The NULL fraction is 0.1005, not 0.1: that's 3,016 NULLs in a sample of 30,000 rows. The planner uses these numbers to
+estimate how many rows a filter keeps, and you can compare its estimates with reality in `EXPLAIN ANALYZE`:
+
+| Filter | Estimated rows | Actual rows | Estimate from |
+| --- | ---: | ---: | --- |
+| `tag = 'x3'` | 12,740 | 12,857 | the most-common-values list: frequency 0.1274 × 100,000 |
+| `bucket < 5` | 5,060 | 5,000 | the most-common-values list, which holds all 100 values |
+
+**DataFusion** has no `ANALYZE` for files. A `TableProvider` reports `Statistics` when asked, and for Parquet those come
+from the file's footer, which already records row counts and per-column minimum, maximum and null count. The lab's
+second program step writes a 100,000-row Parquet file with the same `bucket` column and asks for the plan with
+`datafusion.explain.show_statistics` turned on:
+
+```text
+FilterExec: bucket@1 < 5, projection=[id@0], statistics=[Rows=Inexact(5000), ...]
+  RepartitionExec: ... statistics=[Rows=Inexact(100000), ...]
+    DataSourceExec: ... predicate=bucket@1 < 5, statistics=[Rows=Inexact(100000), ...
+                    (Col[1]: Min=Inexact(Int64(0)) Max=Inexact(Int64(99)) Null=Inexact(0) ...)]
 ```
 
-### Step 1: resolve the relation
+With only a minimum and maximum (0 and 99) to go on, DataFusion assumes values are spread evenly and estimates that
+`bucket < 5` keeps 5% of the rows: 5,000, which happens to be exact here. Every number is marked `Inexact`, because the
+scan has a filter and may prune. Without a filter, the statistics are exact, and the optimizer can use them to answer
+a query outright:
 
-The parser emits an unresolved relation reference `orders`. With current schema `sales`,
-the lookup key becomes `sales.orders`; the response identifies object 42, version 7.
-No rows are needed to answer this. With current schema `archive`, the same name refers to
-object 84. A fully qualified reference avoids this particular dependence on session defaults.
+```text
+EXPLAIN SELECT count(*) FROM events
+ProjectionExec: expr=[100000 as count(*)], statistics=[Rows=Exact(1), ...]
+  PlaceholderRowExec
+```
 
-### Step 2: bind columns and expand views
-
-The descriptor for object 42 has a nullable BIGINT `amount`. Bind both occurrences of
-`amount` to that field, and type the predicate as a nullable Boolean. If the reference were
-`archive.orders`, lookup would succeed but binding would fail because that object has no
-`amount` field. If it were `sales.paid_orders`, the planner would use the view's definition
-to represent a scan of sales.orders with an additional filter on status. View expansion must
-respect aliases, privileges, dependencies and the engine's view-binding policy; it is not
-arbitrary string substitution.
-
-### Step 3: resolve the function
-
-The binder asks for the function with argument type BIGINT. The modeled registry returns a
-BIGINT result, nullable because the input is nullable. In a real engine the lookup may involve
-overload candidates, implicit casts, argument count, volatility, return-type inference and
-session-local UDFs. An unknown function is a planning error, even if the relation exists.
-
-### Step 4: estimate the output
-
-For the example, assume catalog statistics or the estimation layer provides an input row count
-of four and a selectivity hint of 25% for the predicate. Estimated output is four multiplied
-by 0.25 = one row. For the view, assume an input estimate of two and a conditional selectivity
-of 50%; again the estimate is one. These are illustrative metadata values, not a measured
-engine estimate or a claim that a catalog stores a hint for every predicate.
-
-Missing statistics are represented as unknown, not zero. The optimizer may use fallback
-heuristics. A valid typed plan still exists.
-
-<CatalogLookup />
-
-Try switching the current schema to archive with the unqualified name. Then choose the
-qualified sales.orders: the binding succeeds again. Choose the view and follow the extra
-filter through to the final plan. Try a missing relation or function to see the exact stage
-that fails; disable statistics to see how this differs from a binding failure.
-
-### Step 5: execute the bound plan
-
-The following tree is a logical representation, not a promise about physical operator
-selection or filter pushdown. Data flows from the scan upward.
-
-<Figure caption="The catalog's metadata has been used; execution now evaluates the typed predicate against real rows.">
-  <svg class="qe-diagram" width="300" viewBox="0 0 300 218" role="img" aria-label="Scan sales.orders produces four rows, filter amount greater than 100 retains row 2, projection abs(amount) returns 120">
-    <g class="emit"><rect class="qe-batch" x="70" y="8" width="160" height="38" rx="5" /></g>
-    <text x="150" y="24" text-anchor="middle">Project abs(amount)</text>
-    <text x="150" y="38" text-anchor="middle">120</text>
-    <path class="qe-edge emit" d="M150 82 V46 l-5 7 m5 -7 l5 7" />
-    <rect class="qe-node qe-highlight" x="70" y="83" width="160" height="38" rx="5" />
-    <text x="150" y="99" text-anchor="middle">Filter amount &gt; 100</text>
-    <text x="150" y="113" text-anchor="middle">id 2</text>
-    <path class="qe-edge probe" d="M150 157 V121 l-5 7 m5 -7 l5 7" />
-    <g class="probe"><rect class="qe-batch" x="70" y="158" width="160" height="38" rx="5" /></g>
-    <text x="150" y="174" text-anchor="middle">Scan sales.orders</text>
-    <text x="150" y="188" text-anchor="middle">ids 1, 2, 3, 4</text>
-  </svg>
-</Figure>
-
-The predicate produces FALSE, TRUE, UNKNOWN, FALSE in the illustrated input order.
-A SQL WHERE keeps only TRUE, so the sole output is 120. There is no ordering guarantee
-without ORDER BY; the listed order is only for tracing. Selecting the paid view yields
-the same output in this fixture because the only qualifying row is paid. This equality
-is not generally true for arbitrary data.
-
-## Correctness boundaries
+`count(*)` became the constant 100000. No file is opened at execution time; the answer came from the metadata the
+catalog returned while planning.
 
 <Aside type="caution" title="An estimate is not a constraint">
-  Even a fresh estimate of zero rows cannot generally justify replacing a scan with an empty
-  relation. Exact facts, when supported by the engine and tied to the scanned data, can enable
-  correctness-preserving pruning. Approximate cardinality estimates can only guide costs.
+Statistics can be stale (the table changed since `ANALYZE`), sampled (the 0.1005 above), or based on assumptions
+(uniform values between min and max). Optimizers use them to *choose* plans, never to compute answers, unless they
+are marked exact, as with the Parquet row count.
 </Aside>
-
-- **Ambiguous names:** resolve namespaces by dialect and session rules; ambiguous column
-  references across two inputs require a binding error, not arbitrary selection.
-- **NULL and duplicates:** column nullability constrains typing, not the actual number of NULLs;
-  uniqueness is not inferred from a distinct-count estimate. Repeated rows remain repeated
-  unless the query requests elimination.
-- **Empty inputs:** an existing table with zero rows is different from a missing table, and
-  a known exact zero is different from unknown statistics.
-- **DDL and stale caches:** a drop and recreate can change identity while retaining the name.
-  A rename or type change can invalidate cached plans. Use the engine's transaction, snapshot,
-  version validation or invalidation mechanism. A planning-time name must not silently bind
-  to an unrelated object at execution.
-- **Views:** dependency cycles must be rejected or otherwise handled by explicitly supported
-  recursion semantics. Privilege rules and changes to underlying fields need careful checking.
-- **Authorization:** being able to spell a name does not grant access. Engines differ in
-  whether unauthorized objects are hidden or reported as permission errors. Statistics can
-  leak data distributions and should follow the system's metadata access policy.
-
-In a lakehouse, the catalog may provide a pointer to table metadata while a snapshot determines
-which files are visible. A table name alone is not a snapshot identifier. Pinning a consistent
-snapshot or using the engine's equivalent consistency policy matters if commits occur while a
-plan is being constructed.
 
 ## In real engines
 
-### DataFusion
+**PostgreSQL** stores its catalog as heap tables, mostly per database (`pg_class`, `pg_attribute`, `pg_proc`,
+`pg_statistic`, ...) plus a few shared across the cluster (`pg_database`, `pg_authid`). Because reading those tables
+for every query would be slow, each backend process keeps caches of catalog rows and relation descriptors (the
+*syscache* and *relcache*). When a transaction that changes the catalog commits, it sends invalidation messages so
+other backends drop the affected entries. Planning also takes locks: each range-table entry in PostgreSQL's analyzed tree carries `rellockmode 1`, an
+`AccessShareLock` held on the table so that it can't be dropped while the query is planned and run.
 
-In DataFusion 46.0.0 the catalog layer exposes the catalog/schema/provider hierarchy. The
-[TableProvider trait](https://apache.googlesource.com/datafusion/+/refs/tags/46.0.0/datafusion/catalog/src/table.rs)
-supplies the Arrow schema, table kind, optional constraints and logical plan, and an async
-scan interface that accepts projection, filters and limit. It can also expose optional
-statistics. The provider is the boundary between a named relation and how the engine can read it.
-A logical plan may hold a table source derived from that provider rather than just a string.
+**DataFusion** layers four traits: `CatalogProviderList` contains `CatalogProvider`s, which contain
+`SchemaProvider`s, which hand out `TableProvider`s. `SchemaProvider::table(name)` is `async`, so an implementation
+can call a remote service. A `TableProvider` supplies the schema, the statistics, whether it can apply filters itself
+(`supports_filters_pushdown`), and the `scan` that builds the physical operator. Functions are not part of this tree;
+they're registered on the session.
 
-The [catalog guide](https://datafusion.apache.org/library-user-guide/catalogs.html) explains
-how to implement custom providers, including remote catalog access. Session state also
-manages registered functions; the function registry is not necessarily the same object as the
-table catalog. The planner can therefore obtain metadata without requiring every source to
-store it in a single database.
+**Spark** has a pluggable catalog API (`CatalogPlugin`, `TableCatalog`): a catalog is any class registered under
+`spark.sql.catalog.<name>`. The built-in session catalog can be backed by a Hive Metastore; Iceberg, Delta and
+others plug in their own. Name resolution in the Analyzer goes through this API.
 
-### Spark SQL
-
-Spark 3.5.8 exposes a [catalog API](https://spark.apache.org/docs/3.5.8/api/java/org/apache/spark/sql/catalog/Catalog.html)
-for listing catalogs, databases, tables, columns and functions. Its V2 connector API separates
-table and [function catalog](https://spark.apache.org/docs/3.5.8/api/java/org/apache/spark/sql/connector/catalog/FunctionCatalog.html)
-capabilities. Session-local objects and built-in functions also participate in analysis.
-The Catalyst catalog manager selects the relevant catalog and namespace; session catalog
-and function registry logic handle session and legacy objects. The analyzer transforms
-unresolved relations and attributes into resolved logical expressions. Statistics can feed
-cost decisions later, independently of whether an expression binds successfully.
-
-### PostgreSQL
-
-PostgreSQL 16 keeps metadata in transactional system catalogs. For example,
-[`pg_class`](https://www.postgresql.org/docs/16/catalog-pg-class.html) describes relations,
-`pg_attribute` describes fields, and `pg_proc` describes routines.
-[`pg_stats` and planner statistics](https://www.postgresql.org/docs/16/planner-stats.html)
-expose distribution summaries collected through ANALYZE and related maintenance.
-Unlike the in-memory provider model, these are database relations that are themselves
-queryable under access controls. The planner uses approximate row counts and selectivities,
-not a per-query full count.
-
-The common contract is metadata discovery and binding. Storage location, durability,
-namespaces, caching and optimizer interfaces are engine-specific.
+**Lakehouse catalogs** move the catalog out of the engine entirely. An Iceberg table's metadata is a JSON file
+(schema, partition spec, list of snapshots), and the catalog's main job is to say which metadata file is current and
+to change that pointer atomically on commit. The Iceberg REST catalog specification turns this into HTTP: loading a
+table is `GET /v1/{prefix}/namespaces/{namespace}/tables/{table}`, which returns the table's metadata. Apache
+Polaris implements that specification; Unity Catalog and AWS Glue offer Iceberg REST endpoints as well. Statistics live
+in the table too: per-file column bounds in the manifests, and optional *Puffin* files holding sketches such as
+`apache-datasketches-theta-v1` for distinct counts.
 
 ## Costs and trade-offs
 
-For a local hash-map catalog, a fixed-depth qualified name takes expected constant-time
-map lookups (excluding hashing identifier bytes). A search path of length S can require
-up to S schema probes. A linear field search over C columns costs O(C); an index can trade
-extra metadata memory for faster lookup. Expanding a view incurs at least the cost of
-visiting its referenced plan and dependencies; repeated expansion can enlarge a plan.
+**Latency.** With an embedded catalog, lookups cost microseconds. With a remote one, each lookup is a network round
+trip, and the lab's measurement shows DataFusion's planner paying them one after another. Three remedies exist, each
+with a price: fetch the references concurrently (more load on the catalog service), cache table metadata in the
+engine (and risk using stale metadata), or batch lookups into one request (which the catalog's API has to support).
 
-In a remote catalog, network round trips, serialization, authentication and metadata
-decoding can dominate the planning time even for tiny result sets. Reusing session
-descriptors, batching independent metadata requests, and caching immutable metadata by
-version can reduce latency. Cache invalidation, namespace changes, permissions and
-snapshot freshness become the hard part.
+**Staleness.** Any cache raises the question of what happens when the table changes. PostgreSQL answers with
+invalidation messages and locks. Lakehouse engines usually answer with snapshots: the plan records the snapshot it
+read, so a query runs against one consistent version of the table even if someone commits a new one mid-query. The
+cost is that a cached plan can silently read an old snapshot until the cache is refreshed.
 
-Column statistics such as distinct counts, null fractions, ranges and histograms improve
-selectivity estimates but cost storage and collection work. Correlated predicates can
-defeat a simplistic independence assumption; stale statistics may make a join strategy
-or memory estimate poor. None of these observations is a benchmark. Actual planning
-latency depends on metadata size, cache state, concurrency and network latency.
+**Statistics quality.** Sampled statistics cost little to compute but carry sampling error. Statistics computed at
+write time (Parquet footers, Iceberg manifests) are exact for the files they describe, but only min/max/null
+counts are cheap to keep; distinct counts need sketches. Stale statistics after a large load are a classic source of
+bad plans, which is why PostgreSQL's autovacuum re-runs `ANALYZE` after enough rows change.
+
+**What the catalog knows limits the optimizer.** A join reorder, a choice between hash and broadcast join, a decision
+to skip a file: all depend on facts only the catalog can supply. An engine with a catalog that knows only names and
+types can bind queries correctly but has to guess when it plans them.
 
 ## In Rust
 
-Here is a deliberately small, dependency-free binder, not a SQL parser or a production
-catalog. It accepts the same lowercase one- or two-part relation references as the visual,
-binds one column and one function, and returns the optional output cardinality estimate.
-It models catalog metadata only; no table data is read. IDs are illustrative.
+A `SchemaProvider` is a handful of methods. The lab's logging version wraps DataFusion's in-memory schema and adds a
+delay to `table`:
 
-```rust
-use std::collections::HashMap;
-
-#[derive(Debug, PartialEq)]
-struct Bound {
-    id: u32,
-    nullable: bool,
-    estimate: Option<u64>,
+```rust title="catalog.rs (excerpt)"
+#[derive(Debug)]
+struct LoggingSchema {
+    inner: MemorySchemaProvider,
+    delay: Duration,
+    lookups: AtomicU64,
 }
 
-struct Relation {
-    id: u32,
-    amount: bool,
-    rows: u64,
-    selectivity_percent: u64,
-}
-
-fn bind(
-    catalog: &HashMap<&str, Relation>,
-    current: &str,
-    name: &str,
-    function: &str,
-    stats: bool,
-) -> Result<Bound, &'static str> {
-    let key = if name.contains('.') {
-        name.to_owned()
-    } else {
-        format!("{current}.{name}")
-    };
-    let table = catalog.get(key.as_str()).ok_or("unknown relation")?;
-    if !table.amount {
-        return Err("unknown column");
+#[async_trait]
+impl SchemaProvider for LoggingSchema {
+    fn table_names(&self) -> Vec<String> {
+        println!("    catalog: table_names()");
+        self.inner.table_names()
     }
-    if function != "abs" {
-        return Err("unknown function");
+    async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        println!("    catalog: table({name:?})");
+        tokio::time::sleep(self.delay).await; // simulated network round trip
+        self.inner.table(name).await
     }
-    // Wide intermediate avoids overflow for the toy integer percentage.
-    let estimate = stats.then(|| {
-        (u128::from(table.rows) * u128::from(table.selectivity_percent) / 100) as u64
-    });
-    Ok(Bound { id: table.id, nullable: true, estimate })
+    fn register_table(&self, name: String, table: Arc<dyn TableProvider>)
+        -> Result<Option<Arc<dyn TableProvider>>> {
+        self.inner.register_table(name, table)
+    }
+    fn table_exist(&self, name: &str) -> bool {
+        self.inner.table_exist(name)
+    }
 }
 
-fn main() {
-    // Invariant: selectivity_percent is in 0..=100.
-    let catalog = HashMap::from([
-        ("sales.orders", Relation { id: 42, amount: true, rows: 4, selectivity_percent: 25 }),
-        ("archive.orders", Relation { id: 84, amount: false, rows: 0, selectivity_percent: 0 }),
-        ("sales.paid_orders", Relation { id: 43, amount: true, rows: 2, selectivity_percent: 50 }),
-    ]);
-    assert_eq!(bind(&catalog, "sales", "orders", "abs", true),
-        Ok(Bound { id: 42, nullable: true, estimate: Some(1) }));
-    assert_eq!(bind(&catalog, "archive", "orders", "abs", true), Err("unknown column"));
-    assert_eq!(bind(&catalog, "archive", "sales.orders", "abs", false),
-        Ok(Bound { id: 42, nullable: true, estimate: None }));
-    assert_eq!(bind(&catalog, "sales", "paid_orders", "abs", true),
-        Ok(Bound { id: 43, nullable: true, estimate: Some(1) }));
-    assert_eq!(bind(&catalog, "sales", "missing", "abs", true), Err("unknown relation"));
-    assert_eq!(bind(&catalog, "sales", "orders", "missing_fn", true), Err("unknown function"));
-}
+// Register it, then plan without executing:
+ctx.catalog("datafusion").unwrap().register_schema("shop", shop.clone())?;
+let plan = ctx.state().create_logical_plan("SELECT name FROM shop.customers").await?;
 ```
 
-Save as catalog.rs and run `rustc catalog.rs && ./catalog` on a Rust toolchain.
-The assertions are the expected correctness checks, not claimed compiler results.
-The view's output metadata is predeclared in this miniature binder; it does not implement
-dependency traversal or expansion. Real bindings include richer types, coercion,
-authorization and view definitions. Fractional estimates are rounded down in this model.
+`create_logical_plan` runs only the front end: parse, look up and bind. That's what the timings above measure. Run
+it with:
+
+```sh
+cargo run -p m04-frontend --example catalog
+```
 
 ## Check yourself
 
 <details>
-<summary>Why can the parser accept a query that the binder rejects?</summary>
+<summary>Why does DataFusion fetch every table a query mentions before it starts planning, instead of looking each one up as the planner reaches it?</summary>
 
-Grammar does not require a relation or field to exist. The binder needs actual metadata.
+Catalog lookups are `async`, because a schema may live behind a network call, while the SQL planner is synchronous.
+Collecting all references first lets the engine do every asynchronous lookup up front and then plan without waiting.
 </details>
 
 <details>
-<summary>Why does switching to archive break the unqualified query but not sales.orders?</summary>
+<summary>A query names <code>orders</code> three times and defines a CTE called <code>items</code>. How many catalog lookups does DataFusion make for these two names?</summary>
 
-Unqualified lookup uses the current namespace in this model; qualification fixes the target.
+One. Repeated references to `orders` are deduplicated, and `items` refers to the CTE, which shadows any table of that
+name, so it isn't looked up.
 </details>
 
 <details>
-<summary>If statistics are missing, is the query invalid?</summary>
+<summary>Your planner talks to a remote catalog with a 30 ms round trip. A dashboard query joins eight tables. What is the planning-time floor, and what are your options?</summary>
 
-No. The plan can bind correctly; its cardinality estimate is unknown or falls back to a heuristic.
+About 8 × 30 = 240 ms if lookups are sequential, as in DataFusion's front end. Options: fetch them concurrently,
+cache table metadata (accepting staleness), or batch them into one request if the catalog supports it.
 </details>
 
 <details>
-<summary>Why not use a cached descriptor keyed only by relation name forever?</summary>
+<summary>PostgreSQL's <code>pg_stats</code> says a column is 10.05% NULL when it is exactly 10%. Why?</summary>
 
-DDL can change the object's identity or schema. Cache entries need consistency and invalidation rules.
+`ANALYZE` reads a random sample (30,000 rows at the default statistics target), not the whole table. The 3,016 NULLs
+in that sample give 0.1005.
 </details>
 
 <details>
-<summary>Can a view be treated as an ordinary stored file?</summary>
+<summary>How can DataFusion answer <code>SELECT count(*)</code> on a Parquet table without reading any data?</summary>
 
-Not generally. A logical view represents a derived relation; materialized views and provider-specific implementations have different storage and refresh semantics.
+The Parquet footer records the exact row count. The table provider reports it as exact statistics during planning,
+and an optimizer rule replaces the aggregate with that constant.
 </details>
-
-The catalog connects names to identities and definitions; the binder uses those definitions
-for correctness, and the optimizer uses statistics for cost. The execution layer is responsible
-for reading and processing actual records.
 
 ## Further reading
 
-- [DataFusion 46.0.0 TableProvider source](https://apache.googlesource.com/datafusion/+/refs/tags/46.0.0/datafusion/catalog/src/table.rs)
-- [DataFusion catalog provider guide](https://datafusion.apache.org/library-user-guide/catalogs.html)
-- [Spark 3.5.8 Catalog API](https://spark.apache.org/docs/3.5.8/api/java/org/apache/spark/sql/catalog/Catalog.html)
-- [PostgreSQL 16 system catalogs](https://www.postgresql.org/docs/16/catalogs.html) and [planner statistics](https://www.postgresql.org/docs/16/planner-stats.html)
+- PostgreSQL documentation, [System Catalogs](https://www.postgresql.org/docs/current/catalogs.html) and
+  [Statistics Used by the Planner](https://www.postgresql.org/docs/current/planner-stats.html).
+- DataFusion, [Catalogs, Schemas, and Tables](https://datafusion.apache.org/library-user-guide/catalogs.html).
+- Apache Iceberg, [REST catalog OpenAPI specification](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml)
+  and [Puffin file format](https://iceberg.apache.org/puffin-spec/).

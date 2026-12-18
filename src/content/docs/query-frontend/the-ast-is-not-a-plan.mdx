@@ -9,115 +9,287 @@ sidebar:
   order: 2
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import PlanTreeSvgLab from '@components/visuals/frontend/PlanTreeSvgLab.astro';
-import AstVsPlanLab from '@components/visuals/frontend/AstVsPlanLab.astro';
+import PlanStagesLab from '@components/visuals/frontend/PlanStagesLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="04" slug="the-ast-is-not-a-plan" minutes={11} lab="m04-frontend/src/lib.rs" />
+<ArticleMeta module="04" slug="the-ast-is-not-a-plan" minutes={14} lab="m04-frontend/examples/ast_vs_plan.rs" />
 
-When engineers build their first toy SQL engine, the most tempting shortcut is to execute—or optimize—the **Abstract Syntax Tree (AST)** directly. After all, the AST already has `Select`, `From`, `Where`, `GroupBy`, and `OrderBy` fields. Why translate it into an entirely separate **Logical Plan**?
-
-Because an AST mirrors **how humans write SQL syntax**, whereas an optimizer and execution engine need **relational algebra with resolved schemas, types, and operator invariants**. Trying to optimize an AST directly turns every rewrite rule into a tangle of dialect edge cases.
+The [parser](../lexing-and-parsing-sql/) hands back a tree, and a tree looks a lot like something you could
+execute: walk it, scan the table under `FROM`, apply the `WHERE`, compute the `SELECT` list. Toy databases do exactly
+that. Real engines don't, and the reason isn't style. A syntax tree records what the user *wrote*. To run a query,
+an engine needs to know what the user *meant*: which table `orders` is, what type `amount` has, which of several
+`>` functions applies, and in what order the clauses take effect. None of that is in the text.
 
 ## The question
 
-What information is missing from a SQL AST, and why do production query engines lower the AST into a separate relational logical plan before optimization?
+What does the syntax tree know, what doesn't it know, and why do engines build a separate logical representation
+before they optimize or execute anything?
 
-## Five reasons an AST cannot be optimized directly
+## What the tree knows
 
-1. **Syntactic order is backwards from evaluation order**: SQL text puts `SELECT` first and `FROM` second, even though `FROM` produces the input schema, `WHERE` filters it, `GROUP BY` aggregates it, and `SELECT` projects the result. A logical plan is a bottom-up dataflow tree where every operator's output schema feeds its parent.
-2. **Names are raw unresolved strings**: in the AST, `orders` is just a string—not a catalog table ID, not an expanded view definition, and not checked for ambiguity. `SELECT *` in an AST is a single wildcard token; in a logical plan, it has already expanded into explicit typed columns (`orders.id: INT64, orders.amount: INT64`).
-3. **Many SQL spellings mean the exact same algebra**: `FROM a, b WHERE a.id = b.id`, `FROM a INNER JOIN b ON a.id = b.id`, and `FROM a JOIN b USING (id)` produce completely different AST shapes, yet all three lower to the exact same `InnerJoin` logical operator.
-4. **Types and implicit casts are absent**: the AST records `amount + 1.5` as `BinaryOp(Ident("amount"), Plus, Number("1.5"))`. Only after binding and type checking does the logical plan know that `amount` is `INT64`, insert `CAST(amount AS FLOAT64)`, and infer nullability.
-5. **SQL clauses hide implicit operators**: `SELECT DISTINCT` hides a `Distinct` (or `Aggregate`) node; `HAVING` is just a second `Filter` above `Aggregate`; a CTE (`WITH t AS (...)`) or view must be inlined or shared as a relational subgraph before predicate pushdown can cross its boundary.
+Take this query:
 
-| Dimension | SQL AST | Logical Plan |
-| --- | --- | --- |
-| **Primary goal** | Faithful representation of SQL grammar & spans | Canonical relational algebra for rewrites |
-| **Catalog & schemas** | Unresolved raw strings (`*`, `amount`) | Bound column IDs, data types, nullability |
-| **Equivalent syntax** | Preserves differences (`USING` vs `ON`, comma joins) | Normalized into one canonical operator set |
-| **Execution order** | Clause-order struct (`SELECT` at top) | Dataflow tree (`TableScan` at leaves → `Limit` at root) |
-| **Optimizer readiness** | Poor — every rule must handle SQL syntax variants | High — ~10 core operators with compositional laws |
+```sql
+SELECT c.name, sum(o.amount)
+FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.amount > 10
+GROUP BY 1
+```
 
-## Interactive lab: AST vs. Logical Plan side-by-side inspector
+The tree knows its **shape**: there is a select list with two expressions, a join of two table references with an
+`ON` condition, a `WHERE` predicate and a `GROUP BY` list. It knows the **spelling** of every name, whether it was
+quoted, and where in the text each piece came from. It is faithful enough that most SQL parsers can print it back
+as equivalent SQL.
 
-Switch between real SQL patterns—`SELECT *`, implicit comma joins, `HAVING` + alias `ORDER BY`, and correlated `EXISTS`—to compare the syntactic AST against the resolved, canonical Logical Plan and see exactly what information only exists after lowering.
+Here is what PostgreSQL's own parser produces for the `WHERE` clause and the aggregate, read with pglast:
 
-<AstVsPlanLab />
+```text
+WHERE      A_Expr ['>'] ColumnRef ['o', 'amount'] A_Const <Integer ival=10>
+sum(...)   FuncCall ['sum'] [ColumnRef]
+GROUP BY   A_Const <Integer ival=1>
+```
 
-<Aside type="note" title="Where SQL ASTs still shine">
-An AST is still the right representation for **SQL formatters, linters, syntax highlighters, and error-location reporting**—anything that needs to preserve exact comments, parentheses, or original clause order. The moment you need semantic meaning or algebraic rewrites, you cross into the logical plan.
-</Aside>
+Everything is still text. `>` is the string `">"`. The column is a list of two strings. The function is the string
+`"sum"`. `GROUP BY 1` is the integer 1, not yet "the first select item".
 
-## The three-tier IR pipeline in real engines
+## What the tree doesn't know
 
-Almost every modern analytical engine separates its intermediate representations into three distinct layers:
+**What the names refer to.** `orders` could be a table, a view, a CTE defined above, or nothing. `amount` could
+belong to either table. `*` expands to however many columns the table has today. And `o` means `orders` only inside
+this query.
 
-1. **AST** (parser output): dialect-specific syntax tree (`sqlparser::ast::Statement` in DataFusion, `RawStmt` in PostgreSQL, `SQLStatement` in DuckDB).
-2. **Logical Plan** (binder/planner output): dialect-independent relational algebra (`LogicalPlan` in DataFusion, `Query` / `LogicalOperator` in DuckDB, `RelNode` in Apache Calcite). All algebraic optimizations—predicate pushdown, projection pruning, join reordering, decorrelation—run here.
-3. **Physical Plan** (physical planner output): concrete execution algorithms (`HashJoinExec` vs. `SortMergeJoinExec`, `ParquetExec`, partitioning & sort requirements).
+**Types.** `o.amount > 10` compares a column whose type lives in the catalog with an integer literal. Whether that
+needs a conversion, and which one, can't be decided from text.
 
-Separating AST from Logical Plan also unlocks **multi-frontend engines**: DataFusion, Spark, and DuckDB can feed SQL, DataFrame APIs, and Substrait plans into the exact same Logical Plan optimizer without duplicating a single rewrite rule.
+**Which function.** PostgreSQL has a separate `>` for every pair of comparable types and three functions called
+`round`. `sum` over integers returns `bigint`, `sum` over `numeric` returns `numeric`. The text says `sum`; the
+engine needs one specific implementation. The tree also can't tell an aggregate from an ordinary function: that
+`sum` turns this query into a grouping query is something only the catalog knows.
 
-## Interactive visual lab: LogicalPlan schema & nullability tree
+**Evaluation order.** The text reads `SELECT`, `FROM`, `WHERE`, `GROUP BY`. The query takes effect in the order
+`FROM` and `JOIN`, then `WHERE`, then `GROUP BY`, then `HAVING`, then the `SELECT` list, then `ORDER BY` and
+`LIMIT`. That's why `WHERE` can't see a select-list alias but `ORDER BY` can. A plan makes this order explicit by
+nesting: each operator consumes the output of the one beneath it.
 
-<PlanTreeSvgLab />
+**Equivalence.** `SELECT DISTINCT region FROM customers` and `SELECT region FROM customers GROUP BY region` are
+different trees with the same meaning. `WHERE id IN (SELECT ...)` and a semi-join are different trees with the same
+meaning. An optimizer has to recognize these, and it can't do so reliably on syntax, where the same meaning can be
+spelled a thousand ways.
+
+## What PostgreSQL builds instead
+
+PostgreSQL makes the gap easy to see, because it can print both trees. With `debug_print_parse` turned on, it logs
+the tree it builds *after* parse analysis, the phase that consults the catalog. For the query above (tables created
+with `amount numeric(10,2)` and integer ids), the interesting parts, condensed to one line per node, are:
+
+```text
+:rtable (                                  the tables, now catalog objects
+   {RANGETBLENTRY :aliasname o :colnames ("id" "customer_id" "amount") :relid 16394 :relkind r}
+   {RANGETBLENTRY :aliasname c :colnames ("id" "name") :relid 16399 :relkind r}
+   ... )
+:quals                                     WHERE o.amount > 10
+   {OPEXPR :opno 1756 :opfuncid 1720 :opresulttype 16
+      :args ({VAR :varno 1 :varattno 3 :vartype 1700}
+             {FUNCEXPR :funcid 1740 :args ({CONST :consttype 23 :constvalue 4 [ 10 0 0 0 ... ]})})}
+{TARGETENTRY ... {AGGREF :aggfnoid 2114 :aggtype 1700 ...} }
+```
+
+Every string has become a number that points into the catalog:
+
+- `o` is range table entry 1, the relation with OID 16394. `o.amount` is `VAR varno 1, varattno 3`: the third column
+  of the first table, of type 1700 (`numeric`).
+- `>` is operator 1756, which `regoperator` prints as `>(numeric,numeric)`. It is implemented by function 1720,
+  `numeric_gt`.
+- The literal `10` is still an `int4` constant (type 23), but it's wrapped in a call to function 1740, which is
+  `numeric(integer)`: PostgreSQL inserted a conversion so that both sides of `>` are `numeric`.
+- `sum` is aggregate 2114, `sum(numeric)`, returning `numeric`.
+- The `GROUP BY 1` has become a reference to the first target entry.
+
+This is the **logical representation**: a tree whose leaves are catalog objects and typed values, and whose
+operators are specific, resolved functions. In PostgreSQL it is called a `Query`. It is what the rewriter (which
+expands views) and the planner work on. The raw parse tree is thrown away.
+
+## Worked example: three stages in DataFusion
+
+DataFusion makes the same journey in three visible steps. The lab program `ast_vs_plan` parses five queries with
+sqlparser, plans them with DataFusion's SQL planner, then optimizes them, and prints all three stages.
+
+<PlanStagesLab />
+
+Walk through the first query, `SELECT * FROM orders WHERE amount > 10`:
+
+1. **Syntax tree.** The projection is the single token `*`, the table is the string `orders`, and the predicate
+   is `amount > 10` exactly as typed.
+2. **Bound plan.** `*` has become three columns, `orders.id, orders.customer_id, orders.amount`, and every
+   column is qualified by its table. The plan has three operators stacked in evaluation order: scan, then filter,
+   then projection. The output schema is known: `id Int32, customer_id Int32, amount Decimal128(10, 2)`. Notice what
+   is *not* done yet: the filter still compares `Decimal128(10, 2)` with `Int64(10)`. DataFusion's SQL planner binds
+   names but leaves type coercion to a separate pass.
+3. **Optimized plan.** The coercion pass cast both sides to a common decimal type, and the simplifier then moved the
+   cast off the column and onto the literal, leaving `orders.amount > Decimal128(10.00,10,2)`. The projection is gone,
+   because it selected every column the scan already produced.
+
+The other queries each show something the syntax tree could not:
+
+- **DISTINCT vs GROUP BY.** The bound plans differ (`Distinct` over `Projection`, vs `Aggregate` under `Projection`),
+  but both optimize to the same `Aggregate: groupBy=[[customers.region]]`. An optimizer rule recognizes the
+  equivalence on *operators*, which is far easier than recognizing it on SQL text.
+- **The IN subquery.** The bound plan keeps a `Subquery` node inside the filter. The optimizer turns it into a
+  `LeftSemi Join`, an operator that SQL has no keyword for.
+- **The view.** The syntax tree for `SELECT count(*) FROM big_orders` is indistinguishable from a query on a table.
+  The bound plan contains the view's whole definition, a filter and projection over `orders`, because only the
+  catalog knew that `big_orders` was a view.
+
+## Why a separate representation
+
+Three properties make the logical plan the center of a query engine.
+
+**It has semantics.** Each operator has a precise meaning in relational algebra and a known output schema computed
+from its input's schema. A rule such as "a filter can move below a projection that doesn't compute the filtered
+column" is a statement about operators. Its correctness can be argued once, for all queries. The same statement about
+SQL text would have to deal with aliases, nesting and spelling, and would be wrong somewhere.
+
+**It is the meeting point of every front end.** SQL is one way to build a plan. Spark's DataFrame API,
+DataFusion's `DataFrame` and Polars' lazy API build the same kind of plan directly, with no SQL in sight, and
+[Substrait](../plan-serialization-with-substrait/) serializes plans between engines. Optimization and execution then
+work the same way no matter where the plan came from.
+
+**It is checked.** By the time a plan exists, every name has been found, every type is known and every function
+call matches a signature. Later stages can rely on that. The optimizer never has to ask "does this column exist?".
 
 ## In real engines
 
-Every serious query engine draws a hard wall between its **AST** (syntax) and its **Logical Plan** (typed relational algebra):
+The line between "tree" and "plan" sits in slightly different places, but every engine has a **binding** step
+that turns names into references and attaches types.
 
-- **Apache DataFusion (`sqlparser::ast::Statement` -> `LogicalPlan`)**: `datafusion-sql`'s `SqlToRel` consumes the AST once and discards it completely. Downstream optimizer rules (`PushDownFilter`, `EliminateNestedUnion`, `DecorrelatePredicateSubquery`) operate exclusively on the ~15-variant `LogicalPlan` enum—never touching SQL syntax!
-- **Apache Spark (`UnresolvedLogicalPlan` -> `AnalyzedLogicalPlan` -> `OptimizedLogicalPlan`)**: Catalyst uses the same `TreeNode` base class for both unresolved and resolved plans, flipping a `resolved: Boolean` flag once the `Analyzer` binds every `UnresolvedAttribute` and `UnresolvedRelation` against the catalog.
-- **Apache Calcite (`SqlNode` -> `RelNode`)**: Used by Trino, Dremio, Flink SQL, and Hive. `SqlToRelConverter` lowers `SqlNode` trees into algebraic `RelNode`s (`LogicalTableScan`, `LogicalFilter`, `LogicalJoin`, `LogicalAggregate`) where every column is referenced by **0-based ordinal index (`$0`, `$1`)** instead of fragile string names!
+| Engine | Parser output | Binding step | Logical representation |
+| --- | --- | --- | --- |
+| PostgreSQL | raw parse tree (`SelectStmt`) | parse analysis (`parse_analyze`) | `Query` tree |
+| DuckDB | DuckDB AST (`SQLStatement`) | `Binder` | `LogicalOperator` tree |
+| DataFusion | sqlparser `Statement` | `SqlToRel`, then the `Analyzer` | `LogicalPlan` |
+| Spark | *unresolved* `LogicalPlan` | `Analyzer` rules, run to a fixed point | resolved `LogicalPlan` |
+
+Spark is the interesting case. Its parser emits a plan straight away: operators like `Project` and `Filter`, but
+full of `UnresolvedRelation` and `UnresolvedAttribute` nodes, which are names waiting to be looked up. The Analyzer
+then applies resolution rules repeatedly until nothing changes. So Spark has no separate AST class, yet it still
+has the same two-step shape: a tree of names first, a tree of references second.
+
+DataFusion splits binding in two. `SqlToRel` resolves names and builds the operator tree. Type coercion happens
+afterwards in the Analyzer, which is why the lab's bound plan still compares a decimal with an `Int64`. `EXPLAIN
+VERBOSE` shows each step: the filter is `orders.amount > Int64(10)` in the initial plan, `CAST(orders.amount AS
+Decimal128(22, 2)) > CAST(Int64(10) AS Decimal128(22, 2))` after the `type_coercion` pass, and
+`orders.amount > Decimal128(10.00,10,2)` after `simplify_expressions`. The
+[type-checking article](../type-checking-coercion-and-function-resolution/) explains why that last rewrite matters
+for performance.
 
 ## Costs and trade-offs
 
-- **Loss of original formatting & error spans**: Once an AST is lowered to a `LogicalPlan`, line/column numbers from the original SQL string are gone unless explicitly attached as metadata—making late runtime error messages harder to point back to exact SQL tokens.
-- **Ordinal indices vs. qualified names**: Calcite/DuckDB ordinal column indices (`$2`) eliminate name collisions completely during optimization, whereas DataFusion's `DFSchema` keeps qualified `(table, column)` pairs so `EXPLAIN` output remains immediately readable to humans.
+**Keep the tree, or keep the plan?** Views make the trade-off concrete, because a view has to store *something*.
+Here is the same experiment in three engines: create a view, then rename a column it uses.
 
-## In Rust: immutable algebraic `LogicalPlan` core
+```sql
+CREATE TABLE acct (id int, amount int);
+INSERT INTO acct VALUES (1, 50), (2, 5);
+CREATE VIEW big_acct AS SELECT id, amount FROM acct WHERE amount > 10;
+ALTER TABLE acct RENAME COLUMN amount TO total;
+SELECT * FROM big_acct;
+```
 
-```rust
-use std::sync::Arc;
+| Engine | What it stores for the view | After the rename |
+| --- | --- | --- |
+| PostgreSQL 16 | the analyzed `Query` tree, in `pg_rewrite` | Works. The definition now reads `SELECT id, total AS amount FROM acct WHERE (total > 10)`. |
+| DuckDB 2.0.1 | the SQL text | Fails: `Referenced column "amount" not found in FROM clause!` |
+| SQLite 3.53 | the SQL text | Works, because `ALTER TABLE` rewrote the stored text to use `total`. |
 
-#[derive(Debug, Clone)]
-pub enum MiniLogicalPlan {
-    Scan { table: String, cols: Vec<String> },
-    Filter { predicate: String, input: Arc<MiniLogicalPlan> },
-    Project { exprs: Vec<String>, input: Arc<MiniLogicalPlan> },
+PostgreSQL's view refers to "column 3 of relation 16394", not to the name `amount`, so a rename can't break it. The
+price is rigidity: `ALTER TABLE acct DROP COLUMN total` is refused (`view big_acct depends on column total`), and
+`SELECT *` in a view is expanded once, at creation, so later columns never appear. DuckDB stores text and binds it
+again on every use. That is flexible, and new columns do appear, but the view can break silently when the table
+changes. SQLite stores text and edits it during `ALTER TABLE`.
+
+**Binding costs a catalog round trip.** A syntax tree can be built with no outside information. A plan can't. In
+an embedded engine the catalog is a hash map. In a lakehouse it may be a REST service such as an Iceberg catalog, and
+every table reference is a network call. The [catalog article](../the-catalog/) measures what that does to planning
+time.
+
+**Losing the text costs error messages.** Once names are resolved, the plan no longer knows that the user wrote
+`o.amount` on line 3, column 7. Engines that want errors to point into the query carry source spans from the parser
+into the plan. sqlparser records spans on its nodes, and DataFusion attaches them to diagnostics. The plan also loses
+the original formatting, which is why "show me the SQL for this plan" (DataFusion's unparser, for example) produces
+equivalent SQL rather than the query the user typed.
+
+<Aside type="note" title="Where the syntax tree is still the right tool">
+Formatters, linters, SQL translators and query fingerprinting (grouping queries that differ only in constants) all
+work on the syntax tree, because they care about what was written and must work without a catalog. pganalyze's
+libpg_query exists for exactly these tools.
+</Aside>
+
+## In Rust
+
+The core of `ast_vs_plan.rs` is three calls on the same `SessionContext`:
+
+```rust title="ast_vs_plan.rs (excerpt)"
+async fn show(ctx: &SessionContext, title: &str, sql: &str) -> Result<()> {
+    println!("\n=== {title}\n{sql}");
+    show_ast(sql); // Parser::parse_sql only: no catalog involved
+
+    let df = ctx.sql(sql).await?; // parse + bind against the catalog
+    println!("Logical plan (after binding, before optimization)");
+    println!("{}", indent(&df.logical_plan().display_indent().to_string()));
+    let cols: Vec<String> =
+        df.schema().fields().iter().map(|f| format!("{} {}", f.name(), f.data_type())).collect();
+    println!("  output columns: {}", cols.join(", "));
+
+    println!("Optimized logical plan"); // analyzer (type coercion) + optimizer rules
+    println!("{}", indent(&df.into_optimized_plan()?.display_indent().to_string()));
+    Ok(())
 }
+```
+
+`show_ast` calls `Parser::parse_sql` and prints the projection, `FROM` and `WHERE` of the resulting
+`Statement::Query`. It never touches the `SessionContext`, which is the point: the syntax tree can be built without
+knowing anything about the database. Run it with:
+
+```sh
+cargo run -p m04-frontend --example ast_vs_plan
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does <code>SELECT &#42; FROM orders</code> look simple in an AST but require catalog access to become a logical plan?</summary>
-In the AST, <code>&#42;</code> is a single wildcard syntax node. A logical plan must know the exact ordered list of output column names, types, and nullability so downstream operators (like projection pruning or joins) can reason about column indices and schemas.
+<summary>Name three things the syntax tree of <code>SELECT * FROM t WHERE x &gt; 10</code> can't tell you.</summary>
+
+How many columns `*` produces, whether `t` is a table, view or CTE (or exists at all), the type of `x` and whether
+the comparison needs a cast, and which `>` implementation applies.
 </details>
 
 <details>
-<summary>2. How does lowering to a logical plan simplify an optimizer's predicate-pushdown rule?</summary>
-Instead of writing separate pushdown cases for comma joins, <code>INNER JOIN ... ON</code>, <code>JOIN ... USING</code>, and <code>NATURAL JOIN</code>, the frontend normalizes all of them into a single <code>InnerJoin</code> operator, so the optimizer writes one pushdown rule.
+<summary>In PostgreSQL's analyzed tree, the literal 10 is still an <code>int4</code> constant. How does the comparison with a numeric column work?</summary>
+
+Parse analysis wrapped the constant in a call to `numeric(integer)` (function 1740), so both arguments of the chosen
+operator `>(numeric,numeric)` are `numeric`.
 </details>
 
 <details>
-<summary>3. Why can't a DataFrame API share an AST with a SQL parser, yet both can share a Logical Plan?</summary>
-An AST encodes SQL-specific syntax (keywords, clauses, token spans). A Logical Plan encodes language-neutral relational algebra (Scan, Filter, Projection, Join, Aggregate), so both SQL lowering and DataFrame builders can emit the same plan IR and reuse the entire optimizer.
+<summary>Why is it easier for an optimizer to see that DISTINCT and GROUP BY are the same on a plan than on SQL?</summary>
+
+On a plan both are operators with known semantics, and one rewrite rule (`Distinct` over a projection becomes an
+`Aggregate` with no aggregate functions) turns one into the other. On SQL the same meaning can be spelled in many
+ways, and a rule would have to reason about aliases, nesting and scoping.
 </details>
 
 <details>
-<summary>4. What happens to a <code>HAVING</code> clause when moving from AST to Logical Plan?</summary>
-In the AST, <code>WHERE</code> and <code>HAVING</code> are distinct syntactic slots on a <code>SELECT</code> statement. In the Logical Plan, both become ordinary <code>Filter</code> operators—one placed below <code>Aggregate</code> and one placed above it.
-</details>
+<summary>A PostgreSQL view survives a column rename but a DuckDB view breaks. What design choice explains both?</summary>
 
-<details>
-<summary>5. Why do engines still keep source spans or AST context during lowering?</summary>
-So semantic errors discovered during binding or type checking (such as an ambiguous column or incompatible types) can report the exact line and column in the user's original SQL query.
+PostgreSQL stores the analyzed tree, whose column references are numbers, so renames don't matter. DuckDB stores
+the SQL text and binds it again on each use, so the old name no longer resolves.
 </details>
 
 ## Further reading
 
-- Apache DataFusion Architecture Guide, *Query Planning: SQL AST → LogicalPlan → ExecutionPlan* — clean Rust example of the three-IR pipeline.
-- Edmon Begoli et al., *Apache Calcite: A Foundational Framework for Optimized Query Processing Over Heterogeneous Data Sources* (SIGMOD 2018) — relational algebra (`RelNode`) as a shared intermediate representation.
-- Joseph M. Hellerstein, Michael Stonebraker, James Hamilton, *Architecture of a Database System* (Foundations and Trends in Databases, 2007) — classic breakdown of parser, rewriter, and optimizer boundaries.
+- PostgreSQL documentation, [The Path of a Query](https://www.postgresql.org/docs/current/query-path.html) and
+  [The Parser Stage](https://www.postgresql.org/docs/current/parser-stage.html).
+- DataFusion, [`SqlToRel`](https://docs.rs/datafusion-sql/latest/datafusion_sql/planner/struct.SqlToRel.html) and
+  the [`LogicalPlan`](https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html) enum.
+- Michael Armbrust et al., [Spark SQL: Relational Data Processing in Spark](https://people.csail.mit.edu/matei/papers/2015/sigmod_spark_sql.pdf),
+  SIGMOD 2015; section 4 describes the Catalyst optimizer, including its analysis phase.

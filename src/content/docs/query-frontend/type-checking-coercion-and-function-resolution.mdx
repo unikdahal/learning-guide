@@ -9,114 +9,306 @@ sidebar:
   order: 4
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import TypeCoercionLab from '@components/visuals/frontend/TypeCoercionLab.astro';
+import CoercionLab from '@components/visuals/frontend/CoercionLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="04" slug="type-checking-coercion-and-function-resolution" minutes={13} lab="m04-frontend/src/lib.rs" />
+<ArticleMeta module="04" slug="type-checking-coercion-and-function-resolution" minutes={17} lab="m04-frontend/examples/coercion.rs" />
 
-After name binding, every column in an expression has a concrete catalog type (`INT32`, `INT64`, `DECIMAL(10, 2)`, `VARCHAR`, `TIMESTAMP`). Yet users constantly write mixed-type expressions: `int32_col + int64_col`, `price * 1.08`, `COALESCE(NULL, amount)`, or `ABS(delta)`. A vectorized execution kernel cannot add an `Int32Array` directly to an `Int64Array`—each physical kernel expects matching input types.
-
-The **type checker and coercion pass** bridges that gap: it resolves overloaded operators/functions, inserts explicit `CAST(...)` nodes into the logical expression tree, computes output types and nullability, and rejects nonsensical operations before execution begins.
+`SELECT 7 / 2` returns 3 in PostgreSQL and 3.5 in DuckDB. `SELECT 0.1 + 0.2 = 0.3` is true in PostgreSQL and false
+in DataFusion. A text column compared with the number 9 returns an error in PostgreSQL, the right rows in DataFusion,
+and no rows at all in SQLite. These engines parse the queries identically. They differ in the step that comes right
+after [binding](../name-resolution-and-binding/): giving every expression a **type**, and making the types fit.
 
 ## The question
 
-How do SQL engines choose a common type for mixed operands and overloaded functions, and where does loose implicit coercion silently corrupt query results?
+How does an engine decide the type of every expression, which conversions it inserts on its own, and which of
+several same-named functions a call means? And what goes wrong when those rules are loose?
 
-## Implicit type coercion rules
+## Types flow up the tree
 
-Type coercion is usually driven by a **type lattice (promotion hierarchy)** plus special rules for untyped `NULL` and string literals:
+Once names are bound, the engine walks each expression tree from the leaves up and assigns a type to every node.
 
-1. **Untyped `NULL` adopts its peer**: in `NULL + amount` or `CASE WHEN flag THEN NULL ELSE amount END`, the untyped `NULL` literal is coerced to `CAST(NULL AS <type of amount>)`. If all branches are `NULL`, engines default to `NULL` or `VARCHAR`/`INT32` depending on dialect.
-2. **Lossless integer widening**: `INT8 → INT16 → INT32 → INT64 → INT128` widens the narrower operand without losing precision.
-3. **Exact decimal widening**: combining `INT64` with `DECIMAL(p, s)` widens the integer to a `DECIMAL` with enough integer digits so base-10 fractional values stay exact (critical for money).
-4. **Floating-point promotion**: combining an integer or decimal with `FLOAT64` promotes the non-float operand to `FLOAT64`—fast, but **lossy** for large 64-bit integers and exact decimals.
+**Leaves** get their types from two places. A column's type comes from the catalog. A literal's type comes from its
+spelling, and engines disagree here more than you'd expect. In PostgreSQL, `10` is `integer`, `10.5` is `numeric`
+(exact decimal), and a quoted `'10'` has the special type `unknown` until context decides. DataFusion types `10` as
+`Int64`, `10.5` as `Float64` (binary floating point) unless `datafusion.sql_parser.parse_float_as_decimal` is on, and
+`'10'` as `Utf8`. DuckDB gives literals their own provisional types, `INTEGER_LITERAL` and `STRING_LITERAL`, with
+special conversion rules.
 
-## Three classic coercion bugs in real systems
+**Inner nodes**, operators and function calls, get their type from a **signature**: the argument types an
+implementation accepts and the type it returns. `sum(numeric)` returns `numeric`; `>(numeric,numeric)` returns
+`boolean`.
 
-| Hazard | Expression | What goes wrong silently |
+**Type checking** is the question at each inner node: is there an implementation whose signature accepts these
+argument types? If one matches exactly, done. If not, the engine looks for **implicit casts** that would make some
+implementation fit. This is **coercion**, and it is where engines differ most.
+
+## Three kinds of conversion
+
+PostgreSQL makes the vocabulary precise, because its casts are rows in a catalog table, `pg_cast`, each marked with
+the context in which it may be applied. In PostgreSQL 16:
+
+| Context | Count | Applied when |
+| --- | ---: | --- |
+| implicit (`i`) | 117 | anywhere, silently, to make an expression type-check |
+| assignment (`a`) | 77 | only when storing a value into a column (`INSERT`, `UPDATE`) |
+| explicit (`e`) | 35 | only when the query says `CAST(x AS t)` or `x::t` |
+
+The design idea: implicit casts should be ones that can't lose information or surprise anyone, such as `integer` to
+`bigint` or `integer` to `numeric`. A cast that can fail or lose precision (`numeric` to `integer`, which rounds) is
+allowed only on assignment or when asked for. DuckDB's documentation states the same rule: an implicit cast is
+generally only added when the cast cannot fail, so `INTEGER` to `DOUBLE` is implicit but not `DOUBLE` to
+`INTEGER`.
+
+**Numeric promotion** is the most common implicit cast. When the two sides of `+` or `=` have different numeric
+types, both are cast to a common type that can hold both. DataFusion's rule for a `Decimal128(10, 2)` column
+compared with an `Int64` literal shows the arithmetic: an `Int64` fits in `Decimal128(20, 0)`, and a type that holds
+both needs 20 digits before the point and 2 after, so the common type is `Decimal128(22, 2)`. You can see it in
+`EXPLAIN VERBOSE`:
+
+```text
+initial_logical_plan                 Filter: orders.amount > Int64(10)
+after type_coercion                  Filter: CAST(orders.amount AS Decimal128(22, 2)) > CAST(Int64(10) AS Decimal128(22, 2))
+after simplify_expressions           Filter: orders.amount > Decimal128(10.00,10,2)
+```
+
+The last line matters for performance, and we'll come back to it.
+
+## Overload resolution
+
+Functions and operators are usually **overloaded**: one name, several implementations. PostgreSQL has three
+functions called `round`, and an `=` operator for every pair of comparable types. Choosing one is **function
+resolution**, and PostgreSQL documents its procedure step by step. Simplified:
+
+1. Collect candidates with the right name and number of arguments, from the schemas on the search path.
+2. If one candidate accepts the argument types exactly, use it. (`unknown` literals never match exactly.)
+3. Otherwise discard candidates that the arguments can't reach through *implicit* casts.
+4. Keep the candidates with the most exact matches.
+5. Keep those that accept a **preferred type** at the most positions that need conversion. Each type belongs to a
+   category (numeric, string, date/time...), and each category has one preferred type: `double precision` for
+   numbers, `text` for strings.
+6. Resolve `unknown` literals, favoring the string category.
+7. If exactly one candidate is left, use it; otherwise report an error.
+
+Here is that procedure at work on three overloads of one function, `f(integer)`, `f(numeric)` and `f(text)`, in
+PostgreSQL 16:
+
+| Call | Result | Why |
 | --- | --- | --- |
-| **53-bit IEEE-754 precision loss** | `id_i64 = float64_val` | `FLOAT64` only has 53 bits of significand (`2^53 = 9,007,199,254,740,992`). Two distinct Snowflake/64-bit IDs (`2^53` and `2^53 + 1`) cast to the **same** `FLOAT64` and falsely compare equal! |
-| **Integer division truncation** | `5 / 2` (`INT64 / INT64`) | In PostgreSQL, Spark, and DataFusion, integer division truncates toward zero (`2`), whereas DuckDB and MySQL promote `/` to floating-point/decimal (`2.5`). Porting queries across dialects silently changes KPI ratios. |
-| **Loose string ↔ numeric coercion** | `'10' > 2` vs `'10' > '2'` | Engines that implicitly cast `VARCHAR → NUMERIC` crash at runtime when a single dirty row contains `'N/A'`; engines that cast `NUMERIC → VARCHAR` evaluate `'10' > '2'` lexicographically as **`FALSE`**! |
+| `f(1)` | `f(integer)` | exact match |
+| `f(1.5)` | `f(numeric)` | `1.5` is a numeric literal: exact match |
+| `f('x')` | `f(text)` | an `unknown` literal prefers the string category |
+| `f(null)` | `f(text)` | `null` is `unknown` too |
+| `f(1::bigint)` | `f(numeric)` | `bigint` to `integer` isn't implicit (it can overflow); `bigint` to `numeric` is |
+| `f(1::smallint)` | error: `function f(smallint) is not unique` | both `integer` and `numeric` are reachable, and neither is the preferred type |
+| `f(1::real)` | error: `function f(real) does not exist` | `real` to `numeric` is assignment-only |
 
-<Aside type="caution" title="Implicit casts can also defeat index and partition pruning">
-If a table is partitioned or indexed on `user_id: VARCHAR` and a user writes `WHERE user_id = 12345`, implicitly casting the *column* to `CAST(user_id AS INT64) = 12345` prevents the optimizer from pushing the predicate down to Parquet min/max statistics or B-tree indexes. Always keep casts on the **literal** side—or better yet, enforce strict types and reject mismatches at plan time.
-</Aside>
+The `smallint` case is the instructive one. Nothing is wrong with either candidate; the rules simply decline to
+guess. A good resolver fails on ambiguity rather than picking one by accident, for the same reason a binder rejects
+an ambiguous column.
 
-## Interactive lab: SQL type coercion & precision-hazard matrix
+DataFusion describes each function's accepted types with a `Signature`, built from cases such as `Exact` (these
+types only), `Uniform` (n arguments, all of one of these types), `Coercible` (cast each argument to a target class)
+and `Variadic`. When nothing fits, its error lists the candidates, which is the most useful error a resolver can give:
 
-Pick any pair of operand types and an operator—or trigger the built-in hazard presets—to see the exact `CAST(...)` rewritten into the logical plan and any silent precision or dialect traps.
+```text
+No function matches the given name and argument types 'round(Utf8)'. You might need to add explicit type casts.
+	Candidate functions:
+	round(Decimal, Int32)
+	round(Decimal)
+	round(Integer, Int32)
+	round(Integer)
+	round(Float32, Int32)
+	round(Float32)
+	round(Float64, Int32)
+	round(Float64)
+```
 
-<TypeCoercionLab />
+## Worked example: eleven expressions, four engines
 
-## Function overload resolution
+Each answer below was recorded from PostgreSQL 16.15, DuckDB 2.0.1, SQLite 3.53.1 and DataFusion 55.2, together with
+the result type each engine reported (`pg_typeof`, `typeof`, `arrow_typeof`).
 
-Built-in SQL functions like `ABS`, `SUBSTR`, `ROUND`, and `COALESCE` are heavily overloaded (`ABS(INT32)`, `ABS(INT64)`, `ABS(FLOAT64)`, `ABS(DECIMAL)`). When resolving `f(arg_1, ..., arg_k)`:
+<CoercionLab />
 
-1. **Collect candidates** with matching name and arity (handling variadic functions like `COALESCE` and default arguments).
-2. **Prefer exact matches** requiring zero implicit casts.
-3. **Score implicit coercions** by total coercion cost (preferring lossless widenings like `INT32 → INT64` over lossy ones like `INT64 → FLOAT64`, and never guessing when two candidates tie—tie = `Ambiguous function overload` error).
-4. **Emit explicit `CAST` nodes** into the bound logical expression so every downstream optimizer rule and physical kernel sees **exact, monomorphic types**.
+Read across a row and the four philosophies are clear.
+
+**PostgreSQL** is strict about values and generous about literals. Overflow is an error, bad text is an error, and
+a number never becomes text implicitly. But a quoted literal starts as `unknown`, so `'1' + 1` works: the `unknown`
+side takes its type from the other side.
+
+**DuckDB** is strict about literals too. `'1' + 1` fails because a `STRING_LITERAL` could be converted to too many
+things. It made itself stricter on purpose: until version 0.10, any type could be implicitly cast to `VARCHAR` when
+binding a function, and 0.10 removed that as a breaking change.
+
+**SQLite** doesn't really have column types in the sense the others do. Each *value* has a storage class
+(integer, real, text, blob, null), and a column only has an *affinity*, a preference applied when values are stored
+and compared. That makes it forgiving in ways that hide errors: `CAST('a' AS INT)` is 0, `'abc' + 1` is 1, and the
+text column compared with 9 is compared *as text*, so `'10' > '9'` is false and the query returns nothing.
+
+**DataFusion** sits between. It rejects string-plus-number arithmetic, but in a comparison it converts the string
+side to the number's type. Its literal types make two answers differ from PostgreSQL's: integer literals are `Int64`,
+so `2147483647 + 1` doesn't overflow, and decimal literals are `Float64`, so `0.1 + 0.2 = 0.3` is false.
+
+**Spark** isn't in the lab, but its documentation is explicit about the same cases. Since Spark 4.0,
+`spark.sql.ansi.enabled` is true by default, and `CAST('a' AS INT)` raises `CAST_INVALID_INPUT` while
+`2147483647 + 1` raises `ARITHMETIC_OVERFLOW`. With ANSI mode off, the behavior of Spark 3 and earlier, the cast
+returns `NULL` and the addition silently wraps around to -2147483648.
 
 ## In real engines
 
-Implicit type coercion is a delicate balance between user ergonomics and silent data corruption:
+**PostgreSQL**'s coercion is data-driven: casts live in `pg_cast`, types carry a category and a "preferred" flag in
+`pg_type`, and the resolution procedure in chapter 10 of its documentation applies the same steps to operators and
+functions. Because users can add types, casts and overloads, the rules had to be general. That generality is why it
+tells you a call is "not unique" instead of picking one.
 
-- **Apache DataFusion (`datafusion-expr-common::type_coercion`)**: Centralizes binary comparison, arithmetic, `CASE`, `UNION`, and function-argument coercion into explicit `BinaryTypeCoercion` rules—automatically inserting `Expr::Cast` nodes during logical analysis so physical Arrow kernels never deal with mixed `Int32 + Float64` arrays at runtime.
-- **DuckDB & PostgreSQL**: PostgreSQL has a strict, extensible `pg_cast` catalog (`implicit`, `assignment`, `explicit`) and refuses silent string-to-integer coercions that hide typos (`WHERE user_id = 'abc'`). DuckDB offers friendlier analytical coercions (such as `VARCHAR` literals to `DATE`/`TIMESTAMP` in `WHERE dt >= '2026-01-01'`) while guarding against `INT64 -> FLOAT64` precision loss on large 64-bit IDs.
-- **Spark ANSI mode (`spark.sql.ansi.enabled = true`)**: Legacy Spark silently returned `NULL` on `'abc'::INT` or wrapped `INT32` overflow silently; Spark 4.0 enables ANSI mode by default so invalid casts and arithmetic overflows fail loudly instead of silently corrupting financial aggregates.
+**DataFusion** inserts casts in an analyzer pass, `TypeCoercion` (`datafusion-optimizer/src/analyzer/type_coercion.rs`),
+using rules defined in `datafusion-expr-common` (`comparison_coercion`, `binary_numeric_coercion` and friends). The
+rules changed meaningfully in **DataFusion 54.0.0**. Before it, comparing a numeric column with a string, as in
+`WHERE int_col > '100'`, coerced *both sides to strings* and compared them lexicographically, so `5 > '100'` was
+true. Since 54.0.0 the string side is converted to the numeric type in comparisons (`=`, `<`, `IN`, `BETWEEN`,
+`CASE ... WHEN`, `GREATEST`, `LEAST`). The upgrade guide lists the consequences: `int_col = 'hello'` used to be
+silently false and is now a cast error. Comparison and unification have separate rules, though: for `UNION` and
+`CASE ... THEN`, a number and a string still unify to a string. The lab's `SELECT x FROM t UNION ALL SELECT 'two'`
+plans as `CAST(t.x AS Utf8)`.
+
+**DuckDB** documents a typecasting matrix of which casts are implicit, adds *combination casting* for values that
+must share one type (`list_value(1::INT64, 1::UINT64)` becomes a list of `HUGEINT`, DuckDB's 128-bit integer, a type both fit in), and offers
+`can_cast_implicitly` to ask whether a given implicit cast exists.
+
+**SQLite** applies column affinity on comparison: when a text-affinity column is compared with a number, the number
+is converted to text first. The rules are short and well documented in "Datatypes In SQLite", and they are the reason
+for the empty result above.
 
 ## Costs and trade-offs
 
-- **Precision loss trap (`Int64` + `Float64`)**: IEEE-754 `f64` only has 53 bits of significand precision (`2^53 = 9,007,199,254,740,992`). Silently coercing a 64-bit Snowflake/Twitter ID (`i64`) to `f64` during a join or comparison makes distinct adjacent IDs (`9007199254740992` and `9007199254740993`) compare **equal**!
-- **Decimal scale explosion**: Multiplying two `Decimal(18, 4)` columns yields `Decimal(37, 8)`—requiring `Decimal128` (up to 38 digits) or `Decimal256`, which is 3x–5x slower than native 64-bit integer arithmetic.
+**Where the cast goes decides what the scan can skip.** Parquet stores a minimum and maximum for each column in each
+row group, and a filter like `id = 42` can skip every row group whose range excludes 42. That works only if the
+filter compares the *stored column* with a constant. If the engine has wrapped the column in a cast, the statistics
+describe the wrong values and can't be used. The lab program `coercion_pruning` writes 100,000 rows into 10 row
+groups, with an integer `id` and the same number as zero-padded text in `code`, then asks DataFusion four questions:
 
-## In Rust: explicit binary numeric coercion
+| Query | Predicate after coercion | Row groups read | Rows scanned |
+| --- | --- | ---: | ---: |
+| `WHERE id = 42` | `id = 42` | 1 of 10 | 10,000 |
+| `WHERE id = '42'` | `id = 42` | 1 of 10 | 10,000 |
+| `WHERE code = '000042'` | `code = 000042` | 1 of 10 | 10,000 |
+| `WHERE code = 42` | `CAST(code AS Int64) = 42` | 10 of 10 | 100,000 |
 
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NumType { Int32, Int64, Float64 }
+All four return the same single row. In the second query, the string literal was cast to the column's type once, at
+planning time, so the column stays bare and pruning works. In the fourth, the cast had to go on the column, because
+there's no single text value that is "equal to 42" (`'42'`, `'042'` and `'000042'` all are). The pruning predicate
+disappears and the scan reads ten times as much. Writing `code = '000042'` fixes it, but only someone who knows the
+column's format can write that.
 
-/// Safe lossless common supertype for binary arithmetic (inserts explicit Cast on mismatch).
-pub fn coerce_numeric(lhs: NumType, rhs: NumType) -> NumType {
-    use NumType::*;
-    match (lhs, rhs) {
-        (Float64, _) | (_, Float64) => Float64,
-        (Int64, _) | (_, Int64) => Int64,
-        (Int32, Int32) => Int32,
-    }
+The same mechanism explains the third stage in the decimal example earlier: the simplifier's `unwrap_cast` rule
+rewrites `CAST(amount AS Decimal128(22, 2)) > CAST(10 AS Decimal128(22, 2))` into `amount > 10.00` when it can prove
+the two are equivalent, precisely to keep the column bare.
+
+**Plan-time errors are cheaper than run-time ones.** PostgreSQL rejects `code > 9` before reading any data. DataFusion
+accepts it and casts every value as it scans. That works while every `code` is numeric. The day a row contains
+`'n/a'`, the same query fails with `Cannot cast string 'n/a' to value of Int64 type`, and it fails in production,
+not when the query was written. Strict engines move that failure to the moment someone can fix it.
+
+**Silent wrong answers are the worst outcome.** SQLite's empty result for `code > 9` raises no error and looks
+plausible. DataFusion before 54.0.0 had the same class of bug in the other direction, comparing numbers as text.
+Loose coercion rarely fails loudly; it changes answers.
+
+**Floats are not decimals.** Typing `0.3` as binary floating point makes `0.1 + 0.2 = 0.3` false. It also limits
+integer comparisons: a `Float64` has a 53-bit significand, so it can't represent every 64-bit integer. In DataFusion,
+`9007199254740993 = 9007199254740992.0` is **true**, because the literal is `Float64` and both sides round to the same
+double. PostgreSQL and DuckDB return false, because there the literal is an exact decimal. Cast it to `float8` or
+`double` explicitly and they return true as well.
+
+<Aside type="caution" title="Two habits that prevent most coercion bugs">
+Compare columns with literals of the column's own type (`code = '000042'`, `id = 42`), and write decimal literals
+explicitly when exactness matters (`CAST(0.3 AS DECIMAL(10, 2))`, or turn on `parse_float_as_decimal` in DataFusion).
+</Aside>
+
+## In Rust
+
+`coercion.rs` asks DataFusion for each value and the type it chose:
+
+```rust title="coercion.rs (excerpt)"
+/// Evaluate `expr` and report its value and the Arrow type the binder chose.
+async fn value_and_type(ctx: &SessionContext, expr: &str) {
+    let sql = format!("SELECT {expr} AS v, arrow_typeof({expr}) AS t");
+    let out = match ctx.sql(&sql).await {
+        Err(e) => format!("plan error: {}", first_line(&e.strip_backtrace())),
+        Ok(df) => match df.collect().await {
+            Err(e) => format!("execution error: {}", first_line(&e.strip_backtrace())),
+            Ok(b) => {
+                let text = pretty_format_batches(&b).unwrap().to_string();
+                text.lines().nth(3).unwrap_or("").trim().to_string() // the single data row
+            }
+        },
+    };
+    println!("{expr:<22} {out}");
 }
+```
+
+`coercion_pruning.rs` writes the Parquet file with `COPY ... TO ... STORED AS PARQUET OPTIONS
+('format.max_row_group_size' '10000')` and reads the counters out of `EXPLAIN ANALYZE`:
+
+```rust title="coercion_pruning.rs (excerpt)"
+let batches = ctx.sql(&format!("EXPLAIN ANALYZE {sql}")).await?.collect().await?;
+let text = pretty_format_batches(&batches)?.to_string();
+for line in text.lines().filter(|l| l.contains("DataSourceExec")) {
+    // prints predicate=..., row_groups_pruned_statistics=10 total → 1 matched, output_rows=...
+}
+```
+
+```sh
+cargo run -p m04-frontend --example coercion
+cargo run -p m04-frontend --example coercion_pruning
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why can comparing an <code>INT64</code> primary key against a <code>FLOAT64</code> column produce false positives?</summary>
-IEEE-754 <code>FLOAT64</code> has 53 bits of significand precision, so integers above <code>2^53</code> cannot all be represented distinctly. Promoting <code>INT64</code> to <code>FLOAT64</code> rounds adjacent 64-bit integers to the same double, making unequal keys compare equal.
+<summary>Why does <code>SELECT '1' + 1</code> work in PostgreSQL but fail in DuckDB and DataFusion?</summary>
+
+PostgreSQL types a quoted literal as `unknown`, and resolution lets the other argument decide its type, so it becomes
+an integer. DuckDB and DataFusion give it a string type and refuse to guess an arithmetic conversion for it.
 </details>
 
 <details>
-<summary>2. Why do modern engines insert explicit <code>CAST</code> nodes during the frontend pass instead of letting physical execution kernels coerce on the fly?</summary>
-Inserting explicit <code>CAST</code> nodes keeps physical execution kernels simple, fast, and monomorphic (SIMD-friendly without runtime type-dispatch branches), and lets the optimizer inspect casts—for instance, folding <code>CAST('42' AS INT64)</code> at compile time or noticing when a cast blocks predicate pushdown.
+<summary>PostgreSQL says <code>f(smallint)</code> is "not unique" when <code>f(integer)</code> and <code>f(numeric)</code> exist. Why doesn't it pick integer, the closer type?</summary>
+
+Both are reachable through implicit casts and neither is an exact match. The tie-breaker prefers the category's
+preferred type, `double precision` for numbers, which neither candidate accepts. "Closer" isn't a rule, so it refuses
+to guess.
 </details>
 
 <details>
-<summary>3. How does an untyped <code>NULL</code> literal get its concrete Arrow/SQL data type in <code>COALESCE(NULL, price)</code>?</summary>
-During type resolution, untyped <code>NULL</code> adopts the unified type of its sibling arguments (here, the type of <code>price</code>) by rewriting the literal to <code>CAST(NULL AS &lt;price_type&gt;)</code>.
+<summary>Why does <code>WHERE code = 42</code> read every row group of a Parquet file when <code>WHERE code = '000042'</code> reads one?</summary>
+
+With a numeric literal, DataFusion has to cast the text column to a number, `CAST(code AS Int64) = 42`. Row-group
+statistics describe the stored text, not the cast values, so no pruning predicate can be built. A text literal
+compares the bare column with a constant, which the statistics can check.
 </details>
 
 <details>
-<summary>4. Why is implicitly casting a <code>VARCHAR</code> column to <code>INT64</code> in <code>WHERE str_col = 42</code> dangerous for both correctness and performance?</summary>
-For correctness, a single non-numeric string in the column can throw a runtime cast error (or silently coerce to 0 in loose dialects). For performance, wrapping the column in <code>CAST(str_col AS INT64)</code> defeats B-tree indexes, partition pruning, and Parquet row-group min/max statistics.
+<summary>Which is safer, an engine that rejects <code>text_col &gt; 9</code> or one that casts the column to a number? Give one argument each way.</summary>
+
+Rejecting it forces the author to write an explicit cast or a text literal, and the error comes before any data is
+read. Casting is convenient and gives correct answers on clean data, but the query can start failing later when a
+non-numeric value arrives.
 </details>
 
 <details>
-<summary>5. What should overload resolution do when two function signatures match an input with the exact same coercion cost?</summary>
-It must fail at plan time with an <code>Ambiguous function call</code> error rather than picking arbitrarily based on registration order, so query semantics remain deterministic across engine versions.
+<summary>In DataFusion, <code>9007199254740993 = 9007199254740992.0</code> is true. Explain it.</summary>
+
+The decimal literal is parsed as `Float64`, so the integer is converted to `Float64` for the comparison. A double has
+a 53-bit significand, so 2^53 + 1 rounds to 2^53, and the two sides become equal.
 </details>
 
 ## Further reading
 
-- PostgreSQL Documentation, *Chapter 10: Type Conversion (Operators, Functions, UNION/CASE)* — the canonical 5-step overload resolution algorithm.
-- Apache DataFusion `datafusion-expr-common/src/type_coercion/` — clean Rust implementation of binary, comparison, and signature-based type coercion.
-- IEEE 754-2019 Standard for Floating-Point Arithmetic — why binary64 exact integer representation ends at `2^53`.
+- PostgreSQL documentation, chapter 10, [Type Conversion](https://www.postgresql.org/docs/current/typeconv.html),
+  especially [Functions](https://www.postgresql.org/docs/current/typeconv-func.html).
+- DataFusion, [Upgrade guide for 54.0.0](https://datafusion.apache.org/library-user-guide/upgrading/54.0.0.html),
+  "String/numeric comparison coercion now prefers numeric types".
+- DuckDB, [Typecasting](https://duckdb.org/docs/current/sql/data_types/typecasting.html).
+- SQLite, [Datatypes In SQLite](https://www.sqlite.org/datatype3.html), sections on type affinity and comparison.
+- Apache Spark, [ANSI Compliance](https://spark.apache.org/docs/4.0.0/sql-ref-ansi-compliance.html).

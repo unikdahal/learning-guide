@@ -9,125 +9,417 @@ sidebar:
   order: 1
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import SqlParserLab from '@components/visuals/frontend/SqlParserLab.astro';
+import ParseTreeLab from '@components/visuals/frontend/ParseTreeLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="04" slug="lexing-and-parsing-sql" minutes={12} lab="m04-frontend/src/lib.rs" />
+<ArticleMeta module="04" slug="lexing-and-parsing-sql" minutes={16} lab="m04-frontend/examples/precedence.rs" />
 
-Every SQL query begins its life as a flat UTF-8 string. Before an engine can check whether a table exists, infer types, or choose a join order, it has to turn that string into a structured **Abstract Syntax Tree (AST)**. That job splits cleanly into two phases: **lexing** (grouping characters into tokens) and **parsing** (organizing tokens into grammar nodes with exact operator precedence).
+Every query starts life as a string. Before an engine can check that `orders` exists, pick a join order or read a
+single byte of Parquet, it has to work out what the string *says*: which words are commands, which are names,
+which operators apply to which operands. That job belongs to the **parser**, and it is more interesting than it
+looks. Run `SELECT 2 ^ 3 ^ 2` in PostgreSQL and you get 64. Run the same text in DataFusion with its default
+settings and you get 3. Neither engine is broken. They parsed the same characters into different trees.
 
 ## The question
 
-How do SQL engines turn raw SQL text into a syntax tree, why do expressions need precedence climbing, and why are real SQL parsers almost always hand-written?
+How does SQL text become a tree, and why can two engines read the same text differently?
 
-## Phase 1: Lexing (characters → tokens)
+## Two machines, one after the other
 
-A lexer scans the input string left to right in a single `O(n)` pass, stripping whitespace and comments (`-- line`, `/* block */`) and emitting tagged tokens with `(kind, text, byte_span)`:
+A SQL front end splits the work in two.
 
-- **Keywords**: `SELECT`, `FROM`, `WHERE`, `AND`, `OR`, `NOT` (case-insensitive in SQL, unlike identifiers in quotes).
-- **Identifiers**: unquoted (`orders`, `cust_id`—folded to lowercase in PostgreSQL, uppercase in ANSI/Snowflake) vs. delimited (`"Order Total"` or `` `order` ``—preserving exact case and allowing reserved words).
-- **Literals**: numeric (`42`, `3.14e-2`), single-quoted strings (`'it''s'` with doubled quote escapes), and typed literals (`DATE '2026-01-01'`).
-- **Operators & punctuation**: multi-character tokens must be matched greedily (`!=`, `<>`, `<=`, `>=`, `||`, `::`) before single-character ones (`<`, `=`, `:`).
+The **lexer** (or tokenizer) reads characters and groups them into **tokens**: keywords, identifiers, numbers,
+strings, operators, punctuation. It knows nothing about grammar. It only knows what a token looks like.
 
-Tracking exact byte offsets (`span: start..end`) on every token is not cosmetic—it is how the parser and binder point error carets (`^`) directly at the offending column name later.
+The **parser** reads tokens and builds a **syntax tree** (an AST, abstract syntax tree) according to a grammar. It
+knows that `SELECT` is followed by a list of expressions, that `FROM` introduces table references, and that `*`
+binds tighter than `+`.
 
-## Phase 2: Parsing and operator precedence
+Here is what sqlparser-rs, the parser DataFusion uses, produces for a small query. The positions are line and column,
+and the output is copied from the lab program `tokens`:
 
-Statement structure (`SELECT ... FROM ... WHERE ... GROUP BY ...`) is straightforward to parse with **recursive descent**: one function per grammar rule (`parse_select`, `parse_from`, `parse_join`).
+```sql
+SELECT o.id, "Total" * 1.5 AS amt -- note
+FROM orders o WHERE o.ts >= '2026-01-01'
+```
 
-Expressions are harder because operators bind at different strengths and associate left-to-right or right-to-left. Without precedence rules, `a + b * c = 10 OR x = 1 AND y = 2` is ambiguous. Real SQL parsers (PostgreSQL's expression precedence, DuckDB, DataFusion's `sqlparser-rs`) use **Pratt parsing (precedence climbing)** inside recursive descent:
+```text
+  1:1  Word(Word { value: "SELECT", quote_style: None, keyword: SELECT })
+  1:8  Word(Word { value: "o", quote_style: None, keyword: NoKeyword })
+  1:9  Period
+ 1:10  Word(Word { value: "id", quote_style: None, keyword: ID })
+ 1:12  Comma
+ 1:14  Word(Word { value: "Total", quote_style: Some('"'), keyword: NoKeyword })
+ 1:22  Mul
+ 1:24  Number("1.5", false)
+ 1:28  Word(Word { value: "AS", quote_style: None, keyword: AS })
+ 1:31  Word(Word { value: "amt", quote_style: None, keyword: NoKeyword })
+ 1:35  Whitespace(SingleLineComment { comment: " note\n", prefix: "--" })
+  2:1  Word(Word { value: "FROM", quote_style: None, keyword: FROM })
+  2:6  Word(Word { value: "orders", quote_style: None, keyword: NoKeyword })
+ 2:13  Word(Word { value: "o", quote_style: None, keyword: NoKeyword })
+ 2:15  Word(Word { value: "WHERE", quote_style: None, keyword: WHERE })
+ 2:21  Word(Word { value: "o", quote_style: None, keyword: NoKeyword })
+ 2:22  Period
+ 2:23  Word(Word { value: "ts", quote_style: None, keyword: NoKeyword })
+ 2:26  GtEq
+ 2:29  SingleQuotedString("2026-01-01")
+```
 
-| Precedence (low → high) | Operators | Associativity | Example grouping |
-| --- | --- | --- | --- |
-| 1 | `OR` | Left | `a OR b OR c` → `((a OR b) OR c)` |
-| 2 | `AND` | Left | `a OR b AND c` → `(a OR (b AND c))` |
-| 3 | `NOT` (prefix unary) | Right | `NOT a = 1` → `(NOT (= a 1))` |
-| 4 | `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS`, `IN` | Non / Left | `a + 1 = b` → `(= (+ a 1) b)` |
-| 5 | `+`, `-` | Left | `a - b - c` → `((a - b) - c)` |
-| 6 | `*`, `/`, `%` | Left | `a + b * c` → `(+ a (* b c))` |
-| 7 | Unary `-`, `::` cast, parentheses `(...)` | Right / Primary | `(a + b) * c` → `(* (+ a b) c)` |
+Four details in this output matter later.
 
-## Interactive lab: Live SQL tokenizer & precedence-climbing parser
+**Keywords and names look the same to the lexer.** `id` came out as a `Word` tagged with keyword `ID`, yet in this
+query it is plainly a column name. The lexer can't tell, because keywords and identifiers have exactly the same
+shape: letters, digits and underscores. PostgreSQL's documentation makes the same point: you cannot know whether a
+token is a keyword or an identifier without knowing the language. So the lexer tags the word and the parser decides,
+from position, which one it is.
 
-Type any SQL expression—or click a preset—to watch the lexer emit tagged tokens and the precedence-climbing parser construct the parenthesized S-expression AST in real time.
+**Quoting is recorded, not thrown away.** `"Total"` carries `quote_style: Some('"')`. Unquoted names get *folded*
+later (PostgreSQL folds them to lower case, so `Total`, `TOTAL` and `total` are one name), while quoted names keep
+their exact spelling. The lexer has to remember which was which.
 
-<SqlParserLab />
+**Comments survive lexing.** sqlparser keeps the comment as a whitespace token so that tools such as formatters can
+see it; the parser skips it.
 
-## Why SQL dialects complicate parsing
+**Every token has a position.** That is how an error message can say `at Line: 1, Column: 11` instead of "somewhere
+in your 400-line query".
 
-SQL is not one grammar; it is a family of dialects with subtle lexical and syntactic collisions:
+## From tokens to a tree
 
-- **Identifier quoting**: ANSI/PostgreSQL uses `"col"`, MySQL/BigQuery uses `` `col` ``, and SQL Server uses `[col]`.
-- **Non-reserved keywords**: SQL has hundreds of keywords (`date`, `value`, `level`, `type`, `offset`) that users routinely use as column or table names. A naive lexer that makes every keyword reserved breaks real queries; production parsers distinguish **reserved keywords** (`SELECT`, `FROM`, `WHERE`) from **contextual keywords** that can still parse as identifiers outside specific clauses.
-- **Dialect syntax extensions**: PostgreSQL's `x::INT` cast operator, DuckDB's `SELECT * EXCLUDE (col)` and `FROM`-first syntax, and Snowflake's `QUALIFY` all require dialect flags in shared parsers like `sqlparser-rs` (used by Apache DataFusion).
+Almost every production SQL parser is built on one of two ideas.
 
-<Aside type="note" title="Hand-written recursive descent vs. parser generators">
-PostgreSQL famously uses a Bison LALR(1) grammar (`gram.y`, ~20,000 lines) plus a custom lexer wrapper (`parser.c`) for multi-token lookahead. Newer engines—including DataFusion (`sqlparser-rs`), ClickHouse, and CockroachDB's extensions—lean heavily on hand-written recursive descent + Pratt parsing because error recovery, dialect switches, and contextual keywords are far easier to express in normal code than in shift/reduce conflict tables.
-</Aside>
+**Recursive descent** writes the grammar as functions, one per rule. `parse_select` calls `parse_projection`, which
+calls `parse_expr` for each item; `parse_from` calls `parse_table_factor`, which may call `parse_query` again for a
+derived table. The call stack mirrors the shape of the tree being built. sqlparser-rs, ClickHouse and many
+hand-written parsers work this way.
 
-## Minimal precedence-climbing parser in Rust
+**Parser generators** take a grammar file and generate the parser. PostgreSQL feeds `gram.y` to Bison, which
+produces an LALR(1) parser: a table-driven state machine that reads one token at a time and decides, with one token
+of look-ahead, whether to shift it onto a stack or reduce the top of the stack into a grammar rule. Spark and Trino
+use ANTLR grammars. The generator checks the grammar for ambiguity when you build it, which is a real advantage, as
+we'll see.
 
-The `lab/crates/m04-frontend` crate implements a zero-dependency tokenizer and precedence-climbing expression parser that mirrors the interactive lab above:
+Statements are the easy part: `SELECT` always starts a query, `FROM` always starts a table list. **Expressions** are
+where the difficulty lives, because `a + b * c` has no keyword telling you that `*` happens first. That information
+comes from **precedence** (which operator binds tighter) and **associativity** (whether `a - b - c` means
+`(a - b) - c` or `a - (b - c)`).
 
-```rust
-fn parse_bp(&mut self, min_bp: u8) -> Result<ParsedExpr, String> {
-    let mut lhs = self.parse_prefix()?;
-    while let Some((l_bp, r_bp, op)) = self.peek_infix_bp() {
-        if l_bp < min_bp {
-            break;
+Hand-written parsers usually handle expressions with **precedence climbing**, also called Pratt parsing. Each
+operator gets a number, its binding power. The parser reads an operand, then loops: if the next operator binds more
+tightly than the operator that called it, it takes that operator and parses the right-hand side with the operator's
+own power as the new minimum. Otherwise it returns. The whole idea fits in a few lines:
+
+```rust title="Precedence climbing, simplified from sqlparser's parse_subexpr"
+fn parse_subexpr(&mut self, min_prec: u8) -> Expr {
+    let mut left = self.parse_prefix(); // a literal, a name, (expr), -expr, NOT expr, ...
+    loop {
+        let prec = self.next_precedence(); // 0 if the next token is not an operator
+        if prec <= min_prec {
+            return left; // the caller's operator binds at least as tightly: stop here
         }
-        self.advance();
-        let rhs = self.parse_bp(r_bp)?;
-        lhs = ParsedExpr::Binary { op, left: Box::new(lhs), right: Box::new(rhs) };
+        left = self.parse_infix(left, prec); // consumes the operator, parses the right side
     }
-    Ok(lhs)
 }
 ```
 
-Passing `r_bp = l_bp + 1` makes an operator **left-associative** (`a - b - c` parses as `(a - b) - c`), while passing `r_bp = l_bp` makes it **right-associative**.
+`parse_infix` parses the right-hand side by calling `parse_subexpr(prec)` again. Because the comparison is `<=`,
+an operator with the *same* power stops the inner call and is picked up by the outer loop, which makes every
+operator left-associative. In `2 + 3 * 4`, the `+` (power 30 in sqlparser's default table) starts a right-hand side
+with minimum 30; `*` (power 40) beats it, so `3 * 4` is grouped first.
+
+The binding powers are just a table, and **each dialect can supply its own**. That one fact explains most of what
+follows.
+
+## Worked example: one expression, three parsers
+
+The lab below shows the same expressions parsed three ways: by PostgreSQL 16's own grammar (read through pglast,
+which wraps PostgreSQL's parser as a library), by sqlparser-rs 0.62 in its PostgreSQL dialect, and by sqlparser-rs
+in its Generic dialect, which is what DataFusion uses unless you change `datafusion.sql_parser.dialect`. Where the
+expression can be evaluated, the value comes from running it in PostgreSQL 16.15 and in DataFusion 55.2 with that
+dialect selected.
+
+<ParseTreeLab />
+
+Four of the seven expressions agree everywhere. The other three are worth slowing down for.
+
+**`2 ^ 3 ^ 2`.** In PostgreSQL, `^` is exponentiation, and like almost every PostgreSQL operator it is
+left-associative: `(2 ^ 3) ^ 2 = 64`. Mathematics and Python would say `2 ^ (3 ^ 2) = 512`. In sqlparser's Generic
+dialect, `^` is not power at all but bitwise XOR, as in C: `(2 XOR 3) XOR 2 = 3`. That is why DataFusion returns 3.
+The tree has the same *shape* in all three; what differs is which operator the token maps to.
+
+**`a = b LIKE c`.** PostgreSQL ranks `LIKE` above `=`, so this is `a = (b LIKE c)`: compare `a` with a boolean. The
+Generic dialect ranks `LIKE` (19) just below `=` (20), giving `(a = b) LIKE c`. Neither reading is very useful,
+which is the real lesson: when an expression's meaning depends on precedence between unrelated operators, write the
+parentheses.
+
+**`- x ^ 2`.** PostgreSQL's documented precedence puts unary minus *above* `^`, so it negates first and squares
+second: with `x = 2`, `(-2) ^ 2 = 4`. sqlparser's PostgreSQL dialect squares first and returns `-4.0`. This one is a
+genuine fidelity gap, and the cause is visible in the source. When sqlparser meets a prefix `-`, it parses the operand
+with the multiplication operator's power as the minimum (90 in its PostgreSQL table). The dialect gives `^` a higher
+power (100), so the `^ 2` is pulled *inside* the minus. PostgreSQL itself never mixes the two up, because its
+grammar declares unary minus with higher precedence than `^`.
+
+<Aside type="note" title="Why -2 ^ 2 is a different case in PostgreSQL">
+In PostgreSQL, `SELECT -2 ^ 2` also returns 4, but for a second reason: its grammar folds a minus sign directly in
+front of a numeric literal into the literal itself, so the parse tree holds the constant `-2`, not "negate 2". That's
+why the lab uses `- x ^ 2`: with a column, there is a real unary minus to place.
+</Aside>
+
+None of this is exotic. The same seven-character string produces three different trees, and the trees decide the
+answers. A **dialect** is mostly this: a set of decisions about tokens (is `//` an operator or a comment?), about
+precedence, and about which constructs exist at all.
+
+## What a word is allowed to be
+
+Keywords create a second kind of difficulty. SQL has hundreds of them, and users want to name columns `year`,
+`value`, `name`, `type` and `order`. If every keyword were forbidden as a name, SQL would be unusable. If none were,
+the grammar would be ambiguous.
+
+PostgreSQL resolves this with categories. Its built-in `pg_get_keywords()` lists every keyword with one. In
+PostgreSQL 16.15:
+
+| Category | Count | Can be a table or column name? |
+| --- | ---: | --- |
+| Unreserved | 315 | Yes, anywhere |
+| Unreserved, but cannot be a function or type name | 55 | Yes, as a column or table name |
+| Reserved, but can be a function or type name | 23 | Mostly no |
+| Reserved | 78 | Only when quoted, or after `AS` |
+
+The categories exist because of the grammar, not because of taste. Live checks against PostgreSQL 16 show it:
+
+```sql
+CREATE TABLE value (id int);   -- works: value is unreserved
+CREATE TABLE user (id int);    -- syntax error: user is reserved
+SELECT 1 AS order;             -- works: after AS, any keyword is a label
+SELECT 1 year;                 -- syntax error at or near "year"
+SELECT 1 user;                 -- works, returns a column named "user"
+```
+
+The last two are the subtle pair. `year` is *unreserved*, yet it can't follow an expression without `AS`, because
+`YEAR` can already appear right after a value, as in `INTERVAL '1' YEAR`; an LALR(1) parser with one token of
+look-ahead can't tell which of the two rules it is in. `user` is *reserved*, yet works as a bare label, because nothing in the
+grammar can follow an expression with `user`. PostgreSQL records this per keyword in the `barelabel` column of
+`pg_get_keywords()`; 39 keywords can't be used as a bare column label. A hand-written parser has to make the same
+decisions, but nothing checks them for it.
 
 ## In real engines
 
-Production SQL engines almost never write ad-hoc regex parsers—they split cleanly between **hand-written recursive-descent + Pratt parsers** and **Bison/ANTLR grammar generators**:
+**PostgreSQL** uses a flex scanner (`src/backend/parser/scan.l`) and a Bison grammar (`src/backend/parser/gram.y`).
+The output is a *raw parse tree* of nodes like `SelectStmt`, `ColumnRef` and `A_Expr`, and the raw parser
+deliberately does no catalog lookups at all. For `WHERE o.amount > 10`, pglast shows exactly that:
 
-- **Apache DataFusion & Polars (`sqlparser-rs`)**: Both embed the pure-Rust `sqlparser-rs` crate, a hand-written recursive-descent parser with Pratt precedence climbing that supports PostgreSQL, Snowflake, BigQuery, MySQL, and DuckDB dialects via a `Dialect` trait—letting engines add new syntax (like `QUALIFY` or `EXCLUDE`) cleanly with zero C build dependencies.
-- **PostgreSQL & DuckDB (Flex + Bison `gram.y`)**: PostgreSQL's `gram.y` is an LALR(1) grammar compiled by Bison; DuckDB famously embeds PostgreSQL's own `libpg_query` parser (`duckdb-pgq`), instantly inheriting 30 years of battle-tested ANSI/Postgres syntax compatibility while extending it with DuckDB-specific sugar (`SELECT * EXCLUDE (...)`, `FROM`-first syntax).
-- **Apache Spark (ANTLR4)**: Spark's `SqlBaseParser.g4` uses ANTLR4's adaptive LL(*) parser, which handles arbitrary lookahead cleanly at the cost of higher JVM object allocation and slower parse latency on huge generated SQL queries (e.g., 5,000-element `IN (...)` lists).
+```text
+A_Expr ['>'] ColumnRef ['o', 'amount'] A_Const <Integer ival=10>
+```
+
+The operator is the string `>`, the column is the two strings `o` and `amount`. Which `>` function to call, and
+which table `o` is, are decided in a later phase called parse analysis. That split is the subject of
+[the next article](../the-ast-is-not-a-plan/).
+
+**DuckDB** shows both families. Until version 2.0 it parsed with a fork of PostgreSQL's grammar (via libpg_query),
+then ran a *transformer* that converted PostgreSQL's parse nodes into DuckDB's own syntax tree. DuckDB 2.0 replaced
+that with a parser based on a **PEG** grammar (parsing expression grammar), where alternatives are tried in order and
+the first that matches wins. The DuckDB team gave two reasons. Every addition to the Bison grammar risked
+shift/reduce or reduce/reduce conflicts, which got harder as DuckDB's dialect grew. And extensions could only add
+syntax through *fallback parsers* that ran when the core parser failed, so two extensions' syntax could never be
+combined. A PEG grammar can be extended at run time by adding rules.
+
+**Spark** generates its parser from ANTLR 4 grammar files (`SqlBaseLexer.g4` and `SqlBaseParser.g4`). A visitor
+called `AstBuilder` walks ANTLR's parse tree and emits Spark's *unresolved logical plan* directly. Spark's syntax tree
+and its first plan are the same object, still full of names that nothing has looked up yet (`UnresolvedRelation`,
+`UnresolvedAttribute`).
+
+**DataFusion** uses [sqlparser-rs](https://github.com/apache/datafusion-sqlparser-rs), a hand-written recursive
+descent parser with precedence climbing for expressions. A `Dialect` trait lets each dialect change identifier
+quoting, binding powers and dozens of syntax flags. DataFusion picks the dialect from
+`datafusion.sql_parser.dialect`, which defaults to `generic`.
+
+How far apart are the dialects? The lab program `dialects` feeds the same strings to seven of them:
+
+```text
+== What is "region"?  SELECT "region" FROM sales
+  generic   column region
+  postgres  column region
+  mysql     string literal "region"
+  mssql     column region
+  duckdb    column region
+  bigquery  string literal "region"
+  snowflake column region
+== SELECT `region` FROM sales
+  generic ok | postgres ERR | mysql ok | mssql ERR | duckdb ok | bigquery ok | snowflake ok
+== SELECT a FROM t LIMIT 2, 10
+  generic ok | postgres ERR | mysql ok | mssql ERR | duckdb ERR | bigquery ERR | snowflake ERR
+== SELECT TOP 3 a FROM t
+  generic ok | postgres ok | mysql ok | mssql ok | duckdb ok | bigquery ok | snowflake ok
+== SELECT 7 // 2
+  generic ok | postgres ERR | mysql ERR | mssql ERR | duckdb ok | bigquery ERR | snowflake ok
+  snowflake read it as: SELECT 7
+```
+
+The first block is the one that bites in practice. Double quotes mean "identifier" in standard SQL and PostgreSQL,
+but a string literal in MySQL and BigQuery, so the same query returns the column's values in one engine and the
+constant text `region` in another, with no error. The last line is a nice trap: in DuckDB `//` is integer division,
+but Snowflake treats `//` as the start of a comment, so it "accepts" the query by ignoring half of it.
+
+The `TOP 3` line shows something different: sqlparser's dialects are **permissive**. Every one of them accepted the
+SQL Server construct `TOP`, and every one accepted `QUALIFY`. Real PostgreSQL 16 rejects both (`syntax error at or
+near "3"`), and DuckDB 2.0.1 rejects `TOP` too. sqlparser aims to *parse* SQL for many tools, not to *validate* it for one
+engine, so accepting a superset is a reasonable choice for a library. It means an engine built on it does some of
+its dialect enforcement later, when it plans the tree, or not at all.
 
 ## Costs and trade-offs
 
-- **Parser latency on massive generated SQL**: BI tools (Tableau, Looker) routinely emit 500 KB SQL strings with 10,000-way `OR` / `IN` chains. Deep recursive-descent parsing can overflow the default 2 MB thread stack unless binary `OR`/`AND` chains are parsed iteratively in a `while` loop rather than recursively!
-- **Dialect ambiguity**: In MySQL, `"foo"` can be a string literal; in ANSI SQL and PostgreSQL, `"foo"` is a case-sensitive column identifier. Passing the wrong `Dialect` silently turns column references into constant strings.
+**Depth.** A recursive descent parser uses one stack frame or more per level of nesting, so a query like
+`SELECT ((((...1...))))` can overflow the thread's stack and crash the process. Every engine therefore caps nesting
+somewhere. Measured here with nested parentheses:
+
+| Parser | Deepest nesting that parsed | What happened next |
+| --- | ---: | --- |
+| sqlparser 0.62, default limit 50 | 47 | `recursion limit exceeded` |
+| sqlparser 0.62, limit raised to 1000 | 997 | same error |
+| DuckDB 2.0.1 | 999 | `Max expression depth limit of 1000 exceeded` |
+| PostgreSQL 16.15 | 9,993 | `memory exhausted`: Bison's parser stack is full |
+
+sqlparser's budget counts recursive calls, not parentheses, so the usable depth is the limit minus 3. DataFusion
+exposes it as `datafusion.sql_parser.recursion_limit` (default 50); generated SQL from BI tools sometimes needs more.
+
+**Size.** The lab program `limits` parses `SELECT * FROM t WHERE id IN (0, 1, 2, ...)` with ever longer lists, the
+shape of query an ORM produces when it sends every ID it has. Best of five runs, release build, on this course's
+two-core cloud VM:
+
+| IN-list items | SQL size | Parse | Parse and bind | Optimize |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 4.9 KB | 0.41 ms | 0.83 ms | 1.34 ms |
+| 10,000 | 59 KB | 4.55 ms | 8.71 ms | 13.53 ms |
+| 100,000 | 689 KB | 53.22 ms | 104.63 ms | 154.29 ms |
+
+Everything grows linearly, which is the good news. Parsing is about half of parse-and-bind and roughly a fifth of
+the front end's total time (53 ms of 259 ms). A parser is rarely the bottleneck, but 100,000 items cost a quarter of
+a second before a single row is read; that's a reason to send large ID lists as a table or a parameter array.
+
+**Backtracking.** A PEG parser tries alternatives in order and backtracks when one fails. Without memoization that
+can go exponential. In its parser announcement, DuckDB reports that its experimental PEG parser in v1.5 took 5.3 s
+to reject 18 unmatched opening parentheses and 10.6 s for 19, doubling with each one. *Packrat* parsing, which caches
+each rule's result at each token position, brought 19 parentheses down to 1 ms, at the cost of extra memory while
+parsing.
+
+**Generated or hand-written.** A generator such as Bison or ANTLR checks the grammar for you: an ambiguity like
+"unary minus vs. `^`" shows up as a conflict when you build it, and the precedence is declared once, in one place.
+The cost is that every extension is a grammar change, error messages are hard to make friendly, and (as DuckDB found)
+an extensible dialect is hard to build on LALR(1). A hand-written parser gives full control over errors, recovery and
+dialect switches, and is easy to extend. The cost is that nothing checks it: precedence lives in tables and in calls
+spread across thousands of lines, and a mismatch like the `- x ^ 2` one survives until someone compares the trees.
+
+## In Rust
+
+All four programs live in `lab/crates/m04-frontend/examples/`. The token dump at the top of this article is
+`tokens.rs`:
+
+```rust title="tokens.rs"
+use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+
+fn main() {
+    let sql = "SELECT o.id, \"Total\" * 1.5 AS amt -- note\nFROM orders o WHERE o.ts >= '2026-01-01'";
+    let tokens = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize_with_location()
+        .expect("lex");
+    for t in tokens {
+        // Spaces and newlines are dropped; comments are kept so tools can see them.
+        if let Token::Whitespace(w) = &t.token
+            && w.to_string().trim().is_empty()
+        {
+            continue;
+        }
+        println!("{:>5}  {:?}", format!("{}:{}", t.span.start.line, t.span.start.column), t.token);
+    }
+}
+```
+
+The lab's parse trees come from `precedence.rs`, which parses each expression in three dialects and prints the
+tree as an S-expression. The heart of it is a short recursive function over sqlparser's `Expr`:
+
+```rust title="precedence.rs (excerpt)"
+fn sexpr(e: &Expr) -> String {
+    match e {
+        // `^` prints the same in every dialect, so name what it actually became.
+        Expr::BinaryOp { left, op: BinaryOperator::BitwiseXor, right } => {
+            format!("(xor {} {})", sexpr(left), sexpr(right))
+        }
+        Expr::BinaryOp { left, op: BinaryOperator::PGExp, right } => {
+            format!("(power {} {})", sexpr(left), sexpr(right))
+        }
+        Expr::BinaryOp { left, op, right } => format!("({op} {} {})", sexpr(left), sexpr(right)),
+        Expr::UnaryOp { op, expr } => format!("({op}{})", sexpr(expr)),
+        Expr::Nested(inner) => sexpr(inner), // explicit parentheses leave no trace
+        other => other.to_string(),
+    }
+}
+
+fn parse(dialect: &dyn Dialect, sql: &str) -> String {
+    match Parser::new(dialect).try_with_sql(sql).and_then(|mut p| p.parse_expr()) {
+        Ok(expr) => sexpr(&expr),
+        Err(e) => format!("error: {e}"),
+    }
+}
+```
+
+Run them from the `lab` directory:
+
+```sh
+cargo run -p m04-frontend --example tokens
+cargo run -p m04-frontend --example precedence
+cargo run -p m04-frontend --example dialects
+cargo run --release -p m04-frontend --example limits
+```
 
 ## Check yourself
 
 <details>
-<summary>1. Why must a SQL lexer match multi-character operators like <code>&lt;=</code> and <code>!=</code> before single-character ones?</summary>
-If the lexer emitted <code>&lt;</code> immediately upon seeing the first character, <code>a &lt;= b</code> would tokenize as <code>&lt;</code> followed by <code>=</code>, causing a syntax error in the parser. Maximal-munch (longest match first) ensures multi-character operators stay intact.
+<summary>The lexer tagged <code>id</code> as a keyword. Why isn't that an error, and who decides what it really is?</summary>
+
+Keywords and identifiers have the same lexical shape, so the lexer can only say "this word is also a keyword". The
+parser decides from position: after `o.` only a name can appear, so `id` is a column name there.
 </details>
 
 <details>
-<summary>2. How does <code>x = 1 OR y = 2 AND z = 3</code> parse under standard SQL operator precedence?</summary>
-Because <code>=</code> binds tighter than <code>AND</code>, and <code>AND</code> binds tighter than <code>OR</code>, it parses as <code>(x = 1) OR ((y = 2) AND (z = 3))</code>—not left-to-right.
+<summary>Why does PostgreSQL return 64 for <code>2 ^ 3 ^ 2</code> while DataFusion's default returns 3?</summary>
+
+In PostgreSQL `^` is power and left-associative, so `(2 ^ 3) ^ 2 = 64`. DataFusion's default Generic dialect maps
+`^` to bitwise XOR, so `(2 XOR 3) XOR 2 = 3`. The token is the same; the operator it becomes is not.
 </details>
 
 <details>
-<summary>3. In a Pratt (precedence-climbing) parser, how do you control left vs. right associativity?</summary>
-By comparing the left and right binding powers <code>(l_bp, r_bp)</code>. Setting <code>r_bp = l_bp + 1</code> forces left-associativity (the recursive right-hand parse stops when it sees an equal-precedence operator), whereas <code>r_bp = l_bp</code> yields right-associativity.
+<summary>In a precedence-climbing parser, what single comparison makes operators left-associative?</summary>
+
+Stopping when the next operator's power is less than *or equal to* the current minimum. An operator of the same
+power ends the inner call, so the outer loop takes it, which groups `a - b - c` as `(a - b) - c`.
 </details>
 
 <details>
-<summary>4. Why do SQL parsers distinguish reserved keywords from non-reserved (contextual) keywords?</summary>
-SQL standards define hundreds of keywords (such as <code>status</code>, <code>type</code>, <code>data</code>, or <code>key</code>) that appear in real schemas as column names. Treating only core structural keywords as strictly reserved lets queries like <code>SELECT type FROM events</code> parse without mandatory quoting.
+<summary>Why can PostgreSQL accept <code>SELECT 1 user</code> but not <code>SELECT 1 year</code>, when user is reserved and year is not?</summary>
+
+Whether a keyword can follow an expression as a bare label depends on the grammar, not on its category. `year` can
+already follow an expression (as in `INTERVAL '1' YEAR`), so one token of look-ahead can't tell the two uses apart.
+Nothing in the grammar follows an expression with `user`, so it's safe there.
 </details>
 
 <details>
-<summary>5. What does a parser NOT know even after successfully producing a valid AST?</summary>
-A parser has no catalog access: it does not know whether referenced tables or columns exist, whether a column name is ambiguous across a join, what data types each expression has, or whether an aggregate appears illegally inside a <code>WHERE</code> clause.
+<summary>A BI tool generates queries nested 60 levels deep and DataFusion rejects them. What happened, and what are your options?</summary>
+
+sqlparser's recursion counter ran out: the default limit of 50 allows about 47 levels. Raise
+`datafusion.sql_parser.recursion_limit`, keeping in mind that the limit exists to protect the thread's stack, so
+run deeply nested queries on threads with enough stack.
 </details>
 
 ## Further reading
 
-- Vaughan Pratt, *Top Down Operator Precedence* (POPL 1973) — the foundational paper behind Pratt / precedence-climbing expression parsing.
-- Aleksey Kladov (*matklad*), *Simple but Powerful Pratt Parsing* — crisp modern walkthrough of binding-power parsing in Rust.
-- `apache/datafusion-sqlparser-rs` — production multi-dialect recursive-descent + Pratt SQL parser used by Apache DataFusion and other Rust query engines.
+- PostgreSQL documentation, [Lexical structure](https://www.postgresql.org/docs/current/sql-syntax-lexical.html),
+  including the operator precedence table, and [SQL key words](https://www.postgresql.org/docs/current/sql-keywords-appendix.html).
+- PostgreSQL source, [`gram.y`](https://github.com/postgres/postgres/blob/master/src/backend/parser/gram.y) and
+  [`scan.l`](https://github.com/postgres/postgres/blob/master/src/backend/parser/scan.l).
+- [sqlparser-rs](https://github.com/apache/datafusion-sqlparser-rs): see `src/parser/mod.rs` for `parse_subexpr` and
+  `src/dialect/postgresql.rs` for the PostgreSQL binding powers.
+- DuckDB, [DuckDB v2.0: Your Database Deserves a Better Parser](https://duckdb.org/2026/08/20/duckdb-20-peg-parser.html).
+- Aleksey Kladov, [Simple but Powerful Pratt Parsing](https://matklad.github.io/2020/04/13/simple-but-powerful-pratt-parsing.html).
+- [pglast](https://github.com/lelit/pglast), PostgreSQL's own parser as a Python library.

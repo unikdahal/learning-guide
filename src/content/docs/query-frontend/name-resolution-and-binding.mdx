@@ -9,133 +9,262 @@ sidebar:
   order: 3
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import NameBindingLab from '@components/visuals/frontend/NameBindingLab.astro';
+import ScopeLab from '@components/visuals/frontend/ScopeLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="04" slug="name-resolution-and-binding" minutes={13} lab="m04-frontend/src/lib.rs" />
+<ArticleMeta module="04" slug="name-resolution-and-binding" minutes={16} lab="m04-frontend/examples/binding.rs" />
 
-Once the parser hands over an AST, every table and column in the query is still just an untyped string (`id`, `orders`, `c.name`). The **binder** (also called the semantic analyzer or name resolver) bridges syntax and catalog metadata: it resolves every identifier to an exact `(relation_id, column_index, data_type)`—or rejects the query with a precise error before a single row is read.
+A query is full of names: tables, aliases, columns, select-list labels, CTEs. The
+[syntax tree](../the-ast-is-not-a-plan/) keeps them as strings. **Binding** is the step that replaces each string with a
+reference to the thing it names, a specific column of a specific input, and rejects the query if a name matches
+nothing or matches two things. It sounds like a dictionary lookup. In practice it is a lookup through nested scopes
+with rules that differ by clause, and the rules differ between engines in ways that change query results without
+any error.
 
 ## The question
 
-How does a SQL binder construct lexical scopes across `FROM`, joins, aliases, and nested subqueries, and how does it distinguish local columns from correlated outer references?
+How does an engine decide what each name in a query refers to, and where do those rules surprise people?
 
-## The lexical scope stack
+## What binding produces
 
-A binder does not look up column names in a flat global map. Instead, it maintains a **stack of lexical scopes** mirroring the nesting of `SELECT` blocks:
-
-- **Depth 0 (innermost `FROM` scope)**: contains all relations visible in the current `FROM` clause—base tables, CTEs, views, and derived subqueries—keyed by their exposed **alias** (or table name if unaliased).
-- **Depth 1, 2, ... (enclosing outer scopes)**: pushed whenever the binder enters a scalar, `EXISTS`, `IN`, or `LATERAL` subquery.
-
-When the binder sees a column reference `col` or `qual.col`, it walks the scope stack from **Depth 0 outward**:
-
-1. **Within a single scope**: check every visible relation (or only the relation matching `qual` if qualified).
-   - `0 matches` → step up to Depth `d + 1` (the enclosing outer query).
-   - `1 match` → bind! If `d == 0`, emit a normal local column reference (`Column(rel, idx)`). If `d > 0`, emit a **correlated outer reference** (`OuterRef(depth=d, rel, idx)`) and mark the subquery as correlated.
-   - `≥ 2 matches` → **immediately fail with `Ambiguous column`**—do not silently pick the first table.
-2. **If no enclosing scope matches**: fail with `Unknown column`.
-
-## Four subtle SQL binding rules that trip up naive binders
-
-| Rule | Example | What SQL requires |
-| --- | --- | --- |
-| **Alias hides original table name** | `SELECT orders.amount FROM orders AS o` | **Error!** Once `orders` is aliased as `o`, only `o` is exposed in that scope. |
-| **Ambiguity across joins** | `SELECT id FROM orders JOIN customers ON ...` | **Error!** Both relations have `id`; caller must qualify (`orders.id`). |
-| **`USING (id)` coalesces duplicates** | `SELECT id FROM orders JOIN customers USING (id)` | **Valid!** `USING` merges the two `id` columns into one unqualified output column (`COALESCE(orders.id, customers.id)` for outer joins). |
-| **Inner shadows outer (no ambiguity across depths)** | `SELECT 1 FROM orders WHERE EXISTS (SELECT id FROM items)` | **Valid!** Depth 0 (`items.id`) wins without checking Depth 1 (`orders.id`), even though both tables have `id`. |
-
-<Aside type="caution" title="The silent correlation bug in real SQL">
-Suppose `orders` has a column `status`, and `items` does **not**. In `SELECT * FROM orders WHERE id IN (SELECT status FROM items)`, you might expect an `Unknown column items.status` error—but under SQL's scope-walk rule, the binder fails to find `status` in `items` (Depth 0), walks up to `orders` (Depth 1), and silently binds `orders.status` as a correlated outer reference! That is why production SQL style guides insist on qualifying every column inside subqueries.
-</Aside>
-
-## Interactive lab: Lexical scope chain & correlated name binder
-
-Toggle between unqualified resolution, join ambiguity, alias shadowing, and correlated subquery binding to trace the exact scope stack and binder decision.
-
-<NameBindingLab />
-
-## `LATERAL` joins and derived-table isolation
-
-Ordinarily, siblings inside the same `FROM` clause **cannot** see each other's columns:
+PostgreSQL shows the end result clearly. For this correlated query:
 
 ```sql
--- Invalid without LATERAL: derived table d cannot reference outer sibling c
-SELECT c.name, d.cnt
-FROM customers c, (SELECT COUNT(*) AS cnt FROM orders o WHERE o.cust_id = c.id) d;
+SELECT name FROM customers c
+WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)
 ```
 
-Adding the `LATERAL` keyword tells the binder to expose **all preceding `FROM` items to the left** as an enclosing outer scope when binding the right-hand subquery—turning a regular join into a correlated dependent join (`Apply`).
+its analyzed tree (printed with `debug_print_parse`) contains two column references inside the subquery:
 
-## Minimal scope-stack binder in Rust
-
-In `lab/crates/m04-frontend/src/lib.rs`, a lexical scope binder models this exact inner-to-outer search and distinguishes local vs. correlated bindings:
-
-```rust
-pub fn resolve_column(
-    scopes: &[Vec<(&str, Vec<&str>)>],
-    qualifier: Option<&str>,
-    col: &str,
-) -> Result<BoundColumn, String> {
-    for (depth, scope) in scopes.iter().enumerate() {
-        let mut hits = Vec::new();
-        for (alias, cols) in scope {
-            if qualifier.is_none_or(|q| q == *alias) {
-                if let Some(idx) = cols.iter().position(|c| *c == col) {
-                    hits.push((*alias, idx));
-                }
-            }
-        }
-        match hits.len() {
-            0 => continue,
-            1 => return Ok(BoundColumn { depth, alias: hits[0].0.into(), index: hits[0].1 }),
-            _ => return Err(format!("ambiguous column '{col}'")),
-        }
-    }
-    Err(format!("unknown column '{col}'"))
-}
+```text
+o.customer_id  ->  VAR :varno 1 :varattno 2 :varlevelsup 0
+c.id           ->  VAR :varno 1 :varattno 1 :varlevelsup 1
 ```
+
+A bound column is three numbers. `varno` is the position of the table in a query's list of inputs (its *range
+table*). `varattno` is the column's position in that table. `varlevelsup` says *which query*: 0 means the query this
+expression is in, 1 means the query that encloses it. Both references say "table 1", but one level apart, so they
+mean different tables. No names are left, and the meaning no longer depends on spelling.
+
+DataFusion's bound plan for the same query says the same thing in its own notation (output of the lab program
+`binding`):
+
+```text
+Projection: c.name
+  Filter: EXISTS (<subquery>)
+    Subquery:
+      Projection: Int64(1)
+        Filter: o.customer_id = outer_ref(c.id)
+          SubqueryAlias: o
+            TableScan: orders
+    SubqueryAlias: c
+      TableScan: customers
+```
+
+Columns are qualified by the input they come from (`o.customer_id`), and a reference that reaches out of the
+subquery is marked as an outer reference, `outer_ref(c.id)`.
+
+## Scopes
+
+A binder resolves names in **scopes**, much like a compiler resolving variables in nested blocks.
+
+**The FROM scope.** Each query level has one. It holds every input listed in `FROM` and `JOIN`, each under one name:
+its alias if it has one, otherwise the table's name. An alias *hides* the table's name, so after `FROM orders AS o`
+the qualifier `orders.amount` no longer works. An unqualified column name is looked up across all inputs of the
+scope. A qualified name, `o.amount`, looks only in the input called `o`.
+
+**Nesting.** A subquery opens a new FROM scope whose parent is the enclosing query's. A name not found in the inner
+scope is looked up in the parent, then the grandparent. If it's found outside, the reference becomes an outer
+reference and the subquery is now *correlated*: its result depends on the current row of the outer query.
+
+**The select list.** Output names, the `AS` labels, form a separate namespace that is not part of the FROM scope.
+Which clauses can see it is the part engines disagree on. The standard rule follows evaluation order: `WHERE`,
+`GROUP BY` and `HAVING` run before the select list is computed, so they see only input columns. `ORDER BY` runs
+after, so it can see output names.
+
+**Ambiguity.** If a name matches in two inputs *of the same scope*, the binder must refuse. Choosing one would make
+the meaning depend on the order of the `FROM` list. A match in an inner scope, however, simply hides a match
+further out; that is not an error.
+
+**Tables have scopes too.** An unqualified table name is resolved against a search path. In PostgreSQL that is the
+`search_path` setting (by default the user's own schema, then `public`), with the system catalog `pg_catalog`
+searched first. In DataFusion it is the default catalog and schema, `datafusion.public`. A CTE defined with `WITH`
+shadows a catalog table of the same name for the rest of the query.
+
+**Spelling.** Before any lookup, unquoted names are normalized. PostgreSQL folds them to lower case (the SQL
+standard says upper case; PostgreSQL deliberately differs). DataFusion folds to lower case too, controlled by
+`datafusion.sql_parser.enable_ident_normalization`. Quoted names are used exactly as written.
+
+## Worked example: eight names, four engines
+
+The lab runs the same queries on PostgreSQL 16.15, DuckDB 2.0.1, SQLite 3.53.1 and DataFusion 55.2. Table `t` holds
+`(x, y)` = `(1,10), (2,20), (3,30), (4,40)`; `customers(id, name)` holds Asha and Bo; `orders(order_id,
+customer_id, amount)` holds three orders. The scope chain shows the order in which PostgreSQL's rules search, and
+where the highlighted name binds.
+
+<ScopeLab />
+
+Two of these deserve a closer look.
+
+**`ORDER BY x` versus `ORDER BY x + 0`.** Both queries select `-x AS x`, so the name `x` exists twice: as the input
+column and as the output label. PostgreSQL's documentation states the rule precisely: in `ORDER BY`, a bare name that
+matches an output column means the output column, but names appearing *inside an expression* are always taken as
+input columns. So `ORDER BY x` sorts by `-x` (giving -4, -3, -2, -1) while `ORDER BY x + 0` sorts by the original `x`
+(giving -1, -2, -3, -4). Adding `+ 0` reverses the result. DuckDB and SQLite follow the same rule. DataFusion
+resolves the `x` inside the expression to the output label, so both of its orderings come out -4 to -1.
+
+The rule is a compromise between two versions of the standard. SQL-92 allowed only output names and positions in
+`ORDER BY`; SQL:1999 allowed arbitrary expressions over the input. PostgreSQL accepts both and uses the
+"stand-alone name means output column" rule to decide between them. GROUP BY gets the mirror-image rule: there an
+input column wins over an output name, which is why `SELECT x % 2 AS x ... GROUP BY x` makes four groups in every
+engine, not two.
+
+**The typo that becomes a correlation.** The subquery in
+
+```sql
+SELECT name FROM customers WHERE id IN (SELECT id FROM orders WHERE amount > 20)
+```
+
+was meant to select `customer_id`. `orders` has no `id`, so instead of raising an error, the binder walks out to the
+enclosing scope, finds `customers.id`, and binds an outer reference. The subquery now returns the *current
+customer's own id* for every order over 20, so `id IN (...)` is true for every customer that has a qualifying order
+anywhere. Since one exists, PostgreSQL, DuckDB and SQLite all return both customers, Asha and Bo, where the intended
+answer was Asha alone. DataFusion binds the name the same way, `outer_ref(customers.id)`, and then fails at execution
+because it can't run that shape of correlated `IN`, which in this case is the more helpful outcome.
+
+This is correct SQL behavior: outer references are how correlated subqueries work. It is also one of the classic
+silent bugs, because the query looks uncorrelated. Qualifying every column inside a subquery (`o.id`) turns it into
+an error.
 
 ## In real engines
 
-SQL's lexical scoping rules are full of historical quirks (`HAVING` sees `GROUP BY` keys; `ORDER BY` sees both `FROM` columns *and* `SELECT` aliases; `WHERE` sees *neither* `SELECT` aliases nor aggregates), and every engine handles edge cases slightly differently:
+**PostgreSQL** builds a `ParseState` for each query level during parse analysis. It holds the range table and the
+*namespace*, the list of inputs whose columns are visible. Each `ParseState` points to its parent's. An unqualified
+column goes through `colNameToVar` in `parse_relation.c`, which searches the current level and then each parent, and
+records how many levels it climbed as `varlevelsup`. Select-list names are resolved separately, in the code for
+`ORDER BY` and `GROUP BY` clauses, which is where the two rules above are implemented.
 
-- **PostgreSQL vs. DuckDB / ClickHouse on `SELECT` alias visibility**: Strict ANSI SQL and PostgreSQL reject `SELECT price * 1.1 AS gross FROM orders WHERE gross > 100` because `WHERE` binds *before* `SELECT`. DuckDB and ClickHouse intentionally relax this rule (lateral column aliases), rewriting `gross` in `WHERE`/`GROUP BY` by substituting its `SELECT` expression during binding.
-- **DataFusion `DFSchema` qualified lookup**: Every field in a `DFSchema` stores `(Option<TableReference>, Arc<Field>)`. When binding an unqualified identifier `id`, DataFusion checks all fields in scope—returning a clean `AmbiguousReference` error if `orders.id` and `customers.id` both match, while allowing `USING (id)` to coalesce the two columns into a single unambiguous output field.
-- **Correlated outer-scope lookup**: When an identifier inside a subquery (`WHERE e.dept_id = d.id`) is not found in the inner `FROM` scope, the binder walks **up the parent scope chain** and wraps the resolved column in `Expr::OuterReferenceColumn(data_type, col)` so the decorrelator can spot correlated references immediately!
+**DataFusion** keeps the schema of each enclosing query on a stack (`outer_queries_schemas_stack` in the
+`PlannerContext`) while `SqlToRel` plans a subquery. Lookups go to the current input's `DFSchema` first; a name found
+in an outer schema becomes `Expr::OuterReferenceColumn`, printed as `outer_ref(...)`. Two matches in one schema raise
+`SchemaError::AmbiguousReference`. The error messages are a strength: a missing column lists the valid fields, and a
+case mismatch suggests the right name.
+
+**Spark** resolves names in its Analyzer, mainly the `ResolveReferences` rule, and is case-insensitive by default
+(`spark.sql.caseSensitive` is `false`). Since Spark 3.4 it also supports *lateral column aliases*: a select item can
+use an alias defined earlier in the same select list. Spark's name-resolution reference documents the precedence:
+a real column wins over a lateral alias, and a lateral alias wins over an outer reference.
+
+**DuckDB** is the most permissive of the four, by design. Its "friendly SQL" lets `WHERE`, `GROUP BY` and `HAVING`
+fall back to select-list aliases, and lets later select items use earlier aliases. The lab shows both the
+convenience (`WHERE z > 20` works) and the safety rule that comes with it: when the input has a real column of that
+name, the column wins (`WHERE y > 15` used `t.y`, not the alias). SQLite also accepts aliases in `WHERE`, but not
+later in the same select list: `SELECT x * 10 AS z, z + 1 FROM t` fails with `no such column: z`.
 
 ## Costs and trade-offs
 
-- **Case sensitivity**: ANSI SQL folds unquoted identifiers to `UPPERCASE`, PostgreSQL and DataFusion fold unquoted identifiers to `lowercase`, and quoted identifiers (`"UserId"`) preserve exact case. Mixing Parquet files written with CamelCase column names (`userId`) against unquoted SQL (`SELECT userid`) is one of the most frequent real-world binding failures.
+**Convenience against stability.** Alias fallback makes queries shorter, but it makes their meaning depend on the
+schema. Suppose a DuckDB query says `SELECT price * qty AS total FROM sales WHERE total > 100`. Today `total` is the
+alias. If someone later adds a column called `total` to `sales`, the same query silently switches to filtering on
+that column, because a real column wins. The standard's stricter rule has no such failure mode: the query either
+binds against the input or fails.
+
+**Case-insensitive matching.** Case-insensitive engines (DuckDB, SQLite, Spark by default) are friendlier to type
+in, but they have to decide what to do when a file contains both `userId` and `userid`. Spark reports an ambiguous
+reference. A case-sensitive engine (PostgreSQL with quoted names, DataFusion) can tell them apart, at the price of
+`"X"` and `x` being different names.
+
+**Outer references cost later.** Binding a correlated reference is easy; executing it is not. A correlated subquery
+naively runs once per outer row, which is why optimizers spend so much effort on
+[decorrelation](../decorrelating-subqueries/). DataFusion's failure on the typo query is a decorrelation gap showing
+through: binding succeeded, but no rule could turn that shape into a join.
+
+**Binding is cheap per name.** A lookup is a search in a list or hash map of columns, so binding time is rarely
+visible. The expensive part of binding is fetching table definitions in the first place, which the
+[catalog article](../the-catalog/) measures.
+
+<Aside type="tip" title="Habits that make binding boring">
+Qualify every column in queries that join or nest: `o.customer_id`, not `customer_id`. Give select-list aliases
+names that no input column has. And never rely on `ORDER BY` choosing between an alias and a column of the same
+name.
+</Aside>
+
+## In Rust
+
+`binding.rs` asks DataFusion the same scoping questions the lab asks of the other engines, then prints a bound plan
+with an outer reference:
+
+```rust title="binding.rs (excerpt)"
+async fn run(ctx: &SessionContext, sql: &str) {
+    println!("\n-- {sql}");
+    let out = match ctx.sql(sql).await {
+        Err(e) => format!("plan error: {}", e.strip_backtrace()), // binding failed
+        Ok(df) => match df.collect().await {
+            Ok(batches) => pretty_format_batches(&batches).unwrap().to_string(),
+            Err(e) => format!("execution error: {}", e.strip_backtrace()),
+        },
+    };
+    println!("   {}", out.replace('\n', "\n   "));
+}
+
+// inside main:
+run(&ctx, "SELECT -x AS x FROM t ORDER BY x").await;
+run(&ctx, "SELECT -x AS x FROM t ORDER BY x + 0").await;
+// The typo trap: `orders` has no `id`, so the inner `id` silently binds to the outer query.
+run(&ctx, "SELECT name FROM customers WHERE id IN (SELECT id FROM orders WHERE amount > 20)").await;
+```
+
+Notice where each failure surfaces: an unknown or ambiguous name fails in `ctx.sql`, during binding, while the typo
+query binds successfully and fails only when executed. Run it with:
+
+```sh
+cargo run -p m04-frontend --example binding
+```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does <code>SELECT orders.amount FROM orders AS o</code> fail during binding even though the table is named <code>orders</code>?</summary>
-In SQL's lexical scoping rules, assigning a table alias <code>AS o</code> replaces the table's exposed name in that <code>FROM</code> scope. The original table name <code>orders</code> is hidden so self-joins like <code>FROM employees e1 JOIN employees e2</code> stay unambiguous.
+<summary>In PostgreSQL's analyzed tree, two columns are both <code>varno 1</code>. How can they refer to different tables?</summary>
+
+`varno` is a position in one query level's range table. `varlevelsup` says which level: 0 is the current query, 1 the
+enclosing one. Table 1 of the subquery and table 1 of the outer query are different tables.
 </details>
 
 <details>
-<summary>2. How does the binder decide whether a column inside a subquery is local or correlated?</summary>
-It searches the innermost scope (Depth 0) first. If found at Depth 0, it is a local column reference. If not found at Depth 0, the binder walks up enclosing scopes (Depth 1, 2, ...); a match at Depth <code>&gt; 0</code> produces a correlated outer reference.
+<summary>Why does <code>SELECT -x AS x FROM t ORDER BY x + 0</code> sort in the opposite order to <code>ORDER BY x</code> in PostgreSQL?</summary>
+
+A bare name in `ORDER BY` prefers the output column (`-x`), but a name inside an expression is always an input
+column (the original `x`). Sorting by `x` ascending is the reverse of sorting by `-x` ascending.
 </details>
 
 <details>
-<summary>3. If both an outer table and an inner subquery table have a column named <code>id</code>, is an unqualified <code>id</code> inside the subquery ambiguous?</summary>
-No. Ambiguity only occurs when two relations at the <strong>same</strong> scope depth match. An inner scope always shadows outer scopes, so unqualified <code>id</code> binds to the inner table.
+<summary>The typo query returned every customer instead of an error. Explain exactly how.</summary>
+
+`orders` has no `id`, so the binder found `id` in the enclosing scope, `customers.id`. The subquery then returns the
+current customer's id once per qualifying order, so `id IN (...)` is true for every customer as long as any order
+qualifies.
 </details>
 
 <details>
-<summary>4. Why can <code>SELECT id FROM a JOIN b USING (id)</code> bind unqualified <code>id</code> when <code>ON a.id = b.id</code> fails?</summary>
-<code>JOIN ... ON</code> preserves both <code>a.id</code> and <code>b.id</code> as separate columns in the join's output scope, making unqualified <code>id</code> ambiguous. <code>USING (id)</code> explicitly coalesces the join key into a single exposed column in the output scope.
+<summary>Why must a binder reject an ambiguous name instead of picking the first match?</summary>
+
+The first match depends on the order of the `FROM` list, which carries no meaning in SQL. Picking one would let a
+harmless reordering of joins change which column the query uses.
 </details>
 
 <details>
-<summary>5. What does the <code>LATERAL</code> keyword change in the binder's scope stack?</summary>
-Normally, sibling items in a <code>FROM</code> clause are isolated from each other. <code>LATERAL</code> pushes the relations listed to the left of the subquery onto the subquery's outer scope stack, allowing correlated references to sibling tables.
+<summary>Name one risk that DuckDB's alias fallback in WHERE introduces and the standard rule avoids.</summary>
+
+Schema changes can change meaning silently: if a column with the alias's name is added to the input later, the
+`WHERE` clause starts using the column instead of the alias, with no error.
 </details>
 
 ## Further reading
 
-- ISO/IEC 9075 (SQL Standard), *Foundation — Scope of Correlation Names and Column References* — formal rules for alias hiding and correlated scopes.
-- DuckDB Binder (`src/planner/binder.cpp` & `bind_context.cpp`) — clean C++ implementation of `BindContext`, `USING` column coalescing, and correlated column tracking.
-- PostgreSQL `src/backend/parser/parse_relation.c` — how `ParseState` chains outer `p_parent_parse_state` scopes and computes `varlevelsup`.
+- PostgreSQL documentation, [SELECT](https://www.postgresql.org/docs/current/sql-select.html), especially the
+  `GROUP BY` and `ORDER BY` sections and the compatibility notes on SQL-92 and SQL:1999.
+- PostgreSQL source, [`parse_relation.c`](https://github.com/postgres/postgres/blob/master/src/backend/parser/parse_relation.c)
+  (`colNameToVar`) and [`parse_clause.c`](https://github.com/postgres/postgres/blob/master/src/backend/parser/parse_clause.c)
+  (`ORDER BY` and `GROUP BY` name rules).
+- Apache Spark, [Name Resolution](https://spark.apache.org/docs/4.1.0/sql-ref-name-resolution.html).
+- DuckDB, [Friendly SQL](https://duckdb.org/docs/current/sql/dialect/friendly_sql.html).

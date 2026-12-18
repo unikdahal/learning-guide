@@ -3,8 +3,6 @@ import assert from 'node:assert/strict';
 import { encodeFixture } from '../../src/components/visuals/representation/dremel-levels-model.mjs';
 import { transferModel } from '../../src/components/visuals/representation/arrow-flight-model.mjs';
 import { zeroCopyTrace } from '../../src/components/visuals/representation/zero-copy-model.mjs';
-import { parseExprToSExpr } from '../../src/components/visuals/frontend/sql-parser-model.mjs';
-import { coerceTypes } from '../../src/components/visuals/frontend/type-coercion-model.mjs';
 import { transformSchema } from '../../src/components/visuals/frontend/logical-plan-schema-model.mjs';
 import { evaluateSubquery } from '../../src/components/visuals/frontend/subquery-rep-model.mjs';
 
@@ -25,16 +23,6 @@ test('Arrow Flight outperforms row-oriented JDBC significantly', () => {
 test('zero-copy holds only when uncompressed, mmap, aligned, and in-process', () => {
   assert.equal(zeroCopyTrace({ compressed: false, useMmap: true, aligned: true, crossProcess: false }).trulyZeroCopy, true);
   assert.equal(zeroCopyTrace({ compressed: true, useMmap: true, aligned: true, crossProcess: false }).trulyZeroCopy, false);
-});
-
-test('SQL parser respects multiplication and AND precedence', () => {
-  assert.equal(parseExprToSExpr('a + b * c').sExpr, '(+ a (* b c))');
-  assert.equal(parseExprToSExpr('x = 1 OR y = 2 AND z = 3').sExpr, '(OR (= x 1) (AND (= y 2) (= z 3)))');
-});
-
-test('type coercion flags INT64 + FLOAT64 precision loss', () => {
-  const r = coerceTypes('INT64', '=', 'FLOAT64');
-  assert.ok(r.hazard && r.hazard.includes('53 bits'));
 });
 
 test('LEFT JOIN flips right columns to nullable and Aggregate replaces input schema', () => {
