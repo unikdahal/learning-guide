@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import MorselParallelismLab from '@components/visuals/execution/MorselParallelismLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import MorselVsExchangeSvgLab from '@components/visuals/execution/MorselVsExchangeSvgLab.astro';
 
 <ArticleMeta module="05" slug="morsel-driven-parallelism" minutes={14} lab="m05-execution/src/lib.rs" />
 
@@ -38,6 +39,60 @@ Adjust worker thread count and skew factor on a heavy morsel to compare worst-ca
 <Aside type="tip" title="Morsels vs. vectors: don't confuse the two!">
 A **morsel** (~100,000 rows) is the unit of **parallel work distribution** across threads. Inside a worker thread, that morsel is processed one **vector** (~2,048 rows) at a time so data stays inside L1/L2 cache. One morsel = ~50 consecutive vectors processed by the same core.
 </Aside>
+
+## Worked example
+
+Suppose an 8-core machine runs a parallel scan + hash-join probe over **80M rows** where partition 0 has a **4x data skew** (e.g., a hot `customer_id` or `NULL` key):
+
+- **Static Exchange (8 fixed hash partitions)**: Partition 0 receives `4 / (7 + 4) = 36.4%` of all rows (~29.1M rows), while cores 1–7 each receive only `9.1%` (~7.3M rows). Cores 1–7 finish in ~91 ms and sit **completely idle** for the remaining 273 ms waiting on Core 0! Total wall-clock time is **364 ms** with **65% wasted CPU capacity**.
+- **Morsel-driven parallelism (100K-row morsels)**: The 80M rows are split into **800 morsels**. Each of the 8 worker threads runs the entire pipeline on its own core, pulling the next available morsel from a NUMA-local work queue whenever it finishes. Even if some morsels take 3x longer due to skewed filter/join selectivity, fast cores simply steal more morsels. All 8 cores finish within ~2 ms of each other at **~132 ms**—a **2.75x speedup** with under 5% idle time.
+
+<MorselVsExchangeSvgLab />
+
+## In real engines
+
+- **HyPer** introduced morsel-driven parallelism (Leis et al., SIGMOD 2014) with **~100,000-tuple morsels**, NUMA-aware thread pinning, and lock-free/atomic work stealing so 32–128 core servers scale linearly without inserting `Exchange` operators into the plan.
+- **DuckDB** adopted morsel-driven execution as its core scheduler: pipelines spawn `PipelineTask`s over **row-group morsels** (~122,880 rows, matching DuckDB's storage row-group size), executing 2,048-row vectors inside each morsel with thread-local sink states (`LocalSinkState`) merged only at pipeline completion.
+- **Umbra** extends morsel-driven execution with fine-grained cooperative task stealing and NUMA-local hash table partitions so even skewed parallel aggregations avoid cross-socket cache-line bouncing.
+- **ClickHouse** uses a morsel-like dynamic mark-range scheduler (`ReadFromMergeTree` pulling ranges of 8,192-row granules from a shared pool) so fast threads automatically pick up extra granules when another thread hits a dense or compressed granule.
+
+## Costs and trade-offs
+
+| Aspect | Morsel-Driven Parallelism | Static Partitioned Execution |
+| :--- | :--- | :--- |
+| **Skew resilience** | Excellent—idle cores steal remaining morsels dynamically. | Poor—a single hot partition stalls the entire stage. |
+| **Plan simplicity** | No `Exchange` operators cluttering the plan tree; parallelism is orthogonal to operators. | Requires explicit `Exchange` / `Repartition` nodes and partition-count tuning. |
+| **NUMA locality** | Strong when morsels are queued per NUMA node with local-first stealing. | Requires careful partition-to-core pinning. |
+| **Distributed clusters** | Single-node shared-memory only (must still use network shuffles across machines). | Generalizes directly to multi-node distributed clusters (Spark, Trino). |
+
+## In Rust
+
+A lock-free morsel dispatcher uses a single `AtomicUsize` cursor so worker threads grab fixed-size morsels with near-zero contention:
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub struct MorselDispatcher {
+    cursor: AtomicUsize,
+    total_rows: usize,
+    morsel_size: usize,
+}
+
+impl MorselDispatcher {
+    pub fn new(total_rows: usize, morsel_size: usize) -> Self {
+        Self { cursor: AtomicUsize::new(0), total_rows, morsel_size }
+    }
+
+    pub fn next_morsel(&self) -> Option<(usize, usize)> {
+        let start = self.cursor.fetch_add(self.morsel_size, Ordering::Relaxed);
+        if start >= self.total_rows {
+            return None;
+        }
+        let end = (start + self.morsel_size).min(self.total_rows);
+        Some((start, end))
+    }
+}
+```
 
 ## Check yourself
 

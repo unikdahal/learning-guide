@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import RustVectorEngineLab from '@components/visuals/execution/RustVectorEngineLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import LateMatFusionSvgLab from '@components/visuals/execution/LateMatFusionSvgLab.astro';
 
 <ArticleMeta module="05" slug="lab-a-tiny-vectorized-engine-in-rust" minutes={16} lab="m05-execution/src/lib.rs" />
 
@@ -73,6 +74,66 @@ Notice three execution principles working together in just 20 lines of Rust:
 <Aside type="tip" title="Benchmarking extension">
 Try scaling `ColumnBatch` to `1_000_000` rows in `cargo bench` (split into `2,048`-row batches) and compare wall-clock throughput against `FilterGreaterThan<SliceScan>`—you will immediately measure the 5–15× dispatch and SIMD gap on your own CPU!
 </Aside>
+
+## Worked example
+
+Let's benchmark what our tiny Rust vectorized engine actually does on a **10M-row** in-memory table (`id: i64`, `region: u32`, `amount: f64`) running `SELECT region, SUM(amount) FROM t WHERE amount > 50.0 GROUP BY region` with a **2,048-row batch size**:
+
+1. **Batch count**: `10,000,000 / 2,048 = 4,883` batches.
+2. **L1/L2 working set per batch**: `region` (8 KB) + `amount` (16 KB) + `SelectionVector` (4 KB) = **28 KB**—100% resident in a single core's 48 KB L1d cache!
+3. **Throughput budget**: At 12 bytes/row of input data (`120 MB` total), a single core reading at 25 GB/s DRAM bandwidth finishes the scan + filter + direct-indexed group sum in **~5–8 milliseconds** (~1.5 billion rows/sec per core), compared to ~120 ms for a naive `Vec<Row>` Volcano iterator with `HashMap<u32, f64>` lookups.
+4. **Why direct-indexed vs open-addressed hash table matters**: When `region` has low cardinality (`0..64`), indexing a flat `[f64; 64]` accumulator array eliminates hash-table probing entirely; for high cardinality (`100K+` groups), switching to an open-addressed `Vec<(u32, f64)>` with power-of-2 bitmasking keeps probe latency under 15 cycles.
+
+<LateMatFusionSvgLab />
+
+## In real engines
+
+- **DuckDB** (`src/execution/operator/aggregate/physical_hash_aggregate.cpp`) uses the exact architecture you build in this lab—2,048-row `DataChunk`s, `SelectionVector`s, and a linear-probing `GroupedAggregateHashTable`—scaled up with radix partitioning and spill-to-disk.
+- **Apache DataFusion** (`datafusion/physical-plan/src/aggregates/group_values/`) uses vectorized `PrimitiveGroupsAccumulator`s over 8,192-row Arrow `RecordBatch`es, mapping group keys to dense `u32` group indices in a single pass before updating contiguous `Vec<f64>` sum buffers.
+- **Polars** (`polars-plan` / `polars-ops`) executes expressions over Arrow `ChunkedArray`s using Rayon work-stealing across morsels, achieving similar multi-GB/s throughput from idiomatic Rust.
+
+## Costs and trade-offs
+
+| Engine Design Choice in the Lab | Benefit | Production Upgrade Needed |
+| :--- | :--- | :--- |
+| **Fixed `Vec<f64>` / `Vec<u32>` columns** | Zero-overhead slice indexing and auto-vectorization. | Add Arrow-style validity bitmaps for `NULL` handling and dictionary/string-view columns. |
+| **2,048-row `Batch` + `SelVec`** | Fits in L1d cache; eliminates Volcano call overhead. | Add adaptive compaction when selectivity drops below ~10% before heavy kernels. |
+| **Single-threaded pipeline loop** | Simple, deterministic, easy to profile with `perf`. | Add `MorselDispatcher` + thread-local `HashAgg` sinks merged at pipeline end. |
+
+## In Rust
+
+Here is a complete, runnable end-to-end mini vectorized pipeline (`Scan -> Filter(SelVec) -> HashAgg`) in under 45 lines of Rust:
+
+```rust
+use std::collections::HashMap;
+
+pub struct Batch<'a> {
+    pub region: &'a [u32],
+    pub amount: &'a [f64],
+}
+
+pub fn run_tiny_engine(regions: &[u32], amounts: &[f64], min_amt: f64) -> HashMap<u32, f64> {
+    const BATCH: usize = 2048;
+    let mut sel = Vec::with_capacity(BATCH);
+    let mut groups: HashMap<u32, f64> = HashMap::new();
+
+    for (reg_blk, amt_blk) in regions.chunks(BATCH).zip(amounts.chunks(BATCH)) {
+        // 1. Vectorized Filter -> SelectionVector
+        sel.clear();
+        for (i, &a) in amt_blk.iter().enumerate() {
+            if a > min_amt {
+                sel.push(i as u16);
+            }
+        }
+        // 2. Vectorized HashAggregate Sink (late-materializing region only for matches)
+        for &idx in &sel {
+            let i = idx as usize;
+            *groups.entry(reg_blk[i]).or_insert(0.0) += amt_blk[i];
+        }
+    }
+    groups
+}
+```
 
 ## Check yourself
 

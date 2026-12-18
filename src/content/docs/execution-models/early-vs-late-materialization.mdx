@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import EarlyVsLateMatLab from '@components/visuals/execution/EarlyVsLateMatLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import LateMatFusionSvgLab from '@components/visuals/execution/LateMatFusionSvgLab.astro';
 
 <ArticleMeta module="05" slug="early-vs-late-materialization" minutes={12} lab="m05-execution/src/lib.rs" />
 
@@ -52,6 +53,54 @@ Late materialization is not free: looking up sparse row positions inside payload
 <Aside type="tip" title="Late materialization in Parquet & DuckDB">
 Modern Parquet readers (such as `arrow-rs` `RowFilter` / `RowSelection` in DataFusion) combine Parquet's **Offset Index** with late materialization: if a predicate eliminates every row in pages 4–11 of a row group, the payload columns skip downloading and decompressing pages 4–11 completely!
 </Aside>
+
+## Worked example
+
+Consider a wide analytics table with **10M rows**, 1 filter column (`status`, 8 B), and **12 payload columns** (`col1..col12`, 8 B each = 96 B/row) at **5% filter selectivity**:
+
+- **Early materialization**: The scan reads all 13 columns for all 10M rows up front, moving `10M * 104 B = 1,040 MB` from DRAM/Parquet before discarding 95% of those rows in the filter!
+- **Late materialization**: The scan reads *only* `status` (`10M * 8 B = 80 MB`), builds a `row_id` list of the 500K matching rows (`500K * 4 B = 2 MB`), and then gathers the 12 payload columns *only* for those 500K rows (`500K * 96 B = 48 MB`, ~65 MB accounting for cache-line granularity). Total DRAM touched: **~145 MB**—an **86% reduction** in memory bandwidth!
+- **The crossover point**: At **70%–90% selectivity**, random `gather` cache-line waste (loading a full 64-byte cache line just to read one 8-byte value) plus `row_id` indirection overhead makes late materialization touch *more* bytes and cycles than a sequential early scan. Smart engines switch dynamically around ~20%–50% selectivity depending on payload width.
+
+<LateMatFusionSvgLab />
+
+## In real engines
+
+- **C-Store / Vertica** (Abadi et al., ICDE 2007) formalized late materialization for column stores, showing 2x–10x speedups on selective queries by passing `(position, value)` pairs and delaying tuple reconstruction until after joins and filters.
+- **DuckDB** uses **late materialization** inside both its Parquet/table scans (evaluating pushed-down filters column-by-column before decoding remaining columns) and its `ORDER BY ... LIMIT K` Top-N optimization (sorting only `(sort_key, row_id)` pairs and fetching wide string/struct payload columns only for the winning `K` rows!).
+- **Apache DataFusion** implements **Parquet RowFilter pushdown** (`pushdown_filters = true`): it decodes only predicate columns first, computes a `RowSelection` bitmask/range list, and skips decoding all other Parquet column pages for non-matching rows.
+- **ClickHouse** uses `PREWHERE`: it reads and filters the most selective column first, then reads only the matching granules/rows of the remaining `SELECT` columns.
+
+## Costs and trade-offs
+
+| Factor | Early Materialization | Late Materialization |
+| :--- | :--- | :--- |
+| **Low selectivity (1%–20%) & wide payload** | Wastes 80%–99% of I/O and decompression on discarded rows. | Massive win (5x–20x less DRAM/disk traffic). |
+| **High selectivity (60%–100%)** | Optimal sequential scan + hardware prefetcher friendly. | Slower due to random gather cache misses and `row_id` tracking. |
+| **Wide `LIMIT K` after `ORDER BY`** | Copies megabytes of strings during every sort swap. | Sorts tiny 16-byte `(key, row_id)` pairs, then gathers `K` rows once. |
+| **Compressed / RLE storage** | Forces full decompression before filtering. | Enables skipping entire compressed pages/blocks. |
+
+## In Rust
+
+Late materialization in a Top-N sort sorts only `(score, row_id)` pairs and gathers wide payload strings once for the final `k` winners:
+
+```rust
+pub fn top_k_late_mat<'a>(scores: &[i64], payloads: &'a [String], k: usize) -> Vec<(i64, &'a str)> {
+    let mut pairs: Vec<(i64, u32)> = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, i as u32))
+        .collect();
+    // Partial sort only 16-byte (score, row_id) pairs—never moving String payloads
+    let nth = k.min(pairs.len()).saturating_sub(1);
+    if !pairs.is_empty() {
+        pairs.select_nth_unstable_by(nth, |a, b| b.0.cmp(&a.0));
+        pairs.truncate(k);
+        pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    }
+    pairs.into_iter().map(|(s, id)| (s, payloads[id as usize].as_str())).collect()
+}
+```
 
 ## Check yourself
 

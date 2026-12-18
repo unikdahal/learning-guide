@@ -9,6 +9,7 @@ sidebar:
   order: 6
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import PlanTreeSvgLab from '@components/visuals/frontend/PlanTreeSvgLab.astro';
 import LogicalPlanSchemaLab from '@components/visuals/frontend/LogicalPlanSchemaLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -59,6 +60,38 @@ Unlike an `InnerJoin` (which outputs `schema(R) + schema(S)` and can duplicate r
 ### 3. `UNION ALL` vs. `UNION`
 
 In a logical plan, `UNION ALL` is a single `Union` node. Plain SQL `UNION` (which deduplicates) lowers to `Distinct(Union(R, S))`—or `Aggregate(group=all_cols, Union(R, S))`—so deduplication reuses the exact same aggregate/hash machinery as `SELECT DISTINCT`.
+
+## Interactive visual lab: bottom-up schema & nullability propagation
+
+<PlanTreeSvgLab />
+
+## In real engines
+
+Every analytical SQL engine converges on almost the exact same ~10–12 core logical operators—differing mainly in how they model **window functions, `DISTINCT`, and subqueries**:
+
+- **Apache DataFusion (`LogicalPlan`)**: Keeps `Window`, `Aggregate`, `Join`, `Filter`, `Projection`, `Sort`, `Limit`, `Union`, `Distinct`, and `SubqueryAlias` as distinct variants, attaching a computed `DFSchemaRef` to every node so any optimizer pass can inspect output types and nullability in O(1).
+- **DuckDB (`LogicalOperator`)**: Represents `LEFT MARK JOIN` and `LEFT SINGLE JOIN` as first-class logical join types specifically to handle SQL `IN`/`EXISTS` and scalar subqueries cleanly without losing NULL semantics.
+- **PostgreSQL (`Query` / `PlannerInfo`)**: Keeps SQL queries in a flat `Query` struct (rtable, jointree, targetList, groupClause) rather than a strict relational algebra tree during early planning, transitioning to `RelOptInfo` and physical `Path` nodes during cost-based join search.
+
+## Costs and trade-offs
+
+- **Minimal operator set vs. expressive IR**: Lowering `SELECT DISTINCT a` into `Aggregate(group_by=[a], aggs=[])` immediately lets every aggregation optimizer rule apply to `DISTINCT` for free—reducing optimizer bugs at the cost of slightly less obvious `EXPLAIN` labels.
+- **Schema & nullability bugs**: If a `LEFT OUTER JOIN` forgets to mark right-side columns `nullable = true` in its output `Schema`, downstream Arrow kernels may take a null-free SIMD fast path over a buffer that actually contains `NULL`s—causing silent wrong answers or panics!
+
+## In Rust: propagating nullability through a `Join`
+
+```rust
+/// Compute whether left/right columns become nullable after a logical join.
+pub fn join_output_nullability(join_type: &str, left_nullable: bool, right_nullable: bool) -> (bool, bool) {
+    match join_type {
+        "INNER" | "SEMI" | "ANTI" => (left_nullable, right_nullable),
+        "LEFT" => (left_nullable, true),
+        "RIGHT" => (true, right_nullable),
+        "FULL" => (true, true),
+        _ => (true, true),
+    }
+}
+```
 
 ## Check yourself
 

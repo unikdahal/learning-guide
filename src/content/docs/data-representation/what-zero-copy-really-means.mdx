@@ -9,6 +9,7 @@ sidebar:
   order: 18
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import ZeroCopyMemorySvgLab from '@components/visuals/representation/ZeroCopyMemorySvgLab.astro';
 import ZeroCopyBoundaryLab from '@components/visuals/representation/ZeroCopyBoundaryLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -68,6 +69,46 @@ Click through common data-engineering boundaries—Parquet reads, `mmap` Arrow I
 | Arrow `Int64` (0 nulls) → NumPy `int64` | Yes | NumPy wraps the Arrow value buffer pointer read-only |
 | Arrow `Int64` (with nulls) → NumPy `float64` | **No** | Allocates new float array and writes `NaN` where validity bit is `0` |
 | Filtering with a selection vector | Yes (until materialization) | Allocates compact `u32` index list; leaves base column buffers untouched |
+
+## Interactive visual lab: tracing real zero-copy vs. hidden RAM copies
+
+<ZeroCopyMemorySvgLab />
+
+## Worked example: where "zero-copy" silently breaks in real pipelines
+
+Engineers routinely call a pipeline "zero-copy" when it actually copies every byte **two or three times**. Trace a real 1 GB query passing from S3 Parquet -> Rust DataFusion -> Spark JVM -> Python Pandas:
+
+1. **S3 -> `parquet-rs` -> Arrow `RecordBatch` (2 copies, unavoidable)**: Compressed Zstd bytes arrive in an HTTP buffer, decompress into a page buffer (Copy 1), and bit-unpack/dictionary-decode into Arrow arrays (Copy 2). Parquet is a *storage* format, never zero-copy!
+2. **DataFusion `FilterExec` -> `ProjectionExec` (0 copies on projected columns)**: `ProjectionExec` clones `Arc<dyn Array>` handles and `RecordBatch::slice` bumps atomic refcounts—**true zero-copy**!
+3. **Rust `arrow-rs` -> PyArrow / DuckDB via C Data Interface (0 copies)**: `to_ffi(&array.to_data())` fills an `FFI_ArrowArray` struct with raw buffer pointers and a `release` callback. Python reads the exact same physical DRAM pages with **0 bytes copied**!
+4. **Native Arrow -> Spark JVM `UnsafeRow` fallback (2 copies — performance cliff)**: Crossing into an unsupported JVM Spark UDF forces `ColumnarToRow` transposition into off-heap `UnsafeRow` bytes and Java object boxing—destroying zero-copy throughput!
+
+## In real engines
+
+- **DuckDB zero-copy Python/Arrow integration**: Querying a 10 GB PyArrow table or Polars DataFrame from DuckDB (`SELECT * FROM arrow_tbl`) passes C Data Interface pointers straight into DuckDB's scan operator—zero memory duplication!
+- **Apache DataFusion Comet & Velox/Gluten**: Minimize JNI overhead by keeping entire multi-operator stages inside native Arrow/Velox memory and crossing the JVM boundary via C Data Interface pointers only at unsupported fallback edges.
+- **Uncompressed `mmap` Arrow IPC (`Feather V2`)**: Works as true zero-copy *only* when buffers are uncompressed and 64-byte aligned—and still incurs OS page faults (`~2–5 µs` per 4 KB page) on first touch, which is why huge tables benefit from `madvise(MADV_SEQUENTIAL | MADV_WILLNEED)`.
+
+## Costs and trade-offs
+
+- **Lifetime coupling & memory retention**: Holding a 10-row zero-copy slice of a 100 MB Arrow `RecordBatch` pins all **100 MB** in RAM until that tiny slice is dropped! Production engines explicitly compact (`gc()` / `take`) small surviving slices inside `TopKExec` or long-lived caches so dead memory is freed promptly.
+- **Unaligned buffers break SIMD**: Zero-copy slicing an unaligned network packet or JSON buffer can trigger unaligned-load penalties or panic in strict Rust `bytemuck` casts—sometimes one fast `memcpy` into a 64-byte-aligned Arrow buffer is faster overall.
+
+## In Rust: true zero-copy slicing vs. freeing pinned memory
+
+```rust
+use arrow::array::{Array, Int64Array};
+
+/// Zero-copy slice: O(1) time, 0 bytes copied, but keeps the ENTIRE parent buffer alive!
+pub fn slice_zero_copy(arr: &Int64Array, offset: usize, len: usize) -> Int64Array {
+    arr.slice(offset, len)
+}
+
+/// Explicit compaction: copies ONLY the `len` surviving elements so a huge parent batch can drop.
+pub fn slice_and_detach(arr: &Int64Array, offset: usize, len: usize) -> Int64Array {
+    Int64Array::from_iter_values(arr.values()[offset..offset + len].iter().copied())
+}
+```
 
 ## Check yourself
 

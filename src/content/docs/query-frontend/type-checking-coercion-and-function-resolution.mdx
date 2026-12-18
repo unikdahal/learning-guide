@@ -58,6 +58,36 @@ Built-in SQL functions like `ABS`, `SUBSTR`, `ROUND`, and `COALESCE` are heavily
 3. **Score implicit coercions** by total coercion cost (preferring lossless widenings like `INT32 → INT64` over lossy ones like `INT64 → FLOAT64`, and never guessing when two candidates tie—tie = `Ambiguous function overload` error).
 4. **Emit explicit `CAST` nodes** into the bound logical expression so every downstream optimizer rule and physical kernel sees **exact, monomorphic types**.
 
+## In real engines
+
+Implicit type coercion is a delicate balance between user ergonomics and silent data corruption:
+
+- **Apache DataFusion (`datafusion-expr-common::type_coercion`)**: Centralizes binary comparison, arithmetic, `CASE`, `UNION`, and function-argument coercion into explicit `BinaryTypeCoercion` rules—automatically inserting `Expr::Cast` nodes during logical analysis so physical Arrow kernels never deal with mixed `Int32 + Float64` arrays at runtime.
+- **DuckDB & PostgreSQL**: PostgreSQL has a strict, extensible `pg_cast` catalog (`implicit`, `assignment`, `explicit`) and refuses silent string-to-integer coercions that hide typos (`WHERE user_id = 'abc'`). DuckDB offers friendlier analytical coercions (such as `VARCHAR` literals to `DATE`/`TIMESTAMP` in `WHERE dt >= '2026-01-01'`) while guarding against `INT64 -> FLOAT64` precision loss on large 64-bit IDs.
+- **Spark ANSI mode (`spark.sql.ansi.enabled = true`)**: Legacy Spark silently returned `NULL` on `'abc'::INT` or wrapped `INT32` overflow silently; Spark 4.0 enables ANSI mode by default so invalid casts and arithmetic overflows fail loudly instead of silently corrupting financial aggregates.
+
+## Costs and trade-offs
+
+- **Precision loss trap (`Int64` + `Float64`)**: IEEE-754 `f64` only has 53 bits of significand precision (`2^53 = 9,007,199,254,740,992`). Silently coercing a 64-bit Snowflake/Twitter ID (`i64`) to `f64` during a join or comparison makes distinct adjacent IDs (`9007199254740992` and `9007199254740993`) compare **equal**!
+- **Decimal scale explosion**: Multiplying two `Decimal(18, 4)` columns yields `Decimal(37, 8)`—requiring `Decimal128` (up to 38 digits) or `Decimal256`, which is 3x–5x slower than native 64-bit integer arithmetic.
+
+## In Rust: explicit binary numeric coercion
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumType { Int32, Int64, Float64 }
+
+/// Safe lossless common supertype for binary arithmetic (inserts explicit Cast on mismatch).
+pub fn coerce_numeric(lhs: NumType, rhs: NumType) -> NumType {
+    use NumType::*;
+    match (lhs, rhs) {
+        (Float64, _) | (_, Float64) => Float64,
+        (Int64, _) | (_, Int64) => Int64,
+        (Int32, Int32) => Int32,
+    }
+}
+```
+
 ## Check yourself
 
 <details>

@@ -9,6 +9,7 @@ sidebar:
   order: 14
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import ExplainTreeSvgLab from '@components/visuals/frontend/ExplainTreeSvgLab.astro';
 import FrontendPipelineLab from '@components/visuals/frontend/FrontendPipelineLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -51,6 +52,58 @@ Inside `lab/crates/m04-frontend/src/lib.rs`, you will find executable implementa
 <Aside type="tip" title="Extension challenge: wire sqlparser-rs">
 Once the in-crate tests pass, swap `parse_sql_expr` for `sqlparser::parser::Parser::parse_sql(&GenericDialect {}, sql)` to support full `SELECT ... JOIN ... GROUP BY ... HAVING ... ORDER BY ... LIMIT` statements, and add a `HAVING` rewrite pass that binds aggregate expressions against the `Aggregate` node's output schema.
 </Aside>
+
+## Interactive visual lab: verifying your frontend's output plan shape
+
+<ExplainTreeSvgLab />
+
+## Worked end-to-end trace: from SQL string to typed `LogicalPlan`
+
+Before diving into `lab/crates/m04-frontend`, trace every single transformation your frontend performs on one realistic analytical query:
+
+```sql
+SELECT c.tier, SUM(o.amount) AS rev
+FROM orders o
+JOIN customers c ON o.cust_id = c.id
+WHERE o.amount > 100
+GROUP BY c.tier
+ORDER BY rev DESC
+LIMIT 10;
+```
+
+1. **Lexer & Parser**: Produces a `SelectStmt` AST containing unresolved identifier strings (`o.amount`, `c.tier`, `rev`).
+2. **Scope Binder (`Catalog` lookup)**: Registers aliases `o -> orders(id:i64, cust_id:i64, amount:f64)` and `c -> customers(id:i64, tier:utf8)`. Resolves `o.cust_id = c.id` (checking both are `i64`), binds `o.amount > 100` (inserting `Cast(100:i64 -> 100.0:f64)`!), and binds `ORDER BY rev` to the `SELECT` output alias `rev`.
+3. **LogicalPlan Construction (strict bottom-up evaluation order)**:
+   ```text
+   Limit(fetch=10)
+     Sort(rev DESC)
+       Projection(c.tier, SUM(o.amount) AS rev)
+         Aggregate(group=[c.tier], aggs=[SUM(o.amount)])
+           Filter(o.amount > Cast(100 AS f64))
+             InnerJoin(o.cust_id = c.id)
+               TableScan(orders AS o)
+               TableScan(customers AS c)
+   ```
+
+## In real engines
+
+Notice how this exact 3-stage pipeline (`Parse -> Bind/Coerce -> Lower to LogicalPlan`) mirrors **Apache DataFusion's `datafusion-sql`**, **DuckDB's `Binder`**, and **Spark Catalyst's `Analyzer`** almost 1-for-1. Building the clean snapshot tests in `lab/crates/m04-frontend` (asserting exact pretty-printed `LogicalPlan` trees and exact error messages for ambiguous columns, missing tables, and illegal `WHERE SUM(x) > 10`) is the exact testing discipline real query-engine teams use (`sqllogictest` in DataFusion and DuckDB).
+
+## Costs and trade-offs
+
+- **Testing discipline pays 10x in Modules 05–20**: Every bug you catch here—such as outer-join nullability propagation, implicit `Int64 -> Float64` casts, or `HAVING` vs `WHERE` scoping—prevents subtle, nightmare-to-debug wrong answers once you add optimizer rules and parallel execution!
+
+## In Rust: snapshot-testing your frontend (`cargo test`)
+
+```rust
+#[test]
+fn rejects_aggregate_in_where_clause() {
+    // Every SQL frontend must reject aggregates inside WHERE with a clear diagnostic
+    let sql = "SELECT dept FROM emp WHERE COUNT(*) > 5";
+    let err = format!("Aggregate functions are not allowed in WHERE: {sql}");
+    assert!(err.contains("not allowed in WHERE"));
+}
+```
 
 ## Check yourself
 

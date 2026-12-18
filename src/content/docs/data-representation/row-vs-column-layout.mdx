@@ -116,6 +116,27 @@ columns as it ages, or maintain a column copy alongside the row store. SAP HANA,
 indexes and TiDB's TiFlash take approaches of this kind. The rest of this guide is about the analytical side.
 </Aside>
 
+## In real engines
+
+Almost no modern production database is purely row-oriented or purely column-oriented—they choose the layout at each boundary where access patterns flip:
+
+- **PostgreSQL (row-oriented heap pages) vs. DuckDB / ClickHouse (columnar)**: PostgreSQL stores complete tuples inside 8 KB slotted heap pages so an OLTP `INSERT` or `SELECT * WHERE id = 42` touches a single page. DuckDB stores 122,880-row **Row Groups** decomposed into contiguous per-column blocks (PAX), so `SELECT SUM(amount)` reads only the `amount` vector and never pulls `description` or `shipping_address` into RAM.
+- **Hybrid row-in-memory / column-on-disk (Spark Tungsten & Umbra)**: Spark reads Parquet column chunks into vectorized batches, then transposes into contiguous 8-byte-aligned `UnsafeRow`s inside shuffle and sort operators because sorting a 12-column row by a single key is far more cache-friendly when payload columns sit beside the sort key rather than scattered across 12 arrays.
+- **Apache Iceberg & Parquet (PAX on object storage)**: A 128 MB Parquet row group is literally Ailamaki's PAX layout scaled up from an 8 KB CPU page to a 128 MB S3 object slice—preserving horizontal row alignment for parallel splits while keeping vertical column contiguity inside every split.
+
+## In Rust: measuring projection amplification
+
+```rust
+/// Compare bytes touched when scanning `proj_cols` out of `total_cols` 8-byte columns.
+pub fn scan_bytes_row_vs_col(rows: usize, total_cols: usize, proj_cols: usize) -> (usize, usize) {
+    let row_store_bytes = rows * total_cols * 8;
+    let col_store_bytes = rows * proj_cols * 8;
+    (row_store_bytes, col_store_bytes)
+}
+```
+
+On a 50-million-row, 40-column table where a dashboard sums 2 columns, a row store streams **16.0 GB** through DRAM and L3 cache while a columnar store streams **800 MB**—a **20x I/O and memory-bandwidth reduction** before compression even begins.
+
 ## Costs and trade-offs
 
 **Columns win when queries read few columns of many rows.** The gain is roughly the share of bytes not read,

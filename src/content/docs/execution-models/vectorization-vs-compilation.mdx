@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import VectorVsCompileLab from '@components/visuals/execution/VectorVsCompileLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import ProduceConsumeSvgLab from '@components/visuals/execution/ProduceConsumeSvgLab.astro';
 
 <ArticleMeta module="05" slug="vectorization-vs-compilation" minutes={12} lab="m05-execution/src/lib.rs" />
 
@@ -51,6 +52,59 @@ Because the two paradigms are complementary, state-of-the-art engines borrow eac
 <Aside type="tip" title="The pragmatic engineering takeaway">
 If you are building a new analytical engine in Rust or C++ today, **start with vectorized execution**. It delivers 85–95% of compiled peak throughput with a fraction of the engineering complexity, instant query startup, and rock-solid profiling—and you can always add targeted expression JIT later if compute-heavy UDFs become your bottleneck.
 </Aside>
+
+## Worked example
+
+In Kersten et al.'s landmark VLDB 2018 benchmark (*Everything You Always Wanted to Know About Compiled and Vectorized Queries But Were Afraid to Ask*), **Tectorwise** (vectorized) and **Typer** (compiled) were implemented on the exact same storage and hash-table primitives and tested on TPC-H:
+
+- **Compute-heavy expression (`Q1` — 4 arithmetic ops + 8 aggregates per row)**: Compilation won by **~1.4x–1.8x** because intermediate expressions (`l_extendedprice * (1 - l_discount) * (1 + l_tax)`) stayed in CPU registers instead of round-tripping through L1 cache vectors between operators.
+- **Memory-latency-bound join (`Q9` / large hash probe exceeding L3 cache)**: Vectorization matched or beat naive compilation by **1.2x–2.0x**! Why? Because a vectorized probe loops over a batch of 1,024 keys, computing hashes for all 1,024 keys and issuing independent pointer loads so the CPU's out-of-order engine achieves **Memory-Level Parallelism (MLP)** (8–12 concurrent DRAM cache misses in flight), whereas a tuple-at-a-time compiled loop stalls waiting on one hash-bucket pointer chase before starting the next tuple.
+- **Takeaway**: Both models beat Volcano by **10x–30x**, while the gap between them is usually **under 1.5x**—and modern hybrids combine both!
+
+<ProduceConsumeSvgLab />
+
+## In real engines
+
+- **DuckDB** and **Meta Velox** chose **pure C++ vectorization** without LLVM JIT: zero compile latency, tiny portable binary (~20 MB), easy profiling, and SIMD-friendly kernels—relying on expression fusion and dictionary preservation to close the gap on compute-heavy queries.
+- **HyPer / Umbra** chose **compilation** (with Umbra's adaptive tiering) and added **Relaxed Operator Fusion (ROF)** / explicit software prefetching stages (`__builtin_prefetch`) to recover the MLP advantage of vectorization during large hash-table probes.
+- **Databricks Photon** uses a **vectorized C++ engine** for operators (scans, joins, aggregates) because Databricks workloads are heavily I/O and hash-probe bound, avoiding JVM/LLVM compile spikes while saturating SIMD units.
+- **ClickHouse** is primarily **vectorized**, but optionally enables **LLVM JIT expression compilation** (`compile_expressions = 1`) specifically for hot arithmetic expressions and `GROUP BY` key packing—getting the best of both worlds.
+
+## Costs and trade-offs
+
+| Workload Characteristic | Winner | Why |
+| :--- | :--- | :--- |
+| **Sub-50 ms interactive / dashboard queries** | Vectorization | Zero JIT compile overhead; instant cold-start execution. |
+| **Deep arithmetic / `CASE` / regex chains** | Compilation (or hybrid JIT exprs) | Keeps intermediates in registers; avoids L1 vector traffic. |
+| **Huge hash joins (HT >> L3 cache)** | Vectorization (or Compiled + ROF prefetch) | Batching exposes 10+ concurrent memory requests (MLP). |
+| **Engineering velocity & portability (WASM/ARM)** | Vectorization | No 100 MB LLVM dependency; standard C++/Rust toolchain. |
+
+## In Rust
+
+A hybrid **Relaxed Operator Fusion (ROF)** style probe in Rust stages a mini-batch of 64 keys to compute hashes and prefetch buckets before probing, combining compiled-loop simplicity with vectorized MLP:
+
+```rust
+pub fn probe_batched(keys: &[u64], ht_keys: &[u64], ht_vals: &[i64], mask: usize) -> i64 {
+    const STAGE: usize = 64;
+    let mut slots = [0usize; STAGE];
+    let mut sum = 0i64;
+    for chunk in keys.chunks(STAGE) {
+        // Stage 1: compute hashes/slots in a tight arithmetic loop (high IPC)
+        for (i, &k) in chunk.iter().enumerate() {
+            slots[i] = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
+        }
+        // Stage 2: independent bucket probes expose Memory-Level Parallelism
+        for (i, &k) in chunk.iter().enumerate() {
+            let mut s = slots[i];
+            while ht_keys[s] != 0 {
+                if ht_keys[s] == k { sum += ht_vals[s]; break; }
+                s = (s + 1) & mask;
+            }
+        }
+    }
+    sum
+}
+```
 
 ## Check yourself
 

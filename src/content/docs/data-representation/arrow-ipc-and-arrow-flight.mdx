@@ -9,6 +9,7 @@ sidebar:
   order: 17
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import ArrowFlightWireSvgLab from '@components/visuals/representation/ArrowFlightWireSvgLab.astro';
 import ArrowFlightLab from '@components/visuals/representation/ArrowFlightLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -67,6 +68,51 @@ Adjust row count, column count, network link speed, and parallel Flight endpoint
 ## Why Flight SQL matters
 
 Raw Arrow Flight leaves command semantics up to the application (`Ticket` and `FlightDescriptor` are opaque byte arrays). **Arrow Flight SQL** standardizes the command protobufs on top of Flight—prepared statements, catalog metadata (`CommandGetTables`, `CommandGetCatalogs`), and distributed result tickets—so BI tools and drivers (like ADBC) can speak one high-speed columnar wire protocol to DuckDB, DataFusion, Dremio, or ClickHouse without custom connectors.
+
+## Interactive visual lab: JDBC row-wire vs. Arrow Flight parallel streams
+
+<ArrowFlightWireSvgLab />
+
+## Worked example: transferring 10 million rows over a 10 Gbps link
+
+Consider exporting **10 million rows × 8 columns** (~640 MB of raw Arrow buffers) from a distributed cluster to a Python analytics client over a 10 Gbps network (~1,025 MB/s usable TCP payload):
+
+1. **Classic JDBC / ODBC (single-stream row wire)**:
+   - The server transposes columnar batches into row tuples, encodes each cell into text or binary wire fields, and streams everything over **one TCP connection** (~180 MB/s single-core serialization ceiling): $\frac{640\text{ MB}}{180\text{ MB/s}} \approx 3.55\text{ s}$ of CPU serialization *plus* ~1.6 s on a single stream = **~5.15 seconds**, burning 100% of one core on both server and client!
+2. **Arrow Flight (`GetFlightInfo` -> 8 parallel `DoGet` streams)**:
+   - The coordinator responds to `GetFlightInfo` with 8 partition `Ticket`s pointing directly to the 8 worker nodes holding the data.
+   - The client opens **8 parallel gRPC `DoGet` streams** straight to the workers, receiving raw, 64-byte-aligned Arrow IPC `RecordBatch` buffers with near-zero CPU framing overhead (~0.01 s) and saturating the full 10 Gbps NIC in **~0.64 seconds**—an **8x end-to-end speedup** with zero coordinator bottleneck!
+
+## In real engines
+
+- **Dremio, Snowflake (ADBC / Arrow result sets), and InfluxDB 3.0**: All three expose **Arrow Flight SQL** so BI tools, DuckDB, Polars, and PyArrow fetch millions of rows at multi-gigabyte-per-second wire speeds without JDBC row transposition.
+- **Apache DataFusion Ballista**: Uses Arrow Flight as its native inter-executor **distributed shuffle transport**, streaming Arrow IPC partition streams between Rust executors over gRPC.
+- **DataFusion & DuckDB spill files**: Both use **Arrow IPC Stream / File** (optionally LZ4-compressed) when spilling memory-exceeded sort runs and hash partitions to NVMe SSD—because Arrow IPC writes memory buffers directly to disk with zero schema translation.
+
+## Costs and trade-offs
+
+| Dimension | Arrow IPC Stream / Flight | Parquet | JDBC / JSON Wire |
+| --- | --- | --- | --- |
+| **Serialization CPU** | Near-zero (raw memory buffers) | High (encoding + Zstd/Snappy) | Very high (row-by-row parsing) |
+| **Byte size on wire/disk** | Large (uncompressed or LZ4/Zstd block) | **Smallest** (3x–10x smaller via RLE/dict/delta) | Very large (text/row overhead) |
+| **Parallelism** | Native multi-endpoint `DoGet` tickets | Parallel HTTP range GETs | Single coordinator cursor |
+| **Best use case** | RPC result export, distributed shuffle, NVMe spill | Long-term object-store persistence | Tiny OLTP point queries (`< 1,000` rows) |
+
+## In Rust: zero-copy Arrow IPC framing (`arrow-ipc`)
+
+```rust
+use arrow::record_batch::RecordBatch;
+use arrow_ipc::writer::StreamWriter;
+
+/// Serialize an Arrow `RecordBatch` into an IPC stream buffer ready for Flight or NVMe spill.
+pub fn encode_ipc_stream(batch: &RecordBatch) -> arrow::error::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut writer = StreamWriter::try_new(&mut buf, &batch.schema())?;
+    writer.write(batch)?;
+    writer.finish()?;
+    Ok(buf)
+}
+```
 
 ## Check yourself
 

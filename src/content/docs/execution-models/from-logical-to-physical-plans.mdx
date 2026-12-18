@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import LogicalToPhysicalLab from '@components/visuals/execution/LogicalToPhysicalLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import PipelinePushPullSvgLab from '@components/visuals/execution/PipelinePushPullSvgLab.astro';
 
 <ArticleMeta module="05" slug="from-logical-to-physical-plans" minutes={12} lab="m05-execution/src/lib.rs" />
 
@@ -47,6 +48,75 @@ Adjust left/right row counts and toggle whether inputs are pre-sorted to see how
 <Aside type="note" title="Physical plans are executable trees with runtime state">
 Unlike immutable logical plans, physical plan nodes hold concrete Arrow schemas, compiled physical expressions, memory-pool handles, metrics counters (`output_rows`, `elapsed_compute`), and partition counts—ready to spawn streams or tasks immediately.
 </Aside>
+
+## Worked example
+
+Consider a logical plan for a star-schema aggregation joining a 100M-row `orders` table (800 MB of needed columns) with a 1M-row `customers` dimension table (16 MB), then aggregating by `region`:
+
+```text
+Aggregate(group=[region], sum(amount))
+└── InnerJoin(orders.cust_id = customers.id)
+    ├── TableScan(orders)
+    └── TableScan(customers)
+```
+
+A logical plan states *what* to compute, but the physical planner must pick concrete algorithms, input orderings, and distribution properties:
+
+1. **Join algorithm & build side**: Choosing `HashJoin(build=customers, probe=orders)` allocates a ~24 MB hash table (1M entries at 24 bytes/entry) that fits comfortably in L3 cache or local DRAM, streaming `orders` once in $O(|R| + |S|)$. Flipping the build side to `orders` would allocate a 2.4 GB hash table and spill to disk.
+2. **Physical property enforcement**: If `customers` is not already hash-partitioned by `id` across 8 worker threads, the physical planner either inserts a `BroadcastExchange` (copying 16 MB to 8 threads = 128 MB total) or a `HashRepartition` on both sides (shuffling 816 MB). Broadcast wins by **6.4x** less memory traffic.
+3. **Aggregation strategy**: Because `orders` is unordered on `region`, `HashAggregate(partial)` followed by `HashAggregate(final)` runs in $O(N)$ without inserting a `SortExec` enforcer, whereas `SortBasedAggregate` would add an $O(N \log N)$ sort (~2.6 billion comparisons for 100M rows).
+
+<PipelinePushPullSvgLab />
+
+## In real engines
+
+- **Apache DataFusion** separates `LogicalPlan` (in `datafusion-expr`) from `ExecutionPlan` (in `datafusion-physical-plan`). The `DefaultPhysicalPlanner` translates logical nodes into physical operators, and `PhysicalOptimizerRule` passes (`EnforceDistribution`, `EnforceSorting`, `CoalesceBatches`) inject `RepartitionExec` and `SortExec` only when required physical properties are unmet.
+- **DuckDB** compiles its `LogicalOperator` tree into a `PhysicalOperator` graph via `PhysicalPlanGenerator`, immediately decomposing the physical tree into `Pipeline` objects separated by pipeline breakers (`PhysicalHashJoin` build, `PhysicalHashAggregate` sink) for morsel-driven execution.
+- **PostgreSQL** generates multiple `Path` candidates (e.g., `IndexPath`, `HashPath`, `MergePath`) during cost-based planning, picks the cheapest `Path` per relation, and materializes only the winning tree into `Plan` / `PlanState` execution nodes.
+- **Cascades-based engines (SQL Server, CockroachDB, Orca)** search logical equivalences and physical implementations in a unified memo structure, enforcing required physical properties (sort order, partitioning) via enforcer rules on demand.
+
+## Costs and trade-offs
+
+| Decision | Benefit | Hidden cost / risk |
+| :--- | :--- | :--- |
+| **Strict logical/physical split** | Rewrites (predicate pushdown, decorrelation) stay algorithm-agnostic and easy to prove correct. | Physical costs (skew, memory pressure, SIMD width) are invisible during logical rewrites unless feedback passes exist. |
+| **Static physical plan selection** | Zero runtime planning overhead; predictable `EXPLAIN` plans. | Bad cardinality estimates can pick a catastrophic build side or broadcast a 10 GB table. |
+| **Adaptive Query Execution (Spark AQE / DuckDB)** | Re-optimizes join strategies and partition counts mid-flight using actual row counts at pipeline breakers. | Requires materializing shuffle/breaker boundaries and adds runtime coordination complexity. |
+
+## In Rust
+
+A minimal physical planner maps logical joins into concrete `PhysicalPlan` nodes and tracks required ordering/partitioning properties:
+
+```rust
+#[derive(Debug, Clone, PartialEq)]
+pub enum Distribution { Any, Broadcast, Hash(Vec<String>) }
+
+#[derive(Debug, Clone)]
+pub enum PhysicalPlan {
+    SeqScan { table: String, est_rows: usize },
+    HashJoin {
+        build: Box<PhysicalPlan>,
+        probe: Box<PhysicalPlan>,
+        build_dist: Distribution,
+    },
+    MergeJoin { left: Box<PhysicalPlan>, right: Box<PhysicalPlan> },
+}
+
+pub fn plan_join(left: PhysicalPlan, right: PhysicalPlan, left_rows: usize, right_rows: usize) -> PhysicalPlan {
+    // Pick the smaller side as the HashJoin build side; broadcast if under 1M rows.
+    let (build, probe, build_rows) = if left_rows <= right_rows {
+        (left, right, left_rows)
+    } else {
+        (right, left, right_rows)
+    };
+    let build_dist = if build_rows <= 1_000_000 {
+        Distribution::Broadcast
+    } else {
+        Distribution::Hash(vec!["join_key".into()])
+    };
+    PhysicalPlan::HashJoin { build: Box::new(build), probe: Box::new(probe), build_dist }
+}
+```
 
 ## Check yourself
 

@@ -71,6 +71,33 @@ The same rewrite turns `HAVING SUM(amount) > 100` into `Filter(__agg0 > 100)`—
 Standard SQL strictly forbids referencing `SELECT` aliases in `WHERE`, `GROUP BY`, and `HAVING`. PostgreSQL, DuckDB, and BigQuery relax this for `GROUP BY` and `ORDER BY` (rewriting the alias back to its underlying expression or output slot), while still rejecting `WHERE alias` so row filtering cannot accidentally depend on post-aggregation expressions.
 </Aside>
 
+## In real engines
+
+The AST-to-LogicalPlan lowering pass (`SqlToRel` in DataFusion, `Binder::BindSelectNode` in DuckDB, `SqlToRelConverter` in Calcite) is where subtle SQL edge cases live or die:
+
+- **Hidden columns needed by `ORDER BY` (DataFusion & DuckDB)**: In `SELECT name FROM employees ORDER BY salary DESC`, `salary` is *not* in the final `SELECT` output, yet `Sort` runs logically after `SELECT`! Real planners solve this by keeping `salary` in a temporary expanded projection *below* `Sort`, then wrapping a final trimming `Projection([name])` *above* `Sort` (or resolving `ORDER BY` before the final projection).
+- **Aggregates hidden inside expressions**: In `SELECT SUM(a) / COUNT(*) + 1 FROM t GROUP BY k`, the planner cannot compute `+ 1` inside `Aggregate`—it rewrites the query into `Projection(col("SUM(a)") / col("COUNT(*)") + 1) -> Aggregate(group=[k], aggs=[SUM(a), COUNT(*)])`, splitting scalar post-processing cleanly from aggregation!
+- **Window functions vs. `GROUP BY`**: In `SELECT dept, SUM(sal), RANK() OVER (ORDER BY SUM(sal) DESC) FROM emp GROUP BY dept`, the `Window` operator sits strictly *above* `Aggregate` (and `HAVING`) and *below* the final `Projection` and `QUALIFY` filter!
+
+## Costs and trade-offs
+
+- **Multi-pass vs. single-pass lowering**: Extracting aggregates and window functions from arbitrarily nested `SELECT`/`HAVING`/`ORDER BY` expressions requires an explicit expression-rewriting pass (`AggregateRewriter` / `WindowRewriter`). Doing it cleanly in the frontend keeps every downstream optimizer and physical operator blissfully unaware of SQL's syntactic nesting.
+
+## In Rust: splitting `Aggregate` from post-aggregate `Projection`
+
+```rust
+/// Lowering `SELECT k, SUM(x) + 1 FROM t GROUP BY k`:
+/// 1. Aggregate computes pure `[k, SUM(x)]`
+/// 2. Top-level Projection computes `[k, col("SUM(x)") + 1]`
+pub fn lower_agg_pipeline(group_key: &str, agg_expr: &str, final_proj: &str) -> Vec<String> {
+    vec![
+        format!("Projection({group_key}, {final_proj})"),
+        format!("  Aggregate(group=[{group_key}], aggs=[{agg_expr}])"),
+        "    TableScan(t)".to_string(),
+    ]
+}
+```
+
 ## Check yourself
 
 <details>

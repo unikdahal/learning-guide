@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import VectorizedBatchLab from '@components/visuals/execution/VectorizedBatchLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import ExecModelCycleSvgLab from '@components/visuals/execution/ExecModelCycleSvgLab.astro';
 
 <ArticleMeta module="05" slug="vectorized-execution" minutes={13} lab="m05-execution/src/lib.rs" />
 
@@ -53,6 +54,61 @@ If a filter passes only 10% of rows in a 2,048-row batch, copying all remaining 
 <Aside type="tip" title="Why vectorized kernels love tight loops">
 In Rust or C++, a loop like `for i in 0..n { out[i] = a[i] + b[i]; }` over aligned `&[i64]` slices has zero branches, zero pointer chasing, and predictable stride-1 memory access—enabling both hardware prefetching and 4-wide/8-wide SIMD instructions in a single cycle.
 </Aside>
+
+## Worked example
+
+Consider a vectorized filter + arithmetic pipeline operating on **2,048-row `DataChunk`s** (DuckDB's `STANDARD_VECTOR_SIZE`):
+
+- Each `i64` or `f64` column vector is `2,048 * 8 B = 16 KB`.
+- A pipeline touching 4 active columns consumes `4 * 16 KB = 64 KB` of working set—fitting comfortably inside a modern CPU's **48 KB L1d + 512 KB–1 MB L2 private cache**.
+- Suppose a filter has 20% selectivity (~410 matching rows). Instead of copying 410 rows across all 10 payload columns (which would move `410 * 80 B = 32.8 KB` per chunk), the filter emits a **selection vector** (`[u16; 410]`, only **820 bytes**!). Downstream operators index directly through the selection vector (`col[sel[i]]`), avoiding copies until a pipeline breaker or high-overhead kernel triggers flattening.
+- Virtual dispatch drops from 100M calls to `100M / 2048 = 48,828` calls—amortizing a 15-cycle virtual call to **0.007 cycles/tuple**.
+
+<ExecModelCycleSvgLab />
+
+## In real engines
+
+- **DuckDB** processes `DataChunk`s of **2,048 rows** using four vector representations (`FLAT_VECTOR`, `CONSTANT_VECTOR`, `DICTIONARY_VECTOR`, `SEQUENCE_VECTOR`), letting operators run directly on compressed or filtered vectors via `SelectionVector`s without unpacking.
+- **Apache DataFusion** executes over Apache Arrow `RecordBatch`es (default **8,192 rows**). Arrow's immutable buffers make zero-copy slicing and IPC cheap, though filtering typically compacts arrays via `arrow::compute::filter_record_batch` rather than carrying a lazy selection vector across every operator.
+- **Meta Velox** and **Databricks Photon** are C++ vectorized engines that combine Arrow-like columnar vectors with dictionary-preserving execution and AVX-512/AVX2 SIMD kernels, powering Presto/Prestissimo, Spark Gluten, and Databricks SQL.
+- **ClickHouse** operates on `Block`s of **65,536 rows** (optimized for very wide scans and heavy LZ4/ZSTD decompression amortization), trading slightly higher L2 footprint for even lower dispatch overhead.
+
+## Costs and trade-offs
+
+| Design Choice | Upside | Trade-off |
+| :--- | :--- | :--- |
+| **Selection vector (lazy filtering)** | Zero data copying across consecutive filters; preserves L1 locality. | Every downstream kernel must accept an indirection array (`sel[i]`), complicating SIMD loads unless gathered or flattened at low selectivity. |
+| **Eager compaction (`filter_record_batch`)** | Downstream kernels always see dense, contiguous arrays—trivial to auto-vectorize. | Wastes memory bandwidth copying payload columns that a later filter will discard. |
+| **Vector size (1K–2K vs 8K–64K)** | 1K–2K stays in L1/L2 cache; 8K–64K amortizes Arrow metadata & decompression. | Too small (`<256`) brings back virtual call overhead; too large (`>64K`) spills out of L2 cache like full materialization. |
+
+## In Rust
+
+A minimal vectorized `SelectionVector` filter and indexed sum demonstrates zero-copy filtering across operators:
+
+```rust
+pub struct SelVec {
+    pub indices: Vec<u16>,
+}
+
+pub fn filter_gt_i64(col: &[i64], threshold: i64) -> SelVec {
+    let mut indices = Vec::with_capacity(col.len());
+    for (i, &v) in col.iter().enumerate() {
+        if v > threshold {
+            indices.push(i as u16);
+        }
+    }
+    SelVec { indices }
+}
+
+pub fn sum_selected_f64(col: &[f64], sel: &SelVec) -> f64 {
+    let mut total = 0.0;
+    for &idx in &sel.indices {
+        // SAFETY/bounds: idx < col.len() guaranteed by filter over same batch
+        total += col[idx as usize];
+    }
+    total
+}
+```
 
 ## Check yourself
 

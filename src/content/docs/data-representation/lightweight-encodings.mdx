@@ -129,6 +129,29 @@ Parquet's `BYTE_STREAM_SPLIT` reorders the bytes of each value so a general comp
 together, and newer schemes such as ALP (Afroozeh, Kuffó and Boncz, SIGMOD 2024) turn decimal-like doubles
 back into integers that encode well.
 
+## In real engines
+
+General-purpose LZ4/Zstd compresses arbitrary bytes, but **lightweight columnar encodings** exploit column data types to compress 3x–10x *while decoding at 10+ GB/s per core* (faster than DRAM bandwidth!):
+
+- **Parquet `DELTA_BINARY_PACKED` & `RLE_DICTIONARY`**: Timestamps and monotonic IDs (`1700000001, 1700000002, 1700000004...`) shrink from 64 bits/row to **2–4 bits/row** using Frame-of-Reference (FOR) delta bit-packing—allowing 256 timestamps to fit in a single 64-byte cache line on disk!
+- **DuckDB (`ALP` — Adaptive Lossless floating-Point)**: IEEE-754 doubles (`19.99`, `42.50`) have noisy mantissa bits that defeat generic compressors. DuckDB's **ALP** (SIGMOD 2024) multiplies decimal-like floats by $10^e$, casts cleanly to integers, bit-packs the integers with FOR, and stores only rare unrepresentable exceptions—compressing floats 2x–4x while decoding **10x faster than Zstd**.
+- **Vortex & BtrBlocks (cascading encodings)**: Automatically sample each column chunk and pick optimal recursive combinations (e.g., `Dictionary -> FOR -> BitPack`) per 64K-row block without human tuning.
+
+## In Rust: Frame-of-Reference (FOR) + bit-width calculation
+
+```rust
+/// Compute exact minimum bits required per value after Frame-of-Reference subtraction.
+pub fn for_bit_width(vals: &[u64]) -> (u64, u32) {
+    let min = vals.iter().copied().min().unwrap_or(0);
+    let max = vals.iter().copied().max().unwrap_or(0);
+    let span = max - min;
+    let bits = if span == 0 { 0 } else { 64 - span.leading_zeros() };
+    (min, bits)
+}
+```
+
+If 8,192 event timestamps span a 10-minute window (`600,000 ms`), `span.leading_zeros()` gives just **20 bits/value** instead of 64 bits—an instant **3.2x size cut** with zero dictionary overhead.
+
 ## Costs and trade-offs
 
 **Each scheme bets on one structure.** Small values, a narrow range, smooth changes or long runs. Choosing

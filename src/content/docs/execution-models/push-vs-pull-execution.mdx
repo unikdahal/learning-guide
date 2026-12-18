@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import PushVsPullLab from '@components/visuals/execution/PushVsPullLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import PipelinePushPullSvgLab from '@components/visuals/execution/PipelinePushPullSvgLab.astro';
 
 <ArticleMeta module="05" slug="push-vs-pull-execution" minutes={12} lab="m05-execution/src/lib.rs" />
 
@@ -66,6 +67,59 @@ Switch between Push (DuckDB/HyPer) and Pull (Volcano/PostgreSQL) to compare cont
 <Aside type="note" title="Wait—isn't source.get_data() still a pull?">
 Yes! In vectorized push-based engines like DuckDB, the **pipeline executor loop** pulls one chunk from the `Source` and then *pushes* it through all intermediate operators into the `Sink`. The key distinction from Volcano is that **operators never call `child.next()`**—a centralized pipeline scheduler owns the loop and controls thread scheduling and backpressure.
 </Aside>
+
+## Worked example
+
+Compare **Pull** vs **Push** on two concrete query shapes over 10M rows:
+
+1. **Early termination (`SELECT * FROM logs WHERE level = 'ERROR' LIMIT 5`)**:
+   - In a **Pull** engine, `Limit::next_batch()` calls `Filter::next_batch()` -> `Scan::next_batch()`. As soon as 5 matching rows accumulate (say, after scanning 1 batch of 2,048 rows), `Limit` simply stops calling `next_batch()`. Zero wasted work.
+   - In a naive **Push** engine, `Scan` drives the loop and must check a `PipelineResult::Finished` return status from `Sink` after every batch so it can break out cleanly.
+2. **DAG / Multi-consumer CTE (`WITH base AS (SELECT ... FROM events) SELECT ... FROM base JOIN base`)**:
+   - In a **Pull** tree, each consumer pulls independently, forcing either two full scans of `events` or a complex buffered `Tee` operator with backpressure queues.
+   - In a **Push** engine, `Scan(events)` pushes each `DataChunk` once to Consumer A and once to Consumer B inside the same cache-hot loop—**halving** scan I/O with zero extra buffering.
+
+<PipelinePushPullSvgLab />
+
+## In real engines
+
+- **DuckDB** migrated from a pull-based Volcano-batch engine to a **push-based pipeline model** in v0.3 (2021) specifically to unify morsel-driven parallelism, eliminate recursive pull stacks, and simplify sink-side thread-local state (`GlobalSinkState` + `LocalSinkState`).
+- **HyPer / Umbra** are classic **push-based** engines: `produce()`/`consume()` naturally compiles into a push loop where the leaf scan pushes tuples upward into consumer code.
+- **Apache DataFusion** is **pull-based** (`SendableRecordBatchStream` implementing `futures::Stream::poll_next`), which integrates seamlessly with Rust `async`/`await` backpressure, streaming I/O from S3/Parquet, and `LIMIT` short-circuiting.
+- **PostgreSQL** and **Presto/Trino** use **pull-based** drivers (Trino's `Driver` loops `getOutput()` / `addInput()` across a pipeline of `Operator`s, blending pull-like scheduling with explicit push-like `addInput` handoffs).
+
+## Costs and trade-offs
+
+| Property | Pull-Based (`next()` / `poll_next()`) | Push-Based (`Source -> Op -> Sink`) |
+| :--- | :--- | :--- |
+| **`LIMIT` & early stop** | Trivial—parent stops calling child. | Requires explicit `FINISHED` status propagation back to source. |
+| **Multi-consumer DAGs / CTEs** | Awkward—needs buffering queues or re-scanning. | Natural—source pushes one batch to multiple sinks. |
+| **CPU cache & codegen** | Harder to fuse across operator boundaries without coroutines. | Maps 1-to-1 to tight compiled loops and morsel task queues. |
+| **Async I/O & backpressure** | Native fit with `Stream` / `Future` polling. | Requires explicit yield/blocked task states (e.g., DuckDB `Task::Blocked`). |
+
+## In Rust
+
+A push-based operator returns `PushStatus::Finished` to support `LIMIT` early-termination cleanly without losing push-loop ergonomics:
+
+```rust
+#[derive(PartialEq, Eq)]
+pub enum PushStatus { Continue, Finished }
+
+pub struct LimitSink {
+    pub limit: usize,
+    pub rows: Vec<i64>,
+}
+
+impl LimitSink {
+    pub fn push(&mut self, batch: &[i64]) -> PushStatus {
+        let rem = self.limit.saturating_sub(self.rows.len());
+        if rem == 0 { return PushStatus::Finished; }
+        let take = rem.min(batch.len());
+        self.rows.extend_from_slice(&batch[..take]);
+        if self.rows.len() >= self.limit { PushStatus::Finished } else { PushStatus::Continue }
+    }
+}
+```
 
 ## Check yourself
 

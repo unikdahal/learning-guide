@@ -132,6 +132,31 @@ can cost more than the work itself. Support varies by library and version: arrow
 arithmetic kernels handle dictionary arrays widely, while run-end encoded arrays are newer and handled by fewer
 kernels, so engines often decode them on arrival.
 
+## In real engines
+
+The highest-leverage optimization in modern vectorized engines is **compressed execution**—running filters, joins, and `GROUP BY` *directly* on dictionary keys or run-end encoded (REE) runs without decoding back to flat arrays:
+
+- **Velox (`DictionaryVector`) & DataFusion**: When evaluating `WHERE country = 'IN'` on a dictionary-encoded column with 150 distinct countries across 10 million rows, the engine searches the **150-element dictionary once** to find key `k = 42`, then scans the compact `u8`/`u16` key array with a single SIMD `vcmpeqb` instruction—doing 66,000x fewer string comparisons!
+- **ClickHouse (`LowCardinality`) & Snowflake**: Both engines execute `GROUP BY low_card_col` using the compact integer dictionary key directly as an array index into a flat accumulator table—completely bypassing hash computation!
+- **Apache Arrow `RunEndEncoded` (`RunArray`)**: On sorted time-series or partitioned columns (e.g., 10,000 consecutive rows sharing `date = 2026-06-01`), REE collapses 80 KB of timestamps into **16 bytes** (`run_end = 10000, value = 2026-06-01`), letting `SUM(1)` or equality filters skip 10,000 rows in a single iteration.
+
+## In Rust: filtering a dictionary column without decoding strings
+
+```rust
+/// Filter a dictionary-encoded column by matching the target string once in the dictionary,
+/// then comparing compact `u16` keys directly (zero per-row string comparisons!).
+pub fn dict_eq_indices(dict: &[&str], keys: &[u16], target: &str) -> Vec<u32> {
+    let Some(target_key) = dict.iter().position(|&s| s == target) else {
+        return Vec::new();
+    };
+    let tk = target_key as u16;
+    keys.iter()
+        .enumerate()
+        .filter_map(|(i, &k)| (k == tk).then_some(i as u32))
+        .collect()
+}
+```
+
 ## Costs and trade-offs
 
 **Dictionaries win on low cardinality.** Five regions, a few hundred country codes, status values: keys are tiny

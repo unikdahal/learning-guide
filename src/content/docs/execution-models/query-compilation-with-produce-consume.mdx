@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import ProduceConsumeLab from '@components/visuals/execution/ProduceConsumeLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import ProduceConsumeSvgLab from '@components/visuals/execution/ProduceConsumeSvgLab.astro';
 
 <ArticleMeta module="05" slug="query-compilation-with-produce-consume" minutes={14} lab="m05-execution/src/lib.rs" />
 
@@ -51,6 +52,86 @@ Notice the magic: **every operator boundary inside a pipeline completely vanishe
 <Aside type="caution" title="The hidden cost: compilation latency">
 Generating LLVM IR and running `-O2` optimization passes can take 20–150 milliseconds—longer than the entire runtime of a 2 ms query! Modern compiling engines (Umbra, Spark WholeStageCodegen, DuckDB's hybrid ideas) solve this with **adaptive execution**: start immediately in an interpreter or fast unoptimized bytecode (Flying Start), and only trigger LLVM compilation if the query actually processes enough rows to amortize compile time.
 </Aside>
+
+## Worked example
+
+Trace Neumann's `produce()` / `consume()` code generator on:
+`SELECT c.region, SUM(o.amount) FROM orders o JOIN customers c ON o.cid = c.id WHERE o.amount > 100 GROUP BY c.region`
+
+1. The root `HashAgg.produce()` calls `HashJoin.produce()`.
+2. `HashJoin.produce()` first calls `Scan(customers).produce()`, which emits **Pipeline 1**: a tight loop scanning `customers` and calling `HashJoin.consume(from_left)` to insert `(c.id, c.region)` into the join hash table (Pipeline Breaker 1).
+3. Next, `HashJoin.produce()` calls `Filter.produce()` -> `Scan(orders).produce()`, emitting **Pipeline 2**:
+   ```c
+   for (size_t i = 0; i < orders.len; ++i) {
+       double amt = orders.amount[i];        // kept in xmm0 register
+       if (amt <= 100.0) continue;           // inlined Filter.consume
+       int64_t cid = orders.cid[i];          // kept in rdx register
+       Row* hit = ht_probe(join_ht, cid);    // inlined HashJoin.consume(right)
+       if (!hit) continue;
+       agg_update(agg_ht, hit->region, amt); // inlined HashAgg.consume (Breaker 2)
+   }
+   ```
+4. Finally, `HashAgg.produce()` emits **Pipeline 3**: iterating over `agg_ht` buckets and writing final `(region, sum)` rows to the result buffer.
+
+Zero virtual calls, zero intermediate tuple buffers, and `amt` never leaves `xmm0` between `Scan`, `Filter`, and `HashAgg`!
+
+<ProduceConsumeSvgLab />
+
+## In real engines
+
+- **HyPer (TUM)** introduced data-centric `produce()` / `consume()` LLVM IR compilation (VLDB 2011), proving that compiling SQL plans into register-resident machine code matches hand-written C++ performance.
+- **Umbra** (HyPer's successor) solved LLVM's slow compilation latency (~50–200 ms) by introducing **Flying Start**: queries begin executing immediately via a fast custom bytecode/x86 backend (`Umbra IR`) in under 1 ms, and asynchronously switch to optimized LLVM `-O3` machine code only if the query runs long enough to amortize compilation.
+- **Apache Spark (Catalyst Whole-Stage Code Generation)** uses the exact `produce()` / `consume()` pattern to emit Java source code, compiled on the fly by **Janino** into JVM bytecode—eliminating JVM virtual dispatch and boxing across `Scan -> Filter -> Project -> HashAgg` stages.
+- **SingleStore (MemSQL)** and **Amazon Redshift** compile query plans into native machine code and cache compiled binaries by parameterized plan fingerprint so repeated OLAP/HTAP queries pay zero compile latency.
+
+## Costs and trade-offs
+
+| Dimension | `produce()` / `consume()` Compilation | Interpretation (Volcano / Vectorized) |
+| :--- | :--- | :--- |
+| **Per-tuple register residency** | Optimal: scalars stay in CPU registers across all pipelined ops. | Vectorized writes intermediate columns to L1/L2 cache between ops. |
+| **Compile latency** | LLVM `-O2/-O3` takes 20–300 ms — catastrophic for 2 ms queries without caching/tiering. | Zero startup latency (~0.1 ms plan instantiation). |
+| **Debugging & profiling** | Stack traces point into JIT memory; hard to profile per-operator time. | Clear per-operator counters (`EXPLAIN ANALYZE` shows exact time per node). |
+| **Code bloat** | Wide tables (200+ columns) or huge `CASE` trees can blow up LLVM compile time and I-cache. | Constant binary size regardless of query width. |
+
+## In Rust
+
+A tiny Rust code generator using `produce()` / `consume()` emits fused source code for a `Scan -> Filter -> Sum` pipeline:
+
+```rust
+pub enum Op {
+    Scan { col: String },
+    FilterGt { threshold: f64, child: Box<Op> },
+    Sum { child: Box<Op> },
+}
+
+pub fn produce(op: &Op, parent: Option<&Op>, out: &mut String) {
+    match op {
+        Op::Sum { child } => {
+            out.push_str("let mut acc = 0.0_f64;\n");
+            produce(child, Some(op), out);
+            out.push_str("acc\n");
+        }
+        Op::FilterGt { child, .. } => produce(child, Some(op), out),
+        Op::Scan { col } => {
+            out.push_str(&format!("for &v in {} {{\n", col));
+            if let Some(p) = parent {
+                consume(p, "v", out);
+            }
+            out.push_str("}\n");
+        }
+    }
+}
+
+pub fn consume(op: &Op, var: &str, out: &mut String) {
+    match op {
+        Op::FilterGt { threshold, .. } => {
+            out.push_str(&format!("  if {} > {:.1} {{\n    acc += {};\n  }}\n", var, threshold, var));
+        }
+        Op::Sum { .. } => out.push_str(&format!("  acc += {};\n", var)),
+        Op::Scan { .. } => {}
+    }
+}
+```
 
 ## Check yourself
 

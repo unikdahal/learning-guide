@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import ExchangeParallelismLab from '@components/visuals/execution/ExchangeParallelismLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import MorselVsExchangeSvgLab from '@components/visuals/execution/MorselVsExchangeSvgLab.astro';
 
 <ArticleMeta module="05" slug="exchange-based-parallelism" minutes={11} lab="m05-execution/src/lib.rs" />
 
@@ -47,6 +48,49 @@ Scale partition count and exchange stages to see how quickly inter-thread queues
 <Aside type="note" title="Where Exchange still wins: distributed clusters">
 Across *multiple machines* over a network (Spark, Trino, Ballista, ClickHouse distributed), you **must** serialize and ship hash-partitioned data across nodes—making `Exchange` indispensable at cluster boundaries. Modern distributed engines therefore use a two-level design: **network `Exchange` between nodes, and morsel-driven (or work-stealing) parallelism inside each node**.
 </Aside>
+
+## Worked example
+
+Trace a distributed `HashJoin` between `orders` (100M rows, 800 MB) and `customers` (10M rows, 160 MB) across **8 worker nodes** using Graefe's `Exchange` operator:
+
+1. **Hash Exchange (`Repartition(hash(cust_id) % 8)`)**: Every worker hashes each row's `cust_id` and routes it into 1 of 8 output buffers. Once a buffer hits 64 KB (or 8,192 rows), it is flushed across the network (or cross-thread ring buffer) to the target worker. Total bytes shuffled: `800 MB + 160 MB = 960 MB` (`~120 MB` per node).
+2. **Partition-local Join**: Because all rows with the same `cust_id` now land on the same worker, each worker runs an ordinary single-threaded `HashJoin` on its 1/8th slice with **zero locks** and **zero awareness** of the other 7 nodes!
+3. **Skew failure mode**: If 40% of `orders` have `cust_id = NULL` or belong to a single mega-merchant, `hash(key) % 8` routes 40M rows to Worker 3 while the other 7 workers process 8.5M rows each—causing a **4.7x straggler slowdown** and potential OOM on Worker 3 unless the engine applies skew-join salting or dynamic splitting.
+
+<MorselVsExchangeSvgLab />
+
+## In real engines
+
+- **Volcano (Graefe, 1990)** invented the `Exchange` operator so any sequential operator (`HashJoin`, `Sort`, `Aggregate`) could run in parallel without rewriting a single line of operator code—separating *data distribution* from *operator logic*.
+- **Apache Spark** (`ShuffleExchangeExec` / `BroadcastExchangeExec`) and **Trino / Presto** (`ExchangeOperator` + `PartitionedOutputOperator`) use Exchange as the backbone of distributed multi-node execution across hundreds of machines.
+- **Apache DataFusion** uses `RepartitionExec` (RoundRobinBatch, Hash) and `CoalescePartitionsExec` as in-process Exchange operators backed by bounded `tokio::sync::mpsc` channels for backpressure.
+- **PostgreSQL** parallel query uses `Gather` and `Gather Merge` (essentially 1-to-N / N-to-1 Exchange operators over shared-memory tuple queues) to combine parallel worker streams back into the leader backend.
+
+## Costs and trade-offs
+
+| Property | Exchange-Based Parallelism | Morsel-Driven Parallelism |
+| :--- | :--- | :--- |
+| **Multi-node distributed scaling** | Native—network shuffle is just an `Exchange` over TCP/RDMA. | Not directly applicable across machines without adding an Exchange layer. |
+| **Operator isolation** | Operators stay 100% single-threaded and lock-free. | Operators must implement thread-local/global merge or concurrent structures. |
+| **Buffer & copy overhead** | Copies/serializes every tuple across producer-consumer queues. | Zero inter-operator copying within a pipeline. |
+| **Elasticity & skew** | Rigid fixed partition count; vulnerable to hot-key stragglers. | Dynamic work-stealing adapts automatically to skew and core contention. |
+
+## In Rust
+
+A hash-partitioning `Exchange` router splits an incoming batch into `P` partition vectors using a fast multiplicative hash:
+
+```rust
+pub fn hash_partition_batch(keys: &[u64], num_parts: usize) -> Vec<Vec<u64>> {
+    let mut parts: Vec<Vec<u64>> = (0..num_parts)
+        .map(|_| Vec::with_capacity(keys.len() / num_parts.max(1)))
+        .collect();
+    for &k in keys {
+        let h = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        parts[(h as usize) % num_parts].push(k);
+    }
+    parts
+}
+```
 
 ## Check yourself
 

@@ -9,6 +9,7 @@ sidebar:
   order: 11
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import DataFrameIrSvgLab from '@components/visuals/frontend/DataFrameIrSvgLab.astro';
 import DataFramePlanLab from '@components/visuals/frontend/DataFramePlanLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -58,6 +59,57 @@ Switch between SQL, DataFusion/Polars LazyFrame, and PySpark DataFrame to compar
 <Aside type="tip" title="Why DataFrames shine for programmatic composition">
 Building dynamic queries by concatenating SQL strings is brittle and invites SQL-injection bugs. Because a DataFrame API manipulates typed `Expr` and `LogicalPlan` ASTs directly in host code, conditional filters, reusable metric expressions, and loop-generated projections compose safely with zero string escaping.
 </Aside>
+
+## Interactive visual lab: Eager pandas vs. Lazy DataFrame & SQL Unified IR
+
+<DataFrameIrSvgLab />
+
+## Worked example: why the same logic is 10x faster in a lazy DataFrame
+
+Imagine a 30-column, 20 GB Parquet file `orders.parquet` where you want the total VIP revenue per region:
+
+```python
+# Eager pandas: reads ALL 30 columns (20 GB), copies full DataFrame on filter, then groups
+df = pd.read_parquet("orders.parquet")                 # 20 GB read!
+vip = df[df["tier"] == "VIP"]                          # full copy in RAM
+res = vip.groupby("region")["amount"].sum()
+
+# Lazy DataFrame (Polars / DataFusion / Spark): builds a LogicalPlan first!
+q = (
+    scan_parquet("orders.parquet")
+    .filter(col("tier") == lit("VIP"))
+    .group_by("region")
+    .agg(col("amount").sum())
+)
+res = q.collect()  # Projection pushdown reads ONLY 3/30 cols (~2 GB) + row-group pruning!
+```
+
+When `.collect()` runs, the engine's optimizer sees the **entire** pipeline before touching disk: it pushes `tier = 'VIP'` into Parquet row-group statistics, prunes 27 unused columns via `ProjectionMask`, and runs a streaming partial aggregation in bounded RAM—generating the **exact same `LogicalPlan`** as `SELECT region, SUM(amount) FROM orders WHERE tier = 'VIP' GROUP BY region`.
+
+## In real engines
+
+- **Apache DataFusion (`DataFrame` -> `LogicalPlanBuilder`)**: Every DataFrame method (`.filter()`, `.select()`, `.aggregate()`, `.join()`) is literally a thin 5-line wrapper calling `LogicalPlanBuilder`—guaranteeing 100% parity with SQL optimization and execution.
+- **Polars (`LazyFrame`) & Ibis**: Polars exposes an expression DSL (`pl.col("x").over("g")`) that composes cleanly without string-templating SQL injection bugs, then compiles into Polars' Rust relational optimizer. **Ibis** goes one step further: one Python DataFrame API compiles into SQL or Substrait across DuckDB, DataFusion, Polars, Spark, Snowflake, and BigQuery!
+- **Spark DataFrame / Dataset API**: Internally constructs Catalyst `LogicalPlan` trees directly—which is why Spark SQL and PySpark DataFrame calls produce identical physical plans and identical performance (as long as you avoid Python UDFs!).
+
+## Costs and trade-offs
+
+- **Delayed error discovery**: In eager pandas, a typo in a column name fails immediately on line 2. In a lazy DataFrame, schema errors only surface at `.collect()` *unless* the builder eagerly validates schemas against the `Catalog` at each method call (as DataFusion and Spark do!).
+- **Debugging intermediate steps**: Calling `.collect()` or `.cache()` inside a loop accidentally breaks laziness and forces materialization; use `.explain()` to inspect the full optimized plan without executing it.
+
+## In Rust: fluent `LogicalPlanBuilder` chaining
+
+```rust
+pub struct PlanBuilder {
+    plan: String,
+}
+impl PlanBuilder {
+    pub fn scan(table: &str) -> Self { Self { plan: format!("TableScan({table})") } }
+    pub fn filter(self, pred: &str) -> Self { Self { plan: format!("Filter({pred}) -> {}", self.plan) } }
+    pub fn project(self, cols: &[&str]) -> Self { Self { plan: format!("Project({}) -> {}", cols.join(", "), self.plan) } }
+    pub fn build(self) -> String { self.plan }
+}
+```
 
 ## Check yourself
 

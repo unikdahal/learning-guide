@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import OperatorFusionLab from '@components/visuals/execution/OperatorFusionLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import LateMatFusionSvgLab from '@components/visuals/execution/LateMatFusionSvgLab.astro';
 
 <ArticleMeta module="05" slug="operator-fusion-and-specialization" minutes={12} lab="m05-execution/src/lib.rs" />
 
@@ -64,6 +65,57 @@ Specialization is addictive—and dangerous in ahead-of-time compiled languages 
 2. **Specialize only the hot 95%**: fast-path `null_count == 0` + flat/constant vectors, and fall back to one generic loop for rare combinations (like dictionary + nulls + selection vector).
 3. **JIT-compile only what the query uses**: compiled engines generate only the exact 1 fused variant needed for the current query.
 </Aside>
+
+## Worked example
+
+Consider evaluating `SELECT SUM(a * b + c) FROM t WHERE a > 0 AND b < 100` over **10M `f64` rows** (80 MB per column):
+
+- **Unfused generic kernels** (5 separate passes over vectors):
+  1. `gt(a, 0)` writes 1.25 MB mask
+  2. `lt(b, 100)` writes 1.25 MB mask
+  3. `and(m1, m2)` writes 1.25 MB mask
+  4. `mul(a, b)` writes 80 MB temp vector
+  5. `add(tmp, c)` writes 80 MB temp vector
+  6. `sum(tmp2, mask)` reads 80 MB
+  Even with 2,048-row batching, this executes **6 separate loops** and writes **~164 MB** of L1/L2 intermediate vectors.
+- **Fused & type-specialized loop**: A single monomorphized loop reads `a[i]`, `b[i]`, `c[i]` once, evaluates the predicate and FMA (`a[i].mul_add(b[i], c[i])`) directly in SIMD registers (`vfmadd231pd`), and accumulates into 4 unrolled vector accumulators—**zero intermediate writes**, **1 loop**, and **~2.5x–4x** higher throughput.
+
+<LateMatFusionSvgLab />
+
+## In real engines
+
+- **DuckDB** specializes hot hash-join, aggregate, and arithmetic loops using C++ templates (`TemplatedLoop`, `BinaryExecutor::Execute`) over concrete primitive types (`int32_t`, `int64_t`, `double`, `string_t`) and fuses `HashJoin(Probe) + Filter` and `Scan + ZoneMap + Filter` to eliminate intermediate materialization.
+- **Apache DataFusion** fuses `Filter` directly into `ParquetExec` (via `RowFilter`) and `TopK` (`SortExec` + `LimitExec` -> `TopK` heap), and monomorphizes aggregate accumulators (`GroupsAccumulatorAdapter` / `PrimitiveGroupsAccumulator<T>`) to avoid per-row `ScalarValue` enum dispatch.
+- **Meta Velox** uses **Adaptive Conjunct Reordering** (reordering `AND` predicates by measured selectivity/cost) plus **peeling** (unwrapping dictionary/constant encodings once per batch before invoking specialized SIMD kernels).
+- **Apache Spark (Photon & Catalyst WSCG)** fuses consecutive `Filter`, `Project`, and partial `HashAggregate` operators into a single tight kernel, specializing null-free fast paths when schema metadata guarantees `nullable = false`.
+
+## Costs and trade-offs
+
+| Technique | Performance Gain | Engineering Cost |
+| :--- | :--- | :--- |
+| **Type specialization (templates / generics)** | Eliminates per-row `match DataType` branches; unlocks SIMD. | Binary bloat & compile time ($T^2$ explosion for binary ops if unchecked). |
+| **Null-free fast path specialization** | Drops validity-bitmap checks inside inner loops (1.2x–1.6x faster). | Doubles kernel variants (nullable vs non-nullable). |
+| **Operator fusion (`Filter + Project + Agg`)** | Eliminates intermediate L1/L2 vector writes; keeps values in registers. | Harder to modularize and measure individual operator timings. |
+
+## In Rust
+
+A specialized, null-free fused `Filter + FMA + Sum` kernel compiles to a tight AVX2/NEON loop with zero intermediate allocations:
+
+```rust
+pub fn fused_filter_fma_sum(a: &[f64], b: &[f64], c: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), c.len());
+    let mut acc = 0.0_f64;
+    for i in 0..a.len() {
+        let av = a[i];
+        let bv = b[i];
+        if av > 0.0 && bv < 100.0 {
+            acc += av.mul_add(bv, c[i]);
+        }
+    }
+    acc
+}
+```
 
 ## Check yourself
 

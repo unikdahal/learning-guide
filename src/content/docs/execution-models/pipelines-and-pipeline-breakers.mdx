@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import PipelineBreakerLab from '@components/visuals/execution/PipelineBreakerLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import PipelinePushPullSvgLab from '@components/visuals/execution/PipelinePushPullSvgLab.astro';
 
 <ArticleMeta module="05" slug="pipelines-and-pipeline-breakers" minutes={12} lab="m05-execution/src/lib.rs" />
 
@@ -54,6 +55,68 @@ Toggle `HashJoinBuild`, `HashAggregate`, and `Sort` on and off to watch how a qu
 <Aside type="caution" title="Why pipeline breakers are where OOMs happen">
 Streaming operators need only a few kilobytes of RAM for the active vector. Every Out-Of-Memory crash or disk spill in an analytical engine happens inside a **full pipeline breaker** (`HashJoinBuild`, `HashAggregate`, `Sort`, `Window`). Knowing your breakers tells you immediately where memory reservations and spilling must live.
 </Aside>
+
+## Worked example
+
+Consider a 3-way query:
+`SELECT c.region, SUM(o.amount) FROM orders o JOIN customers c ON o.cid = c.id GROUP BY c.region ORDER BY 2 DESC LIMIT 10`
+
+Even though the logical plan is a single tree of 6 operators, it splits into **3 sequential pipelines** separated by **2 full pipeline breakers**:
+
+1. **Pipeline 1**: `Scan(customers) -> Filter -> HashJoin[Build Sink]`. Must run to 100% completion across all threads before Pipeline 2 can probe a single row—making `HashJoin[Build]` a **full pipeline breaker**.
+2. **Pipeline 2**: `Scan(orders) -> Filter -> HashJoin[Probe] -> HashAgg[Sink]`. Notice that `HashJoin[Probe]` is *not* a breaker—it streams rows straight into `HashAgg[Sink]`. However, `HashAgg[Sink]` cannot emit final sums until every row of `orders` has been consumed, so it is **Pipeline Breaker 2**.
+3. **Pipeline 3**: `Scan(AggHT) -> TopN(10) -> ClientSink`. A `TopN(10)` maintains a bounded 10-element min-heap (only ~160 bytes) rather than sorting all groups, breaking only briefly before emitting 10 rows.
+
+If `customers` has 1M rows and `orders` has 100M rows, peak memory is bounded by **Breaker 1 (24 MB) + Breaker 2 (group table, ~1 MB)**—not the 800 MB `orders` table, because `orders` streams without ever being materialized!
+
+<PipelinePushPullSvgLab />
+
+## In real engines
+
+- **DuckDB** models every physical plan explicitly as a DAG of `Pipeline` objects, where each pipeline has one `Source` (`PhysicalTableScan`, `PhysicalHashAggregate::GetData`), zero or more streaming `Operator`s (`PhysicalFilter`, `PhysicalProjection`, `PhysicalHashJoin::Execute`), and one `Sink` (`PhysicalHashJoin::Sink`, `PhysicalHashAggregate::Sink`, `PhysicalOrder::Sink`).
+- **HyPer / Umbra** define a pipeline as the maximal sequence of operators executed within a single compiled loop; every pipeline breaker corresponds to a materialized data structure (`HashTable`, `SortBuffer`) written by one pipeline and scanned by the next.
+- **Apache DataFusion** separates streaming operators (`FilterExec`, `ProjectionExec`, `CoalesceBatchesExec`) from breaking operators (`HashJoinExec` build side, `AggregateExec` Final mode, `SortExec`), and exposes `MemoryPool` reservations specifically on pipeline breakers so they can spill to disk when exceeding memory budgets.
+
+## Costs and trade-offs
+
+| Breaker Type | Memory Footprint | Spillable? | Example Operators |
+| :--- | :--- | :--- | :--- |
+| **Streaming (Non-breaker)** | $O(B)$ (1 batch, ~16–64 KB) | Not needed | `Filter`, `Project`, `HashJoin(Probe)`, `Limit` |
+| **Partial / Bounded breaker** | $O(K)$ (heap or window) | Rarely needed | `TopN(K)`, bounded `Window(ROWS BETWEEN ...)` |
+| **Full pipeline breaker** | $O(\text{build})$ or $O(\text{groups})$ | Must support spill-to-disk | `HashJoin(Build)`, `HashAgg`, `Sort`, `Window(ORDER BY)` |
+
+## In Rust
+
+Representing a pipeline explicitly with `Source`, streaming `Operator`, and breaking `Sink` traits makes memory boundaries obvious in code:
+
+```rust
+pub struct Batch { pub keys: Vec<i64>, pub vals: Vec<f64> }
+
+pub trait PipeOp {
+    fn execute(&self, batch: Batch) -> Batch;
+}
+
+pub trait PipeSink {
+    fn sink(&mut self, batch: Batch);
+    fn finalize(self) -> Vec<(i64, f64)>;
+}
+
+pub fn run_pipeline<S: PipeSink>(
+    mut batches: impl Iterator<Item = Batch>,
+    ops: &[&dyn PipeOp],
+    sink: &mut S,
+) {
+    for mut b in &mut batches {
+        for op in ops {
+            b = op.execute(b);
+            if b.keys.is_empty() { break; }
+        }
+        if !b.keys.is_empty() {
+            sink.sink(b);
+        }
+    }
+}
+```
 
 ## Check yourself
 

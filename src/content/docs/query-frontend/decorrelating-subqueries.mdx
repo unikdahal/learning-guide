@@ -9,6 +9,7 @@ sidebar:
   order: 10
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import DecorrelationSvgLab from '@components/visuals/frontend/DecorrelationSvgLab.astro';
 import DecorrelationStepper from '@components/visuals/frontend/DecorrelationStepper.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -68,6 +69,47 @@ Step through the 4 phases of general unnesting on a correlated `AVG(amount)` que
 
 - **Side-effecting or volatile functions** (`RANDOM()`, `NEXTVAL()`): pulling a volatile expression out of a correlated loop changes how many times it executes. Unnesters mark volatile expressions as non-decorrelatable.
 - **`LIMIT 1` correlated subqueries**: unnesting `ORDER BY ts DESC LIMIT 1` per outer key lowers into a `ROW_NUMBER() OVER (PARTITION BY corr_key ORDER BY ts DESC) = 1` window filter—often dramatically faster than nested-loop probes.
+
+## Interactive visual lab: Neumann & Kemper general unnesting vs. Kim's COUNT bug
+
+<DecorrelationSvgLab />
+
+## Worked example: why the Kim (1982) bug fails on empty departments
+
+Consider a correlated query counting employees per department:
+
+```sql
+SELECT d.id,
+       (SELECT COUNT(*) FROM employees e WHERE e.dept_id = d.id) AS emp_cnt
+FROM departments d;
+```
+
+Suppose `departments` has `(1, 'Core')` (3 employees) and `(2, 'NewTeam')` (**0 employees**):
+1. **Correlated execution**: For `d.id = 2`, the inner query runs `SELECT COUNT(*) FROM employees WHERE dept_id = 2`, returning **`0`**. Output: `(1, 3), (2, 0)`.
+2. **Naive Kim (1982) rewrite (`INNER JOIN` with `GROUP BY dept_id`)**: `GROUP BY dept_id` produces *only* `(1, 3)`—it has no row for `dept_id = 2`! Joining with `INNER JOIN` **silently drops department 2**! Even switching to `LEFT OUTER JOIN` returns **`NULL`** instead of **`0`** unless you explicitly apply `COALESCE(emp_cnt, 0)` (or compute `COUNT(e.id)` *after* the left join!).
+3. **Neumann & Kemper (BTW 2015) General Unnesting**: Extracts the deduplicated outer domain $D = \text{DISTINCT}(\text{d.id})$, pushes the `DependentJoin` step by step down past `Aggregate`, `Filter`, and `Join` until it disappears into a standard `LEFT OUTER JOIN`—guaranteed to preserve empty-group behavior (`COUNT(*) = 0`, `SUM(x) = NULL`) for *any* arbitrarily nested correlated query!
+
+## In real engines
+
+- **DuckDB & Umbra**: Implement Neumann & Kemper's full general unnesting algorithm (`UnnestRewriter`), meaning **any** correlated subquery—even nested 3 levels deep inside `CASE`, `OR`, or `LATERAL`—is guaranteed to execute with vectorized hash joins rather than $O(N \times M)$ nested loops!
+- **Apache DataFusion**: Rewrites correlated `EXISTS`, `IN`, and scalar aggregates (TPC-H Q2, Q4, Q17, Q20, Q21, Q22) into `LeftSemi`, `LeftAnti`, and `Left` joins via `DecorrelatePredicateSubquery` and `ScalarSubqueryToJoin`, explicitly handling `COUNT` zero-fill via `COALESCE`.
+- **Spark Catalyst (`RewriteCorrelatedScalarSubquery`)**: Automatically handles the Kim COUNT bug by evaluating each aggregate expression on an empty batch (`evalOnEmpty`) and inserting `COALESCE(agg, empty_val)` above the `LeftOuter` join!
+
+## Costs and trade-offs
+
+- **Deduplicating the outer domain ($D$)**: Computing `DISTINCT(outer_keys)` adds one extra hash aggregation when the outer table is large and has many duplicate correlation keys, though it still beats $O(N \times M)$ nested-loop execution by orders of magnitude on any table above a few thousand rows.
+
+## In Rust: empty-group preservation for `COUNT` vs `SUM`
+
+```rust
+/// Result an aggregate must emit when a LEFT OUTER JOIN finds zero matching inner rows.
+pub fn empty_group_default(agg_name: &str) -> Option<i64> {
+    match agg_name {
+        "COUNT" => Some(0), // COUNT(*) on empty group is 0, NEVER NULL!
+        _ => None,          // SUM, MIN, MAX, AVG on empty group are NULL
+    }
+}
+```
 
 ## Check yourself
 

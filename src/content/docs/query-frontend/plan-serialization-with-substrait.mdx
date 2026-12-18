@@ -9,6 +9,7 @@ sidebar:
   order: 12
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import SubstraitBridgeSvgLab from '@components/visuals/frontend/SubstraitBridgeSvgLab.astro';
 import SubstraitBoundaryLab from '@components/visuals/frontend/SubstraitBoundaryLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -52,6 +53,43 @@ Even with a clean Protobuf schema, three real-world mismatches make "write once,
 <Aside type="note" title="Real-world Substrait adoption">
 Projects like **Ibis** (Python dataframe frontend), **Apache DataFusion** (`datafusion-substrait`), **DuckDB**, **Velox / Gluten** (Spark native acceleration), and **Acero** use Substrait to decouple frontends from native C++/Rust execution engines—often pairing Substrait for the *plan* with Arrow Flight / C Data Interface for the *result batches*.
 </Aside>
+
+## Interactive visual lab: Substrait cross-engine bridge & semantic leakage
+
+<SubstraitBridgeSvgLab />
+
+## Worked example: why SQL text fails as an inter-engine IR
+
+Suppose you want **Apache Spark** (JVM) to plan a query, optimize it with Catalyst, and hand the execution off to **Meta Velox** (C++). Why not just print SQL from Spark and re-parse it in Velox?
+1. **Lost optimizations**: Re-emitting SQL throws away Catalyst's physical join order, broadcast decisions, partition pruning, and bound column ordinals—forcing the backend to re-parse and re-optimize from scratch.
+2. **Dialect mismatch**: Spark SQL's `RLIKE`, `MAP_FROM_ARRAYS`, and `DIV` do not parse identically in DuckDB, DataFusion, or Trino.
+3. **Substrait solves this** by serializing the *already-bound, typed relational algebra tree* into a compact **Protocol Buffers (`Plan`)** message with explicit **Function Extension URIs** (`functions_arithmetic.yaml#add:i64_i64`), explicit column field indices, and explicit nullability/overflow flags!
+
+## In real engines
+
+- **Apache Gluten (Spark -> Substrait -> Velox / ClickHouse)**: Gluten compiles Spark's physical plan subtrees into Substrait Protobuf plans, sends them over JNI to Meta Velox's C++ `SubstraitToVeloxPlanConverter`, and executes them natively off-heap—falling back to the JVM only on operators Substrait/Velox cannot represent.
+- **Ibis -> Substrait -> DataFusion / DuckDB**: Ibis can compile Python DataFrame expressions into a Substrait binary plan and ship it straight to DataFusion (`datafusion-substrait`) or DuckDB's `substrait` extension without emitting a single character of SQL!
+- **Why DataFusion Comet chose its own Protobuf instead of Substrait**: Because Comet only targets **Spark -> DataFusion** and requires exact Spark-specific semantics (`spark_murmur3_hash`, Spark `ANSI`/`LEGACY` cast modes, `CometScanExec`), a dedicated Spark-tailored Protobuf schema moved faster with zero semantic impedance mismatch.
+
+## Costs and trade-offs
+
+- **Semantic leakage at the edges**: Two engines can both parse `add:i64_i64` in Substrait yet disagree on whether `i64::MAX + 1` wraps, returns `NULL`, or throws an overflow error—unless both honor Substrait's `overflow: ERROR | SATURATE | SILENT` enum faithfully.
+- **Versioning churn**: Producer and consumer must agree on Substrait schema versions and custom extension YAML URIs; an unrecognized extension URI forces a fallback or error.
+
+## In Rust: inspecting Substrait plan structure conceptually
+
+```rust
+#[derive(Debug)]
+pub struct SubstraitHeader {
+    pub version_minor: u32,
+    pub extension_uris: Vec<String>,
+    pub root_rel: String,
+}
+
+pub fn has_custom_extensions(hdr: &SubstraitHeader) -> bool {
+    hdr.extension_uris.iter().any(|u| !u.starts_with("https://github.com/substrait-io/"))
+}
+```
 
 ## Check yourself
 

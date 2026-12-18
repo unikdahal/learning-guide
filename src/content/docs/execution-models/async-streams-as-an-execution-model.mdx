@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import AsyncStreamsLab from '@components/visuals/execution/AsyncStreamsLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import MorselVsExchangeSvgLab from '@components/visuals/execution/MorselVsExchangeSvgLab.astro';
 
 <ArticleMeta module="05" slug="async-streams-as-an-execution-model" minutes={13} lab="m05-execution/src/lib.rs" />
 
@@ -46,6 +47,70 @@ If a `HashJoinExec` probe or `SortExec` runs a tight synchronous vectorized loop
 <Aside type="tip" title="The production rule: separate I/O and CPU Tokio runtimes">
 Production DataFusion deployments (including InfluxDB 3.0 and Comet-adjacent services) run **two separate Tokio runtimes**: a small I/O runtime exclusively for network/object-store sockets and Flight RPCs, and a dedicated CPU-bound compute runtime for `ExecutionPlan::execute()`, bridging them with `SpawnedTask` / channels so heavy analytical CPU loops can never starve network I/O.
 </Aside>
+
+## Worked example
+
+Consider scanning **64 Parquet files** from S3 (each with 40 ms network TTFB) on an 8-core machine using an async `RecordBatch` stream vs synchronous blocking I/O:
+
+- **Synchronous 8-thread scan**: Each thread blocks for 40 ms waiting on an HTTP range request before decoding 10 ms of Parquet data. CPU utilization during the first wave is only `10 / 50 = 20%`.
+- **Async stream (`futures::Stream` on Tokio)**: A single `ParquetExec` stream can issue **16–32 concurrent S3 range GETs** via `buffered(N)` while keeping CPU-bound Arrow decoding on a dedicated compute thread pool. While 24 requests are in flight over the network, all 8 CPU cores stay **100% saturated** decoding already-arrived row groups.
+- **The cooperative-starvation trap**: If a CPU-heavy hash-join probe runs for 200 ms inside an async `poll_next()` without yielding on the *same* Tokio runtime handling network I/O, it starves timers and S3 socket reads, spiking tail latency. Production Rust engines split **I/O Tokio runtimes** from **CPU compute runtimes** (or yield between batches).
+
+<MorselVsExchangeSvgLab />
+
+## In real engines
+
+- **Apache DataFusion** models every physical operator as a `SendableRecordBatchStream` (`Pin<Box<dyn RecordBatchStream + Send>>`), where `poll_next()` yields `Poll::Ready(Some(Ok(RecordBatch)))`. Backpressure is automatic: if a downstream `HashJoin` stops polling, upstream `RepartitionExec` channels fill up and pause S3 Parquet reads without OOMing.
+- **RisingWave** (a Rust streaming SQL database) builds its entire incremental execution engine on `async` Rust streams (`#[try_stream]`), enabling thousands of concurrent streaming actors to share a fixed pool of OS threads with low memory overhead.
+- **InfluxDB 3.0 (IOx)** and **GreptimeDB** build on DataFusion's async stream model and explicitly isolate object-store I/O tasks on a separate Tokio runtime from DataFusion's CPU execution runtime to prevent async worker starvation.
+- **DuckDB** stays synchronous/thread-pool driven for CPU pipelines, using explicit task-suspension states (`Task::Blocked`) when waiting on async HTTP/S3 prefetch buffers rather than Rust-style stackless coroutines.
+
+## Costs and trade-offs
+
+| Aspect | Async `Stream` Execution (Rust/Tokio) | Dedicated Thread-Pool / Morsel Execution |
+| :--- | :--- | :--- |
+| **Object-store I/O overlap (S3/GCS)** | Effortless—thousands of concurrent I/O futures with tiny memory footprint. | Requires manual async prefetch queues or many blocking threads. |
+| **Backpressure** | Built-in via pull-driven `poll_next` and bounded channels. | Must be engineered explicitly per queue. |
+| **CPU-bound scheduling overhead** | Risk of Tokio worker starvation if CPU batches exceed ~1–5 ms without runtime isolation. | Predictable core pinning and cache locality; zero async state-machine overhead. |
+| **Debugging & stack traces** | Deeply nested `Pin<Box<dyn Stream>>` futures obscure profiler flamegraphs. | Flat, clean synchronous stack frames in `perf` / `vtune`. |
+
+## In Rust
+
+A minimal async `FilterStream` wraps an upstream `BatchStream` and applies a predicate lazily with zero extra buffering:
+
+```rust
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+pub trait SimpleStream {
+    type Item;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>;
+}
+
+pub struct FilterBatchStream<S> {
+    input: S,
+    threshold: i64,
+}
+
+impl<S: SimpleStream<Item = Vec<i64>> + Unpin> SimpleStream for FilterBatchStream<S> {
+    type Item = Vec<i64>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Vec<i64>>> {
+        loop {
+            match Pin::new(&mut self.input).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(batch)) => {
+                    let out: Vec<i64> = batch.into_iter().filter(|&v| v > self.threshold).collect();
+                    if !out.is_empty() {
+                        return Poll::Ready(Some(out));
+                    }
+                }
+            }
+        }
+    }
+}
+```
 
 ## Check yourself
 

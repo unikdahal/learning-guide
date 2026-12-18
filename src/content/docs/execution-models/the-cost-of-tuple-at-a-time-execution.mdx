@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import TupleCostLab from '@components/visuals/execution/TupleCostLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import ExecModelCycleSvgLab from '@components/visuals/execution/ExecModelCycleSvgLab.astro';
 
 <ArticleMeta module="05" slug="the-cost-of-tuple-at-a-time-execution" minutes={12} lab="m05-execution/src/lib.rs" />
 
@@ -45,6 +46,60 @@ Adjust operator depth and vector batch size on 1,000,000 rows to compare total `
 <Aside type="note" title="Why Volcano was still brilliant in 1990">
 When Goetz Graefe published Volcano in 1990, spinning hard disks delivered ~5 MB/s and random I/O took 10 milliseconds. Spending 100 CPU cycles per tuple was completely invisible behind disk latency. Once data moved into RAM and 7 GB/s NVMe SSDs, CPU interpretation became the bottleneck—sparking both vectorization (MonetDB/X100 → DuckDB/Velox) and query compilation (HyPer).
 </Aside>
+
+## Worked example
+
+Consider a simple 4-operator analytical pipeline (`Scan -> Filter -> Project -> HashAgg`) running over **100M rows** at 30% filter selectivity on a 3.0 GHz CPU:
+
+- **Volcano tuple-at-a-time**: Each input row triggers virtual `next()` calls down the tree. Across 4 operators, ~160M virtual calls execute (~10–15 cycles per indirect call + tuple slot marshaling) plus branch mispredictions on the filter predicate. Total cost is roughly **45–65 cycles/tuple**, or **1.5–2.2 seconds** on one core—even though the useful arithmetic (`amount * 1.1` and `sum += v`) takes under 4 cycles/tuple. Over **85%** of CPU instructions are interpreter overhead!
+- **Vectorized batch (2,048 rows)**: The same 100M rows require only `100,000,000 / 2,048 = 48,828` virtual `next_batch()` calls per operator (~195K total calls instead of 160M—an **820x** reduction). Tight inner loops auto-vectorize with AVX2/NEON and drop per-tuple cost to **4–7 cycles/tuple** (~0.18 seconds, an **~10x** speedup).
+
+<ExecModelCycleSvgLab />
+
+## In real engines
+
+- **PostgreSQL** historically used a textbook Volcano tuple-at-a-time executor (`ExecProcNode`), where profiling TPC-H Q1 showed more than 50% of cycles spent in `ExecEvalExpr`, `slot_getattr`, and virtual dispatch. PostgreSQL 10+ mitigated part of this by compiling expression trees into flat bytecode (`ExecInterpExpr`) and adding optional LLVM JIT compilation (`jit = on`), while keeping tuple-at-a-time operator boundaries.
+- **MonetDB/X100 (Vectorwise)** famously demonstrated in its CIDR 2005 paper that MySQL and PostgreSQL achieved an IPC (instructions per cycle) of only **0.7–1.1** on TPC-H Q1 while spending ~90% of instructions in Volcano overhead, whereas X100 hit **2.0+ IPC** and **10x–40x** higher throughput.
+- **MySQL / InnoDB** and **SQLite** retain tuple-at-a-time (or bytecode VM) execution because OLTP point lookups touch 1–50 rows where 100 nanoseconds of interpreter overhead is invisible behind a 50-microsecond B-tree page read or network round-trip.
+
+## Costs and trade-offs
+
+| Metric | Tuple-at-a-time (Volcano) | Vectorized / Compiled |
+| :--- | :--- | :--- |
+| **Virtual calls per 100M rows (4 ops)** | ~160M–400M indirect calls | ~200K calls (vectorized) or 1 call (compiled) |
+| **CPU IPC & I-cache behavior** | Low IPC (0.7–1.2); high I-cache & BTB pressure | High IPC (2.0–3.5); tight loops fit in µop cache |
+| **First-row latency (`LIMIT 1`)** | Optimal—produces row 1 after touching 1 row | Processes 1 batch (e.g., 1K–2K rows) or pays JIT compile time |
+| **Implementation complexity** | Very low; every operator is a 30-line `next()` loop | High; requires SIMD kernels, selection vectors, or LLVM codegen |
+
+## In Rust
+
+Comparing a `dyn Iterator` Volcano pipeline against a tight slice loop highlights how dynamic dispatch blocks LLVM auto-vectorization and inlining:
+
+```rust
+// Volcano-style dynamic dispatch: indirect call per row
+pub trait TupleOp {
+    fn next_row(&mut self) -> Option<f64>;
+}
+
+pub fn sum_volcano(op: &mut dyn TupleOp) -> f64 {
+    let mut acc = 0.0;
+    while let Some(v) = op.next_row() {
+        acc += v;
+    }
+    acc
+}
+
+// Batch loop: zero indirect calls inside the loop, LLVM emits SIMD faddpd
+pub fn sum_filtered_batch(vals: &[f64], flags: &[u8], threshold: f64) -> f64 {
+    let mut acc = 0.0;
+    for (&v, &f) in vals.iter().zip(flags.iter()) {
+        if f != 0 && v > threshold {
+            acc += v;
+        }
+    }
+    acc
+}
+```
 
 ## Check yourself
 

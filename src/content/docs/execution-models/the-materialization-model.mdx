@@ -11,6 +11,7 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import MaterializationModelLab from '@components/visuals/execution/MaterializationModelLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+import ExecModelCycleSvgLab from '@components/visuals/execution/ExecModelCycleSvgLab.astro';
 
 <ArticleMeta module="05" slug="the-materialization-model" minutes={11} lab="m05-execution/src/lib.rs" />
 
@@ -51,6 +52,62 @@ Scale the table row count to compare peak intermediate buffer memory across full
 <Aside type="tip" title="From MonetDB to Vectorwise (X100)">
 The MonetDB team themselves discovered this exact DRAM wall and invented **MonetDB/X100 (Vectorwise)**—keeping MonetDB's tight columnar loops, but chopping full columns into **1,024–4,096 element vectors** that never leave L1/L2 CPU cache. That single insight became the foundation of DuckDB, DataFusion, Velox, and ClickHouse.
 </Aside>
+
+## Worked example
+
+Suppose you evaluate `SELECT SUM(price * (1 - discount)) FROM lineitem WHERE shipdate < '1998-09-01'` over **60M rows** using pure operator-at-a-time full materialization (each operator consumes full columns and writes full output columns to RAM):
+
+1. `Filter(shipdate < '1998-09-01')` reads 240 MB of `shipdate` (4B/row) and materializes a 60M-entry bitmask or 30M-entry `u32` OID array (**120 MB** written to DRAM).
+2. `Gather(price)` and `Gather(discount)` read 480 MB and write **480 MB** of compacted intermediate columns to DRAM.
+3. `Sub(1.0, discount)` reads 240 MB and writes a new **240 MB** intermediate column to DRAM.
+4. `Mul(price, tmp)` reads 480 MB and writes another **240 MB** intermediate column to DRAM.
+5. `Sum(tmp2)` reads **240 MB** from DRAM.
+
+Total DRAM traffic: **~2.5 GB** for a query whose base input columns were only **1.2 GB**. Because every intermediate array (240 MB) is **10x–30x larger than L3 cache**, every single operator suffers 100% cache misses on both reads and writes—turning a CPU-cheap expression into a memory-bandwidth bottleneck at ~50 GB/s.
+
+<ExecModelCycleSvgLab />
+
+## In real engines
+
+- **MonetDB** pioneered full column-at-a-time materialization via Binary Association Tables (BATs) in its MAL (MonetDB Assembly Language) engine. For datasets that fit in RAM with simple scans, BAT loops achieved ultra-high IPC with zero virtual calls, but MonetDB had to add **MITOSIS** (horizontal partitioning into cache-sized chunks) and operator fusion to avoid spilling huge intermediates out of L3 cache.
+- **Pandas (eager NumPy)** and **R `data.frame`** are everyday examples of full materialization: writing `df["a"] * (1 - df["b"])` allocates a full temporary NumPy array for `1 - df["b"]` and a second full array for the product, which is why Polars and DuckDB routinely beat eager Pandas by 10x–50x on multi-step expressions.
+- **Apache Spark (non-WSCG RDDs)** and early MapReduce materialized entire stages between operators, paying massive serialization and memory-bandwidth penalties until Catalyst Whole-Stage Code Generation fused pipelines.
+
+## Costs and trade-offs
+
+| Aspect | Full Materialization (Column-at-a-time) | Vectorized (Cache-Resident Batches) |
+| :--- | :--- | :--- |
+| **Function call overhead** | Minimal (1 call per operator for the entire table) | Minimal (1 call per 2,048 rows) |
+| **Intermediate memory footprint** | $O(N)$ per operator — can OOM on 100M+ rows | $O(B)$ (e.g., 16 KB per column) — fits in L1/L2 cache |
+| **Memory bandwidth amplification** | Severe: every op round-trips through DRAM | Near zero: intermediates stay warm in L1/L2 cache |
+| **Early termination (`LIMIT 10`)** | Must compute entire column before returning row 1 | Stops immediately after first batch |
+
+## In Rust
+
+Contrast full-column materialization (allocating two `Vec<f64>` intermediates in DRAM) with a cache-resident chunked pass:
+
+```rust
+// Full materialization: allocates two O(N) Vecs that spill out of L3 cache
+pub fn eval_materialized(price: &[f64], discount: &[f64]) -> f64 {
+    let one_minus: Vec<f64> = discount.iter().map(|&d| 1.0 - d).collect();
+    let net: Vec<f64> = price.iter().zip(&one_minus).map(|(&p, &m)| p * m).collect();
+    net.into_iter().sum()
+}
+
+// Cache-resident vectorized chunking: 2048-element scratch buffer fits in 16 KB L1d
+pub fn eval_chunked(price: &[f64], discount: &[f64]) -> f64 {
+    const B: usize = 2048;
+    let mut tmp = [0.0f64; B];
+    let mut sum = 0.0;
+    for (p_blk, d_blk) in price.chunks(B).zip(discount.chunks(B)) {
+        for i in 0..p_blk.len() {
+            tmp[i] = p_blk[i] * (1.0 - d_blk[i]);
+        }
+        sum += tmp[..p_blk.len()].iter().sum::<f64>();
+    }
+    sum
+}
+```
 
 ## Check yourself
 

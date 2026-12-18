@@ -9,6 +9,7 @@ sidebar:
   order: 13
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import ExplainTreeSvgLab from '@components/visuals/frontend/ExplainTreeSvgLab.astro';
 import ExplainReaderLab from '@components/visuals/frontend/ExplainReaderLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -54,6 +55,52 @@ Inspect three classic production query profiles—a 1,000× cardinality misestim
 <Aside type="tip" title="Read EXPLAIN trees bottom-up, left-to-right">
 Data flows from the leaf `TableScan` / `ParquetExec` nodes upward to the root `Limit` / `Projection`. A slow operator at the top of the tree is often innocent—the true culprit is frequently a leaf scan that failed to prune 99% of files or a join below it that multiplied row count by 100×.
 </Aside>
+
+## Interactive visual lab: `EXPLAIN ANALYZE` bottleneck profiler
+
+<ExplainTreeSvgLab />
+
+## Worked example: spotting a 10x bug in 15 seconds
+
+Compare these two `EXPLAIN ANALYZE` snippets from a DataFusion / DuckDB-style physical plan:
+
+```text
+-- BEFORE (8.1 seconds — slow!)
+HashJoinExec: mode=Partitioned, join_type=Inner,
+  metrics=[output_rows=420_000, elapsed_compute=6.82s, spilled_bytes=9.4 GB]
+  ParquetExec: table=orders,   est_rows=10_000, actual_rows=48_000_000  <-- BUILD SIDE!!
+  ParquetExec: table=customer, est_rows=50_000, actual_rows=50_000      <-- PROBE SIDE
+
+-- AFTER refreshing stats (0.24 seconds — 34x faster!)
+HashJoinExec: mode=CollectLeft, join_type=Inner,
+  metrics=[output_rows=420_000, elapsed_compute=0.09s, spilled_bytes=0 B]
+  ParquetExec: table=customer, est_rows=50_000, actual_rows=50_000      <-- BUILD SIDE (tiny!)
+  ParquetExec: table=orders,   est_rows=48_000_000, actual_rows=48_000_000
+```
+
+Two numbers immediately jump off the page: (1) **`est_rows=10,000` vs `actual_rows=48,000,000`** (a 4,800x cardinality misestimate), and (2) **`spilled_bytes=9.4 GB`** because the optimizer mistakenly built the hash table on the 48M-row fact table! Refreshing statistics (or enabling AQE) flips the build side to the 50K-row dimension table, eliminates all 9.4 GB of spilling, and delivers a **34x speedup**.
+
+## In real engines
+
+- **PostgreSQL (`EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)`)**: Always add `BUFFERS`! It prints `shared hit` vs `shared read` (8 KB pages from cache vs disk) and `temp read/written` (disk spill), exposing I/O bottlenecks that pure timing hides.
+- **DuckDB (`EXPLAIN ANALYZE` / `PRAGMA enable_profiling = 'json'`)**: Renders clean Unicode box trees showing exact operator cardinality, CPU time per operator, and pipeline boundaries.
+- **Apache DataFusion (`EXPLAIN ANALYZE` / `EXPLAIN VERBOSE`)**: `EXPLAIN VERBOSE` prints **every individual optimizer pass** before and after (`after_push_down_filter`, `after_eliminate_nested_union`, `physical_plan_with_stats`)—invaluable when debugging why a filter failed to push down!
+- **Apache Spark (`df.explain("formatted")` + Spark UI SQL tab)**: Look for `*(N)` WholeStageCodegen brackets, `Exchange hashpartitioning` (shuffles), and `ColumnarToRow` transitions (Comet/Photon/Gluten fallback boundaries!).
+
+## Costs and trade-offs
+
+- **Measurement overhead of `EXPLAIN ANALYZE`**: Timing every single operator call in a tuple-at-a-time engine (like PostgreSQL) can add 5–15% overhead due to `clock_gettime` calls; vectorized engines (DuckDB, DataFusion) time once per 2,048–8,192-row batch, keeping `EXPLAIN ANALYZE` overhead under 1%.
+
+## In Rust: detecting cardinality misestimates automatically
+
+```rust
+/// Flag any operator whose actual row count differs from optimizer estimate by >= 10x.
+pub fn is_severe_misestimate(est_rows: u64, actual_rows: u64) -> bool {
+    let hi = est_rows.max(actual_rows).max(1) as f64;
+    let lo = est_rows.min(actual_rows).max(1) as f64;
+    (hi / lo) >= 10.0
+}
+```
 
 ## Check yourself
 

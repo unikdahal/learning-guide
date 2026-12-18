@@ -8,6 +8,7 @@ sidebar:
   order: 11
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
+import ParquetFooterRangeSvgLab from '@components/visuals/representation/ParquetFooterRangeSvgLab.astro';
 import ParquetFileMap from '@components/visuals/representation/ParquetFileMap.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -143,6 +144,32 @@ For `SELECT sum(amount) FROM orders`, a reader:
 For a file on object storage with hundreds of columns, step 3 is the whole game: a query touching three
 columns reads three column chunks per row group and never fetches the rest
 ([object storage for query engines](../../hardware/object-storage-for-query-engines/)).
+
+## Interactive lab: Parquet byte-range map & coalesced suffix reads
+
+<ParquetFooterRangeSvgLab />
+
+## In real engines
+
+How a reader opens a Parquet file on S3/GCS determines whether planning takes **1 HTTP round trip or 15**:
+
+- **Suffix-GET footer prefetch (`parquet-rs`, DuckDB, Velox)**: A naive reader issues 3 sequential HTTP GETs: `HEAD` (get file size) -> `GET` last 8 bytes (read `footer_len` + `PAR1`) -> `GET` footer bytes. Production readers issue **one speculative suffix GET** (`Range: bytes=-65536` or `-131072`) that pulls the final 64–128 KB containing both the 8-byte trailer and the entire Thrift `FileMetaData` footer in a **single round trip** (falling back to one extra GET only if a huge 500-column footer exceeds 128 KB).
+- **Iceberg / Delta footer caching**: Because Parquet files in lakehouse tables are immutable, DataFusion, Trino, and Snowflake cache parsed `ParquetMetaData` structs in memory keyed by `(file_path, eTag)`—cutting repeated-query metadata latency to 0 ms.
+- **Data Page V2 & late materialization**: Storing repetition/definition levels uncompressed outside the compressed value buffer lets readers skip rows cleanly without decompressing filtered-out values.
+
+## In Rust: inspecting exact Parquet footer offsets (`parquet-rs`)
+
+```rust
+use parquet::file::metadata::ParquetMetaData;
+
+/// Summarize row groups and total compressed bytes from a parsed Parquet footer.
+pub fn summarize_parquet_footer(meta: &ParquetMetaData) -> (usize, i64, i64) {
+    let rgs = meta.num_row_groups();
+    let total_rows: i64 = meta.row_groups().iter().map(|rg| rg.num_rows()).sum();
+    let compressed_bytes: i64 = meta.row_groups().iter().map(|rg| rg.compressed_size()).sum();
+    (rgs, total_rows, compressed_bytes)
+}
+```
 
 ## Costs and trade-offs
 

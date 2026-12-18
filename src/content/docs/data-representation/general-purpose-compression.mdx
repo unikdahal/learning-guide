@@ -138,6 +138,28 @@ Two effects push the crossover in favour of compression in practice. Decompressi
 while the network link doesn't, so a 16-core scan multiplies the CPU budget and not the bandwidth. And
 storage is paid for by the byte: a file three times smaller is three times cheaper to keep and to move.
 
+## In real engines
+
+Picking the right compression codec is a Roofline calculation comparing **storage/network bandwidth** against **single-core decompression speed**:
+
+- **Zstd level 1–3 as the modern lakehouse default (Iceberg, Delta, DataFusion, DuckDB)**: Legacy Hadoop/Spark defaulted to **Snappy** because Gzip was too slow (~150 MB/s decompress). Modern **Zstd level 1–3** achieves **30–40% smaller Parquet files than Snappy** while decompressing at **1.0–1.5 GB/s per core**—saving both S3 storage bills and network transfer time on cloud object storage!
+- **LZ4 for local NVMe spilling & network shuffles (Spark, ClickHouse, Ballista)**: When spilling temporary Arrow IPC batches to a 7 GB/s local NVMe SSD or shuffling over a 25 Gbps NIC, CPU decompression speed matters more than squeezing the last 10% of size. **LZ4** decompresses at **3–5 GB/s per core**, staying ahead of fast NVMe and NICs.
+- **Avoid Gzip on hot analytical tables**: Gzip's ~150–250 MB/s single-core decompression speed turns a 5 GB/s NVMe scan into a CPU-bound bottleneck immediately—reserve Gzip only for cold archival compliance tiers.
+
+## In Rust: comparing effective scan throughput (`I/O + Decompress`)
+
+```rust
+/// Effective uncompressed scan throughput (MB/s) given wire bandwidth, compression ratio,
+/// and single-core decompression speed across `cores` worker threads.
+pub fn effective_scan_mbs(wire_mbs: f64, ratio: f64, decomp_mbs_per_core: f64, cores: usize) -> f64 {
+    let io_bound_uncompressed = wire_mbs * ratio;
+    let cpu_bound_uncompressed = decomp_mbs_per_core * (cores as f64);
+    io_bound_uncompressed.min(cpu_bound_uncompressed)
+}
+```
+
+On a 1,000 MB/s S3 connection with 8 cores, Zstd (ratio 4.2x, 1,100 MB/s/core) delivers **4,200 MB/s** uncompressed throughput, whereas Snappy (ratio 2.6x) caps out at **2,600 MB/s** because the network wire runs out first!
+
 ## Costs and trade-offs
 
 **Ratio is worth most when bytes are slow.** Over networks and object storage, Zstd's ratio usually wins.
