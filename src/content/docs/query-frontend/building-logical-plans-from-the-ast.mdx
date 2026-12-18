@@ -9,124 +9,283 @@ sidebar:
   order: 7
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import AstToPlanStepper from '@components/visuals/frontend/AstToPlanStepper.astro';
+import LoweringLab from '@components/visuals/frontend/LoweringLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="04" slug="building-logical-plans-from-the-ast" minutes={13} lab="m04-frontend/src/lib.rs" />
+<ArticleMeta module="04" slug="building-logical-plans-from-the-ast" minutes={16} lab="m04-frontend/examples/lowering.rs" />
 
-SQL queries are written top-to-bottom starting with `SELECT`, yet a relational plan executes bottom-to-top starting with `FROM`. Lowering an AST into a logical plan is the choreography that resolves that inversion—wrapping each clause around the previous plan node in the exact order that makes SQL's scoping rules work.
+A SELECT statement is written in one order and takes effect in another. You write `SELECT ... FROM ... WHERE ...
+GROUP BY ... HAVING ... ORDER BY ... LIMIT`; the query filters before it groups, groups before it projects, and
+projects before it sorts. Turning the [syntax tree](../the-ast-is-not-a-plan/) into a [plan of
+operators](../logical-plan-operators/) means stacking operators in evaluation order, and along the way pulling
+aggregates out of the expressions they're buried in, deciding which names each clause may see, and rejecting queries
+that have no meaning. This step is often called **lowering**: translating a high-level form into a lower-level one.
 
 ## The question
 
-In what exact sequence does a SQL planner walk a `SELECT` AST to build a logical plan tree, and how does it handle aggregates hidden inside `SELECT`/`HAVING` and aliases referenced by `ORDER BY`?
+In what order does a planner turn the clauses of a SELECT into operators, and how does it handle aggregates hidden
+inside expressions, aliases used in later clauses, and queries that can't be lowered at all?
 
-## The 7-step bottom-up lowering sequence
+## The order of operations
 
-Given a `Select` AST node, the planner builds `plan: LogicalPlan` incrementally from the leaves up:
+DataFusion's `SqlToRel::select_to_plan` (in `datafusion-sql/src/select.rs`) follows the order that SQL's semantics
+require, and other engines follow the same one:
 
-1. **`FROM` / `JOIN` → `TableScan` + `Join` tree**: resolves every base table, CTE, or derived subquery and connects them left-deep via `Join` nodes. (If `FROM` is omitted, as in `SELECT 1 + 1`, emits a 1-row `EmptyRelation`.)
-2. **`WHERE` → `Filter(plan, pred)`**: binds the predicate against the `FROM` schema. **Rejects any aggregate or window function** inside `WHERE`. Because `Projection` has not been built yet, `SELECT` aliases are invisible here.
-3. **`GROUP BY` + aggregate extraction → `Aggregate(plan, group_exprs, aggr_exprs)`**: scans `SELECT`, `HAVING`, and `ORDER BY` for aggregate calls (`SUM`, `COUNT`, `AVG`). Even if there is no `GROUP BY` clause, finding any aggregate triggers a global `Aggregate(group=[], aggr=[...])`!
-4. **`HAVING` → `Filter(plan, having_pred)`**: rewrites aggregate expressions in `HAVING` to reference the columns produced by Step 3, then wraps `Aggregate` in a normal `Filter`.
-5. **Window functions (`OVER (...)`) → `Window(plan, window_exprs)`**: if any expression contains `OVER (...)`, inserts a `Window` operator *above* `HAVING` and *below* final `Projection` (which is why window functions cannot appear in `WHERE` or `HAVING`, and why dialects like DuckDB/Snowflake add `QUALIFY` as a `Filter` above `Window`).
-6. **`SELECT` (+ `DISTINCT`) → `Projection(plan, proj_exprs)` (+ `Distinct`)**: materializes final output expressions and binds user-facing output aliases (`AS total`).
-7. **`ORDER BY` + `LIMIT` / `OFFSET` → `Sort` → `Limit`**: binds sort keys against `SELECT` aliases (and input columns if sorting by an unprojected column), wraps in `Sort`, and caps the ordered stream with `Limit`.
+1. **FROM** becomes scans and joins. Each table is a `TableScan`; each alias a `SubqueryAlias`; each `JOIN ... ON` a
+   `Join` with its condition.
+2. **WHERE** becomes a `Filter` over the joined rows.
+3. **Aggregates.** The planner searches the SELECT list, `HAVING`, `QUALIFY` and `ORDER BY` for aggregate calls,
+   collects them, and builds one `Aggregate` with the `GROUP BY` keys. If there is no `GROUP BY` but there are
+   aggregates, it's an `Aggregate` with no keys.
+4. **HAVING** becomes a `Filter` above the `Aggregate`.
+5. **Window functions** become a `Window` above that, so they can use aggregate results.
+6. **QUALIFY**, where supported, becomes a `Filter` over the window results.
+7. **SELECT list** becomes a `Projection`.
+8. **DISTINCT** becomes a `Distinct` over the projection.
+9. **ORDER BY** becomes a `Sort` (at the query level, outside the select block).
+10. **LIMIT / OFFSET** becomes a `Limit`.
 
-## Interactive lab: Clause-by-clause AST → Logical Plan lowering stepper
+Two things make this harder than a list. Expressions have to be *rewritten* as operators are inserted: once
+`sum(o.amount)` has been computed by the `Aggregate`, every later mention of it must become a reference to the
+`Aggregate`'s output column, not a new computation. And each clause sees a different set of names: `WHERE` sees the
+input columns, `ORDER BY` also sees select-list aliases.
 
-Step through all 7 lowering phases on a single multi-clause query to watch the logical plan tree grow bottom-up and see exactly which columns and aliases are visible at each phase.
+## Worked example: one query, every clause
 
-<AstToPlanStepper />
+The lab steps through a query that uses every clause. The plan is DataFusion 55.2's recorded output, before any
+optimization.
 
-## Two subtle lowering cases every planner must get right
+<LoweringLab />
 
-### Case 1: `ORDER BY` on a column NOT in `SELECT`
+The full plan, bottom to top:
 
-Consider:
-```sql
-SELECT name FROM customers ORDER BY created_at DESC LIMIT 5;
+```text
+Limit: skip=0, fetch=3
+  Sort: total DESC NULLS FIRST
+    Projection: c.region, sum(o.amount) AS total
+      Filter: count(Int64(1)) > Int64(1)
+        Aggregate: groupBy=[[c.region]], aggr=[[sum(o.amount), count(Int64(1))]]
+          Filter: o.amount > Int64(5)
+            Inner Join:  Filter: o.customer_id = c.id
+              SubqueryAlias: o
+                TableScan: orders
+              SubqueryAlias: c
+                TableScan: customers
 ```
-If the planner naively built `Projection(name)` *before* `Sort(created_at DESC)`, then `created_at` would already be dropped from the schema before `Sort` could see it!
 
-Production planners solve this in one of two ways:
-- **Carry-and-strip projection**: include `created_at` in an inner `Projection(name, created_at)`, apply `Sort(created_at DESC)` and `Limit(5)`, then wrap a final `Projection(name)` on top to strip the hidden sort key.
-- **Alias-aware pre-projection sort**: evaluate `SELECT` alias expressions below `Sort` while keeping base columns visible, then project final output columns above `Sort` (only invalid when `SELECT DISTINCT` is present, because sorting by a non-distinct column is ambiguous!).
+Notice three things. The `Aggregate` computes `count(Int64(1))` although the SELECT list never asks for a count: it
+comes from `HAVING count(*) > 1`. The `Projection` refers to `sum(o.amount)` but no longer computes it; that name is
+now a column of the `Aggregate`'s output. And `Sort` uses `total`, an alias that exists only because the `Sort` sits
+above the `Projection` that defines it.
 
-### Case 2: Complex expressions wrapping aggregates in `SELECT`
+This plan is deliberately naive. The `Filter` on `o.amount` sits above the join although it only needs `orders`,
+and every column of both tables flows into the join. Fixing that is the optimizer's job. Lowering only has to be
+correct, and the simplest correct plan is the easiest to check.
 
-Consider:
+## Aggregates inside expressions
+
+Aggregates are the hardest part of lowering, because they can appear anywhere inside a larger expression:
+
 ```sql
-SELECT region, SUM(amount) / COUNT(*) AS avg_order
-FROM orders
-GROUP BY region;
+SELECT customer_id, sum(amount) * 100 / count(*) AS avg_cents FROM orders GROUP BY customer_id
 ```
-The `Aggregate` operator only computes raw aggregates (`SUM(amount) AS __agg0`, `COUNT(*) AS __agg1`). The planner **splits** `SUM(amount) / COUNT(*)` across two operators:
 
-1. `Aggregate(group=[region], aggr=[SUM(amount) AS __agg0, COUNT(*) AS __agg1])`
-2. `Projection(region, __agg0 / __agg1 AS avg_order)`
+```text
+Projection: orders.customer_id, sum(orders.amount) * Int64(100) / count(Int64(1)) AS count(*) AS avg_cents
+  Aggregate: groupBy=[[orders.customer_id]], aggr=[[sum(orders.amount), count(Int64(1))]]
+    TableScan: orders
+```
 
-The same rewrite turns `HAVING SUM(amount) > 100` into `Filter(__agg0 > 100)`—avoiding recomputing `SUM(amount)` twice!
+The planner splits the expression at the aggregate boundary. Inside each aggregate is per-row work (here, reading
+`amount`), done by the `Aggregate`. Outside is per-group work (multiply, divide), done by the `Projection` above it,
+on one value per group. If the same aggregate appears twice, say `sum(amount)` in SELECT and in HAVING, it is
+computed once and referenced twice.
 
-<Aside type="note" title="Why GROUP BY alias works in PostgreSQL and DuckDB but WHERE alias does not">
-Standard SQL strictly forbids referencing `SELECT` aliases in `WHERE`, `GROUP BY`, and `HAVING`. PostgreSQL, DuckDB, and BigQuery relax this for `GROUP BY` and `ORDER BY` (rewriting the alias back to its underlying expression or output slot), while still rejecting `WHERE alias` so row filtering cannot accidentally depend on post-aggregation expressions.
-</Aside>
+The split also defines what is legal. After the `Aggregate`, only its output exists: the group keys and the
+aggregate values. So any column used outside an aggregate must be a group key, and every engine but SQLite enforces it:
+
+| Query | PostgreSQL 16 | DuckDB 2.0.1 | SQLite 3.53 | DataFusion 55.2 |
+| --- | --- | --- | --- | --- |
+| `SELECT region, name FROM customers GROUP BY region` | error: `column "customers.name" must appear in the GROUP BY clause or be used in an aggregate function` | error | returns one arbitrary `name` per region | error |
+| `SELECT id, name FROM customers GROUP BY id` (`id` is the primary key) | works | error | works | works |
+| `... WHERE sum(amount) > 10 GROUP BY customer_id` | error: `aggregate functions are not allowed in WHERE` | error | error | error |
+| `SELECT count(*) FROM orders HAVING count(*) > 100` | no rows | no rows | no rows | no rows |
+
+The second row is **functional dependency**. If `id` is the primary key, each group has exactly one row, so `name`
+has one value per group and the query is meaningful. The SQL standard allows this, and PostgreSQL and DataFusion
+implement it. DataFusion shows how in its plan: it quietly widens the grouping to every column the key determines.
+
+```text
+Projection: customers.id, customers.name
+  Aggregate: groupBy=[[customers.id, customers.name, customers.region]], aggr=[[]]
+    TableScan: customers
+```
+
+The last row is a reminder that `HAVING` works without `GROUP BY`: the whole input is one group, the filter rejects
+it, and no rows come back.
+
+## Windows sit above aggregates
+
+A window function can rank groups by an aggregate:
+
+```sql
+SELECT customer_id, sum(amount) AS total, rank() OVER (ORDER BY sum(amount) DESC) AS r
+FROM orders GROUP BY customer_id
+```
+
+```text
+Projection: orders.customer_id, sum(orders.amount) AS total, rank() ORDER BY [sum(orders.amount) DESC NULLS FIRST] ... AS r
+  WindowAggr: windowExpr=[[rank() ORDER BY [sum(orders.amount) DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+    Aggregate: groupBy=[[orders.customer_id]], aggr=[[sum(orders.amount)]]
+      TableScan: orders
+```
+
+The `Window` operator is placed above the `Aggregate`, so `sum(orders.amount)` inside the window's `ORDER BY` is
+again a column reference. The planner also wrote out the defaults the query left implicit: `NULLS FIRST` for a
+descending sort, and the frame `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. The flip side of this order is
+that a window function can't appear in `WHERE` or `HAVING`, which run before it. That is why `QUALIFY` exists.
+
+## ORDER BY: aliases and hidden columns
+
+`ORDER BY` sits above the `Projection`, so it can use output aliases like `total`. But it may also name a column the
+SELECT list dropped:
+
+```sql
+SELECT name FROM customers ORDER BY region
+```
+
+```text
+Projection: customers.name
+  Sort: customers.region ASC NULLS LAST
+    Projection: customers.name, customers.region
+      TableScan: customers
+```
+
+The planner adds `region` to the projection as a hidden column, sorts on it, then projects it away. That trick has a
+limit, and `DISTINCT` hits it:
+
+```sql
+SELECT DISTINCT name FROM customers ORDER BY region
+```
+
+If two customers named Asha lived in different regions, the `DISTINCT` would return one Asha, and there would be no
+single region to sort her by. The query has no well-defined answer, so PostgreSQL rejects it (`for SELECT DISTINCT,
+ORDER BY expressions must appear in select list`) and DataFusion does too. DuckDB and SQLite accept it, and returned
+`Asha, Bo, Cy` and `Cy, Asha, Bo` respectively on the same data, which shows how arbitrary the answer is (SQLite sorts
+the NULL region first).
+
+**GROUP BY by ordinal or alias** is resolved during lowering too. `SELECT customer_id AS cid, count(*) FROM orders
+GROUP BY 1` becomes `Aggregate: groupBy=[[orders.customer_id]]`: the `1` is replaced by the first select item's
+expression before the `Aggregate` is built. The rules for which name wins when an alias and a column collide are the
+ones from the [name resolution article](../name-resolution-and-binding/).
 
 ## In real engines
 
-The AST-to-LogicalPlan lowering pass (`SqlToRel` in DataFusion, `Binder::BindSelectNode` in DuckDB, `SqlToRelConverter` in Calcite) is where subtle SQL edge cases live or die:
+**DataFusion**'s lowering lives in `datafusion-sql`: `query.rs` handles `ORDER BY` and `LIMIT` around a query body,
+and `select.rs` handles one SELECT block in the order listed above. Aggregate discovery uses helpers such as
+`find_aggregate_exprs`, and the rewrite of later expressions onto aggregate output columns is done by functions that
+replace each aggregate call with a column reference.
 
-- **Hidden columns needed by `ORDER BY` (DataFusion & DuckDB)**: In `SELECT name FROM employees ORDER BY salary DESC`, `salary` is *not* in the final `SELECT` output, yet `Sort` runs logically after `SELECT`! Real planners solve this by keeping `salary` in a temporary expanded projection *below* `Sort`, then wrapping a final trimming `Projection([name])` *above* `Sort` (or resolving `ORDER BY` before the final projection).
-- **Aggregates hidden inside expressions**: In `SELECT SUM(a) / COUNT(*) + 1 FROM t GROUP BY k`, the planner cannot compute `+ 1` inside `Aggregate`—it rewrites the query into `Projection(col("SUM(a)") / col("COUNT(*)") + 1) -> Aggregate(group=[k], aggs=[SUM(a), COUNT(*)])`, splitting scalar post-processing cleanly from aggregation!
-- **Window functions vs. `GROUP BY`**: In `SELECT dept, SUM(sal), RANK() OVER (ORDER BY SUM(sal) DESC) FROM emp GROUP BY dept`, the `Window` operator sits strictly *above* `Aggregate` (and `HAVING`) and *below* the final `Projection` and `QUALIFY` filter!
+**PostgreSQL** splits the work in two. Parse analysis (`transformSelectStmt` in `analyze.c`) resolves every clause
+into the `Query` tree and performs the semantic checks, which is where the GROUP BY error comes from. The planner's
+`grouping_planner` (in `planner.c`) then applies the clauses in evaluation order: scan and join, `WHERE` quals,
+grouping and aggregation, `HAVING`, window functions, `DISTINCT`, `ORDER BY`, `LIMIT`.
+
+**Spark** builds the first plan in the parser: `AstBuilder` wraps the `FROM` relation with `Filter`, `Aggregate` or
+`Project`, `Sort` and `Limit` nodes in the same order. Because names aren't resolved yet, analyzer rules such as
+`ResolveAggregateFunctions` later move aggregates found in `HAVING` and `ORDER BY` into the `Aggregate` beneath them.
+
+**DuckDB** binds a SELECT into a `BoundSelectNode`, recording aggregates, windows and groups in separate lists, and its
+planner then generates logical operators from those lists in the same order.
 
 ## Costs and trade-offs
 
-- **Multi-pass vs. single-pass lowering**: Extracting aggregates and window functions from arbitrarily nested `SELECT`/`HAVING`/`ORDER BY` expressions requires an explicit expression-rewriting pass (`AggregateRewriter` / `WindowRewriter`). Doing it cleanly in the frontend keeps every downstream optimizer and physical operator blissfully unaware of SQL's syntactic nesting.
+**Correct first, fast later.** A lowering that emits a filter above a join, or projections of every column, is not a
+problem: optimizer rules fix those. A lowering that's clever but wrong is a problem, because no later stage can
+detect a meaning that was lost. So lowering stays close to the SQL semantics, and the plan it produces is usually the
+least efficient plan the engine will ever see.
 
-## In Rust: splitting `Aggregate` from post-aggregate `Projection`
+**Semantic errors belong here.** Lowering is the last stage that still knows what the user wrote. "Aggregate functions
+are not allowed in the WHERE clause. Consider using HAVING instead" (DataFusion) is a good message because it is
+produced while the clause is still known. Errors found later, in the optimizer or at run time, can only describe
+operators.
 
-```rust
-/// Lowering `SELECT k, SUM(x) + 1 FROM t GROUP BY k`:
-/// 1. Aggregate computes pure `[k, SUM(x)]`
-/// 2. Top-level Projection computes `[k, col("SUM(x)") + 1]`
-pub fn lower_agg_pipeline(group_key: &str, agg_expr: &str, final_proj: &str) -> Vec<String> {
-    vec![
-        format!("Projection({group_key}, {final_proj})"),
-        format!("  Aggregate(group=[{group_key}], aggs=[{agg_expr}])"),
-        "    TableScan(t)".to_string(),
-    ]
+**Leniency has a price.** SQLite's acceptance of ungrouped columns and DuckDB's acceptance of `DISTINCT ... ORDER BY`
+a dropped column are convenient and sometimes even useful, but they return answers that depend on row order, which
+the plan doesn't guarantee. The stricter engines make you say what you meant.
+
+<Aside type="tip" title="Reading an unoptimized plan">
+`ctx.sql(...).await?.logical_plan()` in DataFusion, or `EXPLAIN VERBOSE` and its `initial_logical_plan` line, show
+the lowered plan before any rewrite. When a query returns something unexpected, that plan answers "what did the
+engine think I asked?" before you look at what the optimizer did with it.
+</Aside>
+
+## In Rust
+
+`lowering.rs` prints the unoptimized plan, or the planning error, for each query:
+
+```rust title="lowering.rs (excerpt)"
+async fn plan(ctx: &SessionContext, title: &str, sql: &str) {
+    println!("=== {title}\n{sql}");
+    match ctx.sql(sql).await {
+        // ctx.sql parses, binds and lowers; logical_plan() is the result before optimization.
+        Ok(df) => println!("{}\n", df.logical_plan().display_indent()),
+        Err(e) => println!("ERROR: {}\n", e.strip_backtrace().lines().next().unwrap_or("")),
+    }
 }
+
+// The primary key enables the functional-dependency rule:
+ctx.sql("CREATE TABLE customers (id INT NOT NULL, name VARCHAR NOT NULL, region VARCHAR, PRIMARY KEY (id))").await?;
+plan(&ctx, "Grouped by the primary key", "SELECT id, name FROM customers GROUP BY id").await;
+```
+
+```sh
+cargo run -p m04-frontend --example lowering
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does <code>SELECT amount &#42; 2 AS doubled FROM orders WHERE doubled &gt; 10</code> fail in standard SQL?</summary>
-Because <code>WHERE</code> is lowered into a <code>Filter</code> right above <code>FROM</code> (Step 2), before <code>SELECT</code> is lowered into a <code>Projection</code> (Step 6). The alias <code>doubled</code> does not exist in scope when <code>WHERE</code> is bound.
+<summary>The query never selects a count, yet the Aggregate computes <code>count(Int64(1))</code>. Where did it come from?</summary>
+
+From `HAVING count(*) > 1`. The planner collects aggregates from the SELECT list, `HAVING`, `QUALIFY` and `ORDER BY`,
+and computes all of them in one `Aggregate`.
 </details>
 
 <details>
-<summary>2. How does a planner lower <code>SELECT region, SUM(amount) + 10 AS adj FROM orders GROUP BY region</code> without putting <code>+ 10</code> inside the <code>Aggregate</code> node?</summary>
-It extracts <code>SUM(amount)</code> as an internal aggregate output (e.g. <code>__agg0</code>) on the <code>Aggregate</code> node, then rewrites the <code>SELECT</code> expression into <code>Projection(region, __agg0 + 10 AS adj)</code> directly above it.
+<summary>In <code>sum(amount) * 100 / count(*)</code>, which operator computes which part?</summary>
+
+The `Aggregate` computes `sum(amount)` and `count(*)`, one value per group. The `Projection` above it does the
+multiplication and division on those per-group values.
 </details>
 
 <details>
-<summary>3. How can <code>SELECT name FROM customers ORDER BY created_at DESC</code> succeed if <code>Projection</code> runs before <code>Sort</code>?</summary>
-The planner either keeps <code>created_at</code> alive as a hidden column through <code>Sort</code> and strips it in a tiny final <code>Projection(name)</code> above <code>Sort</code>, or binds <code>Sort</code> against the pre-projection schema when <code>DISTINCT</code> is not used.
+<summary>Why is <code>SELECT id, name FROM customers GROUP BY id</code> legal in PostgreSQL when <code>GROUP BY region</code> with name isn't?</summary>
+
+`id` is the primary key, so each group holds one row and `name` has a single value per group (a functional
+dependency). With `GROUP BY region`, a group can hold several names, and the query wouldn't say which one to return.
 </details>
 
 <details>
-<summary>4. Why are window functions forbidden in <code>WHERE</code> and <code>HAVING</code>, and where does a <code>Window</code> operator sit in the lowered plan?</summary>
-Window functions operate on the post-filter, post-aggregation result set, so the <code>Window</code> node sits above <code>Aggregate</code> and <code>HAVING</code> (and below final <code>Projection</code>). Filtering on window results requires a wrapping subquery/CTE or a dialect <code>QUALIFY</code> filter placed above <code>Window</code>.
+<summary>How does <code>SELECT name FROM customers ORDER BY region</code> sort by a column it doesn't output?</summary>
+
+The planner adds `region` to the projection as a hidden column, puts the `Sort` above it, then adds a final
+`Projection` that keeps only `name`.
 </details>
 
 <details>
-<summary>5. Why is <code>SELECT DISTINCT name FROM customers ORDER BY created_at</code> rejected by SQL planners?</summary>
-Because <code>DISTINCT</code> collapses multiple rows with the same <code>name</code> (and potentially different <code>created_at</code> timestamps) into a single row, making the sort order by <code>created_at</code> undefined.
+<summary>Why does <code>SELECT DISTINCT name ... ORDER BY region</code> have no well-defined answer?</summary>
+
+`DISTINCT` can merge rows with the same name but different regions into one, leaving no single region to sort that
+row by.
 </details>
 
 ## Further reading
 
-- Apache DataFusion `datafusion-sql/src/select.rs` — readable, production Rust implementation of the exact 7-step `select_to_plan` lowering pipeline.
-- DuckDB `src/planner/binder/query_node/bind_select_node.cpp` — shows how DuckDB lowers `GROUP BY ALL`, `HAVING`, `QUALIFY`, and `ORDER BY` aliases.
-- PostgreSQL Documentation, *SELECT — Logical Processing Order of Clauses*.
+- DataFusion source, [`select.rs`](https://github.com/apache/datafusion/blob/main/datafusion/sql/src/select.rs) and
+  [`query.rs`](https://github.com/apache/datafusion/blob/main/datafusion/sql/src/query.rs) in `datafusion-sql`.
+- PostgreSQL documentation, [SELECT](https://www.postgresql.org/docs/current/sql-select.html), whose description
+  section lists the clauses in evaluation order, and [GROUP BY and HAVING](https://www.postgresql.org/docs/current/queries-table-expressions.html#QUERIES-GROUP),
+  on functional dependency.
+- Thomas Neumann and Alfons Kemper, [Unnesting Arbitrary Queries](https://btw-2015.informatik.uni-hamburg.de/res/proceedings/Hauptband/Wiss/Neumann-Unnesting_Arbitrary_Querie.pdf),
+  BTW 2015, for what lowering leaves for later when subqueries appear.

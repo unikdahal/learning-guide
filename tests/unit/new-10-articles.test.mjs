@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { encodeFixture } from '../../src/components/visuals/representation/dremel-levels-model.mjs';
 import { transferModel } from '../../src/components/visuals/representation/arrow-flight-model.mjs';
 import { zeroCopyTrace } from '../../src/components/visuals/representation/zero-copy-model.mjs';
-import { transformSchema } from '../../src/components/visuals/frontend/logical-plan-schema-model.mjs';
 import { evaluateSubquery } from '../../src/components/visuals/frontend/subquery-rep-model.mjs';
 
 test('Dremel encoder produces exact (R,D) triples for [7,8], NULL, []', () => {
@@ -23,12 +22,6 @@ test('Arrow Flight outperforms row-oriented JDBC significantly', () => {
 test('zero-copy holds only when uncompressed, mmap, aligned, and in-process', () => {
   assert.equal(zeroCopyTrace({ compressed: false, useMmap: true, aligned: true, crossProcess: false }).trulyZeroCopy, true);
   assert.equal(zeroCopyTrace({ compressed: true, useMmap: true, aligned: true, crossProcess: false }).trulyZeroCopy, false);
-});
-
-test('LEFT JOIN flips right columns to nullable and Aggregate replaces input schema', () => {
-  const s = transformSchema({ leftJoin: true, aggregate: true, project: false });
-  assert.equal(s.steps[1].cols.find((c) => c.name === 'c.tier').nullable, true);
-  assert.deepEqual(s.finalCols.map((c) => c.name), ['o.region', 'sum_amount', 'cnt_rows']);
 });
 
 test('NOT IN with NULL in inner returns zero rows while EXISTS ignores inner NULL', () => {

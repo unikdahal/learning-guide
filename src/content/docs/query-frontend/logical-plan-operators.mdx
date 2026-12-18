@@ -9,119 +9,259 @@ sidebar:
   order: 6
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import PlanTreeSvgLab from '@components/visuals/frontend/PlanTreeSvgLab.astro';
-import LogicalPlanSchemaLab from '@components/visuals/frontend/LogicalPlanSchemaLab.astro';
+import OperatorSchemaLab from '@components/visuals/frontend/OperatorSchemaLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="04" slug="logical-plan-operators" minutes={12} lab="m04-frontend/src/lib.rs" />
+<ArticleMeta module="04" slug="logical-plan-operators" minutes={15} lab="m04-frontend/examples/operators.rs" />
 
-SQL looks enormous on the surface—CTEs, `HAVING`, `DISTINCT`, `USING`, `EXCEPT`, window functions—yet almost every analytical query compiles down to a tree built from **fewer than ten core relational operators**.
-
-Every node in a logical plan has one sacred contract: given the input schema(s) of its children, it deterministically defines an **output schema** (ordered list of `(name, type, nullable)`), **ordering guarantees**, and **cardinality bounds**.
+A [logical plan](../the-ast-is-not-a-plan/) is a tree of **operators**. Each operator takes one or more
+relations as input, produces one relation as output, and says nothing about *how* it will be computed: no
+algorithms, no threads, no files. A dozen operators are enough to express almost every SQL query, and learning them
+well pays off for the rest of this course, because every optimization rule, every physical operator and every
+`EXPLAIN` output is written in their terms. This article goes through the set, and through the one property every
+operator has that is easy to overlook: the **schema** it produces, column by column, including whether each
+column can be NULL.
 
 ## The question
 
-What are the core logical plan operators, and how does each operator transform schema, nullability, row ordering, and row count?
+What are the operators of a logical plan, what does each do to the rows and the columns flowing through it, and
+why does the plan track types and nullability at every node?
 
-## The core relational operator set
+## The operator set
 
-| Operator | Notation | Output schema | Nullability effect | Row-count & ordering |
-| --- | --- | --- | --- | --- |
-| **TableScan** | `Scan(T)` | Catalog columns of `T` (or projected subset) | From catalog `NOT NULL` constraints | `N` rows; unordered (unless table is clustered/sorted) |
-| **Filter** | `σ_p(R)` | Identical to child `R` | Can tighten (`x IS NOT NULL` makes `x` non-null) | `≤ |R|`; preserves child order |
-| **Projection** | `π_e1,...,ek(R)` | New columns `e1..ek` with computed types | Derived per expression (`a + b` nullable if either is) | `= |R|`; preserves order if sort key retained |
-| **Join** | `R ⋈_p S` | Concatenation of `R` and `S` (except Semi/Anti: `R` only) | **Left/Full Outer** forces `S` nullable; **Right/Full** forces `R` nullable | `0 .. |R|×|S|` (or `≥ |R|` for Left Outer); destroys order |
-| **Aggregate** | `γ_{G; A}(R)` | Grouping keys `G` + aggregate outputs `A` | `COUNT(*)` is `NOT NULL`; `SUM`/`MIN`/`MAX` are **nullable** (empty/all-null input!) | `≤ |G|` distinct groups (or `1` if `G = ∅`); destroys order |
-| **Sort** | `τ_k(R)` | Identical to child `R` | Unchanged | `= |R|`; establishes total order on `k` |
-| **Limit** | `λ_{n,o}(R)` | Identical to child `R` | Unchanged | `≤ n`; preserves child order |
-| **Union** | `R ∪ S` | Coerced common schema of `R` and `S` | Column nullable if nullable in **either** branch | `|R| + |S|` (`UNION ALL`); destroys order |
+Each operator is defined by two things: what it does to the **rows** (how many come out, compared with how many go
+in) and what it does to the **columns** (the output schema).
 
-<Aside type="tip" title="Why nullability tracking is an optimizer superpower">
-Tracking exact `nullable: bool` through every operator is not just bookkeeping. If `c.id` is proven `NOT NULL`, the optimizer can simplify `c.id IS NOT NULL` to `TRUE`, drop null-bitmap checks in vectorized inner loops, and safely rewrite `NOT IN` to an ordinary Anti Join without a NULL-aware Mark Join!
-</Aside>
+| Operator | Rows out | Columns out |
+| --- | --- | --- |
+| **TableScan** | every row of a table | the table's columns |
+| **Filter** | at most the input's | same as input |
+| **Projection** | exactly the input's | new list: picked, renamed or computed |
+| **Join** (inner) | anywhere from 0 to left × right | left columns, then right columns |
+| **Join** (left outer) | at least the left input's | same, but right columns become nullable |
+| **Aggregate** | one per group; exactly one if there's no `GROUP BY` | group keys, then one column per aggregate |
+| **Window** | exactly the input's | input columns plus one per window function |
+| **Sort** | exactly the input's | same as input; order is now defined |
+| **Limit** | at most *n* | same as input |
+| **Union** (`ALL`) | left + right | the left input's names, a type both sides fit |
+| **Distinct** | at most the input's | same as input |
+| **SubqueryAlias** | exactly the input's | same columns under a new qualifier |
+| **Values** / **EmptyRelation** | a constant list / none or one | the literal columns |
 
-## Interactive lab: Logical operator schema & nullability pipeline
+Three facts about the table are easy to miss.
 
-Toggle individual operators in the pipeline below to watch how `LeftJoin`, `Filter`, `Aggregate`, `Projection`, `Sort`, and `Limit` rewrite the output schema, flip column nullability flags (`?`), and alter row-count and ordering properties.
+**Only Sort defines order.** A relation is a multiset (a "bag"): duplicates are allowed, order is not part of it.
+Every other operator is free to produce rows in any order, so a `LIMIT` without an `ORDER BY` returns *some* rows,
+not the first ones.
 
-<LogicalPlanSchemaLab />
+**Join is a family.** Inner, left, right and full outer joins are the SQL ones. Engines add **semi** joins (keep a
+left row if any right row matches, output left columns only), **anti** joins (keep it if none matches), and in
+DataFusion a **mark** join that adds a true/false column. SQL has no syntax for these; they appear when
+`EXISTS`, `IN` and `NOT IN` subqueries are [decorrelated](../decorrelating-subqueries/).
 
-## Subtleties that catch real engine bugs
+**Projection is the only operator that computes new columns** from ordinary expressions. Filter evaluates an
+expression but outputs its input's columns. Aggregate and Window compute their own kind of function. That
+separation keeps rules simple: if you want to know where `amount * 2` is computed, there is exactly one place to look.
 
-### 1. Empty-input `Aggregate` with vs. without `GROUP BY`
+## Schemas flow up the tree
 
-- `SELECT COUNT(*), SUM(amount) FROM orders WHERE false` (**no `GROUP BY`**) returns **1 row**: `(0, NULL)`. Notice that `COUNT(*)` is `0` (`NOT NULL`), while `SUM(amount)` is `NULL`—which is why `SUM`'s output type is always nullable even when `amount` is `NOT NULL`!
-- `SELECT region, COUNT(*) FROM orders WHERE false GROUP BY region` (**with `GROUP BY`**) returns **0 rows**.
+Each operator computes its output schema from its inputs' schemas, so a plan is checked bottom-up as it is built.
+Here is what DataFusion 55.2 records for a left join, from the lab program `operators`. The tables are
+`customers(id INT NOT NULL, name VARCHAR NOT NULL, region VARCHAR)` and
+`orders(id INT NOT NULL, customer_id INT NOT NULL, amount DECIMAL(10,2))`:
 
-### 2. Semi, Anti, and Mark Joins change the schema differently
+```text
+SELECT c.name, o.id, o.amount FROM customers c LEFT JOIN orders o ON o.customer_id = c.id
 
-Unlike an `InnerJoin` (which outputs `schema(R) + schema(S)` and can duplicate rows of `R` if multiple rows of `S` match), a **LeftSemiJoin** and **LeftAntiJoin** output **only `schema(R)`** and emit each row of `R` **at most once**. A **LeftMarkJoin** outputs `schema(R) + (mark: BOOLEAN?)`—appending one 3-valued boolean column for subquery predicates.
+Left Join: Filter: o.customer_id = c.id
+  output: c.id Int32 not null, c.name Utf8View not null, c.region Utf8View nullable,
+          o.id Int32 nullable, o.customer_id Int32 nullable, o.amount Decimal128(10, 2) nullable
+```
 
-### 3. `UNION ALL` vs. `UNION`
+The join's output is the left columns followed by the right columns. But `orders.id` and `orders.customer_id`,
+declared `NOT NULL`, are **nullable** in the join's output. A left join keeps customers that have no orders and fills
+the order columns with NULL for them. Cy has no orders, so the left join returns 4 rows where the inner join returns 3,
+and Cy's row has NULL in every order column. The schema has to say so, even though no row of `orders` contains a NULL.
 
-In a logical plan, `UNION ALL` is a single `Union` node. Plain SQL `UNION` (which deduplicates) lowers to `Distinct(Union(R, S))`—or `Aggregate(group=all_cols, Union(R, S))`—so deduplication reuses the exact same aggregate/hash machinery as `SELECT DISTINCT`.
+The same reasoning applies at every node:
 
-## Interactive visual lab: bottom-up schema & nullability propagation
+- **Projection** computes types from expressions. `amount * 2` multiplies a `Decimal128(10, 2)` by an `Int64`
+  literal, and DataFusion gives it `Decimal128(31, 2)`: the integer counts as 20 decimal digits, and a product needs
+  room for the digits of both factors plus one.
+- **Aggregate** *replaces* the schema. Its output is the group key `customer_id`, then `count(Int64(1))` as
+  `Int64` **not null** (a count is never NULL, even for an empty group), then `sum(orders.amount)` as
+  `Decimal128(20, 2)` **nullable** (the sum of no values, or of only NULLs, is NULL). The sum's type is widened so it
+  can hold the total of many values.
+- **Window** keeps every input column and adds one: `rank()` arrives as `UInt64`, not null.
+- **Filter**, **Sort** and **Limit** pass the schema through unchanged. Note that `WHERE amount > 10` leaves `amount`
+  marked nullable, although no NULL can survive that filter. DataFusion doesn't narrow nullability through filters.
 
-<PlanTreeSvgLab />
+## Worked example: walk the schemas yourself
+
+The lab below contains seven plans recorded from DataFusion. Pick an operator to see its output columns; columns that
+differ from the operator's input are highlighted, with the reason.
+
+<OperatorSchemaLab />
+
+A few things to look for:
+
+- In **Left join**, select the join: `o.id` and `o.customer_id` say "now nullable". Then select `SubqueryAlias: c`:
+  it renames `customers.id` to `c.id` without changing anything else.
+- In **Aggregate**, compare the Aggregate with the Projection above it. The Aggregate's columns are named after the
+  expressions (`count(Int64(1))`); the Projection renames them to `n` and `total`.
+- In **Union**, the output column is called `id`, taken from the first input, although the second input's column
+  is `customer_id`. Union matches columns by position, not by name.
+- In **Sort and Limit**, the plan is `Limit` over `Sort` over `Projection`: the order of the clauses in SQL text is
+  not the order of the operators.
+
+## What the row rules mean in practice
+
+The row column of the table is worth checking against real engines, because two of its cases surprise people.
+
+**An aggregate without `GROUP BY` always returns exactly one row**, even when its input is empty. With `GROUP BY`,
+an empty input has no groups and returns no rows. PostgreSQL, DuckDB, SQLite and DataFusion all agree:
+
+| Query (no order is over 1000) | Rows | Result |
+| --- | ---: | --- |
+| `SELECT count(*), sum(amount) FROM orders WHERE amount > 1000` | 1 | `0`, `NULL` |
+| `SELECT customer_id, count(*) FROM orders WHERE amount > 1000 GROUP BY customer_id` | 0 | |
+
+This is why `count(*)` is not null but `sum` is: the one row produced from no input has a count of 0 and a sum of
+NULL.
+
+**A left join never loses rows from its left input.** That makes it useful to optimizers: if a later filter rejects
+the NULL-filled rows anyway (say, `WHERE o.amount > 10`), the outer join can be turned into an inner join. DataFusion
+has a rule for exactly this, `eliminate_outer_join`.
+
+## Why track nullability at all
+
+Types are obviously necessary: an engine has to know whether a column holds integers or strings. Nullability looks
+like a detail, but optimizers depend on it constantly:
+
+- **Simplification.** `n * 0` can become `0`, and `n = n` can become `true`, only if `n` cannot be NULL. The
+  [expression article](../expression-trees-and-canonical-form/) shows DataFusion applying these rules only to
+  non-nullable columns.
+- **Subqueries.** `x NOT IN (SELECT y ...)` returns no rows at all if any `y` is NULL. When `y` is known not null, the
+  subquery can be planned as a cheap anti join; otherwise it needs extra NULL handling.
+- **Aggregates.** `count(col)` equals `count(*)` exactly when `col` is not null.
+- **Physical layout.** A column that can't be NULL needs no validity bitmap, which saves memory and checks.
+
+Getting nullability wrong is not a performance bug but a correctness bug: if a plan claims a column is not null and a
+NULL arrives anyway, a rule that relied on the claim returns a wrong answer.
 
 ## In real engines
 
-Every analytical SQL engine converges on almost the exact same ~10–12 core logical operators—differing mainly in how they model **window functions, `DISTINCT`, and subqueries**:
+**DataFusion**'s `LogicalPlan` is a Rust enum. The relational variants are `TableScan`, `Filter`, `Projection`,
+`Join`, `Aggregate`, `Window`, `Sort`, `Limit`, `Union`, `Distinct`, `SubqueryAlias`, `Values`, `EmptyRelation`,
+`Subquery`, `Unnest`, `RecursiveQuery` and `Repartition`; others cover DDL, DML, `EXPLAIN` and user extensions. Its
+`JoinType` lists `Inner`, `Left`, `Right`, `Full`, the semi and anti joins for each side, and mark joins. Every node
+carries a `DFSchema`, which is what the lab prints.
 
-- **Apache DataFusion (`LogicalPlan`)**: Keeps `Window`, `Aggregate`, `Join`, `Filter`, `Projection`, `Sort`, `Limit`, `Union`, `Distinct`, and `SubqueryAlias` as distinct variants, attaching a computed `DFSchemaRef` to every node so any optimizer pass can inspect output types and nullability in O(1).
-- **DuckDB (`LogicalOperator`)**: Represents `LEFT MARK JOIN` and `LEFT SINGLE JOIN` as first-class logical join types specifically to handle SQL `IN`/`EXISTS` and scalar subqueries cleanly without losing NULL semantics.
-- **PostgreSQL (`Query` / `PlannerInfo`)**: Keeps SQL queries in a flat `Query` struct (rtable, jointree, targetList, groupClause) rather than a strict relational algebra tree during early planning, transitioning to `RelOptInfo` and physical `Path` nodes during cost-based join search.
+**Spark** has the same shape under different names: `Project`, `Filter`, `Join`, `Aggregate`, `Window`, `Sort`,
+`Union`, `Distinct`, `SubqueryAlias`, and `GlobalLimit` over `LocalLimit` for `LIMIT`. Each node's `output` is a list
+of attributes, each with a data type and a `nullable` flag.
+
+**DuckDB** names its logical operators `LOGICAL_GET` (a scan), `LOGICAL_FILTER`, `LOGICAL_PROJECTION`,
+`LOGICAL_AGGREGATE_AND_GROUP_BY`, `LOGICAL_COMPARISON_JOIN`, `LOGICAL_ORDER_BY`, `LOGICAL_LIMIT` and so on.
+
+**PostgreSQL** is the exception: it has no logical operator tree. Its analyzed `Query` keeps SQL's own structure
+(a join tree, a target list, a grouping clause, a `HAVING` qualifier, a sort clause), and the planner turns that
+directly into *paths*, candidate physical plans. The logical operators still exist conceptually, but only inside the
+planner's code.
 
 ## Costs and trade-offs
 
-- **Minimal operator set vs. expressive IR**: Lowering `SELECT DISTINCT a` into `Aggregate(group_by=[a], aggs=[])` immediately lets every aggregation optimizer rule apply to `DISTINCT` for free—reducing optimizer bugs at the cost of slightly less obvious `EXPLAIN` labels.
-- **Schema & nullability bugs**: If a `LEFT OUTER JOIN` forgets to mark right-side columns `nullable = true` in its output `Schema`, downstream Arrow kernels may take a null-free SIMD fast path over a buffer that actually contains `NULL`s—causing silent wrong answers or panics!
+**A small operator set keeps rules manageable.** Every optimizer rule has to handle every operator it might meet.
+With a dozen operators, "push a filter down" is a dozen cases. That's why engines desugar aggressively: `DISTINCT`
+becomes an `Aggregate` with no aggregate functions, `BETWEEN` becomes two comparisons, a view becomes its plan. The
+cost of adding a new operator, such as a mark join, is that every rule must learn about it.
 
-## In Rust: propagating nullability through a `Join`
+**Schemas are recomputed constantly.** Each rewrite builds new nodes, and each new node derives its schema from its
+inputs. On plans with thousands of columns (wide fact tables, generated SQL), that bookkeeping shows up in planning
+profiles. Engines cache schemas on nodes, as DataFusion does with `DFSchemaRef`, to avoid recomputing them.
 
-```rust
-/// Compute whether left/right columns become nullable after a logical join.
-pub fn join_output_nullability(join_type: &str, left_nullable: bool, right_nullable: bool) -> (bool, bool) {
-    match join_type {
-        "INNER" | "SEMI" | "ANTI" => (left_nullable, right_nullable),
-        "LEFT" => (left_nullable, true),
-        "RIGHT" => (true, right_nullable),
-        "FULL" => (true, true),
-        _ => (true, true),
+**Projections everywhere, or projections inside operators?** A logical plan reads best with a separate
+`Projection` after each step. Execution is faster when every operator outputs only the columns that are needed later.
+The optimizer bridges the two: DataFusion's `optimize_projections` rule removes unneeded columns and pushes the
+column list into the scan (`TableScan: orders projection=[id, amount]`).
+
+<Aside type="note" title="Operators don't promise order">
+If a query's result has to be in a certain order, it must end in a Sort. Engines often return rows in a
+plausible-looking order by accident (scan order, hash order), and that accident disappears when the data or the
+plan changes.
+</Aside>
+
+## In Rust
+
+The lab's walker is ten lines: print the node, print its schema, recurse into its inputs.
+
+```rust title="operators.rs (excerpt)"
+use datafusion::logical_expr::LogicalPlan;
+
+/// Print one line per operator, then one line per output column: name, type, nullability.
+fn walk(plan: &LogicalPlan, depth: usize) {
+    println!("NODE|{depth}|{}", plan.display()); // just this node, not its children
+    for f in plan.schema().fields() {
+        let null = if f.is_nullable() { "nullable" } else { "not null" };
+        println!("FIELD|{}|{}|{null}", f.name(), f.data_type());
+    }
+    for input in plan.inputs() {
+        walk(input, depth + 1);
     }
 }
+
+// The plan the SQL planner built, before optimization:
+walk(ctx.sql(sql).await?.logical_plan(), 0);
+```
+
+`plan.inputs()` is how any tree-walking rule visits a plan; `plan.schema()` is the output schema every node
+carries. Run it with:
+
+```sh
+cargo run -p m04-frontend --example operators
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why must <code>LeftJoin(orders, customers)</code> mark every column from <code>customers</code> as nullable in its output schema, even if <code>customers.tier</code> is <code>NOT NULL</code> in the catalog?</summary>
-Whenever an <code>orders</code> row finds no matching row in <code>customers</code>, the <code>LeftJoin</code> still emits the left row and pads all right-side columns with <code>NULL</code>. Downstream operators must therefore treat every right-side column as nullable.
+<summary>Why are <code>orders.id</code> and <code>orders.customer_id</code> nullable after a LEFT JOIN, although the table declares them NOT NULL?</summary>
+
+The left join keeps customers with no matching orders and fills the order columns with NULL for those rows. The
+output schema describes the output, not the table.
 </details>
 
 <details>
-<summary>2. Why is <code>SUM(amount)</code> nullable even when <code>orders.amount</code> is declared <code>NOT NULL</code>, whereas <code>COUNT(&#42;)</code> is <code>NOT NULL</code>?</summary>
-On an empty input (for example, <code>SELECT SUM(amount), COUNT(&#42;) FROM orders WHERE 1 = 0</code>), SQL requires <code>SUM</code> to return <code>NULL</code> while <code>COUNT(&#42;)</code> returns <code>0</code>.
+<summary>A query with <code>count(*)</code> and no GROUP BY runs over an empty table. How many rows come back, and what does count say?</summary>
+
+One row. An aggregate without `GROUP BY` forms a single group even over no input; its count is 0 and sums or
+averages are NULL.
 </details>
 
 <details>
-<summary>3. How does a <code>LeftSemiJoin</code>'s output schema and cardinality differ from an <code>InnerJoin</code>?</summary>
-A <code>LeftSemiJoin</code> outputs only the left child's schema (no right-side columns) and emits each left row at most once, even when multiple right rows satisfy the join condition.
+<summary>Union matched <code>id</code> with <code>customer_id</code>. How does it decide which columns go together, and what is the output column called?</summary>
+
+By position. The output takes its names from the first input, so the column is `id`.
 </details>
 
 <details>
-<summary>4. Which operators in the core set preserve an input sort order, and which ones destroy it?</summary>
-<code>Filter</code>, <code>Limit</code>, and <code>Projection</code> (if sort keys remain) preserve input ordering. Hash-based <code>Join</code>, hash <code>Aggregate</code>, and parallel <code>Union</code> do not preserve input order.
+<summary>Name two optimizations that are only valid when a column is known not to be NULL.</summary>
+
+Any two of: simplifying `n * 0` to `0` or `n = n` to `true`; planning `NOT IN` as a plain anti join; treating
+`count(col)` as `count(*)`; omitting the validity bitmap.
 </details>
 
 <details>
-<summary>5. Why does a logical plan represent <code>UNION</code> as <code>Distinct(Union(R, S))</code> rather than two separate union operators?</summary>
-Separating concatenation (<code>Union</code>) from deduplication (<code>Distinct</code> / empty-aggregate <code>Aggregate</code>) keeps the operator set orthogonal, letting the optimizer push filters into both union branches independently of deduplication.
+<summary>Why does the plan for <code>ORDER BY ... LIMIT 2</code> put Limit above Sort?</summary>
+
+Limit keeps the first *n* rows of its input. Only after the Sort do "the first two rows" mean the two largest
+amounts; below the Sort they would be two arbitrary rows.
 </details>
 
 ## Further reading
 
-- Apache DataFusion `datafusion-expr/src/logical_plan/plan.rs` — real-world Rust `enum LogicalPlan` definition with schema invariants.
-- Hector Garcia-Molina, Jeffrey D. Ullman, Jennifer Widom, *Database Systems: The Complete Book* (2nd ed.) — Chapter 5 (Extended Relational Algebra for bags, grouping, and sorting).
-- Goetz Graefe, *Query Evaluation Techniques for Large Databases* (ACM Computing Surveys, 1993) — foundational survey of relational operator properties.
+- DataFusion, [`LogicalPlan`](https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html) and
+  [`JoinType`](https://docs.rs/datafusion/latest/datafusion/common/enum.JoinType.html).
+- Michael Armbrust et al., [Spark SQL: Relational Data Processing in Spark](https://people.csail.mit.edu/matei/papers/2015/sigmod_spark_sql.pdf),
+  SIGMOD 2015, on Catalyst's logical operators.
+- PostgreSQL documentation, [Planner/Optimizer](https://www.postgresql.org/docs/current/planner-optimizer.html), on
+  how a `Query` becomes paths.

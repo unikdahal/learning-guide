@@ -4,237 +4,321 @@ description: "Representing expressions, normalizing them, and comparing expressi
 level: I
 status: published
 module: "04"
-tableOfContents: false
+pagefind: true
 sidebar:
   order: 8
-  attrs: {}
-pagefind: true
 ---
-import ExpressionCanonicalizer from '@components/visuals/ExpressionCanonicalizer.astro';
-import Figure from '@components/Figure.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import SimplifierLab from '@components/visuals/frontend/SimplifierLab.astro';
 import { Aside } from '@astrojs/starlight/components';
+
+<ArticleMeta module="04" slug="expression-trees-and-canonical-form" minutes={17} lab="m04-frontend/examples/canonical.rs" />
+
+[Operators](../logical-plan-operators/) move rows around. Inside them, **expressions** do the arithmetic: the
+predicate of a `Filter`, the computed columns of a `Projection`, the keys of an `Aggregate`. An optimizer spends much
+of its time on these small trees, asking two questions over and over. *Can this be written more simply?* And *are
+these two expressions the same?* The second question decides whether `GROUP BY` matches a select item, whether a
+computation can be shared, and whether an index applies. Answering both well, without ever changing a query's
+result, is harder than it looks, because SQL has NULLs, floating point, overflow and functions that aren't
+deterministic.
 
 ## The question
 
-A query projects both `(b + a) - c AS x` and `(a + b) - c AS y`. Must the engine compute the addition twice? The strings differ, but for ordinary exact integer addition with the same bound operands, they describe the same value. An optimizer needs a representation that makes this fact easy to discover without losing information that affects the answer.
+How are expressions represented, how do engines rewrite them into simpler or more uniform shapes, and where does
+rewriting stop being safe?
 
-Prerequisites: [name resolution and binding](../name-resolution-and-binding/), [type checking and coercion](../type-checking-coercion-and-function-resolution/), and basic logical projection/filter operators. This article concerns scalar expression identity within a bound input scope, not arbitrary equivalence of entire queries.
+## Expressions are trees
 
-## The idea
+An expression is a tree whose leaves are column references and literals, and whose inner nodes are operators,
+function calls, casts, `CASE`, and aggregate or window calls. `(a + b) * 2 > 10` is a `>` node over a `*` node over a
+`+` node. Each node has a type and a nullability, derived from its children exactly as the
+[type-checking article](../type-checking-coercion-and-function-resolution/) described.
 
-An expression is a recursive object. Leaves represent typed literals or bound column references; internal nodes represent operators, casts, calls, predicates or conditional expressions. The children are ordered: in subtraction the left child is the minuend and the right is the subtrahend.
+In DataFusion this is the `Expr` enum (`Column`, `Literal`, `BinaryExpr`, `ScalarFunction`, `Cast`, `Case`,
+`AggregateFunction`, ...). In PostgreSQL it is a family of node types: `Var`, `Const`, `OpExpr`, `FuncExpr`,
+`BoolExpr`, `CaseExpr`, which you met in the analyzed tree [two articles back](../the-ast-is-not-a-plan/).
 
-A parsed identifier is just a name. After binding it refers to a particular field in a particular input scope. The planner must also know the resolved operator or function, input and output types, and relevant semantic settings. For example, a cast from a string to an integer has a target type and failure policy; a string comparison may have a collation; a decimal has precision and scale. These are not cosmetic details.
+## Equality is structural
 
-<Figure caption="A projection owns named output expressions; the tree describes a scalar calculation for each input row. The connecting edges represent expression dependencies, not a network exchange.">
-  <svg class="qe-diagram" width="350" viewBox="0 0 350 220" role="img" aria-label="Projection x contains a subtraction with an addition and column c as children. Addition has columns b and a.">
-    <rect class="qe-node" x="103" y="8" width="144" height="32" rx="5" />
-    <text x="175" y="29" text-anchor="middle">Projection: x</text>
-    <path class="qe-edge" d="M175 40 V54" />
-    <path class="qe-edge" d="M175 86 L90 110 M175 86 L260 110 M90 142 L40 174 M90 142 L140 174" />
-    <rect class="qe-node" x="141" y="54" width="68" height="32" rx="5" /><text x="175" y="75" text-anchor="middle">−</text>
-    <rect class="qe-node" x="56" y="110" width="68" height="32" rx="5" /><text x="90" y="131" text-anchor="middle">+</text>
-    <g class="build"><rect class="qe-batch" x="225" y="110" width="70" height="32" rx="4" /><text x="260" y="131" text-anchor="middle">c #3</text></g>
-    <g class="build"><rect class="qe-batch" x="5" y="174" width="70" height="32" rx="4" /><text x="40" y="195" text-anchor="middle">b #2</text></g>
-    <g class="build"><rect class="qe-batch" x="105" y="174" width="70" height="32" rx="4" /><text x="140" y="195" text-anchor="middle">a #1</text></g>
-  </svg>
-</Figure>
+When an engine compares two expressions, it almost always compares the **trees**: same node types, same operators,
+same children in the same order. DataFusion's `Expr` derives `PartialEq` and `Hash`, so equality and hashing are
+exactly that. The lab program `canonical` checks a few pairs:
 
-There are three different equality questions:
-
-| Question | Example | What it buys |
-| --- | --- | --- |
-| Text equality | identical SQL spelling | cheap text cache, not bound identity |
-| Structural equality | same resolved node and ordered children | exact comparison of a representation |
-| Semantic equality | same result for every permitted input and context | permission to reuse a result or rewrite |
-
-Canonicalization maps expressions into a chosen normal form using rules that preserve the equivalence of interest. For deterministic expressions in the supported domain, equal canonical structures are sufficient evidence of equality. Different structures are not proof of different results: our small normalizer does not discover distributivity or every constant identity.
-
-A useful canonical key includes the operation tag, semantic parameters, bound field identity, typed literal value and child keys. Do not use formatted SQL, a display alias, or a hash alone as the key. A hash is a compact lookup accelerator; collisions require full key comparison. The original projection aliases, output types and field identities remain part of the plan contract even if a computation is reused.
-
-## Worked example: normalize from the leaves upward
-
-We deliberately restrict the educational model to nullable signed 32-bit inputs and a tree of at most two binary operations, evaluated as widened signed 64-bit integers. In that domain all arithmetic fits, leaves are deterministic and side-effect-free, and addition is commutative. Subtraction is not. The model uses stable local field IDs rather than textual names.
-
-```sql
-WITH t(a, b, c) AS (
-  VALUES (2, 5, 1), (-4, 4, 3), (NULL, 7, 2), (8, 0, NULL)
-)
-SELECT (CAST(b AS BIGINT) + CAST(a AS BIGINT)) - CAST(c AS BIGINT) AS x,
-       (CAST(a AS BIGINT) + CAST(b AS BIGINT)) - CAST(c AS BIGINT) AS y
-FROM t;
+```text
+a + b    vs a + b    equal: true   same hash bucket: true
+a + b    vs b + a    equal: false  same hash bucket: false
+a + b    vs (a + b)  equal: true   same hash bucket: true
+a = 1    vs 1 = a    equal: false  same hash bucket: false
 ```
 
-In the simplified bound representation, widening is already applied to each input; the SQL spells it out. The expected output multiset is:
+Parentheses leave no trace in the tree, so `(a + b)` equals `a + b`. But `b + a` is a different tree, although it
+always has the same value. Structural equality is fast and never wrong in the dangerous direction: if it says two
+expressions are equal, they are. It just misses many equalities.
 
-| Input a (#1) | b (#2) | c (#3) | x | y |
+That matters wherever an engine has to match expressions. `GROUP BY` is the clearest case: every expression in the
+SELECT list must be built from the group keys, and engines check that by structural matching.
+
+| Query | PostgreSQL 16 | DuckDB 2.0.1 | SQLite 3.53 | DataFusion 55.2 |
 | --- | --- | --- | --- | --- |
-| 2 | 5 | 1 | 6 | 6 |
-| -4 | 4 | 3 | -3 | -3 |
-| NULL | 7 | 2 | NULL | NULL |
-| 8 | 0 | NULL | NULL | NULL |
+| `SELECT x + y FROM t GROUP BY x + y` | works | works | works | works |
+| `SELECT x + y FROM t GROUP BY y + x` | error: `column "t.x" must appear in the GROUP BY clause...` | error | works | error |
 
-No row ordering is guaranteed without ORDER BY. The row order in this table is for explanation.
+Every strict engine rejects the second query, although it means the same thing. The same matching decides whether a
+PostgreSQL index on `lower(email)` is used: only a predicate written with exactly `lower(email)` qualifies.
 
-Start with two bound trees, represented here as prefix notation (operator followed by children).
+## Canonical form
 
-1. Left: `Sub(Add(#2,#1),#3)`; right: `Sub(Add(#1,#2),#3)`. They are structurally different.
-2. Visit leaves first. Column #2 stays #2 and #1 stays #1; no name substitution or NULL elimination is performed.
-3. Visit the left addition. Both child keys are ready. Compare them using a deterministic total ordering of complete structural keys. Swap #2 and #1 to obtain `Add(#1,#2)`.
-4. Visit the subtraction. Its child is normalized, but its two operand positions are preserved. The left root becomes `Sub(Add(#1,#2),#3)`.
-5. Repeat on the right tree: its addition is already ordered and its subtraction remains unchanged. The complete canonical keys now match.
+The fix is to rewrite expressions into a **canonical form** before comparing them: a standard shape, so that
+expressions with the same meaning are more likely to become the same tree. Typical canonicalizing rewrites:
 
-<ExpressionCanonicalizer />
+- **Constant folding.** Compute anything that doesn't depend on a row: `1 + 2 * 3` becomes `7`.
+- **Desugaring.** `a BETWEEN 1 AND 5` becomes `a >= 1 AND a <= 5`; `a IN (1)` becomes `a = 1`.
+- **Normalizing operand order.** Put the literal on the right (`1 = a` becomes `a = 1`), or sort the operands of
+  commutative operators.
+- **Pushing NOT inward.** `NOT (a > 1)` becomes `a <= 1`.
+- **Flattening and deduplicating** chains of `AND` and `OR`.
+- **Algebraic identities.** `a * 1` becomes `a`; `flag AND true` becomes `flag`.
 
-The visual compares two trees after each bottom-up visit. A dashed outline and the named path identify the active node. Try the subtraction scenario: despite the identical column set, swapping the operands changes the result. In the binding scenario two columns with the same printed name can refer to different inputs and must not share a key. The labels #1, #2 and #3 stand for resolved identities, not physical memory offsets.
+Canonical form serves both of the optimizer's questions. The rewritten expression is usually cheaper to evaluate,
+and it matches other expressions more often.
 
-### From keys to reusable computation
+## Worked example: two simplifiers side by side
 
-At a projection, a common-subexpression pass can walk the typed tree, look up eligible nodes in a map keyed by their canonical identity, and record occurrence counts. A repeated expensive computation may be evaluated once per row (or vector of rows) and reused by both consumers. In this example the engine could share the entire arithmetic result while still producing the two named output columns. Whether it does so is a physical/code-generation choice, not a SQL requirement.
+The lab runs the same expressions through DataFusion's `ExprSimplifier` and through PostgreSQL's planner, which folds
+constants in a pass called `eval_const_expressions`. Each answer was recorded. In the schema, `a` and `b` may be
+NULL, `n` is declared `NOT NULL`, `f` is a float and `flag` a nullable boolean.
 
-A tree may store owned nodes, shared pointers, or arena indices. Interning canonical nodes can make shared subexpressions a directed acyclic graph: one value node can feed several parents. A planner must not confuse a repeated expression with a repeated evaluation of a volatile function, or reuse a result across different input rows or evaluation scopes.
+<SimplifierLab />
+
+The differences fall into a few patterns.
+
+**DataFusion applies algebra; PostgreSQL doesn't.** `a * 1` becomes `a` in DataFusion and stays `(a * 1)` in
+PostgreSQL. This isn't an oversight. In PostgreSQL, `*` is a row in the `pg_operator` catalog that points to a
+function, and users can define their own types with their own `*`. The planner can't assume any operator obeys
+arithmetic laws. What it *can* rely on is what the catalog declares: `>` lists `<=` as its **negator**, so
+`NOT (a > 1)` becomes `a <= 1`, and a function marked `IMMUTABLE` can be evaluated at planning time.
+
+**Every rule has preconditions about NULL.** `a * 0` is not 0 when `a` is NULL: `NULL * 0` is NULL. DataFusion's rule
+reads, in its source, "A * 0 → 0 (if A is not null and not floating, since NAN * 0 → NAN)". So `n * 0` (declared
+`NOT NULL`) becomes `0`, while `a * 0` and `f * 0` are left alone. `a = a` is the same story: for a nullable column
+it is true *or NULL*, and DataFusion rewrites it to exactly that, `a IS NOT NULL OR NULL`. Only `n = n` becomes `true`.
+This is why the previous article insisted on tracking nullability: the simplifier reads it.
+
+**Rules are a list, not a proof.** DataFusion turns `a * 1` into `a` but leaves `a + 0`, an identity just as safe,
+because version 55.2 simply has no rule for adding zero. Neither engine proves `a + b = b + a`. A simplifier knows
+exactly the rewrites someone wrote, and nothing more.
+
+**Canonical forms differ between engines.** `a IN (3, 1, 3)` becomes an `OR` chain in DataFusion and
+`a = ANY ('{3,1,3}'::bigint[])` in PostgreSQL, an array comparison that later stages handle well. Neither removed
+the duplicate 3 in this pass.
+
+## The optimizer does more than the simplifier
+
+`ExprSimplifier` works on one expression at a time. The full optimizer also sees where an expression sits, and in a
+`WHERE` clause it can do more. Through DataFusion's whole optimizer:
+
+```text
+a > 5 AND a > 3            => Filter: t.a > Int64(5)
+a IN (3, 1, 3)             => Filter: t.a = Int64(3) OR t.a = Int64(1)
+a = 1 OR a = 1             => Filter: t.a = Int64(1)
+flag AND a > 1 AND flag    => Filter: t.flag AND t.a > Int64(1)
+a + 1 > 3                  => Filter: t.a + Int64(1) > Int64(3)
+```
+
+The `simplify_predicates` rule merged `a > 5 AND a > 3` into `a > 5` and removed duplicate conjuncts. PostgreSQL
+kept both comparisons but also removed the duplicated `OR` arm.
+
+The last line is the interesting one. `a + 1 > 3` looks like it should become `a > 2`, which would let a Parquet
+scan use `a`'s statistics. Neither engine does it, and for a good reason: if `a` is the largest `Int64`, `a + 1`
+overflows and raises an error, while `a > 2` is simply true. The rewrite would turn an error into a result. Moving
+arithmetic across a comparison is only safe when overflow is impossible, which the planner rarely knows.
+
+**Common-subexpression elimination** is the other place where equality matters. For
+
+```sql
+SELECT (a + b) * 2 AS x, (a + b) * 3 AS y, (b + a) * 4 AS z FROM t
+```
+
+DataFusion's optimized plan computes the sum once and reuses it:
+
+```text
+Projection: __common_expr_1 * Int64(2) AS x, __common_expr_1 * Int64(3) AS y, __common_expr_1 * Int64(4) AS z
+  Projection: t.a + t.b AS __common_expr_1
+    TableScan: t projection=[a, b]
+```
+
+Even `(b + a)` was shared, although `==` said `a + b` and `b + a` differ. Common-subexpression elimination doesn't
+use plain equality. It uses `normalize_eq`, which treats `+`, `*`, `=`, `<>` and the bitwise operators as commutative
+and accepts their operands in either order. It's a targeted canonicalization: one rule taught to see past operand
+order, while `GROUP BY` matching still can't.
 
 ## Correctness boundaries
 
-The safe rules are type- and context-dependent. In particular, commutativity is not associativity.
+A rewrite is correct only if the new expression produces the same value **for every input**, including NULL, NaN and
+values that cause errors. The lab showed four of the hazards. These are the others.
 
-| Tempting rule | Counterexample or restriction |
-| --- | --- |
-| Swap any two children | 5 − 2 = 3, but 2 − 5 = -3. |
-| Reassociate every addition | Binary64 arithmetic: (10^16 + -10^16) + 1 = 1, but 10^16 + (-10^16 + 1) = 0 with usual nearest-even rounding. |
-| Replace x − x by zero | NULL − NULL is NULL, not zero. |
-| Replace x = x by TRUE | For NULL, ordinary SQL equality gives UNKNOWN. In a filter UNKNOWN is not TRUE. |
-| Ignore cast or type information | Integer division and floating-point division can differ; invalid casts may throw or return NULL depending on policy. |
-| Compare names across scopes | After a self-join, left.a and right.a are distinct fields even if both are named a. |
-| Share every identical call | Two evaluations of a volatile random function need not return the same value. |
+**Volatility.** `random() = random()` must not become `true`; the two calls return different values. Functions are
+classified by how stable their results are. PostgreSQL's planner kept `random() = random()` and `now() = now()` as
+written: `random()` is `VOLATILE` and `now()` is `STABLE` (the same within one statement, but different across
+executions of a prepared plan), and only `IMMUTABLE` functions are folded at plan time. DataFusion's simplifier
+checks a function's `Volatility` before evaluating it.
 
-Overflow and error behavior matter even for integer operators: with checked signed 64-bit arithmetic, (MAX + 1) − 1 raises overflow at the first addition, whereas MAX + (1 − 1) succeeds. The exact behavior depends on the engine and session settings. Do not use that rewrite without a proof that the relevant overflow, evaluation and error semantics are preserved. Boolean AND and OR are commutative under SQL three-valued logic considered as truth tables, but moving evaluation of expressions that can fail, have side effects, or depend on evaluation context requires additional care.
+**Errors and evaluation order.** SQL doesn't promise the order in which the parts of `p AND q` are evaluated. The
+classic guard, "check that it's numeric, then cast", depends on order. The lab program `guards` tries it on a column
+holding `'12'`, `'abc'` and `'7'`:
 
-<Aside type="caution" title="A canonical comparison key is not necessarily an executable rewrite">
-  An engine may use a normalized representation solely for comparison. Do not replace the executable tree with it unless the transformation also preserves evaluation behavior, error semantics, types and output names.
+| `WHERE` clause | PostgreSQL 16 | DuckDB 2.0.1 | DataFusion 55.2 |
+| --- | --- | --- | --- |
+| `v <> 'abc' AND CAST(v AS INT) > 5` | `12`, `7` | `12`, `7` | error: `Cannot cast string 'abc' to value of Int32 type` |
+| `CASE WHEN v ~ '^[0-9]+$' THEN CAST(v AS INT) > 5 ELSE false END` | `12`, `7` | `12`, `7` | same error |
+| `TRY_CAST(v AS INT) > 5` | no `TRY_CAST` | `12`, `7` | `12`, `7` |
+
+DataFusion fails for two reasons that the lab traced. Its `AND` is vectorized: it evaluates both sides over the
+whole batch and only skips the right side when the left side keeps few rows, so the cast runs on `'abc'` whatever the
+order. And the `CASE` guard, which normally *does* control evaluation order, didn't survive simplification. `EXPLAIN
+VERBOSE` shows each step:
+
+```text
+initial_logical_plan             Filter: CASE WHEN regexp_like(s.v, Utf8("^[0-9]+$")) THEN CAST(s.v AS Int32) > Int64(5) ELSE Boolean(false) END
+after simplify_expressions       Filter: s.v ~ Utf8View("^[0-9]+$") IS NOT DISTINCT FROM Boolean(true) AND CAST(s.v AS Int32) > Int32(5)
+after push_down_filter           Filter: CAST(s.v AS Int32) > Int32(5) AND s.v ~ Utf8View("^[0-9]+$") IS NOT DISTINCT FROM Boolean(true)
+```
+
+The simplifier rewrote `CASE WHEN p THEN q ELSE false END` as `p IS TRUE AND q`. For the *values* the two forms
+agree on every row, but they don't agree on *which rows `q` is evaluated for*: `CASE` evaluates the `THEN` branch only
+for rows whose `WHEN` matched, which DataFusion's own documentation on `CASE` describes as its short-circuit
+semantics. After the rewrite, the guard no longer protects the cast. In DataFusion, `TRY_CAST`, which returns NULL
+for bad input, is the robust way to write this.
+
+PostgreSQL documents its side of the contract: the order of evaluation of subexpressions is not defined, and a
+`CASE` is the way to force it, with one caveat. Constant subexpressions are folded at planning time, so a `CASE`
+can't protect something like `1/0` that doesn't depend on a row. DataFusion has the same caveat: the
+[type-checking article](../type-checking-coercion-and-function-resolution/) showed `CAST('a' AS INT)` failing inside
+the optimizer's constant folding, before any row was read.
+
+<Aside type="caution" title="A canonical form is a contract, not a style">
+Every canonicalizing rule is a claim that two expressions are interchangeable. Test rules with NULL inputs, NaN,
+the minimum and maximum of each integer type, and inputs that make a function fail. Those are where rewrites that
+look obviously right turn out not to be.
 </Aside>
 
 ## In real engines
 
-**Spark 3.5.8.** Catalyst's [Expression.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala) defines `canonicalized`, which by default rebuilds an expression with canonicalized children. Individual expression types can override it. `semanticEquals` first checks that both expressions are deterministic, then compares their canonicalized representations; `semanticHash` hashes the canonicalized expression. The source also contains helpers for ordering commutative operands by hash. This is an implementation mechanism, not a proof that arbitrary algebraic reassociation is safe for every SQL type.
+**DataFusion**'s `ExprSimplifier` (`datafusion-optimizer/src/simplify_expressions/expr_simplifier.rs`) is a large
+`match` over expression shapes, each arm guarded by preconditions such as `!info.nullable(&left)?` and
+`!get_data_type(&left)?.is_floating()`. The `simplify_expressions` rule applies it to every expression in a plan;
+`simplify_predicates` works on whole filter predicates, and `reorder_predicates` sorts the conjuncts of an `AND` so
+that cheap ones come first. The optimizer runs its rule list repeatedly, up to `datafusion.optimizer.max_passes`
+(default 3) or until nothing changes. Common-subexpression elimination uses the `NormalizeEq` trait.
 
-Spark's [EquivalentExpressions.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/EquivalentExpressions.scala) collects deterministic expression equivalence classes and its key wrapper checks semantic equality and tree height, with a corresponding hash. It is used in subexpression-elimination machinery. The full engine has additional operator-specific eligibility rules; our model is not an implementation of Catalyst.
+**PostgreSQL** canonicalizes in `eval_const_expressions` (`src/backend/optimizer/util/clauses.c`): fold immutable
+functions over constants, simplify boolean logic with constant inputs, push `NOT` through operators that declare a
+negator, and flatten `AND`/`OR`. It never applies arithmetic identities. `BETWEEN` and single-element `IN` are
+already rewritten during parse analysis.
 
-**DataFusion.** Logical expressions are recursive `Expr` values, for example a binary expression containing left operand, operator and right operand. Its [expression simplifier at commit b494e975](https://apache.googlesource.com/datafusion/+/b494e975e0fb4ba2c004a95dced4f9291db89d71/datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs) has a configurable canonicalization phase before simplification. Its binary-expression canonicalization includes reversing comparisons when reordering operands (for example a greater-than b becomes b less-than a). That is different from simply sorting every operand. The same file documents cases such as some joins where canonicalization can be disabled. The [optimizer developer guide](https://datafusion.apache.org/library-user-guide/query-optimizer.html) distinguishes canonical comparison names from schema/display names and explains why rewrites must preserve expression names in plans.
-
-Both engines have richer type systems and expression classes than this lesson. Their rules and version-specific corner cases must be checked against the engine actually executing the query.
+**Spark**'s Catalyst has the same split. Optimizer rules such as `ConstantFolding`, `BooleanSimplification` and
+`SimplifyBinaryComparison` rewrite expressions, while equality checks use *canonicalized* expressions: an
+expression's `canonicalized` form reorders the operands of commutative operators, and `semanticEquals` compares
+those forms. That is a more general version of DataFusion's `normalize_eq`, used throughout the planner rather than
+in one rule.
 
 ## Costs and trade-offs
 
-With n expression nodes and tree depth h, a postorder traversal visits n nodes and needs O(h) traversal stack space. Rebuilding each node once costs O(n) node allocations in an owned-tree model; interning or arena allocation can reduce allocation overhead. Comparing two full trees takes O(n) in the worst case. If each node caches a fixed-size fingerprint, hashing the complete tree takes O(n), and a hash table can usually narrow comparisons to a small candidate set. Equality still requires checking structural keys on a collision.
+**Simplification is cheap but repeated.** Each pass walks every expression in the plan, and rules run until a fixed
+point. On generated SQL with huge expressions (`IN` lists of 100,000 items, deeply nested `CASE`), the simplifier is
+a visible part of planning time; the [parsing article](../lexing-and-parsing-sql/) measured 154 ms of optimization for
+one such list.
 
-The small example serializes complete subtrees for ordering. On a skewed tree, repeatedly serializing or comparing large subtrees can cost O(n²) in total. A production implementation may cache keys, use structural fingerprints with a deterministic tie-break, or compare interned IDs in a suitable shared interner. Sorting k operands of an eligible flattened n-ary node requires O(k log k) comparisons, plus the cost of those comparisons. Flattening itself is permitted only when associativity is valid for that operator and domain.
+**Stronger canonical forms cost more to compute.** Sorting commutative operands, deduplicating and merging ranges
+make more expressions equal, but each needs a stable ordering of expressions and careful NULL handling. Proving
+general equivalence is undecidable, so every engine picks a cheap, sound subset and accepts that it will miss some
+equalities.
 
-The optimization exchanges planning CPU and memory for possible savings during execution. A shared expensive expression can avoid repeated decoding, arithmetic, or calls on many rows; sharing a cheap calculation may introduce a temporary buffer, register pressure or extra memory traffic that costs more than recomputation. Canonicalization is normally local planner work, not a shuffle or network operation. Distributed caching has additional scope, serialization and versioning requirements: a process-local field ID or hash is not a portable cache key.
-
-These are algorithmic bounds and hypotheses, not measured performance results.
+**Each rule is also a liability.** A missing rule costs some performance. A wrong rule returns wrong answers, or, as
+with the `CASE` guard, turns a working query into a failing one. That asymmetry explains why PostgreSQL, whose
+operators are user-extensible, applies almost no algebra, and why DataFusion's rules carry long lists of
+preconditions.
 
 ## In Rust
 
-This dependency-free reference model normalizes only addition of widened, nullable i32 leaves in trees with at most two binary operations. The derived ordering is a deterministic ordering over the enum tags and children; equal keys are checked with structural equality, not a hash. The evaluation function uses checked i64 arithmetic so accidentally exceeding the stated domain does not silently wrap. The normalizer itself assumes callers have already established the model's preconditions.
+`ExprSimplifier` can be used on its own, outside any query. Build a schema, turn SQL text into an `Expr` against it,
+and simplify:
 
-```rust title="canonical.rs"
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Expr {
-    Col(usize),
-    Add(Box<Expr>, Box<Expr>),
-    Sub(Box<Expr>, Box<Expr>),
-}
-use Expr::*;
+```rust title="canonical.rs (excerpt)"
+use datafusion::common::DFSchema;
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 
-fn add(a: Expr, b: Expr) -> Expr {
-    Add(Box::new(a), Box::new(b))
-}
-fn sub(a: Expr, b: Expr) -> Expr {
-    Sub(Box::new(a), Box::new(b))
-}
+// a and b may be NULL; n may not. The simplifier reads these flags.
+let schema = Schema::new(vec![
+    Field::new("a", DataType::Int64, true),
+    Field::new("b", DataType::Int64, true),
+    Field::new("n", DataType::Int64, false),
+    Field::new("f", DataType::Float64, true),
+    Field::new("flag", DataType::Boolean, true),
+]);
+let df_schema = DFSchema::try_from(schema.clone())?;
+let state = ctx.state();
+let simplifier = ExprSimplifier::new(
+    SimplifyContext::builder().with_schema(Arc::new(df_schema.clone())).build(),
+);
 
-fn canonical(e: &Expr) -> Expr {
-    match e {
-        Col(i) => Col(*i),
-        Add(a, b) => {
-            let (a, b) = (canonical(a), canonical(b));
-            if a > b { add(b, a) } else { add(a, b) }
-        }
-        Sub(a, b) => sub(canonical(a), canonical(b)),
-    }
-}
-
-fn eval(e: &Expr, row: &[Option<i32>]) -> Option<i64> {
-    match e {
-        Col(i) => row[*i - 1].map(i64::from),
-        Add(a, b) => Some(eval(a, row)?.checked_add(eval(b, row)?).unwrap()),
-        Sub(a, b) => Some(eval(a, row)?.checked_sub(eval(b, row)?).unwrap()),
-    }
-}
-
-fn main() {
-    let x = sub(add(Col(2), Col(1)), Col(3));
-    let y = sub(add(Col(1), Col(2)), Col(3));
-    assert_ne!(x, y);
-    assert_eq!(canonical(&x), canonical(&y));
-    assert_eq!(canonical(&canonical(&x)), canonical(&x));
-    assert_ne!(canonical(&sub(Col(1), Col(2))),
-               canonical(&sub(Col(2), Col(1))));
-    assert_ne!(canonical(&Col(1)), canonical(&Col(2)));
-    let rows = [
-        ([Some(2), Some(5), Some(1)], Some(6)),
-        ([Some(-4), Some(4), Some(3)], Some(-3)),
-        ([None, Some(7), Some(2)], None),
-        ([Some(8), Some(0), None], None),
-        ([Some(i32::MAX), Some(i32::MAX), Some(i32::MIN)],
-         Some(6_442_450_942)),
-    ];
-    for (row, expected) in rows {
-        assert_eq!(eval(&x, &row), expected);
-        assert_eq!(eval(&y, &row), expected);
-        assert_eq!(eval(&canonical(&x), &row), expected);
-    }
+for sql in ["a * 0", "n * 0", "a = a", "NOT (a > 1)", "1 = a"] {
+    let expr = state.create_logical_expr(sql, &df_schema)?; // SQL text -> Expr
+    println!("{sql:<12} => {}", simplifier.simplify(expr)?);
 }
 ```
 
-Save the snippet as canonical.rs and run `rustc canonical.rs && ./canonical` on a Rust-enabled machine. Success is silent; a failed assertion exits with an error. Field IDs in this model are one-based indices into a three-column row; invalid IDs, other operators and general SQL evaluation are outside its contract. A real engine must bind and validate before applying normalization.
+The same file checks structural equality with `==` and a `HashSet`, and prints the plan that shows
+common-subexpression elimination. `guards.rs` holds the evaluation-order experiment.
+
+```sh
+cargo run -p m04-frontend --example canonical
+cargo run -p m04-frontend --example guards
+```
 
 ## Check yourself
 
 <details>
-<summary>Why not compare the SQL strings?</summary>
+<summary>Why does DataFusion simplify <code>n * 0</code> to 0 but leave <code>a * 0</code> and <code>f * 0</code> alone?</summary>
 
-Different spellings can describe the same bound computation, and identical spellings can refer to different fields or contexts.
+`a` may be NULL, and `NULL * 0` is NULL. `f` is floating point, and `NaN * 0` is NaN. Only `n`, an integer declared
+not null, always gives 0.
 </details>
 
 <details>
-<summary>Does a different canonical key prove semantic inequality?</summary>
+<summary>PostgreSQL rewrites <code>NOT (a &gt; 1)</code> to <code>a &lt;= 1</code> but never <code>a * 1</code> to <code>a</code>. What makes one safe for it and not the other?</summary>
 
-No. A limited rule set may fail to discover an equivalence, such as adding a typed zero in a proven-safe domain.
+The catalog declares `<=` as the negator of `>`, so that rewrite rests on a stated fact. Nothing in the catalog says
+`*` obeys arithmetic identities, and since operators are user-definable, PostgreSQL won't assume it.
 </details>
 
 <details>
-<summary>Why can't two matching hash values justify reusing a computation?</summary>
+<summary>Why do strict engines reject <code>SELECT x + y ... GROUP BY y + x</code>?</summary>
 
-Hash collisions are possible. Compare the full canonical representation, and check evaluation eligibility.
+They check that each select expression is built from group keys by comparing expression trees structurally, and
+`y + x` is a different tree from `x + y`, even though it always has the same value.
 </details>
 
 <details>
-<summary>Why does the example preserve the subtraction child order?</summary>
+<summary>Why doesn't any engine rewrite <code>a + 1 &gt; 3</code> into <code>a &gt; 2</code>?</summary>
 
-Subtraction is not commutative; swapping 2 and 5 changes -3 to 3.
+If `a` is the maximum value of its type, `a + 1` overflows and raises an error, while `a > 2` returns true. The
+rewrite would change the query's behavior for that input.
 </details>
 
 <details>
-<summary>Can the two projection outputs collapse into one named field?</summary>
+<summary>The DataFusion query with a CASE guard failed with a cast error. Which two things allowed that?</summary>
 
-Not merely because their computations match. The output schema must still contain both aliases and required field positions.
+The simplifier rewrote `CASE WHEN p THEN q ELSE false END` into `p IS TRUE AND q`, losing the guarantee that `q`
+runs only where `p` holds. And DataFusion's vectorized `AND` evaluated the cast over the whole batch, including the
+`'abc'` row.
 </details>
 
 ## Further reading
 
-- [Spark 3.5.8 Catalyst Expression.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala) — canonicalization, semantic comparison and expression properties.
-- [Spark 3.5.8 EquivalentExpressions.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/EquivalentExpressions.scala) — equivalence bookkeeping.
-- [DataFusion expression simplifier, pinned source](https://apache.googlesource.com/datafusion/+/b494e975e0fb4ba2c004a95dced4f9291db89d71/datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs) — canonicalization and simplification.
-- [DataFusion: working with expressions](https://github.com/apache/datafusion/blob/main/docs/source/library-user-guide/working-with-exprs.md) — expression representation and transformations.
+- DataFusion source, [`expr_simplifier.rs`](https://github.com/apache/datafusion/blob/main/datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs).
+- DataFusion blog, [Optimizing SQL CASE Expression Evaluation](https://datafusion.apache.org/blog/2026/02/02/datafusion_case/).
+- PostgreSQL documentation, [Expression Evaluation Rules](https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-EXPRESS-EVAL)
+  and [Function Volatility Categories](https://www.postgresql.org/docs/current/xfunc-volatility.html).
+- PostgreSQL source, [`clauses.c`](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/util/clauses.c)
+  (`eval_const_expressions`).

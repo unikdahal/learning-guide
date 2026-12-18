@@ -83,3 +83,57 @@ test('catalog trace: timings grow with distinct tables, not with references', ()
   assert.ok(three > 2.5 * one);
   assert.ok(Math.abs(repeated - one) < 5);
 });
+
+import { operatorCases } from '../../src/components/visuals/frontend/operator-schema-data.mjs';
+import { inputsOf, sources, change } from '../../src/components/visuals/frontend/operator-schema-diff.mjs';
+import { loweringPlan, loweringSql, loweringSteps } from '../../src/components/visuals/frontend/lowering-data.mjs';
+import { simplifierCases } from '../../src/components/visuals/frontend/simplifier-data.mjs';
+
+test('operator data: every node has a schema and the left join marks right columns nullable', () => {
+  for (const c of operatorCases) {
+    assert.equal(c.nodes[0].depth, 0, c.title);
+    for (const n of c.nodes) assert.ok(n.fields.length > 0, `${c.title}: ${n.op}`);
+  }
+  const left = operatorCases.find((c) => c.title === 'Left join');
+  const j = left.nodes.findIndex((n) => n.op.startsWith('Left Join'));
+  const inputs = inputsOf(left.nodes, j);
+  assert.equal(inputs.length, 2);
+  const src = sources(left.nodes[j], inputs);
+  const notes = left.nodes[j].fields.map((f, k) => change(f, src[k], true));
+  // customers' columns unchanged; orders' id and customer_id flip to nullable; amount was already nullable.
+  assert.deepEqual(notes, ['', '', '', 'now nullable', 'now nullable', '']);
+});
+
+test('operator diff: aggregate columns are new, projection renames are new, unchanged scans are blank', () => {
+  const agg = operatorCases.find((c) => c.title === 'Aggregate');
+  const a = agg.nodes.findIndex((n) => n.op.startsWith('Aggregate'));
+  const src = sources(agg.nodes[a], inputsOf(agg.nodes, a));
+  assert.deepEqual(agg.nodes[a].fields.map((f, k) => change(f, src[k], true)), ['', 'new', 'new']);
+  const scan = agg.nodes.length - 1;
+  assert.deepEqual(inputsOf(agg.nodes, scan), []);
+});
+
+test('operator diff: an alias renames the qualifier without changing columns; a projection keeps o.id nullable', () => {
+  const left = operatorCases.find((c) => c.title === 'Left join');
+  const alias = left.nodes.findIndex((n) => n.op === 'SubqueryAlias: c');
+  const aliasSrc = sources(left.nodes[alias], inputsOf(left.nodes, alias));
+  assert.ok(left.nodes[alias].fields.every((f, k) => change(f, aliasSrc[k], true) === ''));
+  const projSrc = sources(left.nodes[0], inputsOf(left.nodes, 0));
+  assert.deepEqual(left.nodes[0].fields.map((f, k) => change(f, projSrc[k], true)), ['', '', '']);
+});
+
+test('lowering steps cover every plan line exactly once and every clause appears in the SQL', () => {
+  const lines = loweringSteps.flatMap((s) => s.lines).sort((a, b) => a - b);
+  assert.deepEqual(lines, loweringPlan.map((_, i) => i));
+  for (const s of loweringSteps) assert.ok(loweringSql.includes(s.clause), s.clause);
+});
+
+test('simplifier cases record both engines', () => {
+  for (const c of simplifierCases) {
+    assert.ok(c.datafusion && c.postgres && c.why, c.expr);
+  }
+  const n0 = simplifierCases.find((c) => c.expr === 'n * 0');
+  const a0 = simplifierCases.find((c) => c.expr === 'a * 0');
+  assert.equal(n0.datafusion, 'Int64(0)');
+  assert.notEqual(a0.datafusion, 'Int64(0)');
+});

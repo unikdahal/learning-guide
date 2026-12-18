@@ -1,31 +1,5 @@
 // Pure simulation models for Module 04 (Query Frontend) rich SVG visual labs.
 
-export function planTreeSchemaModel({
-  joinType = 'left',
-} = {}) {
-  const rightNullable = joinType === 'left' || joinType === 'full';
-  const leftNullable = joinType === 'right' || joinType === 'full';
-  const nodes = [
-    { id: 'scan_l', label: 'TableScan(orders)', schema: `id:i64(NN), cid:i64(NN), amt:f64(NN)` },
-    { id: 'scan_r', label: 'TableScan(customers)', schema: `id:i64(NN), tier:utf8(NN)` },
-    {
-      id: 'join',
-      label: `${joinType.toUpperCase()} Join(cid=id)`,
-      schema: `orders.*(${leftNullable ? 'NULLABLE' : 'NN'}), tier:utf8(${rightNullable ? 'NULLABLE' : 'NN'})`,
-    },
-    { id: 'agg', label: 'Aggregate(tier, SUM(amt))', schema: `tier:utf8(${rightNullable ? 'NULLABLE' : 'NN'}), sum_amt:f64(NULLABLE)` },
-  ];
-  return {
-    joinType,
-    leftNullable,
-    rightNullable,
-    nodes,
-    note: rightNullable
-      ? `${joinType.toUpperCase()} join flips right-side non-null columns to NULLABLE—pushing a right-side filter below this join would silently change query semantics!`
-      : `INNER join preserves non-nullability on both inputs, allowing predicates to push down freely to either scan.`,
-  };
-}
-
 export function decorrelationSvgModel({
   step = 0,
 } = {}) {
