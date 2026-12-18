@@ -8,7 +8,6 @@ sidebar:
   order: 12
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ParquetFooterRangeSvgLab from '@components/visuals/representation/ParquetFooterRangeSvgLab.astro';
 import PruningSim from '@components/visuals/representation/PruningSim.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -106,30 +105,107 @@ as the 1M-row case shows, which takes much of the pressure off making row groups
 Pages are sized for decoding rather than skipping: parquet-rs ends a data page at about 1 MiB or 20,000 rows by
 default, small enough to decompress quickly and, with a page index, to skip individually.
 
-## Interactive lab: visualizing row-group pruning + column projection savings
-
-<ParquetFooterRangeSvgLab />
-
 ## In real engines
 
-Row-group sizing and statistics discipline are the two levers that decide whether a 10 TB Parquet lake scans in 2 seconds or 2 minutes:
+**Row group defaults, checked.** The three writers this guide uses most disagree by an order of magnitude, and
+none of them uses the same unit:
 
-- **The 128 MB–512 MB row-group sweet spot**: Tiny 4 MB row groups explode footer Thrift size (hundreds of kilobytes per file) and defeat dictionary compression; gigantic 2 GB row groups coarsen min/max bounds so almost no query can prune them and destroy multi-core parallelism on single files. Spark, DuckDB, and DataFusion target **128 MB–256 MB** (or ~1M rows) per row group.
-- **Truncated string statistics (`column_index_truncate_length = 64`)**: Writing full 4 KB URLs into every row group's `min`/`max` statistics bloats footers to tens of megabytes. `parquet-rs` and Iceberg truncate string bounds to 16–64 bytes (incrementing the final UTF-8 codepoint for `max_value` so the upper bound remains **strictly sound**—never causing false negatives!).
-- **DataFusion `PruningPredicate`**: Compiles arbitrary SQL filter trees (`(a > 10 AND b < 5) OR c = 'X'`) into vectorized min/max/null-count expressions evaluated across all row groups in a single Arrow batch pass.
+| Writer | Default row group | Unit |
+| --- | --- | --- |
+| DuckDB 2.0 | 122,880 rows | Rows, matching its own storage's row groups |
+| DataFusion 55 (`max_row_group_size`) | 1,048,576 rows | Rows |
+| parquet-java, used by Spark (`parquet.block.size`) | 128 MiB | Bytes, before compression |
 
-## In Rust: sound min/max pruning predicate
+DuckDB and DataFusion were checked by writing files; 122,880 rows of a single `Int64` column is under 1 MB,
+while 128 MiB of Spark output can be millions of rows. None of these is wrong, but a file's pruning behavior
+depends heavily on which engine wrote it, and a table written by several engines can have row groups of very
+different sizes.
 
-```rust
-/// Returns `true` if a row group with `[min, max]` and `null_count` CAN match `col = target`.
-/// Returning `false` proves 0 rows can match and safely skips the entire row group.
-pub fn rg_may_match_eq(min: i64, max: i64, num_rows: i64, null_count: i64, target: i64) -> bool {
-    if null_count == num_rows {
-        return false; // All values are NULL
+**Pruning as a vectorized query over statistics.** DataFusion's `PruningPredicate` turns the filter into a
+question about statistics. `ts BETWEEN a AND b` becomes `ts_max >= a AND ts_min <= b`, and `x = 5` becomes
+`x_min <= 5 AND x_max >= 5`. It then builds an Arrow record batch with one row per row group and one column per
+statistic it needs, and evaluates the rewritten expression over that batch like any other filter. A row group is
+skipped only where the result is definitely false; a missing statistic produces null, which keeps the row group.
+The same machinery prunes pages with the page index, and whole files when a table's catalog has file-level
+statistics.
+
+**Table formats lift statistics out of the files.** Iceberg records each data file's per-column lower and upper
+bounds and null counts in its manifests, so an engine can skip files without opening their footers at all, which
+on object storage saves a request per file. To keep manifests small, Iceberg truncates string bounds to 16
+characters by default (`write.metadata.metrics.default` is `truncate(16)`,
+[Iceberg configuration](https://iceberg.apache.org/docs/latest/configuration/)). It is the same trade parquet-rs
+makes at 64 bytes inside the file, one level up.
+
+## In Rust
+
+Row-group pruning done by hand from a real footer: the same 30,000 ids written sorted and shuffled, three row
+groups each, then the row groups a reader must keep for `id BETWEEN 15000 AND 15010`:
+
+```rust title="prune.rs"
+use std::fs::File;
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, Int64Array};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::file::statistics::Statistics;
+
+fn write(path: &Path, ids: Vec<i64>) -> Result<(), Box<dyn std::error::Error>> {
+    let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(ids)) as ArrayRef)])?;
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(10_000))
+        .build();
+    let mut writer = ArrowWriter::try_new(File::create(path)?, batch.schema(), Some(props))?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(())
+}
+
+/// Row groups whose [min, max] overlaps [lo, hi]. Without statistics, a row group must be kept.
+fn may_match(path: &Path, lo: i64, hi: i64) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let reader = SerializedFileReader::new(File::open(path)?)?;
+    let mut keep = Vec::new();
+    for (i, rg) in reader.metadata().row_groups().iter().enumerate() {
+        let overlaps = match rg.column(0).statistics() {
+            Some(Statistics::Int64(s)) => match (s.min_opt(), s.max_opt()) {
+                (Some(&min), Some(&max)) => max >= lo && min <= hi,
+                _ => true,
+            },
+            _ => true,
+        };
+        if overlaps {
+            keep.push(i);
+        }
     }
-    target >= min && target <= max
+    Ok(keep)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir();
+    let n = 30_000i64;
+    // 7,919 shares no factor with 30,000, so this visits every id once, in scrambled order.
+    let shuffled = (0..n).map(|i| (i * 7_919) % n).collect();
+    write(&dir.join("sorted.parquet"), (0..n).collect())?;
+    write(&dir.join("shuffled.parquet"), shuffled)?;
+    for name in ["sorted.parquet", "shuffled.parquet"] {
+        let keep = may_match(&dir.join(name), 15_000, 15_010)?;
+        println!("{name:<17} row groups to read: {keep:?}");
+    }
+    Ok(())
 }
 ```
+
+```text title="cargo run -p m03-representation --example prune"
+sorted.parquet    row groups to read: [1]
+shuffled.parquet  row groups to read: [0, 1, 2]
+```
+
+Same ids, same statistics code, same query. Sorted, the second row group's range, 10,000 to 19,999, is the only
+one that can hold the answer. Shuffled, each row group spans nearly 0 to 29,999, so the statistics are all
+correct and all useless.
 
 ## Costs and trade-offs
 
@@ -165,6 +241,14 @@ queried. Nothing could be pruned, and the engine read the needed columns of ever
 The footer grew from 41 KB to 394 KB, metadata that every query reads and decodes before touching data. The query
 read fewer data bytes, 0.19 MB instead of 1.38 MB, but with a page index the larger row groups were nearly as
 selective.
+</details>
+
+<details>
+<summary>How does DataFusion rewrite <code>x &gt; 100</code> to decide which row groups to skip?</summary>
+
+As `x_max > 100`, evaluated over a batch with one row per row group. Where `x_max` is at most 100 the result is
+false and the row group is skipped; where the statistic is missing the result is null and the row group is
+kept.
 </details>
 
 ## Further reading

@@ -8,7 +8,6 @@ sidebar:
   order: 11
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ParquetFooterRangeSvgLab from '@components/visuals/representation/ParquetFooterRangeSvgLab.astro';
 import ParquetFileMap from '@components/visuals/representation/ParquetFileMap.astro';
 import { Aside } from '@astrojs/starlight/components';
 
@@ -145,31 +144,108 @@ For a file on object storage with hundreds of columns, step 3 is the whole game:
 columns reads three column chunks per row group and never fetches the rest
 ([object storage for query engines](../../hardware/object-storage-for-query-engines/)).
 
-## Interactive lab: Parquet byte-range map & coalesced suffix reads
-
-<ParquetFooterRangeSvgLab />
-
 ## In real engines
 
-How a reader opens a Parquet file on S3/GCS determines whether planning takes **1 HTTP round trip or 15**:
+**Guessing the footer's size.** Step 1 above, done literally, takes two dependent requests: the last 8 bytes to
+learn the footer's length, then the footer. On object storage each request costs tens of milliseconds, so
+readers guess instead. parquet-rs's metadata reader accepts a prefetch hint and fetches that many bytes from the
+end of the file in one request; DataFusion sets it with `datafusion.execution.parquet.metadata_size_hint`, 512 KiB
+by default in version 55. The lab file's footer and page indexes together are 3.3 KB, so one request covers them
+with room to spare; only a footer bigger than the hint, from a very wide table with many row groups, costs a
+second request.
 
-- **Suffix-GET footer prefetch (`parquet-rs`, DuckDB, Velox)**: A naive reader issues 3 sequential HTTP GETs: `HEAD` (get file size) -> `GET` last 8 bytes (read `footer_len` + `PAR1`) -> `GET` footer bytes. Production readers issue **one speculative suffix GET** (`Range: bytes=-65536` or `-131072`) that pulls the final 64–128 KB containing both the 8-byte trailer and the entire Thrift `FileMetaData` footer in a **single round trip** (falling back to one extra GET only if a huge 500-column footer exceeds 128 KB).
-- **Iceberg / Delta footer caching**: Because Parquet files in lakehouse tables are immutable, DataFusion, Trino, and Snowflake cache parsed `ParquetMetaData` structs in memory keyed by `(file_path, eTag)`—cutting repeated-query metadata latency to 0 ms.
-- **Data Page V2 & late materialization**: Storing repetition/definition levels uncompressed outside the compressed value buffer lets readers skip rows cleanly without decompressing filtered-out values.
+**Merging nearby ranges.** Step 4 produces one byte range per column chunk, and for a scan of three columns of a
+wide table those ranges are often near each other but not adjacent. Readers merge ranges separated by small gaps
+into one request, accepting some unwanted bytes to save round trips. The Rust `object_store` crate, which
+DataFusion reads through, coalesces ranges less than 1 MiB apart by default; DuckDB exposes the same trade as its
+`parquet_prefetch_column_gap` setting. On local disk, where requests are cheap, the same merging would only waste
+bandwidth.
 
-## In Rust: inspecting exact Parquet footer offsets (`parquet-rs`)
+**Caching metadata.** Parquet files in a table format are never modified, so a parsed footer stays valid as long as
+the file exists. Engines that query the same files repeatedly can keep decoded footers in memory and skip steps 1
+and 2. DuckDB offers this as its `parquet_metadata_cache` setting, off by default in version 2.0, which is a reminder
+that a cache keyed by file name is only safe when files truly can't change underneath it.
 
-```rust
-use parquet::file::metadata::ParquetMetaData;
+**Version 2 data pages are rare.** parquet-rs, parquet-java and DuckDB all write version 1 data pages unless told
+otherwise, for the same reason as the [newer encodings](../lightweight-encodings/): a file is only as readable as
+the least capable engine that will open it.
 
-/// Summarize row groups and total compressed bytes from a parsed Parquet footer.
-pub fn summarize_parquet_footer(meta: &ParquetMetaData) -> (usize, i64, i64) {
-    let rgs = meta.num_row_groups();
-    let total_rows: i64 = meta.row_groups().iter().map(|rg| rg.num_rows()).sum();
-    let compressed_bytes: i64 = meta.row_groups().iter().map(|rg| rg.compressed_size()).sum();
-    (rgs, total_rows, compressed_bytes)
+## In Rust
+
+A reader's first two steps, done by hand: read the 8-byte trailer, then the footer it points to, then decode the
+footer with parquet-rs. The program writes its own small file first, 30,000 ids in row groups of 10,000:
+
+```rust title="footer.rs"
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, Int64Array};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::properties::WriterProperties;
+use parquet::file::statistics::Statistics;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::temp_dir().join("footer.parquet");
+    let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..30_000));
+    let batch = RecordBatch::try_from_iter([("id", ids)])?;
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(10_000))
+        .build();
+    let mut writer = ArrowWriter::try_new(File::create(&path)?, batch.schema(), Some(props))?;
+    writer.write(&batch)?;
+    writer.close()?;
+
+    // Step 1: the last 8 bytes are the footer length and the magic number.
+    let mut file = File::open(&path)?;
+    let mut tail = [0u8; 8];
+    file.seek(SeekFrom::End(-8))?;
+    file.read_exact(&mut tail)?;
+    assert_eq!(&tail[4..], b"PAR1");
+    let footer_len = u32::from_le_bytes(tail[..4].try_into()?) as usize;
+
+    // Step 2: the footer sits immediately before them.
+    let mut footer = vec![0u8; footer_len];
+    file.seek(SeekFrom::End(-8 - footer_len as i64))?;
+    file.read_exact(&mut footer)?;
+    let meta = ParquetMetaDataReader::decode_metadata(&footer)?;
+
+    println!(
+        "{} bytes in the file, {footer_len} in the footer: {} rows in {} row groups",
+        file.metadata()?.len(),
+        meta.file_metadata().num_rows(),
+        meta.num_row_groups()
+    );
+    for rg in meta.row_groups() {
+        let chunk = rg.column(0);
+        let (start, len) = chunk.byte_range();
+        if let Some(Statistics::Int64(s)) = chunk.statistics() {
+            println!(
+                "  {} rows at bytes {start}..{}  min {:?} max {:?}",
+                rg.num_rows(),
+                start + len,
+                s.min_opt(),
+                s.max_opt()
+            );
+        }
+    }
+    Ok(())
 }
 ```
+
+```text title="cargo run -p m03-representation --example footer"
+293498 bytes in the file, 659 in the footer: 30000 rows in 3 row groups
+  10000 rows at bytes 4..97568  min Some(0) max Some(9999)
+  10000 rows at bytes 97568..195132  min Some(10000) max Some(19999)
+  10000 rows at bytes 195132..292696  min Some(20000) max Some(29999)
+```
+
+Everything a reader needs to plan the scan came from 659 bytes. The last row group ends at byte 292,696 and the
+footer starts at 292,831; the 135 bytes between are the page indexes. And the per-row-group minimum and maximum
+are already enough to plan around: a query for `id = 15000` needs bytes 97,568 to 195,132 and nothing else, which
+is where the [next article](../parquet-row-groups-pages-and-statistics/) picks up.
 
 ## Costs and trade-offs
 
@@ -203,6 +279,13 @@ ranges recorded in the footer. The other 198 columns' bytes are never fetched.
 
 A row group is a horizontal slice of rows across all columns, the unit of skipping and parallelism. A page is a
 piece of one column chunk, the unit of encoding, compression and decoding.
+</details>
+
+<details>
+<summary>A reader on object storage, 30 ms per request, opens a Parquet file whose footer is 40 KB. How many requests does it need before reading data, with and without a 512 KiB prefetch hint?</summary>
+
+Without: two, one for the last 8 bytes and one for the footer, about 60 ms. With the hint: one, since the last
+512 KiB contains the trailer and the whole footer, about 30 ms. Over thousands of files that halving matters.
 </details>
 
 ## Further reading

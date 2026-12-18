@@ -126,21 +126,91 @@ by Spark and others; support varies between readers.
 
 ## In real engines
 
-Dictionary encoding is the silent hero of Parquet and ORC file sizes—and **dictionary fallback** is one of the sneakiest performance cliffs in production data lakes:
+**Writers expose the same few knobs.** parquet-rs has `set_dictionary_page_size_limit`, 1 MiB by default, and
+`set_column_dictionary_enabled` per column. parquet-java, which Spark and most JVM engines write with, has
+`parquet.dictionary.page.size`, also 1 MiB, and `parquet.enable.dictionary`. DuckDB's Parquet writer limits
+string dictionaries with its `STRING_DICTIONARY_PAGE_SIZE_LIMIT` option, 1 MB by default
+([DuckDB Parquet docs](https://duckdb.org/docs/lts/data/parquet/overview)). parquet-java also implements the
+check the aside describes: after the first page, if the dictionary-coded data plus the dictionary isn't smaller
+than the plain encoding would have been, it abandons the dictionary early instead of waiting for it to fill.
 
-- **Parquet dictionary page limit (`1 MB` default)**: As `parquet-rs` or Spark writes a column chunk, it builds a dictionary until the dictionary page exceeds `1 MiB` (configurable via `parquet.dictionary.page.size`). The moment a high-cardinality UUID or URL column crosses 1 MiB, Parquet **falls back to `PLAIN` encoding** for all subsequent data pages in that row group—suddenly disabling dictionary-based page pruning and swelling file size 3x–5x!
-- **Dictionary filtering in DataFusion & DuckDB**: Before decoding a single data page, both engines inspect the tiny dictionary page (`RLE_DICTIONARY`). If `WHERE status = 'REFUNDED'` is absent from the dictionary page, the engine **skips the entire row group immediately**—even when `'REFUNDED'` falls strictly between the column's `min` (`'CANCELLED'`) and `max` (`'SHIPPED'`)!
-- **Zero-copy Arrow `DictionaryArray` decoding**: `parquet-rs` can decode a Parquet dictionary column directly into an Arrow `DictionaryArray<Int32Type>` without expanding the strings, preserving compressed execution all the way into `FilterExec` and `HashAggregateExec`.
+**Readers differ in how they use the dictionary.** parquet-java's dictionary filter, which Spark uses, reads the
+dictionary page and skips a row group when a predicate's values are all absent, and Trino's Parquet reader does
+the same. A reader that doesn't implement it still benefits on the decoding side, and the
+[next article's](../general-purpose-compression/) compressed pages shrink further when their content is small
+integer codes.
 
-## In Rust: checking dictionary pruning before decoding data pages
+**Bloom filters cover what dictionaries can't.** Dictionary filtering only works for chunks whose every page
+stayed dictionary-coded, which rules out exactly the high-cardinality columns, IDs, emails, URLs, where a point
+lookup would benefit most. For those, Parquet can store a **Bloom filter** per column chunk: a compact bit array
+that answers "definitely not here" or "possibly here" for any value. parquet-rs writes them when enabled per
+column, and DataFusion reads them to prune row groups for equality predicates. The two structures divide the
+work: dictionaries for low cardinality, Bloom filters for high, and min/max statistics for ranges.
 
-```rust
-/// Returns false if `target` is absent from the Parquet dictionary page —
-/// proving the entire row group can be skipped even if `min <= target <= max`!
-pub fn row_group_may_match_dict(dict_values: &[&str], target: &str) -> bool {
-    dict_values.iter().any(|&v| v == target)
+## In Rust
+
+Writing a file with the knobs above set explicitly, then reading back what the writer chose for each column:
+
+```rust title="dict_props.rs"
+use std::fs::File;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, Int64Array, StringArray};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::schema::types::ColumnPath;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let n = 100_000;
+    let regions = ["AFRICA", "AMERICA", "ASIA", "EUROPE", "MIDDLE EAST"];
+    let batch = RecordBatch::try_from_iter([
+        (
+            "order_id",
+            Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef,
+        ),
+        (
+            "region",
+            Arc::new(StringArray::from_iter_values(
+                (0..n).map(|i| regions[i as usize % 5]),
+            )) as ArrayRef,
+        ),
+    ])?;
+
+    let props = WriterProperties::builder()
+        .set_dictionary_page_size_limit(1024 * 1024) // the default, made explicit
+        .set_column_dictionary_enabled(ColumnPath::from("order_id"), false) // unique: no dictionary
+        .set_column_bloom_filter_enabled(ColumnPath::from("order_id"), true) // point lookups instead
+        .build();
+
+    let path = std::env::temp_dir().join("dict_props.parquet");
+    let mut writer = ArrowWriter::try_new(File::create(&path)?, batch.schema(), Some(props))?;
+    writer.write(&batch)?;
+    writer.close()?;
+
+    let reader = SerializedFileReader::new(File::open(&path)?)?;
+    for col in reader.metadata().row_group(0).columns() {
+        println!(
+            "{:<8}  dictionary page: {:<5}  bloom filter: {:<5}  {:>7} bytes",
+            col.column_path().string(),
+            col.dictionary_page_offset().is_some(),
+            col.bloom_filter_offset().is_some(),
+            col.compressed_size(),
+        );
+    }
+    Ok(())
 }
 ```
+
+```text title="cargo run -p m03-representation --example dict_props"
+order_id  dictionary page: false  bloom filter: true    800115 bytes
+region    dictionary page: true   bloom filter: false    37878 bytes
+```
+
+The unique `order_id` column is stored plain, 8 bytes a value and a little page overhead, with its Bloom filter
+stored separately so a reader can fetch it on its own. The `region` column is a five-entry dictionary and 3-bit
+codes: 100,000 strings in 37 KB, before any general-purpose compression.
 
 ## Costs and trade-offs
 
@@ -177,6 +247,14 @@ missing from all of the chunk's rows, provided no page fell back to plain encodi
 The writer filled a 1 MiB dictionary with values that each appear once and wrote codes for them, then fell back
 to plain for the rest. The values in the dictionary were stored once either way; the codes and dictionary
 overhead were pure extra.
+</details>
+
+<details>
+<summary>A table is queried with <code>WHERE email = ?</code> and every email is unique. Which file structure helps skip row groups, and why not the dictionary?</summary>
+
+A Bloom filter on the email column. The dictionary falls back to plain encoding long before it could list every
+unique email, so dictionary filtering can't be used; min/max statistics are useless for one value in a wide
+range. A Bloom filter answers "definitely not here" for most row groups.
 </details>
 
 ## Further reading

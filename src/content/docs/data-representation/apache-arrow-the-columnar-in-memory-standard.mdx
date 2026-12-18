@@ -141,29 +141,72 @@ Arrow project and processes Arrow record batches from scan to result.
 
 ## In real engines
 
-Apache Arrow succeeded where earlier cross-language formats failed because it is an **in-memory specification**, not a serialization format:
+Engines use Arrow in two different ways, and the difference matters when you read their performance claims.
 
-- **DuckDB ↔ Polars ↔ PyArrow ↔ DataFusion**: All four engines exchange multi-gigabyte query results inside the same process via the **Arrow C Data Interface** (`ArrowArray` + `ArrowSchema` C structs)—handing over raw buffer pointers in microseconds instead of serializing CSV or Pickle.
-- **Apache DataFusion Comet & Velox/Gluten**: Both Spark native accelerators use the Arrow C Data Interface over JNI to move columnar batches between the JVM and native Rust/C++ memory without allocating Java objects per row.
-- **ADBC (Arrow Database Connectivity)**: Replaces row-oriented JDBC/ODBC drivers so BI tools, Python notebooks, and Snowflake/DuckDB/Flight SQL servers transfer columnar Arrow streams directly without transposing columns -> rows -> columns on every query.
+**Arrow as the execution format.** DataFusion processes arrow-rs record batches from scan to result, so its
+operators, its kernels and its users all see the same arrays. Polars is built on its own implementation of the
+Arrow format, `polars-arrow`. For these engines, handing results to another Arrow consumer costs nothing,
+because the result already is Arrow.
 
-## In Rust: inspecting Arrow buffers directly (`arrow-rs`)
+**Arrow as the interchange format.** DuckDB and Velox have their own in-memory vectors, close to Arrow but not
+identical: both kept their own 16-byte string representation, for example. They convert at the boundary. DuckDB can scan a pyarrow
+table or a Polars DataFrame in the same Python process and return results as Arrow; the conversion is cheap
+for fixed-width columns, where the buffers can often be shared, and costs real work for strings and nested
+types. Some layouts did flow the other way: Velox's string views and list views were added to the Arrow format
+itself ([string layouts](../string-layouts-offsets-vs-views/)).
 
-Every `arrow-rs` array exposes its underlying `ArrayData` and raw `Buffer` slices, letting you verify exact pointer addresses and byte lengths without guessing:
+Both kinds meet through the **C Data Interface**
+([specification](https://arrow.apache.org/docs/format/CDataInterface.html)), two small C structs,
+`ArrowSchema` and `ArrowArray`, that carry a type description, buffer pointers and a release callback. Two
+libraries loaded in one process can hand each other arrays without linking against each other's code and
+without copying a value. DataFusion Comet uses it across JNI to move batches between Spark's JVM and its native
+Rust operators, and PySpark's pandas UDFs exchange data with Python workers as Arrow streams.
 
-```rust
-use arrow::array::{Array, Int64Array};
+Across processes, **ADBC** ([specification](https://arrow.apache.org/docs/format/ADBC.html)) plays the role of
+JDBC or ODBC, but returns query results as Arrow record batches rather than one row at a time. Drivers exist for
+PostgreSQL, SQLite, Snowflake, DuckDB and any Flight SQL server. When the database already holds columns, the
+row-by-row transposition that JDBC forces, columns to rows on the server and rows back to columns in the client,
+simply doesn't happen.
 
-pub fn inspect_int64_buffers(arr: &Int64Array) -> (usize, usize, usize) {
-    let data = arr.to_data();
-    let num_buffers = data.buffers().len();
-    let value_bytes = data.buffers()[0].len();
-    let null_bytes = data.nulls().map(|n| n.buffer().len()).unwrap_or(0);
-    (num_buffers, value_bytes, null_bytes)
+## In Rust
+
+The buffers the lab printed are all reachable from arrow-rs. This program builds the same string column,
+inspects its two buffers and its bitmap, and checks that a slice shares the data:
+
+```rust title="buffers.rs"
+use arrow::array::{Array, StringArray};
+use datafusion::arrow;
+
+fn main() {
+    let names = StringArray::from(vec![
+        Some("Asha"),
+        None,
+        Some("Chen"),
+        Some("Dara"),
+        Some("Emeka"),
+    ]);
+
+    // Two buffers: offsets into one run of UTF-8 bytes.
+    assert_eq!(names.value_offsets(), &[0, 4, 4, 8, 12, 17]);
+    assert_eq!(names.value_data(), b"AshaChenDaraEmeka");
+
+    // The null takes an empty range and a 0 bit in the validity bitmap.
+    assert_eq!(names.null_count(), 1);
+    assert!(names.is_null(1));
+
+    // A slice is a new window over the offsets; the character data is not copied.
+    let tail = names.slice(2, 3);
+    assert_eq!(tail.value_offsets(), &[4, 8, 12, 17]);
+    assert_eq!(tail.value_data().as_ptr(), names.value_data().as_ptr());
+    println!(
+        "slice shares {} bytes of string data",
+        tail.value_data().len()
+    );
 }
 ```
 
-For an 8,192-row non-null `Int64Array`, `value_bytes` is exactly `65,536` bytes (`64 KiB`) and `null_bytes` is `0`—ready to pass straight to a SIMD kernel or across FFI with zero copies.
+The slice's offsets still point into the full 17-byte data buffer, which is why they start at 4 rather than 0.
+Kernels that read a sliced array always go through the offsets, never assume they start at zero.
 
 ## Costs and trade-offs
 
@@ -197,6 +240,14 @@ Offsets [0, 2, 2, 5], data "abcde", validity bits 1, 0, 1. The null value occupi
 
 The file's buffers have the same layout as Arrow's in-memory arrays, so pyarrow memory-mapped the file and
 pointed its arrays at the mapped bytes. There was nothing to parse or copy.
+</details>
+
+<details>
+<summary>DuckDB can return a query result as Arrow. Why is that close to free for an integer column but not for a string column?</summary>
+
+DuckDB's fixed-width vectors are laid out like Arrow's, so their buffers can be handed over. Its strings use its
+own 16-byte representation, so by default a string column has to be rebuilt into Arrow's offsets and data
+buffers, which means copying every string.
 </details>
 
 ## Further reading

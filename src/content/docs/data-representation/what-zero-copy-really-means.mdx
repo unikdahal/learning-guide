@@ -9,136 +9,229 @@ sidebar:
   order: 18
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ZeroCopyMemorySvgLab from '@components/visuals/representation/ZeroCopyMemorySvgLab.astro';
 import ZeroCopyBoundaryLab from '@components/visuals/representation/ZeroCopyBoundaryLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="03" slug="what-zero-copy-really-means" minutes={12} lab="m03-representation/python/read_arrow.py" />
+<ArticleMeta module="03" slug="what-zero-copy-really-means" minutes={13} lab="m03-representation/python/zero_copy.py" />
 
-"Zero-copy" is one of the most overloaded phrases in data engineering. A library might advertise zero-copy reads while still triggering page faults from disk, decompressing Parquet pages into freshly allocated buffers, or copying strings into Python `str` objects the moment you touch them.
-
-To reason clearly about performance, you have to ask **which boundary** is zero-copy: kernel-to-userspace, process-to-process, language-runtime-to-language-runtime, or operator-to-operator.
+"Zero-copy" appears in the documentation of nearly every columnar library, and it rarely means the same thing
+twice. Sometimes it means a file is read without the bytes being copied out of the operating system's cache.
+Sometimes it means two libraries in one process share an array. Sometimes it means a slice of an array doesn't
+duplicate its data. And sometimes it is said of pipelines that copy every byte two or three times. The phrase is
+only meaningful attached to a **boundary**: zero copies *between what and what*. This article goes through the
+boundaries one at a time and measures which of them actually copy.
 
 ## The question
 
-Where does genuine zero-copy actually happen in modern columnar engines, and which operations silently force a copy or transformation?
+At which boundaries can columnar data move without being copied, and what quietly forces a copy anyway?
 
-## Three real mechanisms behind zero-copy
+## What a copy is, and why avoiding one matters
 
-### 1. Memory mapping (`mmap`) over Arrow IPC files
+A copy is the CPU reading bytes from one place in memory and writing them to another, plus whatever allocation
+the destination needed. At memory bandwidth of around 10 GB/s on one core, copying 1 GB costs about 100 ms, and it
+doubles the memory the data occupies until the original is freed. Neither is catastrophic once. The cost comes
+from pipelines that copy at every hop: file to buffer, buffer to library, library to library, library to
+language runtime.
 
-When you `mmap` an uncompressed Arrow IPC file (or shared memory segment `/dev/shm`), the OS maps the file's page-cache frames directly into your process's virtual address space. Slicing a 100 MB column does not call `memcpy`—it creates a lightweight view pointer (`base + offset, len`) into the mapped pages.
+Avoiding a copy always comes down to the same move: instead of producing new bytes, hand over a **pointer** to the
+existing ones, along with enough information to interpret them and some agreement about who frees them. Every
+mechanism below is a version of that, and every place zero-copy breaks is a place where the receiver can't use the
+existing bytes as they are.
 
-Two caveats apply in practice:
-- **Page faults still cost I/O**: the first read of an uncached 4 KB page faults into the kernel and pulls blocks from SSD into the OS page cache. Zero-copy eliminates the *second* copy (page cache → user heap buffer), not the storage read itself.
-- **Compressed files cannot be `mmap`-sliced directly**: Parquet and compressed IPC files must be decompressed into new heap buffers before any CPU instruction can read column values.
+## Measured: four boundaries
 
-### 2. In-process buffer sharing and slicing
+The lab runs one Python script with pyarrow. It tracks copies two ways: how many bytes pyarrow's memory allocator
+handed out, and whether two arrays' buffers sit at the same address. The data is 10 million `Int64` values, 80 MB.
 
-Inside an engine (such as Rust `arrow-rs` or C++ `arrow`), buffers are reference-counted (`Arc<Buffer>` / `std::shared_ptr<arrow::Buffer>`). Taking `array.slice(offset, length)` increments a refcount and adjusts an integer `offset`—zero bytes copied.
+```text title="python3 crates/m03-representation/python/zero_copy.py"
+== Reading 80 MB of Int64 into Arrow ==
+  IPC file, memory-mapped          allocated     0.0 MB
+  IPC file + LZ4, memory-mapped    allocated    80.0 MB
+  Parquet file                     allocated   128.2 MB
 
-The trap: **a tiny slice pins the entire backing buffer**. Holding onto a 10-row slice of a 64 MB record batch prevents that 64 MB allocation from being freed until the slice drops.
+== Handing a column to NumPy ==
+  no nulls: zero-copy view, same address: True
+  one null, zero_copy_only=True: refused (Needed to copy 1 chunks with 1 nulls, but zero_copy_only was...)
+  one null, allowed to copy: [ 1. nan  3.] (dtype float64, NaN for null)
 
-### 3. The Arrow C Data Interface (FFI across runtimes)
+== A small slice of a big array ==
+  big array computed:                   pool holds    80.0 MB
+  10-row slice kept, big array dropped: pool holds    80.0 MB
+  10 rows copied out, slice dropped:    pool holds 128 bytes
 
-Passing data from a Rust or C++ query engine into Python (NumPy, Pandas, Polars, DuckDB) or JVM (Spark/Comet) historically meant serializing across the boundary. The **Arrow C Data Interface** solves this with two tiny C structs (`ArrowSchema` and `ArrowArray`) containing:
+== Across the C Data Interface ==
+  imported 80 MB through ArrowArray/ArrowSchema: same buffer True, allocated     0.0 MB
+```
 
-- raw `const void** buffers` pointers to the producer's existing memory,
-- `length`, `null_count`, `offset`, and child pointers, and
-- a `release(struct ArrowArray*)` callback function pointer.
+### From a file
 
-The consumer wraps those raw pointers directly without copying a single byte of data; when the consumer finishes, it invokes `release()`, which decrements the producer's refcount in the original runtime.
+**A memory-mapped, uncompressed Arrow IPC file allocates nothing.** The [IPC format](../arrow-ipc-and-arrow-flight/)
+stores buffers in exactly the layout Arrow uses in memory, so the reader maps the file into the process's address
+space and points its arrays at the mapped bytes. The operating system loads pages from disk when they are first
+touched, so reading is deferred, not skipped; but no byte is copied in user space.
 
-<Aside type="caution" title="Where zero-copy breaks even with the C Data Interface">
-Zero-copy across FFI only holds while the consumer keeps the Arrow layout. Converting an Arrow `Utf8` array to a Python `list[str]` or a Pandas `object` column allocates a brand-new heap object per string; converting an Arrow array with nulls to a NumPy `float64` array forces a copy to replace null slots with `NaN` (because NumPy has no separate validity bitmap).
-</Aside>
+**The same file with LZ4 allocates the full 80 MB.** Compressed bytes can't be used in place: they have to be
+decompressed into new buffers. Compression and zero-copy are mutually exclusive at this boundary, and the right
+choice depends on whether storage or memory bandwidth is scarcer
+([general-purpose compression](../general-purpose-compression/)).
 
-## Interactive lab: Zero-copy boundary auditor
+**Parquet allocates the full 80 MB plus a little.** A Parquet file is encoded, usually compressed, and laid out by
+pages and levels; every value has to be decoded into a fresh Arrow buffer. Parquet is a storage format, and reading
+it is never zero-copy, whatever the reader is called.
 
-Click through common data-engineering boundaries—Parquet reads, `mmap` Arrow IPC, C Data Interface FFI, Arrow-to-NumPy with nulls, and Flight over TCP—to inspect exactly how many copies occur, whether deserialization or decompression runs, and why.
+### To NumPy
+
+**A column without nulls becomes a NumPy array at the same address.** An Arrow `Int64` values buffer and a NumPy
+`int64` array are the same thing, a contiguous run of 8-byte integers, so NumPy can simply wrap it.
+
+**One null breaks it.** NumPy has no validity bitmap. To represent a null, the values have to change type, to
+`float64` with NaN standing in for null, which means a new array. Asked for zero-copy only, pyarrow refuses rather
+than copy behind your back. Strings are worse still: turning an Arrow string column into Python `str` objects
+allocates one object per value.
+
+### Within an array
+
+**A slice is zero-copy, and that is its danger.** Taking 10 rows of the 80 MB array copied nothing, and after the
+original array was dropped the pool still held all 80 MB: the slice keeps a reference to the whole buffer. Only
+copying the 10 values out, 128 bytes once padded, let the memory go. Long-lived caches and top-K results built
+from slices of large batches hold far more memory than their size suggests.
+
+### Across libraries
+
+**The C Data Interface hands over pointers.** The last test imports an array through the
+[Arrow C Data Interface](https://arrow.apache.org/docs/format/CDataInterface.html), the way one library receives
+data from another: the producer fills two small C structs, `ArrowSchema` and `ArrowArray`, with the type, the
+lengths, pointers to its buffers and a `release` callback, and the consumer builds its own array object around those
+pointers. The imported 80 MB array shares the original buffer and allocated nothing. When the consumer is done, it
+calls `release`, and the producer decides whether its memory can be freed. Python libraries expose the same
+structs through the Arrow PyCapsule interface, which is what the script's `Producer` class implements, so DuckDB,
+Polars, pyarrow and others can exchange data this way without depending on each other.
+
+## Follow a pipeline
+
+Toggle compression, memory mapping, alignment and a process boundary to see which stages of a read copy:
 
 <ZeroCopyBoundaryLab />
 
-## A quick checklist for spotting hidden copies
+The model's five stages are the boundaries above in pipeline order. It counts copies, not time; whether a copy
+matters depends on what else the pipeline is doing.
 
-| Operation | Truly zero-copy? | What actually moves or allocates |
-| --- | --- | --- |
-| `mmap` uncompressed Arrow IPC file | Yes (after page cache load) | Virtual page table entries; 0 user-space `memcpy` |
-| Reading Parquet into Arrow | **No** | Decompression + dictionary/RLE/Dremel decoding into new Arrow buffers |
-| Rust/C++ → Python via Arrow C Data Interface | Yes (pointer handoff) | 2 small C structs (`ArrowSchema`, `ArrowArray`) + refcount bump |
-| Arrow `Int64` (0 nulls) → NumPy `int64` | Yes | NumPy wraps the Arrow value buffer pointer read-only |
-| Arrow `Int64` (with nulls) → NumPy `float64` | **No** | Allocates new float array and writes `NaN` where validity bit is `0` |
-| Filtering with a selection vector | Yes (until materialization) | Allocates compact `u32` index list; leaves base column buffers untouched |
-
-## Interactive visual lab: tracing real zero-copy vs. hidden RAM copies
-
-<ZeroCopyMemorySvgLab />
-
-## Worked example: where "zero-copy" silently breaks in real pipelines
-
-Engineers routinely call a pipeline "zero-copy" when it actually copies every byte **two or three times**. Trace a real 1 GB query passing from S3 Parquet -> Rust DataFusion -> Spark JVM -> Python Pandas:
-
-1. **S3 -> `parquet-rs` -> Arrow `RecordBatch` (2 copies, unavoidable)**: Compressed Zstd bytes arrive in an HTTP buffer, decompress into a page buffer (Copy 1), and bit-unpack/dictionary-decode into Arrow arrays (Copy 2). Parquet is a *storage* format, never zero-copy!
-2. **DataFusion `FilterExec` -> `ProjectionExec` (0 copies on projected columns)**: `ProjectionExec` clones `Arc<dyn Array>` handles and `RecordBatch::slice` bumps atomic refcounts—**true zero-copy**!
-3. **Rust `arrow-rs` -> PyArrow / DuckDB via C Data Interface (0 copies)**: `to_ffi(&array.to_data())` fills an `FFI_ArrowArray` struct with raw buffer pointers and a `release` callback. Python reads the exact same physical DRAM pages with **0 bytes copied**!
-4. **Native Arrow -> Spark JVM `UnsafeRow` fallback (2 copies — performance cliff)**: Crossing into an unsupported JVM Spark UDF forces `ColumnarToRow` transposition into off-heap `UnsafeRow` bytes and Java object boxing—destroying zero-copy throughput!
+<Aside type="caution" title="Zero-copy across a network doesn't exist">
+Bytes sent to another machine are copied by definition: into a socket buffer, across the wire, into the receiver's
+memory. What Arrow IPC and Flight avoid is the *conversion*: the receiver gets buffers it can use as they are, with
+no parsing or transposing. That is a large saving, but it is not zero copies.
+</Aside>
 
 ## In real engines
 
-- **DuckDB zero-copy Python/Arrow integration**: Querying a 10 GB PyArrow table or Polars DataFrame from DuckDB (`SELECT * FROM arrow_tbl`) passes C Data Interface pointers straight into DuckDB's scan operator—zero memory duplication!
-- **Apache DataFusion Comet & Velox/Gluten**: Minimize JNI overhead by keeping entire multi-operator stages inside native Arrow/Velox memory and crossing the JVM boundary via C Data Interface pointers only at unsupported fallback edges.
-- **Uncompressed `mmap` Arrow IPC (`Feather V2`)**: Works as true zero-copy *only* when buffers are uncompressed and 64-byte aligned—and still incurs OS page faults (`~2–5 µs` per 4 KB page) on first touch, which is why huge tables benefit from `madvise(MADV_SEQUENTIAL | MADV_WILLNEED)`.
+**In-process query of in-memory data.** DuckDB can run SQL over a pyarrow table or a Polars DataFrame in the same
+Python process without loading it first: its scan reads the Arrow buffers through the C Data Interface. Results
+come back as Arrow too. Fixed-width columns cross either way cheaply; string columns are converted, because DuckDB's
+own strings use a different layout ([string layouts](../string-layouts-offsets-vs-views/)).
+
+**Native acceleration under a JVM.** DataFusion Comet runs Spark operators in native Rust code and passes batches
+between the JVM and native memory through the C Data Interface over JNI. The boundary itself is cheap. The
+expensive moments are where a plan falls back to an operator Comet doesn't support and data has to become Spark's
+row format, so these projects measure success largely by how rarely that happens.
+
+**Inside an engine.** DataFusion's projection and slicing operations share buffers: a projection reorders column
+references, `RecordBatch::slice` adjusts offsets. Filters, joins and sorts produce new arrays, because they change
+which rows exist or their order. When a small result is held for a long time, a top-K heap, a cache, engines copy it
+out deliberately to release the batches it came from, the measured 80 MB against 128 bytes.
 
 ## Costs and trade-offs
 
-- **Lifetime coupling & memory retention**: Holding a 10-row zero-copy slice of a 100 MB Arrow `RecordBatch` pins all **100 MB** in RAM until that tiny slice is dropped! Production engines explicitly compact (`gc()` / `take`) small surviving slices inside `TopKExec` or long-lived caches so dead memory is freed promptly.
-- **Unaligned buffers break SIMD**: Zero-copy slicing an unaligned network packet or JSON buffer can trigger unaligned-load penalties or panic in strict Rust `bytemuck` casts—sometimes one fast `memcpy` into a 64-byte-aligned Arrow buffer is faster overall.
+**Zero-copy couples lifetimes.** Sharing a buffer means it lives as long as its longest user. The cheapness of a
+slice is paid for in memory that can't be freed.
 
-## In Rust: true zero-copy slicing vs. freeing pinned memory
+**The layout has to already be right.** Zero-copy is only possible when the receiver can use the producer's bytes
+exactly as they are: same layout, same alignment for the type, no compression, no encoding. Every mismatch, a
+validity bitmap NumPy can't represent, a string layout another engine doesn't use, is a copy.
 
-```rust
-use arrow::array::{Array, Int64Array};
+**Avoiding a copy can cost more than making one.** Compressed data copies on decompression but moves fewer bytes
+from storage; a compacted copy of a small slice frees memory. The question is never "is it zero-copy?" but "which
+copies happen, and what does each buy?"
 
-/// Zero-copy slice: O(1) time, 0 bytes copied, but keeps the ENTIRE parent buffer alive!
-pub fn slice_zero_copy(arr: &Int64Array, offset: usize, len: usize) -> Int64Array {
-    arr.slice(offset, len)
-}
+## In Rust
 
-/// Explicit compaction: copies ONLY the `len` surviving elements so a huge parent batch can drop.
-pub fn slice_and_detach(arr: &Int64Array, offset: usize, len: usize) -> Int64Array {
-    Int64Array::from_iter_values(arr.values()[offset..offset + len].iter().copied())
+The slice effect, in arrow-rs:
+
+```rust title="zero_copy.rs"
+use arrow::array::{Array, Int64Array, UInt32Array};
+use arrow::compute::take;
+use datafusion::arrow;
+
+fn main() {
+    let big = Int64Array::from_iter_values(0..10_000_000);
+    let address = big.values().as_ptr();
+    let small = big.slice(5_000_000, 10);
+    drop(big);
+
+    // The slice is 10 values, but it owns a reference to the whole 80 MB buffer.
+    let shared = unsafe { address.add(5_000_000) } == small.values().as_ptr();
+    println!(
+        "10-row slice: points into the original buffer {shared}, holds {} bytes",
+        small.get_buffer_memory_size()
+    );
+
+    // Copying the 10 values out lets the big buffer go once the slice is dropped.
+    let detached = take(&small, &UInt32Array::from_iter_values(0..10), None).unwrap();
+    drop(small);
+    println!(
+        "10 rows copied out: holds {} bytes",
+        detached.get_buffer_memory_size()
+    );
 }
 ```
+
+```text title="cargo run -p m03-representation --example zero_copy"
+10-row slice: points into the original buffer true, holds 80000000 bytes
+10 rows copied out: holds 80 bytes
+```
+
+The slice's values pointer is the original buffer's address plus 5 million elements: the same memory. arrow-rs
+reports 80 bytes for the copy, where pyarrow's pool reported 128, because pyarrow pads allocations to 64 bytes.
 
 ## Check yourself
 
 <details>
-<summary>1. When you <code>mmap</code> an uncompressed Arrow IPC file, what copy is eliminated and what I/O still happens?</summary>
-<code>mmap</code> eliminates the copy from the OS kernel page cache into a user-space heap buffer. On a cold cache, the kernel still performs disk-to-RAM I/O via page faults when pages are first touched.
+<summary>Why did the LZ4-compressed IPC file allocate 80 MB when the uncompressed one allocated nothing?</summary>
+
+Uncompressed IPC buffers are already in Arrow's in-memory layout, so they can be used where they are mapped.
+Compressed buffers have to be decompressed into new memory before any value can be read.
 </details>
 
 <details>
-<summary>2. How does the Arrow C Data Interface avoid memory leaks when Rust hands raw buffer pointers to Python?</summary>
-The exported <code>ArrowArray</code> struct includes a <code>release</code> function pointer owned by the producer (Rust). When Python garbage-collects its wrapper object, it calls <code>release()</code>, which decrements the Rust <code>Arc</code> refcount and frees the buffer once no references remain.
+<summary>An Arrow column of 1 million <code>Int64</code> values has one null. What happens when it is converted to NumPy, and why?</summary>
+
+It is copied into a new `float64` array with NaN for the null. NumPy has no validity bitmap, so a null has to be
+represented in the values themselves, which means changing their type and copying them.
 </details>
 
 <details>
-<summary>3. Why can an Arrow <code>Int64</code> array with zero nulls be viewed zero-copy in NumPy, while the same array with a single <code>NULL</code> forces a copy?</summary>
-NumPy's <code>int64</code> dtype has no separate validity bitmap. With zero nulls, NumPy can point directly at Arrow's contiguous <code>int64</code> values buffer. With even one null, converting to Pandas/NumPy float requires allocating a new <code>float64</code> buffer and materializing <code>NaN</code> sentinels.
+<summary>A service caches the top 10 rows of each query, taken as slices of the query's result batches. Memory grows far faster than 10 rows per query should explain. Why, and what fixes it?</summary>
+
+Each slice keeps its whole batch's buffers alive. Copying the 10 rows into fresh arrays before caching them, as the
+lab did with `take`, lets the batches be freed.
 </details>
 
 <details>
-<summary>4. What memory hazard arises from keeping small zero-copy slices of large Arrow record batches?</summary>
-Because slices share a reference-counted backing buffer, retaining even a 1-row slice keeps the entire multi-megabyte backing allocation alive until the slice is dropped—often causing unexpected memory spikes in long-lived caches or Top-K heaps.
+<summary>Is sending an Arrow IPC stream over a socket zero-copy?</summary>
+
+No. The bytes are copied into kernel buffers, across the network and into the receiver's memory. What IPC avoids is
+conversion: no parsing, no transposing, so the receiver can use the buffers as soon as they arrive.
 </details>
 
 <details>
-<summary>5. Why is reading a Parquet file into Arrow never truly zero-copy?</summary>
-Parquet stores data compressed (Snappy/ZSTD), encoded (RLE, delta, bit-packed, dictionary), and shredded with Dremel levels. The reader must decompress and decode those streams into freshly allocated, aligned Arrow buffers before vectorized operators can run.
+<summary>What does the <code>release</code> callback in the C Data Interface's <code>ArrowArray</code> struct solve?</summary>
+
+Ownership. The consumer uses the producer's memory but can't free it, because only the producer knows how it was
+allocated. Calling `release` tells the producer the consumer is done, and the producer frees the buffers when nothing
+else uses them.
 </details>
 
 ## Further reading
 
-- Apache Arrow Specification, *The Arrow C Data Interface* and *The Arrow C Stream Interface* — exact C ABI struct definitions and ownership/release lifecycle.
-- Andrew Crotty, Viktor Leis, Andrew Pavlo, *Are You Sure You Want to Use MMAP in Your Database Management System?* (CIDR 2022) — practical pitfalls of `mmap` for DBMS buffer pools.
-- `lab/crates/m03-representation/python/read_arrow.py` — hands-on Python/PyArrow script inspecting buffer addresses and zero-copy vs. copy transitions.
+- Apache Arrow, [The Arrow C Data Interface](https://arrow.apache.org/docs/format/CDataInterface.html) and
+  [The Arrow PyCapsule Interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html).
+- Apache Arrow, [Arrow Columnar Format: IPC](https://arrow.apache.org/docs/format/Columnar.html#serialization-and-interprocess-communication-ipc).

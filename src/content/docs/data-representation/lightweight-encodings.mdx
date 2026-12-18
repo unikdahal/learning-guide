@@ -131,26 +131,93 @@ back into integers that encode well.
 
 ## In real engines
 
-General-purpose LZ4/Zstd compresses arbitrary bytes, but **lightweight columnar encodings** exploit column data types to compress 3x–10x *while decoding at 10+ GB/s per core* (faster than DRAM bandwidth!):
+**Inside a database's own storage, the engine picks per block.** DuckDB compresses each column segment of its
+database file with whichever method it estimates will be smallest: it runs an analysis pass in which every
+candidate, constant, run-length, bit-packing, dictionary, FSST for strings, ALP for floating point and others,
+reports the size it would produce, and the winner writes the segment. Its bit-packing alone has several modes,
+including frame of reference and delta with frame of reference, chosen per group of values. BtrBlocks (Maximilian
+Kuschewski and colleagues, SIGMOD 2023) pushes the same idea further for files on object storage: it samples
+each block, tries cascades of encodings applied one after another, and keeps the best, without anyone choosing
+encodings by hand.
 
-- **Parquet `DELTA_BINARY_PACKED` & `RLE_DICTIONARY`**: Timestamps and monotonic IDs (`1700000001, 1700000002, 1700000004...`) shrink from 64 bits/row to **2–4 bits/row** using Frame-of-Reference (FOR) delta bit-packing—allowing 256 timestamps to fit in a single 64-byte cache line on disk!
-- **DuckDB (`ALP` — Adaptive Lossless floating-Point)**: IEEE-754 doubles (`19.99`, `42.50`) have noisy mantissa bits that defeat generic compressors. DuckDB's **ALP** (SIGMOD 2024) multiplies decimal-like floats by $10^e$, casts cleanly to integers, bit-packs the integers with FOR, and stores only rare unrepresentable exceptions—compressing floats 2x–4x while decoding **10x faster than Zstd**.
-- **Vortex & BtrBlocks (cascading encodings)**: Automatically sample each column chunk and pick optimal recursive combinations (e.g., `Dictionary -> FOR -> BitPack`) per 64K-row block without human tuning.
+**In open file formats, the reader decides what the writer can use.** A Parquet file is read by many engines,
+and an encoding is only useful if all of them can decode it. The DuckDB team measured this in 2025 ("Query
+Engines: Gatekeepers of the Parquet File Format",
+[duckdb.org](https://duckdb.org/2025/01/22/parquet-encodings.html)): Parquet's newer encodings, including
+`DELTA_BINARY_PACKED` and `BYTE_STREAM_SPLIT`, compress noticeably better, but mainstream engines failed to read
+them, so DuckDB writes them only when asked to with `PARQUET_VERSION v2`. Most Parquet files in the wild
+therefore use dictionary encoding with the RLE and bit-packing hybrid, or plain encoding, plus a general-purpose
+codec on top. The encodings this article measured are often available in the format and absent from the files.
 
-## In Rust: Frame-of-Reference (FOR) + bit-width calculation
+**Decoding speed is engineered, not given.** The lab's scalar decoders ran at 2.4 to 6 GB/s of output.
+Production decoders unpack many values per instruction with SIMD, or, in the FastLanes layout, arrange the
+packed bits so that plain scalar code compiles into vector instructions on any CPU. The format is the same;
+the decoder is what makes it fast.
 
-```rust
-/// Compute exact minimum bits required per value after Frame-of-Reference subtraction.
-pub fn for_bit_width(vals: &[u64]) -> (u64, u32) {
-    let min = vals.iter().copied().min().unwrap_or(0);
-    let max = vals.iter().copied().max().unwrap_or(0);
-    let span = max - min;
-    let bits = if span == 0 { 0 } else { 64 - span.leading_zeros() };
-    (min, bits)
+## In Rust
+
+Frame of reference with bit-packing, for one block, including the part that is easy to get wrong: values that
+straddle two 64-bit words.
+
+```rust title="for_bitpack.rs"
+/// Encodes a block: subtract the minimum, then pack each difference in `width` bits.
+fn for_encode(values: &[u64]) -> (u64, u32, Vec<u64>) {
+    let min = values.iter().copied().min().unwrap_or(0);
+    let max = values.iter().copied().max().unwrap_or(0);
+    let width = 64 - (max - min).leading_zeros(); // bits for the largest difference
+    let mut words = vec![0u64; (values.len() * width as usize).div_ceil(64)];
+    if width > 0 {
+        for (i, v) in values.iter().enumerate() {
+            let (d, bit) = (v - min, i * width as usize);
+            let (w, s) = (bit / 64, bit % 64);
+            words[w] |= d << s;
+            if s + width as usize > 64 {
+                words[w + 1] |= d >> (64 - s); // the high bits spill into the next word
+            }
+        }
+    }
+    (min, width, words)
+}
+
+/// Decodes value i alone: random access is arithmetic, no scan from the block start.
+fn for_get(min: u64, width: u32, words: &[u64], i: usize) -> u64 {
+    if width == 0 {
+        return min; // every value equals the minimum
+    }
+    let (bit, w) = (i * width as usize, i * width as usize / 64);
+    let s = bit % 64;
+    let mut d = words[w] >> s;
+    if s + width as usize > 64 {
+        d |= words[w + 1] << (64 - s);
+    }
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        (1 << width) - 1
+    };
+    min + (d & mask)
+}
+
+fn main() {
+    // Prices in cents between 10,000 and 10,500: 501 possible values.
+    let prices: Vec<u64> = (0..1024).map(|i| 10_000 + (i * 37) % 501).collect();
+    let (min, width, words) = for_encode(&prices);
+    assert_eq!((min, width), (10_000, 9));
+    assert_eq!(words.len(), 144); // 1,024 values x 9 bits = 9,216 bits, against 1,024 words plain
+    for (i, &p) in prices.iter().enumerate() {
+        assert_eq!(for_get(min, width, &words, i), p);
+    }
+    println!(
+        "1024 prices in {} bytes instead of {}",
+        words.len() * 8,
+        prices.len() * 8
+    );
 }
 ```
 
-If 8,192 event timestamps span a 10-minute window (`600,000 ms`), `span.leading_zeros()` gives just **20 bits/value** instead of 64 bits—an instant **3.2x size cut** with zero dictionary overhead.
+The 9-bit width matches the lab's price column. Eight of every 64 values straddle a word boundary here, and those
+are the ones a decoder that forgets the spill would corrupt. Delta encoding can't offer `for_get`: value i
+depends on every difference before it in the block.
 
 ## Costs and trade-offs
 
@@ -185,6 +252,13 @@ Quantities are random from 1 to 100, so the difference between neighbours ranges
 
 Each decoded value is the previous one plus a difference, a chain of dependent additions. Frame of reference
 adds the same constant to every value independently, so many values can be processed at once.
+</details>
+
+<details>
+<summary>Parquet has had DELTA_BINARY_PACKED for years. Why do most Parquet files still not use it?</summary>
+
+An encoding is only useful if every engine that reads the file can decode it. Many readers couldn't, so writers
+such as DuckDB keep to dictionary, RLE and plain encodings by default and write the newer ones only when asked.
 </details>
 
 ## Further reading

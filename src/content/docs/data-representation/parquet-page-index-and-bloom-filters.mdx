@@ -16,6 +16,13 @@ import { Aside } from '@astrojs/starlight/components';
 
 <ArticleMeta module="03" slug="parquet-page-index-and-bloom-filters" minutes={17} lab="m03-representation/tests/parquet_page_pruning.rs" />
 
+[Row-group statistics](../parquet-row-groups-pages-and-statistics/) skip data a million rows at a time, and that
+granularity runs out quickly. A row group whose range covers the query must be read in full, even if only one of
+its fifty pages holds a match. And an equality lookup for a value that sits inside every row group's range, a
+customer id or an email, can't skip anything at all. Parquet has two optional structures for these cases: a
+**page index**, which gives every data page its own statistics and location, and **Bloom filters**, which answer
+"is this exact value here?" with a compact, probabilistic test.
+
 ## The question
 
 A row group may contain a million rows, but only a handful satisfy your query. Its minimum and maximum might
@@ -23,11 +30,8 @@ overlap the predicate even when almost every page can be ignored. How does a rea
 without decoding the others? And what if an equality predicate falls inside every min/max range but the value
 is absent?
 
-Prerequisites: [Parquet file anatomy](../anatomy-of-an-apache-parquet-file/) and
-[row-group statistics](../parquet-row-groups-pages-and-statistics/). We use flat, non-null signed integers
-and one row group of 12 rows for the main example. All row positions are zero-based; intervals of rows
-and bytes are half-open, but value bounds are inclusive. Output is shown in file order for clarity;
-SQL without ORDER BY does not promise that order.
+The worked example below uses one small row group of 12 rows, flat non-null integers, and zero-based row
+positions. Row and byte intervals are written half-open, [4,8) meaning rows 4 to 7; value bounds are inclusive.
 
 ## The idea: two different questions
 
@@ -42,17 +46,17 @@ Think of ColumnIndex as a directory of value bounds and OffsetIndex as a map fro
 locations. A Bloom filter is a compact membership test, not a row locator. All three are optional
 metadata; the absence of usable metadata means reading conservatively, not returning an empty result.
 
-ColumnIndex records arrays of lower and upper bounds for each data page, all-null flags, a boundary
-order (ascending, descending or unordered), and optionally null counts. The bounds can be conservative
-rather than exact, for example when long strings are truncated. Use the physical/logical type's
-specified sort order. Ordered bounds enable binary search for suitable predicates; unordered bounds
-can still be checked individually. Dictionary pages are not entries in the data-page index.
+The **ColumnIndex** of a column chunk holds, for each data page, a lower and an upper bound, a flag for pages
+that are entirely null, and optionally a null count. It also records whether the bounds are in ascending or
+descending order across pages, which lets a reader binary-search them; unordered bounds still work, checked one
+page at a time. Bounds may be looser than the true values, for example when long strings are truncated, but
+never tighter, so they can only ever rule pages out. The dictionary page has no entry: it isn't a data page.
 
-OffsetIndex contains a PageLocation for each data page: absolute file byte offset, compressed page
-size (including its header), and first row index relative to the row group. For successive first-row
-indices a and b, the first page covers rows [a,b); the last page ends at the row group's row count.
-When an OffsetIndex is present, indexed data pages start at row boundaries. Do not confuse
-value counts (particularly for repeated fields) with logical row counts.
+The **OffsetIndex** holds, for each data page, its byte offset in the file, its compressed size including its
+header, and the index of its first row within the row group. A page runs from its first row to the next page's
+first row, and the last page to the end of the row group. With an OffsetIndex present, every page starts at a
+row boundary, which matters for nested columns: a list never straddles two pages, so "first row" means records,
+not values.
 
 ## Worked example: the pages do not line up
 
@@ -133,14 +137,18 @@ Consider an independent column chunk holding customer IDs 10, 1000 and 2000. The
 WHERE customer_id = 800 overlaps its min/max range, but 800 is not in the chunk. A Bloom filter may
 prove that absence. If it says possibly present, the reader must still evaluate the predicate.
 
-Parquet uses a split-block Bloom filter (SBBF). Its bitset is divided into 256-bit blocks, each
-made of eight 32-bit words. Hash the value using XXH64 with seed zero, with the format's required
-physical-value bytes (for example little-endian INT32). The upper 32 hash bits select a block
-using multiply-high reduction; the lower 32 bits are multiplied by eight fixed salts with
-32-bit wrapping arithmetic. Each product's top five bits select one position in its word.
-Insert by setting all eight bits; probe by checking that all eight are set in the selected block.
-A header describes the algorithm, hash, compression and bitset size; chunk metadata locates the
-filter. This is chunk-level, not page-level metadata.
+Parquet's Bloom filter is a **split-block Bloom filter**, designed so that one lookup touches one small block
+of memory. Its bit array is divided into 256-bit blocks, each eight 32-bit words, half a cache line. To insert
+or probe a value:
+
+1. Hash the value's bytes, as stored in Parquet (an `INT32` as 4 little-endian bytes), with XXH64 and seed 0.
+2. Use the hash's upper 32 bits to pick one block.
+3. Multiply the lower 32 bits by eight fixed constants, one per word, keeping 32 bits of each product. The top
+   five bits of each product pick one bit within its word.
+4. Inserting sets those eight bits. Probing checks them: if any is 0, the value was never inserted.
+
+A small header records the algorithm, hash and size, and the column chunk's metadata says where the filter is
+in the file. There is one filter per column chunk, not per page.
 
 <Figure caption="One-block mask example using supplied hash halves, not actual customer IDs. Inserting lower hash half zero sets bit zero in each word. Probing lower half one asks for different positions; every requested bit is unset here.">
   <svg class="qe-diagram" width="320" viewBox="0 0 320 252" role="img" aria-label="Eight words have bit zero set. The probe for lower hash half one requests bits 8, 8, 17, 20, 14, 5, 19, 11. All are unset, so definitely absent.">
@@ -212,11 +220,49 @@ The hash is not reversible; a positive result provides neither the row number no
 The figure and Rust lab use synthetic hashes to isolate the bit-level logic; they do not implement
 XXH64 or serialize a Parquet file.
 
-The classic idealized Bloom formula is p ≈ (1 − exp(−kn/m))^k, where m is the bit count,
-n is the number of distinct inserted values and k is the number of probes. This assumes independent
-uniform positions; it is an intuition, not an exact SBBF false-positive model. In practice
-use the writer's expected distinct count / false-positive probability settings, and measure the
-actual filter sizes and pruning effectiveness. Saturated filters tend to answer possibly present.
+How often does that happen? For an ideal Bloom filter of m bits holding n distinct values with k bits per
+value, the false-positive rate is about (1 − e^(−kn/m))^k. Split-block filters are slightly worse than that ideal,
+because each value's bits are confined to one block, in exchange for touching one block per lookup. Writers don't
+ask you for m and k: you give the expected number of distinct values and the false-positive rate you want, and
+the writer sizes the filter. A filter sized for too few values fills up and starts answering "possibly present"
+for nearly everything.
+
+## Measured: a real page index and Bloom filter
+
+The lab writes 100,000 rows with parquet-rs: a `price` column that rises slowly, so it is sorted, and a
+`customer_id` column holding the ids 0 to 99,999 in scrambled order. Pages are limited to about 10,000 rows, and
+`customer_id` gets a Bloom filter sized for 100,000 values at a 1% false-positive rate. Then it reads the price
+column's page index back and asks which pages `price BETWEEN 230 AND 270` needs, and probes the Bloom filter with
+every id in the file and with 100,000 ids that aren't:
+
+```text title="cargo run --release -p m03-representation --example page_index"
+price: 10 data pages
+  page 0: rows from      0, bytes      4..81947  min    0 max  102  skip
+  page 1: rows from  10240, bytes  81947..163890 min  102 max  204  skip
+  page 2: rows from  20480, bytes 163890..245833 min  204 max  307  keep for 230..=270
+  page 3: rows from  30720, bytes 245833..327776 min  307 max  409  skip
+  page 4: rows from  40960, bytes 327776..409719 min  409 max  511  skip
+  page 5: rows from  51200, bytes 409719..491662 min  512 max  614  skip
+  page 6: rows from  61440, bytes 491662..573605 min  614 max  716  skip
+  page 7: rows from  71680, bytes 573605..655548 min  716 max  819  skip
+  page 8: rows from  81920, bytes 655548..737491 min  819 max  921  skip
+  page 9: rows from  92160, bytes 737491..800233 min  921 max  999  skip
+customer_id bloom filter: 131089 bytes for 100000 distinct values
+  100000 of 100000 present ids found; 1010 of 100000 absent ids 'possibly present' (1.01%)
+```
+
+**The page index turns one row group into ten.** The file has a single row group, so its statistics, price 0 to
+999, can't skip anything. The page bounds can: one page of ten overlaps 230 to 270, and the reader fetches bytes
+163,890 to 245,833 of an 800 KB column. parquet-rs wrote the index by default; nothing had to be enabled.
+
+**The Bloom filter delivers exactly what was asked.** Every present id was found, as it must be: a Bloom filter
+has no false negatives. Of 100,000 absent ids, 1,010 came back "possibly present", 1.01% against the 1% requested.
+The filter took 131,089 bytes, about 10.5 bits per distinct value: the ideal filter for 1% needs about 9.6, and
+the writer rounds the bit array up to a power of two, here 128 KiB, plus a small header.
+
+**Neither helps the other's case.** The scrambled `customer_id` pages each span almost the whole range of ids,
+so its page index would skip nothing for an id lookup; and the Bloom filter can't answer the price range. Page
+indexes need clustered data and serve ranges; Bloom filters need neither and serve only equality.
 
 ## Combining the metadata safely
 
@@ -240,16 +286,17 @@ silent incorrect results.
 
 ## In real engines
 
-[DataFusion's Parquet scan](https://docs.rs/datafusion/latest/datafusion/datasource/physical_plan/parquet/source/struct.ParquetSource.html)
-documents row-group pruning using statistics and Bloom filters, page pruning using page indexes,
-and optional decoder-time filters. Its [pruning walkthrough](https://datafusion.apache.org/blog/2025/03/20/parquet-pruning/)
-shows how the stages form an access plan. See the [format options](https://datafusion.apache.org/user-guide/sql/format_options.html)
-for read/write settings such as enable_page_index, bloom_filter_on_read and bloom_filter_enabled.
-The lab workspace pins DataFusion 55.2; the small model below deliberately does not depend on
-a reader API. Engine defaults and supported predicates can change by version.
+DataFusion's Parquet scan uses all three layers in order: row groups by statistics and Bloom filters, then pages
+by page index, then, optionally, rows by evaluating filters while decoding. Its
+[pruning walkthrough](https://datafusion.apache.org/blog/2025/03/20/parquet-pruning/) shows the stages building
+one access plan. In DataFusion 55.2, checked with `SHOW`, `datafusion.execution.parquet.enable_page_index` and
+`bloom_filter_on_read` are both on by default, and `bloom_filter_on_write` is off: it uses Bloom filters it finds,
+but doesn't write them unless asked. That asymmetry is typical, because a filter costs space in every file and
+pays off only for the lookups someone actually runs. The
+[format options](https://datafusion.apache.org/user-guide/sql/format_options.html) list the per-column settings.
 
-Spark's Parquet reader has filter pushdown, but the existence of an index in a file does not
-guarantee that any particular scan uses it. Native Comet scans have their own documented
+A file having an index doesn't mean every reader uses it. Spark pushes filters into its Parquet reader, but
+whether page-level skipping happens depends on the reader path and settings. Native Comet scans have their own documented
 [Parquet pruning behavior](https://datafusion.apache.org/comet/user-guide/latest/parquet.html).
 Inspect the scan implementation, configuration, actual file metadata and metrics before
 attributing an improvement to page indexes or Bloom filters. Iceberg manifest/file metrics are
@@ -292,6 +339,106 @@ fn overlaps(a: usize, b: usize, c: usize, d: usize) -> bool {
 Notice that touching endpoints are not overlapping. This distinction prevents fetching the
 next page just because it starts where the candidate interval ends.
 
+The measurement above came from a second program, which writes a real file with parquet-rs and reads its page
+index and Bloom filter back through the library:
+
+```rust title="page_index.rs"
+use std::fs::File;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, Int64Array};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::ReaderProperties;
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::file::serialized_reader::ReadOptionsBuilder;
+use parquet::schema::types::ColumnPath;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let n = 100_000i64;
+    // price rises slowly (sorted); customer_id is a scrambled permutation of 0..n (unclustered).
+    let price: ArrayRef = Arc::new(Int64Array::from_iter_values((0..n).map(|i| i / 100)));
+    let customer: ArrayRef = Arc::new(Int64Array::from_iter_values((0..n).map(|i| i * 7_919 % n)));
+    let batch = RecordBatch::try_from_iter([("price", price), ("customer_id", customer)])?;
+
+    let props = WriterProperties::builder()
+        .set_data_page_row_count_limit(10_000)
+        .set_dictionary_enabled(false)
+        .set_column_bloom_filter_enabled(ColumnPath::from("customer_id"), true)
+        .set_column_bloom_filter_fpp(ColumnPath::from("customer_id"), 0.01)
+        .set_column_bloom_filter_max_ndv(ColumnPath::from("customer_id"), n as u64)
+        .build();
+    let path = std::env::temp_dir().join("page_index.parquet");
+    let mut writer = ArrowWriter::try_new(File::create(&path)?, batch.schema(), Some(props))?;
+    writer.write(&batch)?;
+    writer.close()?;
+
+    // Page indexes and Bloom filters are only read when asked for.
+    let options = ReadOptionsBuilder::new()
+        .with_page_index()
+        .with_reader_properties(
+            ReaderProperties::builder()
+                .set_read_bloom_filter(true)
+                .build(),
+        )
+        .build();
+    let reader = SerializedFileReader::new_with_options(File::open(&path)?, options)?;
+    let meta = reader.metadata();
+
+    // OffsetIndex for price: where each page is and which rows it holds.
+    let pages = meta.offset_index().unwrap()[0][0].page_locations();
+    // ColumnIndex for price: each page's bounds.
+    let bounds = &meta.column_index().unwrap()[0][0];
+    println!("price: {} data pages", pages.len());
+    let (lo, hi) = (230, 270);
+    for (i, page) in pages.iter().enumerate() {
+        let (min, max) = page_bounds(bounds, i);
+        let keep = max >= lo && min <= hi;
+        println!(
+            "  page {i}: rows from {:>6}, bytes {:>6}..{:<6} min {min:>4} max {max:>4}  {}",
+            page.first_row_index,
+            page.offset,
+            page.offset + page.compressed_page_size as i64,
+            if keep { "keep for 230..=270" } else { "skip" }
+        );
+    }
+
+    // The Bloom filter on customer_id: probe every present id, and as many absent ones.
+    let row_group = reader.get_row_group(0)?;
+    let bloom = row_group.get_column_bloom_filter(1).expect("written above");
+    let present = (0..n).filter(|v| bloom.check(v)).count();
+    let false_pos = (n..2 * n).filter(|v| bloom.check(v)).count();
+    let bytes = meta
+        .row_group(0)
+        .column(1)
+        .bloom_filter_length()
+        .unwrap_or(0);
+    println!("customer_id bloom filter: {bytes} bytes for {n} distinct values");
+    println!(
+        "  {} of {n} present ids found; {} of {} absent ids 'possibly present' ({:.2}%)",
+        present,
+        false_pos,
+        n,
+        100.0 * false_pos as f64 / n as f64
+    );
+    Ok(())
+}
+
+/// Reads page i's min and max from an Int64 column index.
+fn page_bounds(
+    index: &parquet::file::page_index::column_index::ColumnIndexMetaData,
+    i: usize,
+) -> (i64, i64) {
+    match index {
+        parquet::file::page_index::column_index::ColumnIndexMetaData::INT64(ix) => {
+            (*ix.min_value(i).unwrap(), *ix.max_value(i).unwrap())
+        }
+        _ => unreachable!("price is Int64"),
+    }
+}
+```
+
 ## Check yourself
 
 <details>
@@ -323,6 +470,14 @@ No. B might be true on any of them. For AND instead, A's impossibility would suf
 
 The reader pays for metadata and probes without avoiding enough data-page reads. Compare total I/O
 and CPU cost rather than the filter's size alone.
+</details>
+
+<details>
+<summary>The lab's Bloom filter was sized for 100,000 values. What would happen if the column chunk actually held a million distinct ids?</summary>
+
+The same 128 KiB of bits would be shared by ten times as many values, eight bits each. Almost every bit would be
+set, and nearly every probe would answer "possibly present": still correct, since there are no false negatives,
+but useless for skipping. Writers need a realistic distinct count.
 </details>
 
 ## Further reading

@@ -134,28 +134,99 @@ kernels, so engines often decode them on arrival.
 
 ## In real engines
 
-The highest-leverage optimization in modern vectorized engines is **compressed execution**—running filters, joins, and `GROUP BY` *directly* on dictionary keys or run-end encoded (REE) runs without decoding back to flat arrays:
+Engines take three broad approaches to encoded data, and they differ in where the decoding is avoided.
 
-- **Velox (`DictionaryVector`) & DataFusion**: When evaluating `WHERE country = 'IN'` on a dictionary-encoded column with 150 distinct countries across 10 million rows, the engine searches the **150-element dictionary once** to find key `k = 42`, then scans the compact `u8`/`u16` key array with a single SIMD `vcmpeqb` instruction—doing 66,000x fewer string comparisons!
-- **ClickHouse (`LowCardinality`) & Snowflake**: Both engines execute `GROUP BY low_card_col` using the compact integer dictionary key directly as an array index into a flat accumulator table—completely bypassing hash computation!
-- **Apache Arrow `RunEndEncoded` (`RunArray`)**: On sorted time-series or partitioned columns (e.g., 10,000 consecutive rows sharing `date = 2026-06-01`), REE collapses 80 KB of timestamps into **16 bytes** (`run_end = 10000, value = 2026-06-01`), letting `SUM(1)` or equality filters skip 10,000 rows in a single iteration.
+**Kernels that accept the encoding.** arrow-rs's comparison kernels take a dictionary array directly, which is
+the 15 ms filter in the measurement: no decoded copy, though not yet the 10 ms of a hand-written loop over
+codes. Each kernel that supports an encoding is its own piece of work, which is why support grows unevenly and
+run-end encoded arrays, the newer type, are often decoded on arrival.
 
-## In Rust: filtering a dictionary column without decoding strings
+**One view over every encoding.** DuckDB vectors come in several kinds: flat, constant (one value standing for
+the whole vector, a run of 2,048), and dictionary (a selection vector of indices over another vector). Rather
+than write each kernel three times, most DuckDB operators first ask a vector for its *unified format*: a data
+pointer, a validity mask and a selection vector of indices. A flat vector's selection is the identity, a constant
+vector's points every row at index 0, and a dictionary vector's is its keys. One loop that reads
+`data[sel[i]]` then handles all three without materializing anything. It doesn't make work proportional to the
+number of distinct values, but it avoids the decode copy that cost 110 ms in the lab.
 
-```rust
-/// Filter a dictionary-encoded column by matching the target string once in the dictionary,
-/// then comparing compact `u16` keys directly (zero per-row string comparisons!).
-pub fn dict_eq_indices(dict: &[&str], keys: &[u16], target: &str) -> Vec<u32> {
-    let Some(target_key) = dict.iter().position(|&s| s == target) else {
-        return Vec::new();
+**Peeling the dictionary off.** Velox goes further for expressions. When every input to a function is
+dictionary-encoded over the same base, its evaluator **peels** the dictionary off, evaluates the function once
+per distinct base value, and wraps the result in the same dictionary. An expensive function such as a regular
+expression over a five-value region column then runs five times per batch instead of thousands. The
+[Velox documentation](https://facebookincubator.github.io/velox/develop/expression-evaluation.html) describes
+this, along with the matching case for constant inputs.
+
+ClickHouse makes the encoding part of the type: a `LowCardinality(String)` column is stored and processed as
+dictionary keys, and its aggregation has specialized code paths for such keys, the grouping-on-codes case that
+was 47 times faster in the lab.
+
+## In Rust
+
+Both "operate on the encoding" cases from the measurement, written against arrow-rs's own types:
+
+```rust title="encoded_ops.rs"
+use arrow::array::{Array, DictionaryArray, Int32Array, Int64Array, RunArray, StringArray};
+use arrow::datatypes::{Int8Type, Int32Type};
+use datafusion::arrow;
+
+/// Counts rows equal to `target`: one string comparison per distinct value,
+/// then one integer comparison per row.
+fn count_equal(col: &DictionaryArray<Int8Type>, target: &str) -> usize {
+    let dict = col
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("Utf8 values");
+    let Some(code) = (0..dict.len()).find(|&i| dict.is_valid(i) && dict.value(i) == target) else {
+        return 0; // not in the dictionary: no row can match
     };
-    let tk = target_key as u16;
-    keys.iter()
-        .enumerate()
-        .filter_map(|(i, &k)| (k == tk).then_some(i as u32))
-        .collect()
+    let code = Some(code as i8);
+    col.keys().iter().filter(|k| *k == code).count()
+}
+
+/// Sums an unsliced run-end encoded column: one multiplication per run.
+fn sum_runs(col: &RunArray<Int32Type>) -> i64 {
+    let values = col
+        .values()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("Int64 values");
+    let mut start = 0;
+    let mut total = 0i64;
+    for (run, &end) in col.run_ends().values().iter().enumerate() {
+        total += values.value(run) * i64::from(end - start);
+        start = end;
+    }
+    total
+}
+
+fn main() {
+    let regions: DictionaryArray<Int8Type> =
+        vec!["EU", "ASIA", "EU", "US", "ASIA"].into_iter().collect();
+    assert_eq!(regions.values().len(), 3); // EU, ASIA, US stored once each
+    assert_eq!(count_equal(&regions, "ASIA"), 2);
+    assert_eq!(count_equal(&regions, "AFRICA"), 0);
+
+    // [10, 10, 10, 20, 30, 30, 30]
+    let runs = RunArray::<Int32Type>::try_new(
+        &Int32Array::from(vec![3, 4, 7]),
+        &Int64Array::from(vec![10, 20, 30]),
+    )
+    .expect("valid run ends");
+    assert_eq!(runs.len(), 7);
+    assert_eq!(sum_runs(&runs), 140);
+    println!(
+        "count = {}, sum = {}",
+        count_equal(&regions, "ASIA"),
+        sum_runs(&runs)
+    );
 }
 ```
+
+`count_equal` reads the keys through `iter()`, which yields `None` for null rows, because a key under a null slot
+is undefined and could happen to equal the target's code. `sum_runs` only handles an unsliced array: a slice of a
+run-end encoded array can start and end in the middle of a run, and a correct kernel has to trim the first and
+last runs to the slice, one more reason this encoding has fewer kernels.
 
 ## Costs and trade-offs
 
@@ -189,6 +260,13 @@ The first run end greater than 5 is 7, the third run, so value 5 is 30. The arra
 
 The keys are already small integers identifying each region, so the count is an array of counters indexed by key.
 The plain version hashes and compares a string for every row.
+</details>
+
+<details>
+<summary>An expression applies an expensive regex to a dictionary column with 5 distinct values and 2,048 rows per batch. How many times does Velox's evaluator run the regex per batch, and why?</summary>
+
+Five times. It peels the dictionary off, evaluates the function on the 5 distinct values, and wraps the 5
+results in the same dictionary keys, instead of running it on all 2,048 rows.
 </details>
 
 ## Further reading

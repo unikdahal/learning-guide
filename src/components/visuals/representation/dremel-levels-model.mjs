@@ -20,7 +20,7 @@ export const fixtures = {
     ],
   },
   nestedLists: {
-    name: 'Repeated list of repeated ints: [[1, 2], []], [[]]',
+    name: 'Nested repeated ints: [[1, 2], []], [[]]',
     maxRep: 2,
     maxDef: 3,
     nested: true,

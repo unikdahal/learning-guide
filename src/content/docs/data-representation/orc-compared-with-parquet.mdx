@@ -16,11 +16,16 @@ import { Aside } from '@astrojs/starlight/components';
 
 <ArticleMeta module="03" slug="orc-compared-with-parquet" minutes={15} lab="m03-representation/examples/orc_parquet_pruning.rs" />
 
+Parquet and ORC were born within months of each other, in 2013, to solve the same problem: Hadoop's row-oriented
+files made analytical queries read far too much. ORC came out of the Hive project, Parquet out of Twitter and
+Cloudera's work on Impala. Both store columns, encode and compress them, and keep statistics for skipping. A
+decade later Parquet is the default nearly everywhere, and ORC lives on mainly where Hive's ecosystem does. This
+article compares the two where they genuinely differ: how a reader narrows a scan to a few rows, how types and
+nested data are represented, and what happens when the same table is written both ways.
+
 ## The question
 
 If ORC and Parquet both store columns, compress them and skip irrelevant data, why do we need two formats? The important difference is not whether they are columnar, but how a reader finds and decodes a subset of rows and how the ecosystem interprets their types.
-
-**Prerequisites:** [row vs column layout](../row-vs-column-layout/), [Parquet anatomy](../anatomy-of-an-apache-parquet-file/) and [row-group statistics](../parquet-row-groups-pages-and-statistics/). We focus on ordinary unencrypted ORC v1 and Parquet files, not table-level indexes or proprietary extensions.
 
 ## The idea: two layouts for the same table
 
@@ -89,7 +94,7 @@ SELECT amount FROM orders WHERE id BETWEEN 5 AND 6;
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | amount | 10 | 20 | 30 | 40 | 50 | 60 | 70 | 80 |
 
-Assume two stripes or row groups of four rows, ORC row-index stride two, and Parquet id pages with ranges [1,3], [4,4], [5,7], [8,8]. These tiny boundaries are artificial for learning. Assume valid min/max metadata, usable indexes, flat non-null columns, and a reader that uses them. Output order is not guaranteed by SQL; compare results as a multiset.
+Assume two stripes or row groups of four rows, an ORC row-index stride of two rows, and Parquet id pages covering [1,3], [4,4], [5,7] and [8,8]. Real files use thousands of rows per unit; these tiny boundaries make every decision visible.
 
 <Stepper caption="Follow the identical predicate through coarse pruning, ORC fine pruning, Parquet fine pruning and the final filter. Shaded boxes survive; text labels also identify every decision.">
   <div data-step="Coarse pruning: reject the first stripe or row group">
@@ -136,7 +141,7 @@ Assume two stripes or row groups of four rows, ORC row-index stride two, and Par
 <OrcParquetCompareLab />
 
 <Aside type="caution" title="Do not infer physical I/O from row counts">
-These counts are logical candidates, not bytes read, decoder calls or a speed comparison. Change the page boundaries and Parquet may keep fewer rows than ORC. Missing indexes, dictionary dependencies, compression blocks, prefetching and range-request coalescing can change physical I/O. When bounds are missing or unsafe, keep the candidate and evaluate the predicate.
+These counts are candidate rows, not bytes read. Move the page boundaries and Parquet keeps fewer rows than ORC instead. Which format skips more depends on where its boundaries fall relative to the data, not on the format.
 </Aside>
 
 ## Type systems: same SQL type does not mean same bytes
@@ -164,6 +169,42 @@ For the Parquet schema here, the outer list is optional, the repeated group adds
 
 During conversion, explicitly test null versus empty lists, null elements, decimal scale and overflow, and timezone semantics. A local wall-clock timestamp and an instant are not interchangeable. A file's internal type numbering is not automatically a stable table-level field identity; follow the table format's schema-evolution rules.
 
+## Measured: one table, both formats
+
+The lab writes the same million rows, a sorted `id`, a five-value `region` and an `amount`, as ORC and as Parquet
+with pyarrow, which uses Apache ORC's C++ writer and Arrow's C++ Parquet writer. Both use Zstd, and both use their
+writers' default layout and encodings. Then, because the result was surprising, it writes Parquet once more with
+one setting changed:
+
+```text title="python3 crates/m03-representation/python/orc_vs_parquet.py"
+pyarrow 26.0.1, 1,000,000 rows, Zstd, default layout
+
+ORC       2,256,548 bytes  1 stripe(s), row index every 10,000 rows by default
+Parquet   3,492,529 bytes  1 row group(s), footer 800 bytes
+  id      1,280,333 bytes, encodings ('PLAIN', 'RLE', 'RLE_DICTIONARY')
+  region      6,627 bytes, encodings ('PLAIN', 'RLE', 'RLE_DICTIONARY')
+  amount  2,204,757 bytes, encodings ('PLAIN', 'RLE', 'RLE_DICTIONARY')
+
+Parquet, id as DELTA_BINARY_PACKED:  2,039,816 bytes
+  id          5,247 bytes, encodings ('RLE', 'DELTA_BINARY_PACKED')
+  region      6,627 bytes, encodings ('PLAIN', 'RLE', 'RLE_DICTIONARY')
+  amount  2,027,170 bytes, encodings ('RLE', 'PLAIN')
+
+sum(amount): ORC 499,995,000.00, Parquet 499,995,000.00
+```
+
+ORC came out 35% smaller, and nearly all of the difference is one column. ORC's integer encoding, RLE version 2,
+recognizes that `id` rises by 1 each row and stores it as runs of deltas, almost nothing. The Parquet writer did
+what Parquet writers do by default: it tried a dictionary for `id`, a million unique values, filled it, fell back
+to plain, and Zstd squeezed the plain 8-byte integers to 1.28 MB.
+
+Parquet has a delta encoding too, `DELTA_BINARY_PACKED`. Asked to use it, the writer stored `id` in 5 KB, and the
+Parquet file ended slightly smaller than the ORC one. The formats were never 35% apart; their writers' defaults
+were. ORC's writer picks a suitable integer encoding automatically, while Parquet writers hold back the newer
+encodings for the compatibility reasons covered in [lightweight encodings](../lightweight-encodings/). Both files
+return the same sum, and the comparison holds only for this table: a column without that structure would show
+a different picture.
+
 ## In real engines: why ecosystems settled differently
 
 - **Hive:** ORC was introduced in Hive 0.11, building around Hive types, predicate pushdown and its storage ecosystem. Hive ACID uses additional transactional layout and metadata; ordinary ORC is not itself a transaction protocol.
@@ -185,7 +226,7 @@ Choose the format against a representative workload, not a single compression cl
 | Nested or evolved schema | Value and null round-trip, field identity, timestamp fidelity |
 | Bulk scans | Throughput, CPU, peak memory, file size |
 
-For a fair comparison, write identical rows and ordering, match codecs and practical target sizes, record writer and reader versions, and compare both cold and warm reads. Equal stripe and row-group row counts do not guarantee equal compressed bytes. Separate metadata and request costs from decode/filter costs. The fixture above is an analytical example, **not a measured format benchmark**.
+For a fair comparison, write identical rows in the same order, match codecs and target sizes, record writer and reader versions, and compare cold and warm reads. As the measurement shows, check the encodings each writer chose before crediting a difference to the format.
 
 ## In Rust: verify the pruning invariant
 
@@ -229,6 +270,14 @@ NULL and an empty list have different semantics. ORC presence and lengths must b
 <summary>When would you keep ORC rather than rewrite everything to Parquet?</summary>
 
 When the existing readers, writers, types and operational tooling already meet workload requirements, and measured benefits of a rewrite do not outweigh its cost and compatibility risk. Benchmark representative queries first.
+</details>
+
+<details>
+<summary>In the lab, ORC was 35% smaller than Parquet. Why is "ORC compresses better" the wrong conclusion?</summary>
+
+Almost all the difference was the sorted `id` column. ORC's writer delta-encoded it by default; the Parquet writer
+used a dictionary that fell back to plain. With `DELTA_BINARY_PACKED` requested, Parquet came out slightly smaller.
+The difference was in the writers' defaults, not the formats.
 </details>
 
 ## Further reading

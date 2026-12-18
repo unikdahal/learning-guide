@@ -30,7 +30,7 @@ export function zeroCopyTrace({
       name: '4. Alignment & Slice',
       zeroCopy: aligned,
       copiedMB: aligned ? 0 : mb,
-      note: aligned ? '64-byte aligned buffer slice passes (ptr, offset, len) with zero copies.' : 'Unaligned buffer requires repacking into an aligned allocation for SIMD.',
+      note: aligned ? 'A buffer aligned for its value type is wrapped as-is: (ptr, offset, len), zero copies.' : 'A buffer misaligned for its value type (e.g. Int64 at an odd address) must be copied into an aligned allocation.',
     },
     {
       name: '5. Handoff (FFI vs RPC)',

@@ -129,28 +129,79 @@ slice. The lab's flat scan reads from `offsets[0]` to `offsets[len]` for that re
 
 ## In real engines
 
-Nested Arrow layouts let analytical engines scan JSON, Protobuf, and Iceberg structs/lists at columnar speeds without flattening tables:
+**Reading one field of a struct, from disk up.** Because every leaf is its own column, the saving from reading
+one field starts in storage. Parquet stores each leaf of a nested schema as a separate column chunk, and the
+parquet-rs reader takes a
+[`ProjectionMask`](https://docs.rs/parquet/latest/parquet/arrow/struct.ProjectionMask.html) built from leaf
+indices, so a query that reads `device.os` from a wide `device` struct fetches and decodes only that leaf's
+pages. The engine has to push the field access down into the scan to get that saving; Spark, for example, does
+it with nested schema pruning, on by default since Spark 3.0.
 
-- **`StructArray` field pruning (DataFusion & DuckDB)**: Because a `StructArray` is simply a container of independent child column arrays plus one optional struct-level validity bitmap, projecting `user.address.zip` reads *only* the `zip` child array and never touches `user.address.street` or `user.bio`!
-- **`ListArray` vs `LargeListArray` (`i32` vs `i64` offsets)**: A standard `ListArray` uses 32-bit signed offsets, which overflows at **2 GiB** of flattened child elements inside a single batch. `LargeListArray` (and `LargeUtf8`) widen offsets to `i64`—critical when ingesting huge JSON payloads or ML embedding vectors.
-- **`ListViewArray` (Arrow 14+ / Velox compatibility)**: Stores separate `(offset, size)` buffers instead of monotonic `offsets[i..i+1]`, allowing out-of-order and zero-copy filtered list construction without rewriting child arrays.
+**Unnesting is offsets arithmetic.** `UNNEST`, which turns each list element into its own row, needs no new
+element data: the output column is the list's child array, between the first and last offset. The other columns
+of the row have to be repeated once per element, which is a `take` with indices built from the offsets: for
+offsets [0, 2, 2, 5], row 0 twice, row 1 not at all, row 2 three times. DataFusion's unnest operator works this
+way, and so does any Arrow-based engine.
 
-## In Rust: zero-copy child extraction from a `ListArray`
+**Offsets or offsets and sizes.** DuckDB stores a list vector as one entry per row holding an offset and a
+length into a child vector, and Velox's array vectors keep separate offsets and sizes buffers. Neither requires
+the lists to be in order in the child, which lets a filter or a reordering of rows produce a new list column
+without touching the child at all. Arrow's classic `List` can't express that, because each list ends where the
+next begins. That difference is why Arrow added `ListView`, with exactly this offsets-plus-sizes layout, so
+these engines could exchange lists without rebuilding them.
 
-```rust
-use arrow::array::{Array, ListArray};
+## In Rust
 
-/// Return the exact `(start, end)` child-array slice bounds for list element `row`.
-pub fn list_row_range(arr: &ListArray, row: usize) -> Option<(usize, usize)> {
-    if arr.is_null(row) {
-        return None;
-    }
-    let offsets = arr.value_offsets();
-    Some((offsets[row] as usize, offsets[row + 1] as usize))
+A per-list sum that follows the offsets, the 23 ms path from the measurement, written so that it also works on
+slices:
+
+```rust title="list_sums.rs"
+use arrow::array::{Array, Int64Array, ListArray};
+use arrow::datatypes::Int64Type;
+use datafusion::arrow;
+
+/// Sum of each list, read straight from the shared child array.
+/// Assumes the child has no nulls of its own, as in the lab's data.
+fn sum_per_list(lists: &ListArray) -> Vec<Option<i64>> {
+    let child = lists
+        .values()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("a List<Int64>");
+    let offsets = lists.value_offsets();
+    (0..lists.len())
+        .map(|i| {
+            if lists.is_null(i) {
+                return None;
+            }
+            let (start, end) = (offsets[i] as usize, offsets[i + 1] as usize);
+            Some(child.values()[start..end].iter().sum())
+        })
+        .collect()
+}
+
+fn main() {
+    let lists = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+        Some(vec![Some(1), Some(2)]),
+        Some(vec![]),
+        None,
+        Some(vec![Some(3), Some(4), Some(5)]),
+    ]);
+    assert_eq!(lists.value_offsets(), &[0, 2, 2, 2, 5]);
+    // An empty list and a null list have the same empty range; only validity differs.
+    assert_eq!(sum_per_list(&lists), vec![Some(3), Some(0), None, Some(12)]);
+
+    // A slice keeps the whole child; its offsets just don't start at 0.
+    let tail = lists.slice(2, 2);
+    assert_eq!(tail.value_offsets(), &[2, 2, 5]);
+    assert_eq!(sum_per_list(&tail), vec![None, Some(12)]);
+    println!("per-list sums: {:?}", sum_per_list(&lists));
 }
 ```
 
-Notice that an empty list `[]` has `arr.is_valid(row) == true` and `offsets[row] == offsets[row + 1]`, whereas a `NULL` list has `arr.is_null(row) == true`—two cleanly distinct states in Arrow!
+Because the function indexes the child with the offsets it is given, the slice needs no special handling.
+Code that instead walks `child` from 0 to `child.len()` would count elements that belong to lists outside the
+slice.
 
 ## Costs and trade-offs
 
@@ -187,6 +238,13 @@ field reads only its child, exactly like reading one column of a table.
 
 When simple processing matters more than space: every child has the union's length and value i is at index i in
 its child, so kernels need no offset lookups. Dense unions use less memory when the types are mixed unevenly.
+</details>
+
+<details>
+<summary>A list column has offsets [0, 3, 3, 4]. When it is unnested, which rows of the other columns are repeated, and how often?</summary>
+
+Row 0 three times, row 1 not at all (its list is empty), and row 2 once. The repeated columns are built with a
+`take` using indices [0, 0, 0, 2].
 </details>
 
 ## Further reading

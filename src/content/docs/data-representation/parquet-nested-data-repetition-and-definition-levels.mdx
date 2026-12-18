@@ -9,171 +9,405 @@ sidebar:
   order: 13
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import DremelLevelSvgLab from '@components/visuals/representation/DremelLevelSvgLab.astro';
 import DremelLevelsLab from '@components/visuals/representation/DremelLevelsLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="03" slug="parquet-nested-data-repetition-and-definition-levels" minutes={14} lab="m03-representation/examples/nested.rs" />
+<ArticleMeta module="03" slug="parquet-nested-data-repetition-and-definition-levels" minutes={16} lab="m03-representation/examples/levels.rs" />
 
-A flat table needs only one validity bit per value to represent `NULL`. A nested record—such as an order with an optional shipping address or a list of lists of tags—has a much subtler problem: when a leaf value is missing, **which ancestor was `NULL` or empty**, and when a new leaf value arrives, **which repeated list started a new element**?
-
-Apache Parquet solves this without storing row pointers or duplicating parent structs. Instead, every leaf column stores two tiny integer streams alongside its physical values: the **definition level (`D`)** and the **repetition level (`R`)**, taken directly from Google's Dremel paper.
+[Arrow's nested types](../arrow-nested-types/) keep the structure of nested data as structure: every list has an
+offsets buffer, every level has its own validity bitmap, and the leaves are plain columns underneath. Parquet
+takes a different route. It stores **only the leaves**, one column chunk per leaf field, and nothing at all for
+the lists and structs above them. The structure still has to be recoverable from somewhere, so Parquet encodes
+it into each leaf column as two small integers per value: a **definition level** and a **repetition level**.
+The scheme comes from Google's Dremel paper of 2010, and it is the reason a query can read one deeply nested
+field without touching any of its siblings.
 
 ## The question
 
-How can a single leaf column reconstruct arbitrarily nested optional structs and repeated lists without reading any sibling columns?
+How can a single leaf column carry enough information to rebuild every null, empty list and list boundary
+above it?
 
-## Maximum levels from the schema
+## Two questions per value
 
-Every leaf path in a Parquet schema has two static upper bounds determined solely by the schema tree:
+Take a column of tags, each row a list of strings, where a row's list can be null, can be empty, and can contain
+null strings. Four rows:
 
-- **Maximum definition level (`max_D`)**: count of `OPTIONAL` and `REPEATED` nodes along the path from root to leaf. A `REQUIRED` node never adds to `max_D` because it can never be absent.
-- **Maximum repetition level (`max_R`)**: count of `REPEATED` nodes along the path from root to leaf.
+```text
+["rust", "arrow"]     a list with two strings
+[null]                a list with one null string
+[]                    an empty list
+null                  no list at all
+```
 
-For a field `doc.links.forward` where `links` is `OPTIONAL` and `forward` is `REPEATED` (or a two-level list `tags: OPTIONAL LIST<OPTIONAL LIST<OPTIONAL STRING>>`), every leaf entry emits a pair `(R, D)`—and emits a physical value into the values stream **if and only if `D == max_D`**.
+The leaf column stores the three present strings, and somehow has to say everything else: that row 2 has one
+element that is null, that row 3 has a list with nothing in it, that row 4 has no list. Parquet answers two
+questions for every entry it writes.
 
-| Schema path | Optional/Repeated ancestors | `max_D` | `max_R` | Physical value stored when |
-| --- | --- | --- | --- | --- |
-| `id: REQUIRED INT64` | none | 0 | 0 | Every row (no D or R stream needed) |
-| `note: OPTIONAL UTF8` | `note` (optional) | 1 | 0 | `D == 1` (`D == 0` means `NULL`) |
-| `items: REPEATED INT32` | `items` (repeated) | 1 | 1 | `D == 1` (`D == 0` means empty list) |
-| `groups.tags: REPEATED<REPEATED<OPTIONAL UTF8>>` | `groups` (R), `tags` (R), `leaf` (O) | 3 | 2 | `D == 3` (`D < 3` encodes where it stopped) |
+**How much of the path exists?** That is the **definition level**, D. Walk down from the column's root to the
+leaf. Every field on the way that is optional or repeated can stop the walk: an optional field by being null, a
+repeated field by being empty. D counts how many of those fields were actually there. If all of them were, D
+reaches its maximum and a value follows; otherwise D says exactly where the walk stopped, and no value is
+stored.
 
-## What definition level (`D`) actually encodes
+**Where does this entry repeat?** That is the **repetition level**, R. R = 0 means the entry starts a new
+record. R = 1 means it starts a new element of the first repeated field on the path, inside the same record;
+R = 2, a new element of the second repeated field, inside the same element of the first; and so on.
 
-When a leaf value is missing, `D` tells the reader **how many optional or repeated levels were defined before the path became `NULL` or empty**:
+Fields that are required can't stop the walk and don't count. A column with no optional or repeated fields at
+all, a required `INT64`, has no levels: every row is exactly one value.
 
-- `D = 0`: the outermost optional/repeated container itself is absent (`NULL` or empty list).
-- `D = 1`: the first container exists, but the second level inside it is `NULL` or empty.
-- `D = max_D`: the leaf itself is present, so the reader consumes the next value from the physical values stream.
+## The levels, read from a real file
 
-Because `D < max_D` consumes **zero** entries from the physical values buffer, Parquet's values stream is densely packed—unlike Arrow's fixed-width value buffers, which reserve placeholder slots for nulls.
+The lab writes the tags column above with parquet-rs, and two more, then reads the levels back out of the file
+with parquet-rs's low-level column reader. These are the numbers stored on disk:
 
-## What repetition level (`R`) actually encodes
+```text title="cargo run --release -p m03-representation --example levels"
+tags.list.item: max_def 3, max_rep 1
+  R=0 D=3  "rust"
+  R=1 D=3  "arrow"
+  R=0 D=2  -
+  R=0 D=1  -
+  R=0 D=0  -
+address.city: max_def 2, max_rep 0
+  R=0 D=2  "Pune"
+  R=0 D=1  -
+  R=0 D=0  -
+matrix.list.item.list.item: max_def 5, max_rep 2
+  R=0 D=5  1
+  R=2 D=5  2
+  R=1 D=5  3
+  R=0 D=3  -
+  R=1 D=2  -
+  R=0 D=1  -
+  R=0 D=0  -
+  R=0 D=4  -
+```
 
-`R` tells the reader **at what repeated depth in the schema this entry starts a new element**:
+### A list of strings
 
-- `R = 0`: start of a brand-new top-level record (row).
-- `R = 1`: continuing the same top-level record, starting a new element in the 1st repeated list.
-- `R = 2`: continuing the same outer list element, starting a new element in the 2nd (inner) repeated list.
+The leaf's path is `tags.list.item`. That is the standard three-level list layout Parquet's specification
+requires: an optional group for the list itself, a repeated group whose entries are the list's elements, and the
+element field inside it, here optional because the strings can be null. Three fields can stop the walk, so the
+maximum definition level is 3; one of them repeats, so the maximum repetition level is 1. Then, row by row:
 
-<Aside type="note" title="Why empty lists still emit a (R, D) pair">
-If a record has `groups = [[]]`, the outer list has one element whose inner list is empty. Parquet must still emit one `(R=0, D=1)` marker (with no physical value) so the reader distinguishes `[]` (`D=0`) from `[[]]` (`D=1`) and `[[NULL]]` (`D=2`).
+- `"rust"`: R = 0, a new record. D = 3, all three fields present, so a value follows.
+- `"arrow"`: R = 1, a new element of the same list. D = 3 again.
+- `[null]`: R = 0, a new record. D = 2: the list exists and has an element, but the element is null.
+- `[]`: D = 1: the list exists, but its repeated group has no entries.
+- `null`: D = 0: the walk stopped at the first field.
+
+Five entries, but only two strings in the values stream: a value is stored only where D equals the maximum. Empty
+lists and nulls still need an entry each, carrying levels and nothing else, or the reader couldn't tell that the
+rows existed.
+
+### A struct
+
+`address` is an optional struct with an optional `city` field. No field repeats, so the maximum repetition level
+is 0 and parquet-rs stores no repetition levels at all; the program fills in zeros. D distinguishes the three
+cases an Arrow struct needs two validity bitmaps for: 2 for a city, 1 for a struct whose city is null, 0 for a null
+struct.
+
+### A list of lists
+
+`matrix` has two lists, so two repeated fields, and five fields that can stop the walk: the outer list, its
+element group, the outer element (itself a list, which can be null), the inner element group, and the inner
+element. Read the repetition levels of the first row, `[[1, 2], [3]]`:
+
+- `1`: R = 0, a new record.
+- `2`: R = 2, a new element of the inner list, the second repeated field. Same outer element.
+- `3`: R = 1, a new element of the outer list, the first repeated field, which implies a new inner list too.
+
+The definition levels tell the rest of the story. `[[], null]` produces R = 0, D = 3, an outer element that is an
+empty inner list, then R = 1, D = 2, a second outer element that is null. `[]` is D = 1, `null` is D = 0, and
+`[[null]]` is D = 4: everything down to the inner element exists, and the element is null.
+
+<Aside type="note" title="Why three levels for a list">
+The middle, repeated group in `tags.list.item` can look redundant. It is what lets Parquet distinguish a null
+list (the optional outer group is missing, D = 0) from an empty one (the outer group exists, the repeated group
+has no entries, D = 1), and both from a list containing a null (D = 2). Older writers used two-level layouts that
+couldn't express all three, and the specification keeps backward-compatibility rules for reading them.
 </Aside>
 
-## Interactive lab: Dremel shredder & record reconstructor
+## Step through it
 
-Toggle nested document presets—including empty lists, `NULL` inner lists, and multi-element nested arrays—to inspect the exact `(R, D, Value)` triplets written to the Parquet leaf page and verify how the column reconstructs the original hierarchy.
+Choose a schema and step through the entries a writer emits, one value at a time:
 
 <DremelLevelsLab />
 
-## Encoding `(R, D)` on disk
+## Rebuilding Arrow arrays from levels
 
-In Parquet data pages, `R` and `D` are small bounded integers (`0..=max_R` and `0..=max_D`). A schema with `max_D = 3` needs only `ceil(log2(3 + 1)) = 2` bits per entry. Parquet encodes both streams with **RLE/Bit-Packing Hybrid** encoding:
+Reading a nested Parquet column into Arrow inverts the process. The reader walks the (R, D) pairs in order and
+builds the offsets and validity bitmaps of each nested level as it goes. For the one-list case, `tags`, the rules
+are short:
 
-1. Runs of identical levels (for example, 4,096 non-null flat rows with `D = 1`) collapse into a single 2–4 byte RLE header.
-2. Mixed runs are bit-packed at `bit_width = ceil(log2(max_level + 1))` bits per value.
-3. Because `R` and `D` sit at the front of each data page before the values stream, a reader skipping nulls or counting rows can scan levels without decoding strings or floats.
+- R = 0 closes the previous record and opens a new one: push a new list offset.
+- D = 0 makes the record's list null; D = 1 leaves it empty.
+- D of 2 or more adds an element to the current list; D = 2 makes that element null, and D = 3 takes the next
+  value from the values stream.
 
-## Translating Parquet `(R, D)` into Arrow nested buffers
+Applied to the five pairs above, that gives list offsets [0, 2, 3, 3, 3], list validity [1, 1, 1, 0] and element
+validity [1, 1, 0]: exactly the [Arrow layout](../arrow-nested-types/) of the original column. Deeper nesting
+applies the same rules once per level, using R to know which list a new element belongs to and D to know how far
+down each entry reaches. In Rust, below, the one-list case is a dozen lines.
 
-When an engine like DataFusion or DuckDB reads a nested Parquet column into Arrow, it runs a small state machine over `(R, D)` that simultaneously populates:
+## Measured: what the levels cost
 
-- Arrow **list offset buffers** (incremented whenever `R` drops to or below that list's repetition depth),
-- Arrow **validity bitmaps** at each nesting level (set to `0` when `D` is strictly below that level's definition threshold), and
-- the **leaf values buffer** (copied only when `D == max_D`, inserting dummy slots for `NULL` leaves).
+Levels are small integers, at most a few bits each, and Parquet stores them with the
+[RLE and bit-packing hybrid](../lightweight-encodings/): runs of the same level collapse to a few bytes, and
+varying levels take as many bits as the maximum needs. The lab measures their cost directly, writing one million
+`Int64` values plain and uncompressed in four shapes:
 
-```rust
-/// Shreds a 2-level nested list `Option<Vec<Option<Vec<Option<i32>>>>>`
-/// into Parquet `(rep_level, def_level, Option<i32>)` entries.
-pub fn shred_nested(records: &[Option<Vec<Option<Vec<Option<i32>>>>>]) -> Vec<(u8, u8, Option<i32>)> {
-    let mut out = Vec::new();
-    for rec in records {
-        let Some(outer) = rec else {
-            out.push((0, 0, None));
-            continue;
-        };
-        if outer.is_empty() {
-            out.push((0, 1, None));
-            continue;
-        }
-        for (i, mid_opt) in outer.iter().enumerate() {
-            let r_outer = if i == 0 { 0 } else { 1 };
-            let Some(inner) = mid_opt else {
-                out.push((r_outer, 1, None));
-                continue;
-            };
-            if inner.is_empty() {
-                out.push((r_outer, 2, None));
-                continue;
-            }
-            for (j, val) in inner.iter().enumerate() {
-                let r = if i == 0 && j == 0 { 0 } else if j == 0 { 1 } else { 2 };
-                match val {
-                    Some(v) => out.push((r, 3, Some(*v))),
-                    None => out.push((r, 2, None)),
-                }
-            }
-        }
-    }
-    out
-}
+```text title="cargo run --release -p m03-representation --example level_cost"
+1,000,000 Int64 values, plain encoding, uncompressed
+required, no levels:            8001127 bytes
+optional, no nulls:             8001550 bytes  (+423)
+optional, ~10% nulls:           7351162 bytes
+in lists of 1 to 19 values:     8189764 bytes  (+188637)
 ```
 
-## Interactive visual decoder: Dremel `(R, D)` level streams
-
-<DremelLevelSvgLab />
+- **An optional column with no nulls costs almost nothing extra**: every definition level is the maximum, one long
+  run per page, 423 bytes for a million values.
+- **Nulls make the file smaller**, not larger. About 100,000 values are null and simply not stored, saving about 800
+  KB, while their definition levels, now varying and bit-packed at 1 bit each, cost about 125 KB.
+- **Lists cost about 1.5 bits per value**, 188 KB, almost all of it repetition levels: they change at every list
+  boundary, so they don't form runs. For comparison, the same 100,000 lists in Arrow need a 4-byte offset each,
+  about 400 KB.
 
 ## In real engines
 
-Parquet's Dremel `(R, D)` shredding is why engines can query deeply nested JSON/Protobuf event logs at columnar speeds—and why translating Parquet back into Arrow `ListArray` / `StructArray` is one of the trickiest parts of `parquet-rs` and Velox:
+**parquet-rs** reads nested columns by decoding the levels of each leaf first and then building the Arrow offsets
+and validity buffers from them, as in the section above, before copying the values into place. Writing does the
+reverse. The conversion is a real cost: a flat, required column skips it entirely, which is one reason flat
+schemas read faster than nested ones with the same data.
 
-- **Zero-touch sibling pruning**: In `event { user: { id, email }, items: [{ sku, price }] }`, querying `SUM(items.price)` reads *only* the `items.price` leaf column (and its tiny bit-packed `R`/`D` streams)—never decoding `user.email` or `items.sku`.
-- **Why `R` and `D` compress to nearly 0 bytes**: Because `maxR` and `maxD` are small integers (usually 0–4), Parquet encodes them with **RLE / Bit-Packing Hybrid** using just 1–3 bits per row; a flat non-null column has `maxR = 0, maxD = 0` and writes **zero level bytes**!
-- **Arrow `parquet-rs` `RecordReader` assembly**: Decodes `R` and `D` streams first to compute exact Arrow `ListArray` offset boundaries and `NullBuffer` bitmaps before reading leaf values directly into contiguous Arrow buffers.
+**Spark's** vectorized Parquet reader originally handled only flat columns and fell back to a slower, row-at-a-time
+path for any nested type. Vectorized reading of structs, lists and maps arrived in Spark 3.3. Until then, the
+format's promise that one nested field could be read as cheaply as a flat column held on disk, but not in the
+reader.
 
-## In Rust: reconstructing list boundaries from `(R, D)`
+**ORC**, the other major columnar file format, encodes the same information the way Arrow does: a presence
+stream per nullable field and a length stream per list. Each approach has advocates; the
+[next article](../orc-compared-with-parquet/) compares them.
 
-```rust
-/// Count top-level records and non-null leaf values from a Parquet `(R, D)` stream.
-pub fn summarize_dremel_stream(rep: &[u16], def: &[u16], max_def: u16) -> (usize, usize) {
-    let records = rep.iter().filter(|&&r| r == 0).count();
-    let present_leaves = def.iter().filter(|&&d| d == max_def).count();
-    (records, present_leaves)
+Whichever the encoding, the property that matters for queries holds: a reader that wants `items.price` reads the
+column chunks of that one leaf, levels and values, and never the bytes of `items.sku` or anything else.
+
+## In Rust
+
+The program that printed the levels above writes each column with parquet-rs's `ArrowWriter`, then reads the
+leaf with the low-level column reader, which returns definition levels, repetition levels and values as three
+separate vectors:
+
+```rust title="levels.rs"
+use std::fs::File;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, Int32Builder, ListBuilder, StringArray, StringBuilder, StructArray};
+use arrow::datatypes::{DataType, Field};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::ArrowWriter;
+use parquet::column::reader::ColumnReader;
+use parquet::file::reader::{FileReader, SerializedFileReader};
+
+/// Writes one column to a Parquet file, then prints every (R, D) pair stored for its leaf.
+fn dump(name: &str, column: ArrayRef) -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::temp_dir().join(format!("{name}.parquet"));
+    let batch = RecordBatch::try_from_iter([(name, column)])?;
+    let mut writer = ArrowWriter::try_new(File::create(&path)?, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+
+    let reader = SerializedFileReader::new(File::open(&path)?)?;
+    let leaf = reader.metadata().file_metadata().schema_descr().column(0);
+    println!(
+        "{}: max_def {}, max_rep {}",
+        leaf.path().string(),
+        leaf.max_def_level(),
+        leaf.max_rep_level()
+    );
+    let (mut def, mut rep) = (Vec::new(), Vec::new());
+    let shown: Vec<String> = match reader.get_row_group(0)?.get_column_reader(0)? {
+        ColumnReader::ByteArrayColumnReader(mut r) => {
+            let mut vals = Vec::new();
+            r.read_records(usize::MAX, Some(&mut def), Some(&mut rep), &mut vals)?;
+            vals.iter()
+                .map(|v| format!("{:?}", v.as_utf8().unwrap()))
+                .collect()
+        }
+        ColumnReader::Int32ColumnReader(mut r) => {
+            let mut vals = Vec::new();
+            r.read_records(usize::MAX, Some(&mut def), Some(&mut rep), &mut vals)?;
+            vals.iter().map(|v| v.to_string()).collect()
+        }
+        _ => unreachable!("this program only writes strings and Int32"),
+    };
+    // A column with no repeated field stores no repetition levels: every value starts a record.
+    if leaf.max_rep_level() == 0 {
+        rep = vec![0; def.len()];
+    }
+    // A value is stored only where D equals max_def; walk the levels and pick them up in order.
+    let max_def = leaf.max_def_level();
+    let mut next = shown.iter();
+    for (r, d) in rep.iter().zip(&def) {
+        let v = if *d == max_def {
+            next.next().unwrap().as_str()
+        } else {
+            "-"
+        };
+        println!("  R={r} D={d}  {v}");
+    }
+    println!();
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // tags: [["rust", "arrow"], [null], [], null]
+    let mut tags = ListBuilder::new(StringBuilder::new());
+    tags.values().append_value("rust");
+    tags.values().append_value("arrow");
+    tags.append(true);
+    tags.values().append_null();
+    tags.append(true);
+    tags.append(true);
+    tags.append(false);
+    dump("tags", Arc::new(tags.finish()))?;
+
+    // address: [{city: "Pune"}, {city: null}, null]
+    let city: ArrayRef = Arc::new(StringArray::from(vec![Some("Pune"), None, None]));
+    let fields = vec![Field::new("city", DataType::Utf8, true)];
+    let address = StructArray::try_new(
+        fields.into(),
+        vec![city],
+        Some(vec![true, true, false].into()),
+    )?;
+    dump("address", Arc::new(address))?;
+
+    // matrix: [[[1, 2], [3]], [[], null], [], null, [[null]]]
+    let mut m = ListBuilder::new(ListBuilder::new(Int32Builder::new()));
+    m.values().values().append_value(1);
+    m.values().values().append_value(2);
+    m.values().append(true);
+    m.values().values().append_value(3);
+    m.values().append(true);
+    m.append(true);
+    m.values().append(true);
+    m.values().append(false);
+    m.append(true);
+    m.append(true);
+    m.append(false);
+    m.values().values().append_null();
+    m.values().append(true);
+    m.append(true);
+    dump("matrix", Arc::new(m.finish()))?;
+    Ok(())
 }
 ```
 
-Whenever `r == 0`, a brand-new root record begins; whenever `d == max_def`, the next physical value from the leaf value stream belongs at that slot.
+And the reverse, rebuilding the Arrow buffers of a one-level list from its levels, following the rules from the
+section above:
+
+```rust title="rebuild.rs"
+/// Arrow buffers for a nullable list of nullable elements, rebuilt from (R, D) with max_def 3.
+#[derive(Debug, PartialEq)]
+struct ListBuffers {
+    offsets: Vec<i32>,
+    list_valid: Vec<bool>,
+    item_valid: Vec<bool>,
+}
+
+fn rebuild(rep: &[i16], def: &[i16]) -> ListBuffers {
+    let mut b = ListBuffers {
+        offsets: vec![0],
+        list_valid: vec![],
+        item_valid: vec![],
+    };
+    for (&r, &d) in rep.iter().zip(def) {
+        if r == 0 {
+            // A new record: its list starts where the previous one ended.
+            b.offsets.push(*b.offsets.last().unwrap());
+            b.list_valid.push(d >= 1);
+        }
+        if d >= 2 {
+            // An element exists: extend the current list.
+            *b.offsets.last_mut().unwrap() += 1;
+            b.item_valid.push(d == 3);
+        }
+    }
+    b
+}
+
+fn main() {
+    // The tags column's levels, as read from the file.
+    let rep = [0, 1, 0, 0, 0];
+    let def = [3, 3, 2, 1, 0];
+    let b = rebuild(&rep, &def);
+    assert_eq!(b.offsets, [0, 2, 3, 3, 3]);
+    assert_eq!(b.list_valid, [true, true, true, false]);
+    assert_eq!(b.item_valid, [true, true, false]);
+    println!("{b:?}");
+}
+```
+
+The values stream needs no index of its own: it holds exactly the entries where `item_valid` is true, in order.
+
+## Costs and trade-offs
+
+**Only leaves are stored.** Reading one nested field reads one column chunk, whatever the depth, and nothing is
+stored for the structs and lists themselves. The price is that their structure is repeated, as levels, in every
+leaf column beneath them.
+
+**Levels are compact but sequential.** They compress to almost nothing when data is regular, and cost a bit or two
+per value when it isn't. But the position of record i in a leaf column can only be found by counting R = 0 entries
+from the start of the page, so readers skip to a row by decoding levels, not by arithmetic.
+
+**Reassembling records is real work.** Rebuilding Arrow offsets and bitmaps from levels, for every nested level of
+every column read, is a cost flat columns never pay. Schemas that nest only where the data truly is nested read
+faster.
 
 ## Check yourself
 
 <details>
-<summary>1. Why does a flat <code>REQUIRED INT64</code> column store neither repetition nor definition levels?</summary>
-Because there are zero <code>OPTIONAL</code> or <code>REPEATED</code> ancestors along its path, so <code>max_D = 0</code> and <code>max_R = 0</code>. Every row has exactly one non-null value, making both streams completely redundant.
+<summary>A schema has <code>{'optional group user { required int64 id; optional binary email; }'}</code>. What are max_def and max_rep for each leaf?</summary>
+
+`user.id`: max_def 1, since only `user` is optional, and max_rep 0. `user.email`: max_def 2, since `user` and
+`email` are both optional, and max_rep 0. Neither repeats, so neither stores repetition levels.
 </details>
 
 <details>
-<summary>2. How does Parquet distinguish an empty outer list <code>[]</code> from a list containing one empty inner list <code>[[]]</code>?</summary>
-Both emit zero physical values, but <code>[]</code> emits a single marker at <code>D = 0</code> (or <code>D = 1</code> if the outer list itself is optional and present-but-empty), whereas <code>[[]]</code> emits a marker with a higher definition level indicating that one outer list element exists before the inner list is empty.
+<summary>In the tags column, what (R, D) pairs does the row <code>["a", null, "b"]</code> produce?</summary>
+
+(0, 3) with value "a", then (1, 2) with no value, then (1, 3) with value "b". The first entry starts the record;
+the others continue the same list, and the null element stops one level short of a value.
 </details>
 
 <details>
-<summary>3. When reconstructing records from a leaf column, what does <code>R = 0</code> always signify?</summary>
-<code>R = 0</code> always starts a brand-new top-level record (row). Any <code>R &gt; 0</code> continues the current top-level record by opening a new element at repeated depth <code>R</code>.
+<summary>Why does an empty list need an entry in the leaf column at all, when it has no values?</summary>
+
+Without one, the row would leave no trace in that column, and a reader couldn't tell that the record existed,
+let alone that its list was empty rather than null. The entry carries R = 0 to start the record and D = 1 to say
+how far the path reached.
 </details>
 
 <details>
-<summary>4. Why are Parquet's leaf value buffers shorter than Arrow's leaf value buffers when nulls are present?</summary>
-Parquet only writes a physical value to the values stream when <code>D == max_D</code>; null and empty-container markers consume zero bytes in the values stream. Arrow's fixed-width arrays allocate a slot for every logical element (including nulls) so index <code>i</code> can be addressed in <code>O(1)</code> via <code>base + i &#42; width</code>.
+<summary>The lab's column with about 10% nulls came out smaller than the column without nulls. Why?</summary>
+
+Null values aren't stored, which saved about 800 KB of 8-byte integers, while the definition levels that mark
+them cost about 1 bit per row, about 125 KB. Parquet's values stream is dense, unlike Arrow's, which keeps a slot
+for every null.
 </details>
 
 <details>
-<summary>5. What happens to <code>max_D</code> and <code>max_R</code> if you add an optional struct wrapper around an existing repeated field?</summary>
-Adding an <code>OPTIONAL</code> struct increments <code>max_D</code> by 1 (because the struct itself can now be null) while leaving <code>max_R</code> unchanged (because a struct is not repeated).
+<summary>In <code>matrix</code>, the value 3 has R = 1. Why not R = 2?</summary>
+
+R names the repeated field at which the new entry starts. The value 3 begins a new element of the outer list, the
+first repeated field, `[3]` after `[1, 2]`. R = 2 would have meant another element of the same inner list.
 </details>
 
 ## Further reading
 
-- Sergey Melnik et al., *Dremel: Interactive Analysis of Web-Scale Datasets* (VLDB 2010) — Section 4 defines the original record shredding and assembly algorithms.
-- Apache Parquet Format Specification, *Nested Encoding (Definition and Repetition Levels)* — authoritative specification of 3-level list encoding and RLE/bit-packing hybrid level streams.
-- Julien Le Dem, *Dremel made simple with Parquet* — concise worked walkthrough of `R` and `D` on multi-level schemas.
+- Sergey Melnik, Andrey Gubarev, Jing Jing Long, Geoffrey Romer, Shiva Shivakumar, Matt Tolton and Theo
+  Vassilakis, "Dremel: Interactive Analysis of Web-Scale Datasets", VLDB 2010: section 4 defines the levels and
+  the record assembly algorithm.
+- Apache Parquet, [Logical type definitions](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md):
+  the three-level list and map layouts, and the backward-compatibility rules for older ones.
+- Julien Le Dem, "Dremel made simple with Parquet", Twitter Engineering blog, 2013.

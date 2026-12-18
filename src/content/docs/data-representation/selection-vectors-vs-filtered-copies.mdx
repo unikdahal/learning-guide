@@ -88,35 +88,85 @@ measured in the [perf counters article](../../hardware/measuring-hardware-with-p
 180 ms of the 305: likely most of the jump from 50% to 90%. Why the allocator returned that memory at one size
 and not another wasn't investigated.
 
-## What engines do
+## In real engines
 
 Engines don't pick one representation for everything.
 
 **arrow-rs's filter kernel** produces copies but chooses how: when more than 80% of rows pass it copies runs of
 consecutive passing rows as slices, and otherwise it iterates the indices of set bits. DataFusion builds on it,
 so its filters materialize a new batch, and it later merges small filtered batches into larger ones so
-downstream operators don't process many tiny batches.
+downstream operators don't process many tiny batches. An Arrow record batch has no field for a selection, so an
+engine built on plain Arrow batches either copies after each filter or invents its own wrapper.
 
 **Vectorized engines in the Vectorwise tradition**, and DuckDB and Velox today, carry selection vectors between
-operators instead. A column can be wrapped with a selection vector, in effect a
+operators instead. DuckDB's is an array of 32-bit row indices, up to 2,048 of them, one per row of its standard
+vector, 8 KB at most. A column can be wrapped with a selection vector, in effect a
 [dictionary array](../dictionary-and-run-end-encoded-arrays/) whose keys are row indices into the unfiltered
-column, so a filter followed by another filter or an aggregation never copies the data at all.
+column, so a filter followed by another filter or an aggregation never copies the data at all. A second filter
+only has to test the rows the first one kept, and it produces a shorter selection vector over the same data.
+
+**Filtering before the data exists** is the furthest a filter can be pushed. The Parquet reader in arrow-rs
+accepts a `RowFilter`: it decodes the predicate's columns first, evaluates the predicate, and then decodes the
+other columns only for the rows that passed; with a page index in the file, it can skip pages where no row
+passed without reading them at all. DataFusion can use it, behind
+the `datafusion.execution.parquet.pushdown_filters` setting. For a selective filter on a wide table this
+removes most of the decoding, which is usually more expensive than the copy the filter would have made.
 
 **Late materialization** generalizes the idea: carry row positions through filters and joins, and copy values
 of the other columns only for the rows that reach the end. It is one of the techniques Abadi, Madden and Hachem
 found responsible for much of column stores' advantage ([row vs column layout](../row-vs-column-layout/)).
 
-## In real engines
+## In Rust
 
-Every vectorized engine makes a deliberate architectural choice between **selection vectors** (deferred compaction) and **eager filtered copies**:
+The three ways the lab summed `a`, in a few lines each, and checked against arrow-rs's filter-then-sum:
 
-- **DuckDB & Velox (Selection Vectors)**: Keep a `uint16_t sel[2048]` indirection array alongside the `DataChunk`. When a table has 20 projected columns and a filter keeps 40% of rows, carrying a 1.6 KB selection vector avoids copying all 20 columns—and only compacts into flat vectors before pipeline breakers (hash-join build or shuffle).
-- **Apache DataFusion (`arrow-rs` — Eager Compaction + Late Materialization)**: Because standard Arrow `RecordBatch` has no built-in selection vector field, DataFusion compensates with two weapons: (1) **Parquet `RowFilter` late materialization**, which applies filters *inside* the Parquet reader before decoding non-filter columns, and (2) compacting via `filter_record_batch` immediately after selective filters so downstream SIMD kernels run on dense contiguous arrays with zero gather indirection.
-- **Databricks Photon (Active-Row Bitvector)**: Uses a 1-bit-per-row active bitmap instead of `u16` indices, letting AVX-512 masked instructions (`vpaddd zmm {k1}`) operate directly on active lanes with zero index gathering.
+```rust title="selection_sums.rs"
+use arrow::array::{BooleanArray, Int64Array};
+use arrow::compute::{filter, sum};
+use datafusion::arrow;
 
-## In Rust: when compaction beats indirection
+/// The selection vector: the indices of the set bits.
+/// (Assumes the mask has no nulls; a filter treats a null as false.)
+fn selection_vector(mask: &BooleanArray) -> Vec<u32> {
+    mask.values().set_indices().map(|i| i as u32).collect()
+}
 
-A simple rule of thumb holds across L1/L2-sized batches: if a filter keeps `< 20%` of rows and **2+ downstream operators** touch the batch, compacting once (`filter_record_batch`) pays back its copy cost immediately by cutting downstream loop iterations 5x; if selectivity is `> 75%`, a selection mask or active bitmap avoids wasting bandwidth copying nearly the entire batch.
+/// Work per selected row, through an index: a gather.
+fn sum_selected(values: &[i64], sel: &[u32]) -> i64 {
+    sel.iter().map(|&i| values[i as usize]).sum()
+}
+
+/// Work per input row, no branches: the same cost whatever the mask says.
+fn sum_masked(values: &[i64], mask: &BooleanArray) -> i64 {
+    values
+        .iter()
+        .zip(mask.values().iter())
+        .map(|(v, keep)| v * i64::from(keep))
+        .sum()
+}
+
+fn main() {
+    let a = Int64Array::from_iter_values(0..10);
+    let mask = BooleanArray::from_iter((0..10).map(|v| Some(v % 3 == 0)));
+
+    let sel = selection_vector(&mask);
+    assert_eq!(sel, [0, 3, 6, 9]);
+    assert_eq!(sum_selected(a.values(), &sel), 18);
+    assert_eq!(sum_masked(a.values(), &mask), 18);
+
+    // The filtered copy: a new, dense array holding only the passing values.
+    let copy = filter(&a, &mask).unwrap();
+    assert_eq!(
+        sum(copy.as_any().downcast_ref::<Int64Array>().unwrap()),
+        Some(18)
+    );
+    println!("selection {sel:?}, sum 18 three ways");
+}
+```
+
+`sum_selected` is the measurement's `idx+sum a` column, cheap when few rows pass. `sum_masked` is the flat
+`bitmap sum` line, which reads all of `a` every time. `filter` is `copy a+sum`: a gather into a new buffer, paid
+once and then free for every later operator.
 
 ## Costs and trade-offs
 
@@ -153,6 +203,14 @@ used, does far less work.
 
 It reads every value of the column and combines each with its bit without branching, so the work doesn't depend on
 how many bits are set.
+</details>
+
+<details>
+<summary>A Parquet scan with a row filter keeps 1% of rows from a 40-column table. What does it save compared with filtering after the scan?</summary>
+
+Decoding: it decodes the filter's columns fully, but the other 39 columns only for the 1% of rows that passed,
+and pages with no passing rows not at all. Filtering after the scan decodes all 40 columns for every row and then
+copies 1% of them.
 </details>
 
 ## Further reading

@@ -135,25 +135,82 @@ grows, which is a cost the offset layout never pays, because it copies on every 
 
 ## In real engines
 
-Arrow's **`StringViewArray` (`Utf8View`)**—standardized directly from Thomas Neumann's Umbra 16-byte German String—has become one of the largest single-feature speedups across the entire Rust and C++ query-engine ecosystem:
+The view layout has one origin and several descendants. Umbra introduced it, in Thomas Neumann and Michael
+Freitag's 2020 paper, and Andy Pavlo's nickname for it, the "German string", in homage to the Technical
+University of Munich where Umbra was built, has stuck. DuckDB's `string_t` and Velox's
+`StringView` adopted the same 16 bytes: a 4-byte length, then either the whole string inline if it is 12 bytes or
+less, or a 4-byte prefix and an 8-byte pointer to the rest.
 
-- **Apache DataFusion (v40+)**: Switching Parquet string decoding from `Utf8` (`StringArray`) to `Utf8View` (`StringViewArray`) cut ClickBench string-heavy query times by **2x–4x** because `filter_record_batch` and `take` only copy 16-byte view structs without copying or reallocating the underlying UTF-8 data buffers!
-- **DuckDB (`string_t`) & Meta Velox (`StringView`)**: Both engines use the exact same 16-byte layout (`4B len + 4B prefix + 8B inline_or_ptr`). During hash-join probing and `ORDER BY` sorting, >95% of non-matching long strings reject on the inline 4-byte length + 4-byte prefix inside the L1 cache line—never chasing a single heap pointer!
-- **Polars**: Adopted `StringView` (`BinaryView`) as its default string representation, eliminating the classic 2 GiB offset overflow of `StringArray` while keeping sliced/filtered DataFrames zero-copy on string payloads.
+Arrow's `Utf8View`, proposed by Velox developers and added to the format in 2023, keeps the
+length, the prefix and the 12-byte inline limit, but replaces the pointer with two 4-byte numbers: the index of
+a data buffer and an offset within it. A raw pointer only means something inside one process; a buffer index
+and an offset survive being written to an IPC file, sent over Flight or handed across the C Data Interface. That
+is the price of being an interchange format, and the reason Arrow views can point into several data buffers at
+once, which lets a reader build an array around buffers it already has instead of copying them into one.
 
-## In Rust: exact 16-byte `StringView` prefix comparison
+DataFusion uses views for string columns, and its Parquet reader produces `Utf8View` arrays directly:
+`datafusion.execution.parquet.schema_force_view_types` is on by default in version 55. The engineers who did the
+work describe it, including where views helped, where they didn't and the garbage-collection problem from the
+aside above, in a two-part post,
+["Using StringView / German Style Strings to Make Queries Faster"](https://datafusion.apache.org/blog/2024/09/13/string-view-german-style-strings-part-1/).
+They measured string-heavy ClickBench queries running 20% to 200% faster. Polars
+[rewrote its string type](https://pola.rs/posts/polars-string-type/) on views in 2024. In both cases the motivation
+was the measurement above: filters, joins and sorts all end in a take, and views make take cheap.
 
-```rust
-/// 16-byte German String / Arrow StringView header comparison.
-/// Returns `Some(false)` immediately if length or 4-byte prefix differs — 0 heap reads!
-#[inline]
-pub fn fast_prefix_ne(view_a: u128, view_b: u128) -> bool {
-    // Low 64 bits hold [len: u32 | prefix: [u8; 4]].
-    (view_a as u64) != (view_b as u64)
+## In Rust
+
+Each view is a `u128`. This program decodes the views of a three-string array, one short and two long, and
+checks that `take` shares the data buffer rather than copying it:
+
+```rust title="views.rs"
+use arrow::array::{Array, StringViewArray, UInt32Array};
+use arrow::compute::take;
+use datafusion::arrow;
+
+/// Decodes one Arrow string view: 4-byte length, then either up to 12 inline bytes,
+/// or a 4-byte prefix, a 4-byte buffer index and a 4-byte offset.
+fn describe(view: u128) -> String {
+    let bytes = view.to_le_bytes();
+    let len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    if len <= 12 {
+        let s = std::str::from_utf8(&bytes[4..4 + len]).unwrap();
+        format!("{len:>2} bytes inline: {s:?}")
+    } else {
+        let prefix = std::str::from_utf8(&bytes[4..8]).unwrap();
+        let buffer = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let offset = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        format!("{len:>2} bytes, prefix {prefix:?}, buffer {buffer}, offset {offset}")
+    }
+}
+
+fn main() {
+    let a = StringViewArray::from(vec!["sku-0042", "query-execution", "vectorized-engine"]);
+    for view in a.views().iter() {
+        println!("{}", describe(*view));
+    }
+
+    // take copies three 16-byte views and shares the data buffer.
+    let idx = UInt32Array::from(vec![2, 2, 1]);
+    let taken = take(&a, &idx, None).unwrap();
+    let taken = taken.as_any().downcast_ref::<StringViewArray>().unwrap();
+    assert_eq!(taken.value(0), "vectorized-engine");
+    assert_eq!(
+        taken.data_buffers()[0].as_ptr(),
+        a.data_buffers()[0].as_ptr()
+    );
+    println!("take shared the data buffer: true");
 }
 ```
 
-Because both `len` and `prefix` sit inside the low 64 bits of the 128-bit view, a single x86-64 `cmp rax, rbx` instruction rejects almost every unequal string pair in **1 CPU cycle**.
+```text title="cargo run -p m03-representation --example views"
+ 8 bytes inline: "sku-0042"
+15 bytes, prefix "quer", buffer 0, offset 0
+17 bytes, prefix "vect", buffer 0, offset 15
+take shared the data buffer: true
+```
+
+The short code never reaches a data buffer: its view is the whole value. The two long strings are 32 bytes in one
+buffer, and the views record where each starts.
 
 ## Costs and trade-offs
 
@@ -189,6 +246,14 @@ to copy every selected string's bytes into a new buffer and build new offsets.
 Probably not. The 4-byte prefixes are all "http", so they never decide a comparison; every comparison follows the
 pointer to the full bytes, and views add an indirection. The lab's shared-prefix data sorted a third slower with
 views.
+</details>
+
+<details>
+<summary>DuckDB's strings store an 8-byte pointer where Arrow's views store a buffer index and an offset. Why the difference?</summary>
+
+A pointer is only valid inside the process that made it. Arrow's views have to survive IPC files, the network and
+handover between libraries, so they locate data by buffer index and offset, which mean the same thing wherever
+the buffers end up.
 </details>
 
 ## Further reading

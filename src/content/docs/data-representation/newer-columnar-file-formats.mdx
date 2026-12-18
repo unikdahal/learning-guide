@@ -15,13 +15,18 @@ import { Aside } from '@astrojs/starlight/components';
 
 <ArticleMeta module="03" slug="newer-columnar-file-formats" minutes={22} />
 
+Parquet was designed in 2013 for one dominant pattern: scan a few columns of a very large table, top to bottom.
+It still does that very well. But two workloads have grown up since that it was never shaped for. Machine-learning
+training reads a few features out of tables with thousands of columns, and retrieval systems find a handful of
+row ids with a vector index and then fetch those rows' data, scattered across a file. A new generation of formats,
+Lance, Nimble and Vortex, rethinks the parts of Parquet's design those workloads stress. This article looks at
+what each changed, and why.
+
 ## The question
 
 A columnar file can be excellent at reading a billion consecutive values and still be inefficient at fetching five scattered rows. A machine-learning trainer can need a few features from a table with thousands of columns, or a vector search may identify a handful of row IDs before fetching their associated text. Neither workload looks quite like a traditional analytical scan.
 
 Can a file format improve these workloads without giving up the compression and throughput that make columnar storage attractive? Lance, Nimble and Vortex offer different answers. They are not interchangeable: the boundary between physical layout, encoding, and execution differs in each.
-
-**Prerequisites:** [row versus column layout](../row-vs-column-layout/), [lightweight encodings](../lightweight-encodings/), [Arrow physical layout](../arrow-physical-layout/) and [Parquet file anatomy](../anatomy-of-an-apache-parquet-file/). This article compares file-level mechanisms, not table transactions, vector search algorithms, or a particular engine's benchmark ranking.
 
 ## The idea: three independent design decisions
 
@@ -140,7 +145,9 @@ Nimble also permits recursive encoding composition. For example, a dictionary ca
 
 The upstream [implementation guide](https://github.com/facebookincubator/nimble/blob/main/AGENTS.md) describes stripe and footer I/O, typed encoders and the Velox selective reader. The [selective reader source](https://github.com/facebookincubator/nimble/tree/main/dwio/nimble/velox/selective) is where predicate pushdown and lazy loading meet the file's stream organization. A writer's encoding choice and reader's supported decoding kernels both matter.
 
-Nimble's README discusses exploiting SIMD and GPU parallelism as a design goal. This does not establish that every decoder runs on a GPU or that any particular hardware or engine integration has achieved a given speedup. The upstream README also explicitly warns that the project is under active development and does not yet promise format stability. Check the actual library revision, compatibility policy and workload before committing stored data to it.
+Nimble's README names SIMD- and GPU-friendly decoding as design goals; goals, not measured results. It also warns
+that the project is under active development and doesn't yet promise a stable format, which matters more than any
+speed claim before you store data in it.
 
 ## Vortex: preserve encoded arrays into execution
 
@@ -210,7 +217,10 @@ time ≈ metadata latency + request count × per-request latency
 
 Concurrent I/O and decoding overlap, so this sum is not a universal latency predictor. Network scheduling, cache misses, decompression throughput, allocations and memory bandwidth can dominate. A smaller unit is not automatically a smaller compressed file: larger blocks may capture more redundancy. Recursive encodings may save bandwidth while introducing indirection or branches. A specialized encoded kernel may reduce allocations and memory traffic, or it may be slower than canonical vectorized execution on a particular CPU.
 
-**What remains unproven for a new deployment:** compare equal schemas and equivalent answers with pinned writer and reader revisions. Measure cold and warm metadata, compressed bytes, storage requests, write time, scan throughput, sparse gather latency percentiles, CPU time and peak memory. Sweep row locality, column count, projection width, null density, nesting and cardinality. Include actual object storage separately from local SSD, and compare against an indexed, tuned Parquet baseline. Include operational costs such as engine support, backward compatibility, catalog integration, compaction and migration. No benchmark results are claimed in this article.
+**Before adopting one:** compare it with a tuned Parquet baseline (sorted, with a page index) on your own data and
+queries, with pinned writer and reader versions, on the storage you will actually use. Measure sparse-gather
+latency, not just scan throughput, and count the operational costs too: which engines can read it, and whether the
+format is stable.
 
 ## In Rust: map rows to physical units, then gather
 
@@ -260,18 +270,9 @@ fn main() {
 }
 ~~~
 
-Save as `read_granularity.rs`, compile with `rustc read_granularity.rs` and run `./read_granularity`. Successful execution is silent; a failed assertion panics. These are expected assertions, not a reported compilation run. The BTreeSet approach takes O(S log K) time and O(K) space for the range plan.
-
-```rust
-/// Map sorted row positions into physical storage units (e.g., Lance pages or Vortex chunks)
-/// and count coalesced range reads vs total row gathers.
-pub fn plan_physical_gathers(row_ids: &[u64], rows_per_unit: u64) -> (usize, usize) {
-    let mut units: Vec<u64> = row_ids.iter().map(|&r| r / rows_per_unit).collect();
-    units.sort_unstable();
-    units.dedup();
-    (row_ids.len(), units.len())
-}
-```
+Save it as `read_granularity.rs`, then `rustc read_granularity.rs && ./read_granularity`. It runs silently when every
+assertion holds, which it does with Rust 1.97. The `BTreeSet` takes O(S log K) time and O(K) space for S
+requested rows touching K units.
 
 ## Check yourself
 

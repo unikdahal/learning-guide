@@ -118,24 +118,76 @@ indexes and TiDB's TiFlash take approaches of this kind. The rest of this guide 
 
 ## In real engines
 
-Almost no modern production database is purely row-oriented or purely column-oriented—they choose the layout at each boundary where access patterns flip:
+The lab's two measurements also explain a pattern you find in almost every analytical engine: **columns for
+scanning, rows for operator state.** Data is stored and scanned by column, but wherever an operator has to keep
+all of a record's fields together and reach them at random positions, the engine switches back to rows.
 
-- **PostgreSQL (row-oriented heap pages) vs. DuckDB / ClickHouse (columnar)**: PostgreSQL stores complete tuples inside 8 KB slotted heap pages so an OLTP `INSERT` or `SELECT * WHERE id = 42` touches a single page. DuckDB stores 122,880-row **Row Groups** decomposed into contiguous per-column blocks (PAX), so `SELECT SUM(amount)` reads only the `amount` vector and never pulls `description` or `shipping_address` into RAM.
-- **Hybrid row-in-memory / column-on-disk (Spark Tungsten & Umbra)**: Spark reads Parquet column chunks into vectorized batches, then transposes into contiguous 8-byte-aligned `UnsafeRow`s inside shuffle and sort operators because sorting a 12-column row by a single key is far more cache-friendly when payload columns sit beside the sort key rather than scattered across 12 arrays.
-- **Apache Iceberg & Parquet (PAX on object storage)**: A 128 MB Parquet row group is literally Ailamaki's PAX layout scaled up from an 8 KB CPU page to a 128 MB S3 object slice—preserving horizontal row alignment for parallel splits while keeping vertical column contiguity inside every split.
+PostgreSQL is the plain row store. A table is a heap of 8 KB pages; each page starts with an array of line
+pointers, and each pointer leads to a tuple, a 23-byte header followed by the fields in order
+([page layout](https://www.postgresql.org/docs/current/storage-page-layout.html)). A lookup through an index
+reads one heap page. Summing one column reads every page of the table.
 
-## In Rust: measuring projection amplification
+DuckDB stores tables by column inside **row groups** of 122,880 rows, each column of a row group in its own
+segments: PAX, at a larger scale than the original paper's disk pages. Its scans, filters and projections run on
+columns. But the hash tables behind its joins and aggregations, and its sort, lay data out as rows. A probe that
+finds a match needs every payload column of that entry, and in a row that is one or two cache lines instead of a
+miss per column, exactly the 23 ns against 152 ns the lab measured.
 
-```rust
-/// Compare bytes touched when scanning `proj_cols` out of `total_cols` 8-byte columns.
-pub fn scan_bytes_row_vs_col(rows: usize, total_cols: usize, proj_cols: usize) -> (usize, usize) {
-    let row_store_bytes = rows * total_cols * 8;
-    let col_store_bytes = rows * proj_cols * 8;
-    (row_store_bytes, col_store_bytes)
+Apache DataFusion keeps data in Arrow record batches, one array per column, throughout execution. When it has to
+compare multi-column keys, for example when merging sorted streams, it converts the key columns into arrow-rs's
+[row format](https://docs.rs/arrow-row/latest/arrow_row/): each row's keys become one byte string that sorts
+correctly under a plain `memcmp`. Comparing two rows is then one call over contiguous bytes, instead of a loop
+over columns with a type dispatch per column. Grouping by several columns went the other way: until version 43,
+DataFusion stored multi-column group keys in that row format, and it then switched to columnar group storage for
+common types, which copies each group value once instead of twice. Which layout wins depends on the operation.
+
+Apache Spark reads Parquet with a vectorized reader into column batches, but most of its operators process
+[`UnsafeRow`](https://github.com/apache/spark/blob/master/sql/catalyst/src/main/java/org/apache/spark/sql/catalyst/expressions/UnsafeRow.java),
+a row format: a null bitmap, one 8-byte slot per field, and a region for variable-length values. Its sort, for
+example, sorts compact pairs of a key prefix and a pointer to the full row, then follows the pointers.
+
+## In Rust
+
+The lab's two layouts are a few lines each. This is a simplified version of them, with the scans the measurement
+ran:
+
+```rust title="layout.rs (simplified from the lab)"
+pub const FIELDS: usize = 16;
+
+/// Row layout: each record's 16 fields are contiguous, 128 bytes or two cache lines.
+pub struct Rows(pub Vec<[i64; FIELDS]>);
+
+/// Column layout: one dense vector per field.
+pub struct Columns(pub Vec<Vec<i64>>);
+
+impl Rows {
+    /// Reads the first k fields of every record. The memory traffic is the cache lines
+    /// those fields sit in, so k = 1 and k = 8 cost about the same.
+    pub fn sum_fields(&self, k: usize) -> i64 {
+        self.0.iter().flat_map(|row| &row[..k]).fold(0i64, |s, v| s.wrapping_add(*v))
+    }
+
+    /// One record: two adjacent cache lines.
+    pub fn fetch(&self, id: usize) -> i64 {
+        self.0[id].iter().fold(0i64, |s, v| s.wrapping_add(*v))
+    }
+}
+
+impl Columns {
+    /// Reads exactly k dense arrays, so the time grows with k.
+    pub fn sum_fields(&self, k: usize) -> i64 {
+        self.0[..k].iter().flatten().fold(0i64, |s, v| s.wrapping_add(*v))
+    }
+
+    /// One record: one cache line from each of 16 places in memory.
+    pub fn fetch(&self, id: usize) -> i64 {
+        self.0.iter().fold(0i64, |s, col| s.wrapping_add(col[id]))
+    }
 }
 ```
 
-On a 50-million-row, 40-column table where a dashboard sums 2 columns, a row store streams **16.0 GB** through DRAM and L3 cache while a columnar store streams **800 MB**—a **20x I/O and memory-bandwidth reduction** before compression even begins.
+The full benchmark, with timing and random record positions, is
+[`examples/layout.rs`](https://github.com/unikdahal/learning-guide/blob/main/lab/crates/m03-representation/examples/layout.rs).
 
 ## Costs and trade-offs
 
@@ -170,6 +222,14 @@ every record whether it needs one of those fields or all eight.
 
 From row layout, it keeps each record entirely within one page. From column layout, it groups each column's
 values together inside the page, so scans of one column read dense runs.
+</details>
+
+<details>
+<summary>DuckDB stores tables by column. Why does it store the entries of a join hash table as rows?</summary>
+
+A probe lands on entries at random positions and needs every payload column of each match. As a row, an entry is
+one or two cache lines; as columns, it is a separate miss per column. That is the point-lookup case, where the lab
+measured row layout 6.6 times faster.
 </details>
 
 ## Further reading

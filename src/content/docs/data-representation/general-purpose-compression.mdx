@@ -140,25 +140,121 @@ storage is paid for by the byte: a file three times smaller is three times cheap
 
 ## In real engines
 
-Picking the right compression codec is a Roofline calculation comparing **storage/network bandwidth** against **single-core decompression speed**:
+Default codecs record what each project decided its data would usually be waiting on. These are the defaults
+as shipped, checked where possible by running the engine:
 
-- **Zstd level 1–3 as the modern lakehouse default (Iceberg, Delta, DataFusion, DuckDB)**: Legacy Hadoop/Spark defaulted to **Snappy** because Gzip was too slow (~150 MB/s decompress). Modern **Zstd level 1–3** achieves **30–40% smaller Parquet files than Snappy** while decompressing at **1.0–1.5 GB/s per core**—saving both S3 storage bills and network transfer time on cloud object storage!
-- **LZ4 for local NVMe spilling & network shuffles (Spark, ClickHouse, Ballista)**: When spilling temporary Arrow IPC batches to a 7 GB/s local NVMe SSD or shuffling over a 25 Gbps NIC, CPU decompression speed matters more than squeezing the last 10% of size. **LZ4** decompresses at **3–5 GB/s per core**, staying ahead of fast NVMe and NICs.
-- **Avoid Gzip on hot analytical tables**: Gzip's ~150–250 MB/s single-core decompression speed turns a 5 GB/s NVMe scan into a CPU-bound bottleneck immediately—reserve Gzip only for cold archival compliance tiers.
+| Where the bytes go | Default codec | Why it fits |
+| --- | --- | --- |
+| Spark writing Parquet (`spark.sql.parquet.compression.codec`), and so Delta Lake tables | Snappy | A choice from the Hadoop era, when CPU was the bottleneck; kept for compatibility |
+| DuckDB 2.0 writing Parquet | Snappy | Checked by writing a file and reading its metadata |
+| DataFusion 55 writing Parquet (`datafusion.execution.parquet.compression`) | Zstd level 3 | Checked with `SHOW`; files usually go to object storage |
+| Iceberg tables (`write.parquet.compression-codec`), since Iceberg 1.4 | Zstd | Previously gzip |
+| Spark shuffle and spill files (`spark.io.compression.codec`) | LZ4 | Written and read once, on local disk, under time pressure |
+| ClickHouse MergeTree columns | LZ4 | Local storage, decompression speed first; Zstd per column on request |
 
-## In Rust: comparing effective scan throughput (`I/O + Decompress`)
+The pattern follows the crossover above. Data that lives on object storage and is read many times, a lakehouse
+table, has moved to Zstd, because there the ratio pays on every read and the storage bill. Data that is written
+once, read once and stays on a fast local disk, shuffle and spill files, uses LZ4, because there decompression
+speed is the cost that remains. Snappy's place as Spark's default is mostly history; in this lab's table it never
+won on any input.
 
-```rust
-/// Effective uncompressed scan throughput (MB/s) given wire bandwidth, compression ratio,
-/// and single-core decompression speed across `cores` worker threads.
-pub fn effective_scan_mbs(wire_mbs: f64, ratio: f64, decomp_mbs_per_core: f64, cores: usize) -> f64 {
-    let io_bound_uncompressed = wire_mbs * ratio;
-    let cpu_bound_uncompressed = decomp_mbs_per_core * (cores as f64);
-    io_bound_uncompressed.min(cpu_bound_uncompressed)
+Readers can't choose the codec of files someone else wrote, but they choose how much CPU to spend on them:
+decompression of different pages and row groups runs in parallel, and engines size their scan parallelism to
+keep it ahead of the storage.
+
+## In Rust
+
+The read-time model from the previous section, computed with the lab's own measurements of the 2-million-row
+file. It finds the fastest codec at a few bandwidths, and the bandwidth at which uncompressed overtakes Zstd,
+first with decoding on one core and then spread across eight:
+
+```rust title="crossover.rs"
+struct Codec {
+    name: &'static str,
+    file_mb: f64,   // size of the lab's file with this codec
+    decode_ms: f64, // decompress + decode, file already in memory, one core
+}
+
+const MEASURED: [Codec; 6] = [
+    Codec {
+        name: "none",
+        file_mb: 39.68,
+        decode_ms: 37.3,
+    },
+    Codec {
+        name: "snappy",
+        file_mb: 24.80,
+        decode_ms: 94.9,
+    },
+    Codec {
+        name: "lz4_raw",
+        file_mb: 24.80,
+        decode_ms: 73.7,
+    },
+    Codec {
+        name: "zstd(1)",
+        file_mb: 12.78,
+        decode_ms: 84.8,
+    },
+    Codec {
+        name: "zstd(9)",
+        file_mb: 12.71,
+        decode_ms: 84.6,
+    },
+    Codec {
+        name: "gzip(6)",
+        file_mb: 14.78,
+        decode_ms: 116.8,
+    },
+];
+
+/// Time to fetch the file at `mb_per_s` and decode it with `cores` cores working in parallel.
+fn read_ms(c: &Codec, mb_per_s: f64, cores: f64) -> f64 {
+    c.file_mb / mb_per_s * 1000.0 + c.decode_ms / cores
+}
+
+/// Bandwidth above which `a` (larger, cheaper to decode) beats `b` (smaller, costlier).
+fn crossover_mb_per_s(a: &Codec, b: &Codec, cores: f64) -> f64 {
+    (a.file_mb - b.file_mb) / ((b.decode_ms - a.decode_ms) / cores) * 1000.0
+}
+
+fn main() {
+    for (bw, cores) in [(100.0, 1.0), (2000.0, 1.0), (2000.0, 8.0)] {
+        let best = MEASURED
+            .iter()
+            .min_by(|a, b| read_ms(a, bw, cores).total_cmp(&read_ms(b, bw, cores)))
+            .unwrap();
+        println!(
+            "{bw:>5} MB/s, {cores} core(s): fastest is {:<8} at {:.0} ms",
+            best.name,
+            read_ms(best, bw, cores)
+        );
+    }
+    let (none, zstd) = (&MEASURED[0], &MEASURED[3]);
+    for cores in [1.0, 8.0] {
+        println!(
+            "uncompressed beats zstd(1) above {:.0} MB/s with {cores} core(s)",
+            crossover_mb_per_s(none, zstd, cores)
+        );
+    }
 }
 ```
 
-On a 1,000 MB/s S3 connection with 8 cores, Zstd (ratio 4.2x, 1,100 MB/s/core) delivers **4,200 MB/s** uncompressed throughput, whereas Snappy (ratio 2.6x) caps out at **2,600 MB/s** because the network wire runs out first!
+```text title="rustc -O crossover.rs && ./crossover"
+  100 MB/s, 1 core(s): fastest is zstd(9)  at 212 ms
+ 2000 MB/s, 1 core(s): fastest is none     at 57 ms
+ 2000 MB/s, 8 core(s): fastest is zstd(9)  at 17 ms
+uncompressed beats zstd(1) above 566 MB/s with 1 core(s)
+uncompressed beats zstd(1) above 4531 MB/s with 8 core(s)
+```
+
+Zstd level 9 edges out level 1 by a fraction of a millisecond here, because its file was 0.07 MB smaller;
+the two are effectively tied for reading, and level 9 took three times as long to write.
+
+The eight-core lines assume decoding divides perfectly across cores, which real scans approach when a file has
+enough pages and row groups to share out. Under that assumption, eight cores move the crossover from local-SSD
+speeds to beyond most of them: with enough cores, Zstd is the faster choice almost everywhere this lab's data
+could be stored.
 
 ## Costs and trade-offs
 
@@ -191,6 +287,14 @@ decodes entropy-coded symbols, which costs about the same whatever search found 
 <summary>Why did every codec decompress random bytes faster than text?</summary>
 
 Random data has nothing to compress, so codecs store such blocks raw, and "decompressing" them is a copy.
+</details>
+
+<details>
+<summary>Spark compresses shuffle files with LZ4 but Iceberg tables with Zstd. What difference in how the bytes are used explains it?</summary>
+
+Shuffle files are written once, read once, from local disk, where bandwidth is high and decompression time is the
+cost that remains: LZ4 decodes fastest. Table files are read many times, often from object storage at low
+bandwidth per stream and paid for by the byte: Zstd's better ratio wins on every read.
 </details>
 
 ## Further reading

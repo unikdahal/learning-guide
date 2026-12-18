@@ -1,6 +1,6 @@
 ---
 title: "Arrow IPC and Arrow Flight"
-description: "The IPC stream and file formats, and Flight as RPC for moving record batches between processes."
+description: "Moving Arrow data between processes and machines: the IPC stream and file formats, and Flight's parallel RPC."
 level: I
 status: published
 module: "03"
@@ -9,140 +9,331 @@ sidebar:
   order: 17
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ArrowFlightWireSvgLab from '@components/visuals/representation/ArrowFlightWireSvgLab.astro';
-import ArrowFlightLab from '@components/visuals/representation/ArrowFlightLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="03" slug="arrow-ipc-and-arrow-flight" minutes={13} lab="m03-representation/examples/arrow_ipc.rs" />
+<ArticleMeta module="03" slug="arrow-ipc-and-arrow-flight" minutes={14} lab="m03-representation/examples/ipc_wire.rs" />
 
-An analytical query engine rarely works in isolation. A client submits SQL from Python, a coordinator plans the query in Rust or Java, and worker nodes exchange intermediate partitions over the network. If every hop converts columnar batches into JSON, CSV, or row-oriented JDBC/ODBC result sets, **serialization and deserialization quickly consume more CPU than the query itself**.
-
-Apache Arrow solves cross-process and cross-network exchange with two layered protocols: **Arrow IPC** (the wire/file framing for raw Arrow buffers) and **Arrow Flight** (a gRPC-based RPC layer that streams IPC batches in parallel across multiple endpoints).
+[Arrow](../apache-arrow-the-columnar-in-memory-standard/) fixes how columnar data looks in memory. Sooner or later
+that data has to leave the process: to a file, to another program, to a client across the network. The usual way
+out of a database is a wire protocol like JDBC's or PostgreSQL's, which sends results row by row, so a columnar
+engine has to take its columns apart into rows and the client has to put them back together. Arrow's answer has two
+layers. **Arrow IPC** is a byte format for record batches that is the in-memory layout plus a little framing.
+**Arrow Flight** is a network protocol that sends IPC streams over gRPC, designed so that large results can flow from
+many servers at once.
 
 ## The question
 
-How do Arrow IPC and Arrow Flight move columnar record batches across processes and networks without row-by-row serialization?
+How do Arrow IPC and Flight move record batches between processes and machines, and what do they actually save?
 
-## Anatomy of an Arrow IPC message
+## An IPC stream, byte by byte
 
-Arrow IPC does not invent a new encoding for numbers or strings. It writes the **exact same 8-byte or 64-byte aligned memory buffers** used by in-memory Arrow arrays, preceded by a tiny FlatBuffers metadata header:
+An IPC stream is a sequence of **messages**. Each message is:
 
+```text
+0xFFFFFFFF                     4 bytes: continuation marker
+metadata length                4 bytes, little-endian
+metadata                       a FlatBuffers "Message", padded to 8 bytes
+body                           the arrays' buffers, back to back, each padded
 ```
-[ 4B continuation 0xFFFFFFFF ]
-[ 4B metadata_length (int32) ]
-[ FlatBuffers Message: Schema | DictionaryBatch | RecordBatch ]
-[ padding to 8-byte boundary ]
-[ Body: concatenated raw Arrow buffers (validity, offsets, values), each padded ]
+
+The first message is the **schema**. Each **record batch** message follows, its metadata listing the length and
+null count of every array and the offset and length of every buffer within the body. If a column is
+dictionary-encoded, a **dictionary batch** message carries the dictionary once, before the first record batch that
+uses it, and record batches carry only the keys. A marker followed by a zero length ends the stream.
+
+The lab writes a three-row batch, an `Int64` id and a nullable string name, and walks the bytes:
+
+```text title="cargo run --release -p m03-representation --example ipc_wire"
+== a 3-row batch as an IPC stream: 712 bytes ==
+  byte    0: Schema message, 184 bytes of metadata, 0 bytes of body
+  byte  192: RecordBatch message, 248 bytes of metadata, 256 bytes of body
+  byte  704: end of stream (marker + zero length)
 ```
 
-Because the metadata describes every buffer's `(offset, length)` inside the body, a receiver that reads the message into an aligned memory region can construct Arrow `ArrayData` handles by **pointing directly into the received buffer**—no per-row parsing, no endian conversion on little-endian CPUs, and no field-by-field object allocation.
+The body of the record batch is the arrays' buffers exactly as they sit in memory: the id values, then the name
+column's validity bitmap, offsets and characters. The id column has no validity buffer, because it has no nulls. A
+reader reconstructs each array by pointing at the body at the offsets the metadata gives; there is nothing to parse
+in the data itself.
 
-## IPC Stream vs. IPC File (Feather V2)
+The overhead is in everything else: 712 bytes on the wire for about 44 bytes of actual values. The schema message,
+each batch's metadata, and padding every buffer to a 64-byte boundary are fixed costs per message. For batches of
+thousands of rows they vanish into the data; for tiny batches they dominate, which is one reason engines send
+batches of thousands of rows, not dozens.
 
-Arrow defines two containers over the exact same encapsulated message format:
+### Stream and file
 
-| Format | Magic header / footer | Random access to batch `k`? | Typical use case |
-| --- | --- | --- | --- |
-| **IPC Stream** | None; ends with 8-byte EOS (`0xFFFFFFFF`, `0x00000000`) | No — sequential read only | Pipes, sockets, shared-memory ring buffers, Flight `DoGet` |
-| **IPC File** (`.arrow` / `.feather`) | `ARROW1\0\0` header + FlatBuffers Footer with block offsets + `ARROW1` trailer | Yes — `O(1)` seek via Footer | Local spill files, `mmap` caches, zero-copy disk exchange |
+The same messages come in two containers.
 
-<Aside type="tip" title="Dictionary batches travel once, not per batch">
-When a column is dictionary-encoded, Arrow IPC sends a `DictionaryBatch` message once (or incremental delta batches) keyed by `dict_id`, and subsequent `RecordBatch` messages carry only the compact integer index buffers.
+The **stream format** is the sequence above, read front to back. It suits pipes, sockets and anything produced
+incrementally, and it is what Flight carries.
+
+The **file format**, also known as Feather version 2, wraps the same messages with the magic bytes `ARROW1` at both
+ends and adds a footer listing where every record batch starts. A reader can jump straight to batch k, and can
+memory-map the file and use its buffers in place, the zero-copy read measured in the
+[Arrow article](../apache-arrow-the-columnar-in-memory-standard/) and in
+[what zero-copy really means](../what-zero-copy-really-means/).
+
+Buffers can optionally be compressed, each one separately with LZ4 or Zstd. That makes files and transfers smaller,
+and gives up in-place use: compressed buffers have to be decompressed into new memory.
+
+## Measured: encoding and decoding
+
+The lab writes 10 million rows, an `Int64` and a `Float64` column in batches of 8,192, to an IPC stream in memory,
+uncompressed and with both codecs, reads each back, and does the same through CSV for comparison:
+
+```text title="cargo run --release -p m03-representation --example ipc_wire"
+== 10000000 rows, Int64 + Float64, 160.2 MB in memory ==
+format              MB   encode ms   decode ms
+IPC              160.2       110.3        22.3
+IPC + LZ4         45.6       166.5        81.4
+IPC + Zstd        11.8       230.6       119.9
+CSV              139.5       929.9       414.8
+```
+
+**Uncompressed IPC decodes at memory speed.** 160 MB read back in 22 ms, about 7 GB/s: the reader's only work is
+copying buffers out of the byte stream into fresh, aligned memory and checking the metadata. Nothing is parsed.
+Writing took longer, 110 ms, most likely because the output vector grows by repeated reallocation as batches are
+appended; writing to a file or socket wouldn't pay that.
+
+**CSV is the row-oriented wire protocol in miniature.** It was only 13% smaller than uncompressed IPC, took eight
+times longer to write and nineteen times longer to read: every number turned into digits and back, every row
+reassembled into columns. That conversion work, not the size, is what IPC removes.
+
+**Compression trades decode speed for bytes.** LZ4 made the stream 3.5 times smaller and Zstd 13.6 times, both at
+several times the decode cost. This data, sequential ids and values that repeat every thousand rows, compresses far
+better than most; the trade-off has the same shape on real data, with smaller ratios.
+
+Which is fastest end to end depends on the link, exactly as in the
+[compression article](../general-purpose-compression/). Over 10 Gbit/s, about 1.2 GB/s, the uncompressed stream
+spends some 130 ms on the wire plus 22 ms decoding; Zstd spends about 10 ms on the wire plus 120 ms decoding, and
+wins narrowly. On a faster link, or between processes on one machine, uncompressed wins outright.
+
+## Arrow Flight
+
+Flight is a gRPC service for sending and receiving Arrow streams. Its central idea is to separate *describing* a
+result from *fetching* it:
+
+1. The client calls **`GetFlightInfo`** with a descriptor, a query or a dataset path. The server answers with the
+   result's schema and a list of **endpoints**: each endpoint is an opaque **ticket** plus one or more locations
+   where that part of the result can be fetched.
+2. The client calls **`DoGet`** with each ticket, at the location given, and receives a stream of record batches as
+   IPC messages.
+
+Because each endpoint can point at a different server, a distributed engine can hand the client one ticket per
+worker and let it fetch every part in parallel, directly from the workers that hold the data, instead of funnelling
+the whole result through a coordinator. `DoPut` sends batches the other way, and `DoExchange` does both on one
+stream.
+
+<Aside type="caution" title="What parallel streams do and don't buy">
+Several `DoGet` streams help when the bottleneck is on the servers' side: one worker's CPU or network link, or a
+coordinator that would otherwise relay everything. They don't make the client's own network link faster. A client
+on a 10 Gbit/s link receives at most about 1.2 GB/s however many streams it opens.
 </Aside>
 
-## Arrow Flight: parallel columnar RPC
-
-Standard database wire protocols (PostgreSQL wire protocol, MySQL, JDBC/ODBC) funnel all result rows through a single TCP connection and serialize values row by row. **Arrow Flight** breaks both bottlenecks using a two-phase gRPC flow:
-
-1. **Plan & locate (`GetFlightInfo`)**: the client sends a `FlightDescriptor` (a SQL query or dataset path). The coordinator returns a `FlightInfo` containing the Arrow `Schema` and a list of **`FlightEndpoint`s**—each pairing an opaque `Ticket` with one or more worker host URIs.
-2. **Parallel data streams (`DoGet`)**: the client opens concurrent gRPC streams directly to every worker endpoint, passing each endpoint's `Ticket`. Workers stream `FlightData` messages whose payloads are raw Arrow IPC buffers—bypassing the coordinator entirely.
-
-When gRPC's default protobuf marshaler would otherwise copy large byte fields, Flight implementations override the protobuf payload codec to hand the Arrow body buffer directly to the gRPC transport slice.
-
-## Interactive lab: Row-wire vs. Arrow Flight throughput model
-
-Adjust row count, column count, network link speed, and parallel Flight endpoints to compare serialized row-wire transfer (like JSON/JDBC) against single-stream and multi-endpoint Arrow Flight.
-
-<ArrowFlightLab />
-
-## Why Flight SQL matters
-
-Raw Arrow Flight leaves command semantics up to the application (`Ticket` and `FlightDescriptor` are opaque byte arrays). **Arrow Flight SQL** standardizes the command protobufs on top of Flight—prepared statements, catalog metadata (`CommandGetTables`, `CommandGetCatalogs`), and distributed result tickets—so BI tools and drivers (like ADBC) can speak one high-speed columnar wire protocol to DuckDB, DataFusion, Dremio, or ClickHouse without custom connectors.
-
-## Interactive visual lab: JDBC row-wire vs. Arrow Flight parallel streams
-
-<ArrowFlightWireSvgLab />
-
-## Worked example: transferring 10 million rows over a 10 Gbps link
-
-Consider exporting **10 million rows × 8 columns** (~640 MB of raw Arrow buffers) from a distributed cluster to a Python analytics client over a 10 Gbps network (~1,025 MB/s usable TCP payload):
-
-1. **Classic JDBC / ODBC (single-stream row wire)**:
-   - The server transposes columnar batches into row tuples, encodes each cell into text or binary wire fields, and streams everything over **one TCP connection** (~180 MB/s single-core serialization ceiling): $\frac{640\text{ MB}}{180\text{ MB/s}} \approx 3.55\text{ s}$ of CPU serialization *plus* ~1.6 s on a single stream = **~5.15 seconds**, burning 100% of one core on both server and client!
-2. **Arrow Flight (`GetFlightInfo` -> 8 parallel `DoGet` streams)**:
-   - The coordinator responds to `GetFlightInfo` with 8 partition `Ticket`s pointing directly to the 8 worker nodes holding the data.
-   - The client opens **8 parallel gRPC `DoGet` streams** straight to the workers, receiving raw, 64-byte-aligned Arrow IPC `RecordBatch` buffers with near-zero CPU framing overhead (~0.01 s) and saturating the full 10 Gbps NIC in **~0.64 seconds**—an **8x end-to-end speedup** with zero coordinator bottleneck!
+Flight itself doesn't define what a descriptor or ticket means; each service decides. **Flight SQL** standardizes
+that layer for databases: commands to run a query or a prepared statement, and to list catalogs, schemas and tables,
+all returning Arrow streams. A single client driver can then talk to any Flight SQL server, and
+[ADBC](https://arrow.apache.org/docs/format/ADBC.html) provides such a driver. Dremio and InfluxDB 3 are among the
+systems that serve Flight SQL.
 
 ## In real engines
 
-- **Dremio, Snowflake (ADBC / Arrow result sets), and InfluxDB 3.0**: All three expose **Arrow Flight SQL** so BI tools, DuckDB, Polars, and PyArrow fetch millions of rows at multi-gigabyte-per-second wire speeds without JDBC row transposition.
-- **Apache DataFusion Ballista**: Uses Arrow Flight as its native inter-executor **distributed shuffle transport**, streaming Arrow IPC partition streams between Rust executors over gRPC.
-- **DataFusion & DuckDB spill files**: Both use **Arrow IPC Stream / File** (optionally LZ4-compressed) when spilling memory-exceeded sort runs and hash partitions to NVMe SSD—because Arrow IPC writes memory buffers directly to disk with zero schema translation.
+**Shuffle in a distributed engine.** Ballista, the distributed scheduler built on DataFusion, moves shuffle data
+between executors as Arrow IPC over Flight: an executor that needs a partition calls `DoGet` on the executor that
+wrote it.
+
+**Spill files.** When DataFusion's sorts and aggregations run out of memory, they write the batches they hold to
+local disk as Arrow IPC files and read them back later. The format fits because nothing has to be converted on
+either side, and these files never leave the machine, so compatibility with other readers doesn't matter.
+
+**Python and the JVM.** PySpark sends data to and from Python workers as Arrow IPC streams for pandas UDFs and
+`toPandas`, replacing per-row pickling. pandas, Polars and DuckDB can all read and write the IPC file format.
 
 ## Costs and trade-offs
 
-| Dimension | Arrow IPC Stream / Flight | Parquet | JDBC / JSON Wire |
-| --- | --- | --- | --- |
-| **Serialization CPU** | Near-zero (raw memory buffers) | High (encoding + Zstd/Snappy) | Very high (row-by-row parsing) |
-| **Byte size on wire/disk** | Large (uncompressed or LZ4/Zstd block) | **Smallest** (3x–10x smaller via RLE/dict/delta) | Very large (text/row overhead) |
-| **Parallelism** | Native multi-endpoint `DoGet` tickets | Parallel HTTP range GETs | Single coordinator cursor |
-| **Best use case** | RPC result export, distributed shuffle, NVMe spill | Long-term object-store persistence | Tiny OLTP point queries (`< 1,000` rows) |
+**IPC trades size for CPU.** Uncompressed, it is about as large as the data in memory, larger than CSV for small
+numbers and much larger than Parquet. In exchange, writing and reading it costs almost nothing. It suits data in
+motion and short-lived files; [Parquet](../anatomy-of-an-apache-parquet-file/) suits data at rest.
 
-## In Rust: zero-copy Arrow IPC framing (`arrow-ipc`)
+**Compression moves the balance.** With LZ4 or Zstd, IPC gets smaller and stops being free to decode. Over a slow
+network that is usually worth it; on a fast local link or disk it often isn't.
 
-```rust
+**Small batches are expensive.** Every message pays for metadata and padding, so a stream of tiny batches spends a
+large share of its bytes and time on framing.
+
+**Flight is a protocol, not a database.** It moves batches efficiently. Authentication, what queries mean, and
+whether the data on the other end is consistent are up to the service built on it.
+
+## In Rust
+
+The program that produced both measurements above:
+
+```rust title="ipc_wire.rs"
+use std::io::Cursor;
+use std::sync::Arc;
+use std::time::Instant;
+
+use arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
+use arrow::csv;
+use arrow::ipc::reader::StreamReader;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow::ipc::{CompressionType, root_as_message};
 use arrow::record_batch::RecordBatch;
-use arrow_ipc::writer::StreamWriter;
 
-/// Serialize an Arrow `RecordBatch` into an IPC stream buffer ready for Flight or NVMe spill.
-pub fn encode_ipc_stream(batch: &RecordBatch) -> arrow::error::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut writer = StreamWriter::try_new(&mut buf, &batch.schema())?;
-    writer.write(batch)?;
-    writer.finish()?;
-    Ok(buf)
+/// Writes batches as an Arrow IPC stream, optionally compressing each buffer.
+fn ipc_bytes(batches: &[RecordBatch], codec: Option<CompressionType>) -> Vec<u8> {
+    let options = IpcWriteOptions::default()
+        .try_with_compression(codec)
+        .unwrap();
+    let mut out = Vec::new();
+    let mut w =
+        StreamWriter::try_new_with_options(&mut out, &batches[0].schema(), options).unwrap();
+    for b in batches {
+        w.write(b).unwrap();
+    }
+    w.finish().unwrap();
+    drop(w);
+    out
+}
+
+/// Walks an IPC stream message by message: continuation marker, metadata length, then body.
+fn dissect(bytes: &[u8]) {
+    let mut pos = 0;
+    loop {
+        let marker = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        let meta_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        assert_eq!(marker, 0xFFFF_FFFF);
+        if meta_len == 0 {
+            println!("  byte {pos:>4}: end of stream (marker + zero length)");
+            break;
+        }
+        let msg = root_as_message(&bytes[pos + 8..pos + 8 + meta_len]).unwrap();
+        let body = msg.bodyLength() as usize;
+        println!(
+            "  byte {pos:>4}: {:?} message, {meta_len} bytes of metadata, {body} bytes of body",
+            msg.header_type()
+        );
+        pos += 8 + meta_len + body;
+    }
+}
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
+fn main() {
+    // Part 1: one small batch, taken apart.
+    let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+    let names: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("bc"), None]));
+    let small = RecordBatch::try_from_iter([("id", ids), ("name", names)]).unwrap();
+    let bytes = ipc_bytes(std::slice::from_ref(&small), None);
+    println!(
+        "== a 3-row batch as an IPC stream: {} bytes ==",
+        bytes.len()
+    );
+    dissect(&bytes);
+
+    // Part 2: 10 million rows in batches of 8,192, encoded and decoded in memory.
+    let n = 10_000_000i64;
+    let batches: Vec<RecordBatch> = (0..n)
+        .step_by(8192)
+        .map(|start| {
+            let end = (start + 8192).min(n);
+            let id: ArrayRef = Arc::new(Int64Array::from_iter_values(start..end));
+            let v: ArrayRef = Arc::new(Float64Array::from_iter_values(
+                (start..end).map(|i| (i % 1000) as f64 * 0.25),
+            ));
+            RecordBatch::try_from_iter([("id", id), ("value", v)]).unwrap()
+        })
+        .collect();
+    let raw: usize = batches.iter().map(|b| b.get_array_memory_size()).sum();
+    println!(
+        "\n== {n} rows, Int64 + Float64, {:.1} MB in memory ==",
+        raw as f64 / 1e6
+    );
+    println!(
+        "{:<12} {:>9} {:>11} {:>11}",
+        "format", "MB", "encode ms", "decode ms"
+    );
+
+    for (name, codec) in [
+        ("IPC", None),
+        ("IPC + LZ4", Some(CompressionType::LZ4_FRAME)),
+        ("IPC + Zstd", Some(CompressionType::ZSTD)),
+    ] {
+        let t = Instant::now();
+        let bytes = ipc_bytes(&batches, codec);
+        let enc = ms(t);
+        let t = Instant::now();
+        let rows: usize = StreamReader::try_new(Cursor::new(&bytes), None)
+            .unwrap()
+            .map(|b| b.unwrap().num_rows())
+            .sum();
+        let dec = ms(t);
+        assert_eq!(rows as i64, n);
+        println!(
+            "{name:<12} {:>9.1} {enc:>11.1} {dec:>11.1}",
+            bytes.len() as f64 / 1e6
+        );
+    }
+
+    let t = Instant::now();
+    let mut text = Vec::new();
+    {
+        let mut w = csv::Writer::new(&mut text);
+        for b in &batches {
+            w.write(b).unwrap();
+        }
+    }
+    let enc = ms(t);
+    let t = Instant::now();
+    let reader = csv::ReaderBuilder::new(batches[0].schema())
+        .with_header(true)
+        .build(Cursor::new(&text))
+        .unwrap();
+    let rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+    let dec = ms(t);
+    assert_eq!(rows as i64, n);
+    println!(
+        "{:<12} {:>9.1} {enc:>11.1} {dec:>11.1}",
+        "CSV",
+        text.len() as f64 / 1e6
+    );
 }
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why can a receiver reconstruct an Arrow <code>RecordBatch</code> from an IPC message without iterating over rows?</summary>
-Because the IPC body holds the exact contiguous Arrow memory buffers (validity bitmaps, offset arrays, value buffers) aligned to 8-byte boundaries, and the FlatBuffers header records each buffer's byte offset and length. The receiver simply slices the received memory buffer into array descriptors.
+<summary>Why can a reader build Arrow arrays from an IPC record batch without parsing values?</summary>
+
+The body holds the arrays' buffers in exactly Arrow's in-memory layout, and the metadata says where each buffer
+starts and how long it is. The reader points its arrays at those bytes; it never looks at individual values.
 </details>
 
 <details>
-<summary>2. What is the structural difference between an Arrow IPC Stream and an Arrow IPC File?</summary>
-Both contain the same sequence of encapsulated FlatBuffers + body messages, but the IPC File wraps them with <code>ARROW1</code> magic bytes and appends a Footer listing the byte offset and length of every <code>RecordBatch</code> block, enabling <code>O(1)</code> random access and <code>mmap</code> slicing.
+<summary>The lab's three-row batch took 712 bytes. Where did they go, and why doesn't that matter for real workloads?</summary>
+
+To the schema message, the record batch's metadata, and padding each small buffer to 64 bytes. These costs are
+fixed per message, so for batches of thousands of rows they are a tiny fraction of the bytes.
 </details>
 
 <details>
-<summary>3. How does Arrow Flight avoid turning the query coordinator into a data bottleneck?</summary>
-<code>GetFlightInfo</code> returns a list of <code>FlightEndpoint</code>s pointing directly to the worker nodes holding each partition. The client issues parallel <code>DoGet</code> RPCs straight to those workers, so result bytes never traverse the coordinator.
+<summary>What does the IPC file format add to the stream format, and what does that enable?</summary>
+
+`ARROW1` magic bytes and a footer listing where each record batch starts. A reader can jump to any batch, and can
+memory-map the file and use its buffers in place.
 </details>
 
 <details>
-<summary>4. When does Arrow IPC still incur a CPU cost even though it avoids row serialization?</summary>
-Network/socket I/O still copies bytes from kernel socket buffers into user space (unless RDMA/UCX is used), and optional LZ4 or ZSTD body compression trades CPU cycles for lower network bandwidth. Misaligned buffers also force a realignment copy before SIMD execution.
-</details>
+<summary>A client fetches a result from 8 Flight endpoints in parallel. When is that faster than one stream, and when not?</summary>
 
-<details>
-<summary>5. Why does Arrow IPC use <code>0xFFFFFFFF</code> as a continuation token before each message length?</summary>
-The 4-byte continuation token (`0xFFFFFFFF`) disambiguates the current IPC format (Arrow 0.15+) from the legacy 4-byte-length-only format, allows stream framing alignment to 8 bytes, and pairs with length `0` to mark clean End-of-Stream (EOS).
+Faster when one server, its CPU or its link, or a relaying coordinator was the bottleneck. Not faster when the
+client's own network link is already full: parallel streams share it.
 </details>
 
 ## Further reading
 
-- Apache Arrow Specification, *Arrow Columnar Format — Serialization and Interprocess Communication (IPC)* — exact FlatBuffers schemas (`Message.fbs`, `Schema.fbs`) and alignment rules.
-- Apache Arrow Documentation, *Arrow Flight RPC & Flight SQL* — gRPC service definition (`Flight.proto`) and parallel endpoint architecture.
-- Apache Arrow ADBC Specification — database connectivity API built around Arrow C Data Interface and Flight SQL.
+- Apache Arrow, [Arrow Columnar Format: serialization and IPC](https://arrow.apache.org/docs/format/Columnar.html#serialization-and-interprocess-communication-ipc).
+- Apache Arrow, [Arrow Flight RPC](https://arrow.apache.org/docs/format/Flight.html) and
+  [Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html).
