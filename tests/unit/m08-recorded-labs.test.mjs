@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { layoutProbe, layoutDataFusion, layoutDuckdb } from '../../src/components/visuals/joins/cache-layout-data.mjs';
 import { hashSpread, hashSpeed, hashJoinEffect, hashMulti } from '../../src/components/visuals/joins/hash-functions-data.mjs';
 import { tableTrace, tableLoad, tableHashbrown } from '../../src/components/visuals/joins/hash-tables-data.mjs';
 import {
@@ -294,4 +295,19 @@ test('hash functions: speed, the join, and two-column keys', () => {
   assert.equal(m['(a, a)'].xor, 1);
   assert.ok(m['(a, b) and (b, a)'].xor <= 32768);
   for (const x of hashMulti) assert.equal(x.datafusion, 65536);
+});
+
+test('cache layout: probe cost rises with table size, least for the one-line layout', () => {
+  const first = layoutProbe[0];
+  const last = layoutProbe.at(-1);
+  assert.equal(first.n, 1024);
+  assert.equal(last.n, 16_777_216);
+  for (const k of ['columnarNs', 'rowNs', 'inlineNs']) assert.ok(last[k] > 3 * first[k], k);
+  // Small tables: within 2x of each other. Large tables: ordered by cache lines per probe.
+  assert.ok(Math.max(first.columnarNs, first.rowNs, first.inlineNs) < 2 * Math.min(first.columnarNs, first.rowNs, first.inlineNs));
+  assert.ok(last.columnarNs > last.rowNs && last.rowNs > last.inlineNs);
+  assert.ok(last.columnarNs > 2 * last.inlineNs);
+  assert.equal(last.columnarBytes, 24 * 16_777_216);
+  assert.ok(layoutDataFusion.at(-1).ns > 5 * layoutDataFusion[0].ns);
+  assert.ok(layoutDuckdb.at(-1).ns > 5 * layoutDuckdb[0].ns);
 });
