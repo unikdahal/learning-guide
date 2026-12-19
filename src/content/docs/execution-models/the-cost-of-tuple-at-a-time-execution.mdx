@@ -9,127 +9,263 @@ sidebar:
   order: 3
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import TupleCostLab from '@components/visuals/execution/TupleCostLab.astro';
+import TupleCostBars from '@components/visuals/execution/TupleCostBars.astro';
 import { Aside } from '@astrojs/starlight/components';
-import ExecModelCycleSvgLab from '@components/visuals/execution/ExecModelCycleSvgLab.astro';
 
-<ArticleMeta module="05" slug="the-cost-of-tuple-at-a-time-execution" minutes={12} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="the-cost-of-tuple-at-a-time-execution" minutes={15} lab="m05-execution/examples/tuple_cost.rs" />
 
-The Volcano iterator model (`open()` / `next()` / `close()`) is one of the cleanest software abstractions ever invented. Every operator pulls one tuple at a time from its child, making operator composition, streaming pipelines, and `LIMIT` short-circuiting effortless.
-
-Yet on modern CPUs scanning in-memory or NVMe columnar data, **Volcano spends roughly 80–90% of its CPU cycles on plumbing rather than useful query work**.
+The [iterator model](../the-iterator-volcano-model/) needed 17 calls to `next` to produce 4 rows. On six rows that is
+nothing. On ten million rows, the cost of the machinery can be larger than the cost of the work. This article
+measures how much larger, and where it comes from. One query, a filter and a sum over 10,000,000 rows, runs in seven
+hand-built implementations, each removing one source of overhead from the textbook engine, and then in PostgreSQL,
+DuckDB and DataFusion. The textbook engine spends about 36 ns per row. A plain loop does the same work in about 1 ns.
 
 ## The question
 
-Where exactly do the CPU cycles disappear in tuple-at-a-time execution, and why can't a modern superscalar CPU hide that overhead?
+When an engine processes one row per call, what does each row cost beyond the work the query asked for, and which
+part of that overhead matters most?
 
-## Four concrete costs paid on every single tuple
+## Where per-row overhead comes from
 
-1. **Indirect virtual calls (`vtable` dispatch)**: in a 5-operator pipeline (`Scan → Filter → Project → HashProbe → Agg`), processing 1,000,000 rows requires **5,000,000 virtual `next()` calls**. Each call pushes/pops stack frames, prevents the compiler from inlining across operator boundaries, and forces indirect branch prediction.
-2. **Expression-tree interpretation per row**: inside `Filter::next()` and `Project::next()`, evaluating `(a * b) > 100` walks a recursive expression AST once per tuple—adding another 5–10 indirect calls *per row*.
-3. **Instruction-cache (`I-cache`) and branch-predictor thrashing**: jumping between `Scan`, `Filter`, `Project`, `HashJoin`, and `Aggregate` for every single row keeps dozens of operator code paths hot simultaneously instead of running one tight loop over a contiguous array.
-4. **Zero SIMD vectorization & poor hardware prefetching**: a modern x86 AVX2/AVX-512 or ARM NEON core can compare 8–16 integers in a single clock cycle, but `next()` hands the CPU **one scalar tuple at a time**—making auto-vectorization impossible and exposing data-dependent branch mispredictions (`if row.amount > 50`).
+In a tuple-at-a-time engine, each operator handles each row separately. The work the query asks for is tiny: for
+`sum(amount * 2) WHERE amount > 20`, one comparison, one multiplication and one addition. Around it, a general-purpose
+engine adds:
 
-| Metric (1M rows, 5 operators) | Tuple-at-a-time (Volcano) | Vectorized (batch = 2,048) |
+- **Calls through pointers.** Each operator calls its child's `next` without knowing what the child is, through a
+  function pointer or virtual method. The compiler can't inline such a call, so it can't optimize across operators:
+  every row crosses every operator boundary as a real call, passing its row through memory.
+- **Interpretation.** The engine doesn't know the query when it is compiled, so expressions such as `amount > 20`
+  are data structures, trees of nodes, walked for every row. Each node checks the types of its inputs and dispatches
+  on them.
+- **Building rows.** Each operator receives a row and often produces a new one. If rows are general structures,
+  such as a vector of tagged values, building them means allocating memory and copying values.
+- **Touching data the query doesn't need.** If rows are stored whole, reading one column means bringing every
+  column of the row through the cache.
+
+None of these is the query's work. All of them are paid per operator, per row. In 2005, the MonetDB/X100 paper
+profiled MySQL running TPC-H query 1 and found the arithmetic that answered the query took about 10% of the time; the
+rest went to hash table work and to navigating and copying records. It measured about 49 CPU cycles for one addition
+called through MySQL's expression interface.
+
+## Worked example: removing overhead one step at a time
+
+`tuple_cost.rs` stores 10,000,000 orders as three columns in memory and computes
+`SELECT sum(amount * 2) FROM orders WHERE amount > 20`, single-threaded. 80% of the rows pass the filter, and every
+implementation must produce the same answer, 968,000,000, or the program stops. Each implementation changes one thing
+from the one before.
+
+<TupleCostBars />
+
+The machine is a 2-core virtual machine whose speed varies with other tenants' load, so each figure is the median of
+4 runs, each itself the median of 7 repetitions; the brackets show the range across runs. Small values vary the most
+in relative terms. The virtual machine also doesn't expose hardware performance counters, so the program measures
+time only; the explanations below reason from what each step removed.
+
+| Implementation | ns per row | What changed |
 | --- | --- | --- |
-| Operator `next()` calls | **5,000,000** | **2,445** (~2,045× fewer) |
-| Inner loop structure | 1 tuple per call, opaque across boundary | Tight `for i in 0..2048` over contiguous slices |
-| Auto-vectorization (SIMD) | Impossible across `next()` | Compiler emits AVX2 / NEON automatically |
-| CPU cycles spent on useful work | ~10–15% (Boncz et al., CIDR 2005) | ~70–85% |
+| Textbook iterator | 36.4 | heap-allocated rows, interpreted expressions, virtual calls |
+| No allocation per row | 14.8 | rows become fixed-size arrays on the stack |
+| Compiled expressions | 8.9 | each expression becomes one closure, chosen before the run |
+| Static dispatch | 1.6 | operators know their child's type; the compiler can inline |
+| Hand-written loop | 1.1 | no operators at all, just a loop over one column |
 
-## Interactive lab: Tuple-at-a-time virtual call & cycle overhead calculator
+**Allocation was the largest single cost in the textbook engine.** Making a new vector of tagged values for every
+row, then cloning values out of it to evaluate expressions, took about 22 of the 36 ns. Real engines avoid this with
+pre-allocated row buffers that are reused, or by passing pointers into pages instead of copies.
 
-Adjust operator depth and vector batch size on 1,000,000 rows to compare total `next()` virtual dispatches and per-row cycle overhead between Volcano and vectorized execution.
+**Interpreting expressions cost about 6 ns per row.** Walking `Gt(Column(2), Literal(20))` means several calls and
+matches per row for a comparison the processor does in one instruction. Replacing each tree with a closure, decided
+once before the run, removed that walk.
 
-<TupleCostLab />
+**Calls through pointers cost the most of what remained: 8.9 ns down to 1.6.** The operators in these two versions do
+exactly the same things. The only difference is that with static dispatch, each operator's child type is known when
+the program is compiled, so the compiler can inline `next` into its parent and turn the whole pipeline into a single
+loop. A call through a pointer isn't expensive because of the call instruction itself; it is expensive because it is a
+wall the optimizer can't see through. Every row has to cross it as a complete row, in memory, three times.
 
-<Aside type="note" title="Why Volcano was still brilliant in 1990">
-When Goetz Graefe published Volcano in 1990, spinning hard disks delivered ~5 MB/s and random I/O took 10 milliseconds. Spending 100 CPU cycles per tuple was completely invisible behind disk latency. Once data moved into RAM and 7 GB/s NVMe SSDs, CPU interpretation became the bottleneck—sparking both vectorization (MonetDB/X100 → DuckDB/Velox) and query compilation (HyPer).
-</Aside>
+**What's left is the work.** Static dispatch was within 0.5 ns per row of the hand-written loop. Its iterator
+structure had been compiled away. That is the same observation that led to query compilation, the subject of
+[a later article](../query-compilation-with-produce-consume/): if the engine generates code for each query, the
+compiler can do this for any plan.
 
-## Worked example
+## Wide rows: paying for columns you don't use
 
-Consider a simple 4-operator analytical pipeline (`Scan -> Filter -> Project -> HashAgg`) running over **100M rows** at 30% filter selectivity on a 3.0 GHz CPU:
+The second group runs the hand-written loop over the same table stored **row by row**: 16 columns of 8 bytes, 128
+bytes per row, as a row-oriented engine stores them. The query still reads one column.
 
-- **Volcano tuple-at-a-time**: Each input row triggers virtual `next()` calls down the tree. Across 4 operators, ~160M virtual calls execute (~10–15 cycles per indirect call + tuple slot marshaling) plus branch mispredictions on the filter predicate. Total cost is roughly **45–65 cycles/tuple**, or **1.5–2.2 seconds** on one core—even though the useful arithmetic (`amount * 1.1` and `sum += v`) takes under 4 cycles/tuple. Over **85%** of CPU instructions are interpreter overhead!
-- **Vectorized batch (2,048 rows)**: The same 100M rows require only `100,000,000 / 2,048 = 48,828` virtual `next_batch()` calls per operator (~195K total calls instead of 160M—an **820x** reduction). Tight inner loops auto-vectorize with AVX2/NEON and drop per-tuple cost to **4–7 cycles/tuple** (~0.18 seconds, an **~10x** speedup).
+| Layout | Bytes the loop brings through the cache | ns per row |
+| --- | --- | --- |
+| One column of 8-byte values | 80 MB | 1.1 |
+| 16-column rows, 128 bytes each | 1,280 MB | 10.2 |
+| 16-column rows, through a two-operator iterator | 1,280 MB | 12.2 |
 
-<ExecModelCycleSvgLab />
+The computation is identical; the loop over wide rows is about 10 times slower because it moves 16 times as many bytes.
+At 10.2 ns per 128-byte row it reads about 12.5 GB/s, which is memory bandwidth, not arithmetic: the processor waits
+for data. Adding an iterator on top costs little more here, because the memory traffic already dominates. This is
+the cache argument from [Module 02](../../hardware/) and the column-store argument from
+[Module 03](../../data-representation/), seen from the execution side: a tuple-at-a-time engine over row storage
+pays for every column of every row it touches.
+
+## Real engines, same query, one thread
+
+The same 10,000,000 rows and the same query, each engine on one thread, data already in memory:
+
+| Engine | Execution model | ns per row |
+| --- | --- | --- |
+| PostgreSQL 16, JIT off | tuple at a time, interpreted expressions | 58.1 |
+| PostgreSQL 16, JIT on | tuple at a time, compiled expressions | 48.7 |
+| DataFusion 56 | vectorized, 8,192-row batches | 3.0 |
+| DuckDB 2.0.1 | vectorized | 2.4 |
+
+The two vectorized engines are 19 to 24 times faster per row than PostgreSQL. Not all of the gap is the execution
+model: for every row PostgreSQL also locates it in an 8 kB heap page through its buffer cache, checks whether the row
+is visible to the transaction, and unpacks ("deforms") it from its on-disk format. DataFusion and DuckDB here read
+in-memory columns. But the order of magnitude matches the experiment above.
+
+PostgreSQL's JIT is instructive. It compiles expression evaluation and tuple deforming with LLVM, and it saved about
+16%. That is roughly the share interpretation had in the lab program, and for the same reason: the JIT removes the
+expression interpreter, but not the iterator calls between operators, the per-row visibility checks or the page
+handling. Compiling expressions alone doesn't change the model.
+
+The vectorized engines take the other route. They keep calls through pointers and an interpreter, but each call
+processes a batch of thousands of values with a tight loop, so the overhead is paid once per batch instead of once per
+row. DataFusion's 3.0 ns per row includes its planner, its operators and building Arrow arrays; it is within a factor of
+3 of the hand-written loop. The [vectorized execution](../vectorized-execution/) article explains how.
 
 ## In real engines
 
-- **PostgreSQL** historically used a textbook Volcano tuple-at-a-time executor (`ExecProcNode`), where profiling TPC-H Q1 showed more than 50% of cycles spent in `ExecEvalExpr`, `slot_getattr`, and virtual dispatch. PostgreSQL 10+ mitigated part of this by compiling expression trees into flat bytecode (`ExecInterpExpr`) and adding optional LLVM JIT compilation (`jit = on`), while keeping tuple-at-a-time operator boundaries.
-- **MonetDB/X100 (Vectorwise)** famously demonstrated in its CIDR 2005 paper that MySQL and PostgreSQL achieved an IPC (instructions per cycle) of only **0.7–1.1** on TPC-H Q1 while spending ~90% of instructions in Volcano overhead, whereas X100 hit **2.0+ IPC** and **10x–40x** higher throughput.
-- **MySQL / InnoDB** and **SQLite** retain tuple-at-a-time (or bytecode VM) execution because OLTP point lookups touch 1–50 rows where 100 nanoseconds of interpreter overhead is invisible behind a 50-microsecond B-tree page read or network round-trip.
+**PostgreSQL** is the classic tuple-at-a-time engine, and its developers have addressed the overhead from inside the
+model: expressions are compiled into a flat list of steps that a tight interpreter loop runs, instead of a tree walked
+recursively, and since version 11 those steps, and tuple deforming, can be compiled to machine code with LLVM. The
+planner only uses JIT for queries whose estimated cost is high, because compiling takes milliseconds.
+
+**MySQL** in the MonetDB/X100 study spent about 90% of its time outside the arithmetic for TPC-H query 1, with an
+instructions-per-cycle rate of about 0.7: the processor spent most cycles waiting, not computing.
+
+**Spark** introduced whole-stage code generation in version 2.0 to remove exactly the per-row virtual calls measured
+here, by generating one Java function for a chain of operators; the operators marked `*(n)` in its plans are fused
+that way.
+
+**DuckDB, DataFusion, Velox and ClickHouse** are vectorized: per-row overhead is amortized over batches, and each
+operator's inner loop is over a plain array that the compiler can optimize, sometimes with SIMD instructions.
 
 ## Costs and trade-offs
 
-| Metric | Tuple-at-a-time (Volcano) | Vectorized / Compiled |
-| :--- | :--- | :--- |
-| **Virtual calls per 100M rows (4 ops)** | ~160M–400M indirect calls | ~200K calls (vectorized) or 1 call (compiled) |
-| **CPU IPC & I-cache behavior** | Low IPC (0.7–1.2); high I-cache & BTB pressure | High IPC (2.0–3.5); tight loops fit in µop cache |
-| **First-row latency (`LIMIT 1`)** | Optimal—produces row 1 after touching 1 row | Processes 1 batch (e.g., 1K–2K rows) or pays JIT compile time |
-| **Implementation complexity** | Very low; every operator is a 30-line `next()` loop | High; requires SIMD kernels, selection vectors, or LLVM codegen |
+**Per-row overhead matters when rows are many and work per row is small.** An analytical scan over millions of rows,
+with a cheap predicate, is the worst case: overhead dominates. A transaction that reads three rows through an index
+is the opposite: the overhead is microseconds and the iterator model's simplicity wins.
+
+**The biggest cost is lost optimization, not the call.** The step from 8.9 to 1.6 ns didn't remove any work from the
+operators; it let the compiler see through them. Any design that lets a compiler see the whole loop (generated code,
+or a vectorized loop inside one operator) recovers most of that.
+
+**Allocation and copying are often cheaper to remove than the model.** Many engines keep tuple-at-a-time execution
+but avoid allocating per row, pass pointers instead of copies, and compile expressions. Those steps took the lab engine
+from 36 to 9 ns per row without changing its structure.
+
+**Row layout multiplies everything.** Even a perfect loop over wide rows was ten times slower than over a column.
+For analytical queries, the storage layout sets a floor that no execution model can get under.
+
+<Aside type="caution" title="Measuring this yourself">
+Microbenchmarks like these are easy to get wrong: the compiler can remove work whose result is unused, and a fast
+loop can be too short to time reliably. The lab program checks every result against the expected answer, passes data
+and results through `black_box` so the compiler can't precompute them, uses 10 million rows so each run takes
+milliseconds, and repeats each run. Even so, expect your numbers to differ: compare the ratios, not the nanoseconds.
+</Aside>
 
 ## In Rust
 
-Comparing a `dyn Iterator` Volcano pipeline against a tight slice loop highlights how dynamic dispatch blocks LLVM auto-vectorization and inlining:
+The textbook engine's expression evaluator, and the statically dispatched filter that replaces the whole stack of
+overheads, from `tuple_cost.rs`:
 
-```rust
-// Volcano-style dynamic dispatch: indirect call per row
-pub trait TupleOp {
-    fn next_row(&mut self) -> Option<f64>;
-}
-
-pub fn sum_volcano(op: &mut dyn TupleOp) -> f64 {
-    let mut acc = 0.0;
-    while let Some(v) = op.next_row() {
-        acc += v;
+```rust title="tuple_cost.rs (excerpt)"
+// Textbook: expressions are trees of tagged values, evaluated per row.
+fn eval(e: &Expr, row: &HeapRow) -> Value {
+    match e {
+        Expr::Column(i) => row[*i].clone(),
+        Expr::Literal(v) => v.clone(),
+        Expr::Gt(a, b) => match (eval(a, row), eval(b, row)) {
+            (Value::Int(x), Value::Int(y)) => Value::Bool(x > y),
+            _ => panic!("type error"),
+        },
+        // ...
     }
-    acc
 }
 
-// Batch loop: zero indirect calls inside the loop, LLVM emits SIMD faddpd
-pub fn sum_filtered_batch(vals: &[f64], flags: &[u8], threshold: f64) -> f64 {
-    let mut acc = 0.0;
-    for (&v, &f) in vals.iter().zip(flags.iter()) {
-        if f != 0 && v > threshold {
-            acc += v;
+// Static dispatch: the child's type C and the predicate's type P are known at compile time.
+struct SFilter<C, P> { child: C, pred: P }
+
+impl<C: RowOp, P: Fn(&Row) -> bool> RowOp for SFilter<C, P> {
+    #[inline]
+    fn next(&mut self) -> Option<Row> {
+        while let Some(row) = self.child.next() {
+            if (self.pred)(&row) { return Some(row); }
         }
+        None
     }
-    acc
 }
+
+let filter = SFilter { child: Scan { c, pos: 0 }, pred: |r: &Row| r[2] > 20 };
+let mut project = SProject { child: filter, expr: |r: &Row| r[2] * 2 };
+```
+
+The `Box<dyn RowOp>` versions are the same code with the types erased; that one change accounts for the largest step
+in the table.
+
+```sh
+cargo run --release -p m05-execution --example tuple_cost
+python3 crates/m05-execution/python/tuple_cost_engines.py /tmp/tuple_cost.txt   # PostgreSQL and DuckDB
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. How many <code>next()</code> calls does a 6-operator Volcano pipeline make to scan 1,000,000 rows (assuming 100% pass)? </summary>
-At least <code>6,000,006</code> calls (1,000,000 rows plus 1 EOF <code>None</code> per operator). Every single tuple pays the full call-chain overhead.
+<summary>The static-dispatch version and the virtual-call version run the same operator code. Why is one more than
+five times faster?</summary>
+
+With static dispatch the compiler knows every child's type, so it can inline each `next` into its parent and
+optimize the result as one loop. Through a pointer, each operator boundary is a real call the optimizer can't see
+past, and each row is passed through memory at every boundary.
 </details>
 
 <details>
-<summary>2. Why can't LLVM or rustc auto-vectorize a Volcano <code>Filter::next()</code> loop with SIMD instructions?</summary>
-Because <code>next()</code> processes one tuple per virtual method call across opaque trait/vtable boundaries. The compiler never sees a contiguous loop over multiple adjacent array elements.
+<summary>PostgreSQL's JIT compiles expressions to machine code, yet only saved about 16%. Why not more?</summary>
+
+It removes the expression interpreter, which is only part of the per-row cost. The executor still calls each node
+per tuple, checks each tuple's visibility and reads it from a heap page. In the lab program, interpretation was also
+only a fraction of the total.
 </details>
 
 <details>
-<summary>3. In Boncz et al.'s classic MonetDB/X100 measurements (CIDR 2005), roughly what fraction of instructions in tuple-at-a-time MySQL/PostgreSQL went to actual query computation vs. tuple-handling overhead?</summary>
-Only ~10% went to actual arithmetic/predicate computation; ~90% went to iterator dispatch, tuple slot decoding, null/type switching, and expression interpretation.
+<summary>The hand-written loop over 128-byte rows does the same arithmetic as the loop over one column. Why is it
+about ten times slower?</summary>
+
+It moves sixteen times as many bytes through the cache and from memory, 1.28 GB instead of 80 MB. At that point
+the loop is limited by memory bandwidth, not by computation.
 </details>
 
 <details>
-<summary>4. Why did tuple-at-a-time overhead matter far less in 1990s disk-bound databases than in modern OLAP engines?</summary>
-When queries were bottlenecked by millisecond-latency spinning disks, a few dozen nanoseconds of per-tuple CPU overhead was hidden completely by I/O wait time.
+<summary>Vectorized engines also call operators through pointers and interpret expressions. Why are they fast
+anyway?</summary>
+
+They pay those costs once per batch of thousands of rows instead of once per row, and each operator's inner loop
+is a plain loop over an array that the compiler can optimize. The overhead is amortized rather than removed.
 </details>
 
 <details>
-<summary>5. What is the one scenario where tuple-at-a-time Volcano is still completely fine?</summary>
-Point OLTP lookups (fetching 1–10 rows by primary key via a B-tree index), where network round-trip, locking, and WAL logging dominate and per-tuple dispatch cost is negligible.
+<summary>When is tuple-at-a-time execution the right choice despite all this?</summary>
+
+When queries touch few rows, as in transactional workloads and index lookups. The overhead per row is then
+negligible in absolute terms, and the model's simplicity and its ability to stop early, for a `LIMIT` or an
+`EXISTS`, matter more.
 </details>
 
 ## Further reading
 
-- Peter Boncz, Marcin Zukowski, Niels Nes, *MonetDB/X100: Hyper-Pipelining Query Execution* (CIDR 2005) — the landmark paper measuring tuple-at-a-time IPC and instruction breakdown.
-- Goetz Graefe, *Volcano — An Extensible and Parallel Query Evaluation System* (IEEE TKDE, 1994).
-- `lab/crates/m05-execution/src/lib.rs` — executable Volcano iterator with exact `calls` instrumentation.
+- Peter Boncz, Marcin Zukowski, Niels Nes,
+  ["MonetDB/X100: Hyper-Pipelining Query Execution"](https://www.cidrdb.org/cidr2005/papers/P19.pdf), CIDR 2005:
+  section 3 profiles MySQL on TPC-H query 1.
+- PostgreSQL, [Just-in-Time Compilation (JIT)](https://www.postgresql.org/docs/current/jit.html): what is compiled,
+  and when the planner decides to.
+- Anastassia Ailamaki, David DeWitt, Mark Hill, David Wood, "DBMSs on a Modern Processor: Where Does Time Go?",
+  VLDB 1999: the study that first showed how much of a database's time is spent stalled.

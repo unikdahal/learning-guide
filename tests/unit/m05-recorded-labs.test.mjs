@@ -100,3 +100,19 @@ test('PostgreSQL recordings: LIMIT stops the scan, sort and aggregate do not', (
   assert.equal(agg.scanRows, 2000000);
   assert.ok(lim.ms < 1 && agg.ms > 100 * lim.ms);
 });
+
+import { tupleCostBars } from '../../src/components/visuals/execution/tuple-cost-data.mjs';
+
+test('tuple cost: each step removes overhead, and the vectorized engines beat PostgreSQL', () => {
+  const by = Object.fromEntries(tupleCostBars.map((b) => [b.label, b]));
+  const steps = tupleCostBars.filter((b) => b.group === 'steps').map((b) => b.ns);
+  assert.equal(steps.length, 5);
+  for (let i = 1; i < steps.length; i++) assert.ok(steps[i] < steps[i - 1], `step ${i} should be faster`);
+  for (const b of tupleCostBars) {
+    assert.ok(b.lo <= b.ns && b.ns <= b.hi, b.label);
+    assert.ok(b.why && b.code && b.source, b.label);
+  }
+  assert.ok(by['Loop, 128-byte rows'].ns > 5 * by['Hand-written loop'].ns);
+  assert.ok(by['PostgreSQL 16, JIT off'].ns > by['PostgreSQL 16, JIT on'].ns);
+  assert.ok(by['PostgreSQL 16, JIT on'].ns > 10 * by['DataFusion 56'].ns);
+});
