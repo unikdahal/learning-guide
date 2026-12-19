@@ -8,70 +8,232 @@ pagefind: true
 sidebar:
   order: 10
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import TimestampArithLab from '@components/visuals/expressions/TimestampArithLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import CalendarStepsLab from '@components/visuals/expressions/CalendarStepsLab.astro';
 
-<ArticleMeta module="06" slug="date-and-timestamp-arithmetic" minutes={12} lab="m06-expressions/src/lib.rs" />
+<ArticleMeta module="06" slug="date-and-timestamp-arithmetic" minutes={10} lab="m06-expressions/examples/calendar_ops.rs" />
 
-To a query engine, a `TIMESTAMP` is not a human string like `"2026-01-31 14:30:00+05:30"`. It is a **single signed 64-bit integer** counting ticks (seconds, milliseconds, microseconds, or nanoseconds) since `1970-01-01T00:00:00Z`—and a `DATE` is a 32-bit signed integer counting days since `1970-01-01`.
+A reminder is due at noon tomorrow in New York. A rental expires after 24 hours. Both start at noon on the same Saturday. In the DataFusion run the rental ended an hour after the reminder in March and an hour before it in November.
 
-Representing time as packed integers makes sorting, range pruning, `ts1 - ts2`, and `DATE_TRUNC('hour', ts)` run at full SIMD integer speed (`ts - (ts % 3600)`). The complexity only enters when **human calendars** (`+ INTERVAL '1 month'`, leap years) and **time zones** (DST jumps) collide with flat epoch ticks.
+The SQL spelling matters too. One engine in this comparison kept the reminder and rental together even when the query explicitly requested 24 hours.
 
 ## The question
 
-How do columnar engines represent dates, timestamps, and intervals physically—and why are `INTERVAL '1 month'` and `America/New_York` DST transitions fundamentally different from fixed-tick addition?
+Which calculation preserves a local clock reading, which preserves elapsed time, and why can adding a month and subtracting it again change a date?
 
-## Physical representation in Arrow & Parquet
+## Put the date on a timeline
 
-| Logical type | Physical layout | Arithmetic speed | Watch out for |
+A **date** identifies a calendar day. A local date and time add a clock reading. To place that reading on a timeline, you need to know its relationship to a common reference such as Coordinated Universal Time, or UTC.
+
+An **offset** gives the difference from UTC at a particular instant. The first input in the lab is noon on March 9, 2024, with an offset of `-05:00`. Its local clock reads five hours behind UTC. An offset is enough to locate that instant. It does not tell you what offset to apply tomorrow.
+
+A **time zone** such as `America/New_York` supplies rules for determining offsets on different dates. During a forward clock change, some local readings never occur. During a backward change, some occur twice. The examples use noon and explicit input offsets to avoid ambiguity at either endpoint.
+
+An **instant** is one point on the timeline. Arrow timestamps with a time zone use a signed count of units from the Unix epoch, midnight UTC on January 1, 1970. The type records the unit and zone. The DataFusion result here uses nanoseconds. Two values in the same unit can be subtracted to measure elapsed time, even when their printed offsets differ.
+
+A timestamp without a zone requires a separate interpretation. Imagine a file of opening times for stores in different cities. Attaching the same zone to the entire column would silently turn each store's local clock into a reading from one city. Decide which field supplies the zone before interpreting those readings as instants.
+
+## Pick the invariant before choosing the interval
+
+An **invariant** is the property a calculation must preserve. For the reminder it is the local hour on the next calendar date. For the rental it is the distance between two instants.
+
+For a calendar step, resolve the starting instant in the chosen zone, advance its date, keep the local time and resolve the new reading. If the target reading is missing or ambiguous, the operation needs a policy for that case. This run crosses clock changes without landing in those problem periods.
+
+For a fixed duration, add the requested number of time units to the starting count. Translate back into the chosen zone to display the result. The displayed hour can change even though the duration is exact.
+
+Consider the spring reminder. The starting offset is five hours behind UTC. At the next noon the offset is only four hours behind. The local clock advanced a full calendar day while the timeline advanced one hour less. In autumn the offsets change in the opposite direction.
+
+A fixed offset would erase that distinction. It can be correct for a system that intentionally follows a fixed reference. It cannot stand in for a region's future clock rules.
+
+## Month arithmetic can lose the starting day
+
+Suppose two subscriptions begin on January 30 and January 31. Both specify renewal on the corresponding day of the next month. Neither day exists in February. The engines in the experiment **clamp** the day, choosing the last valid date in the target month.
+
+The February dates now coincide. The renewal timestamp alone cannot tell you which customer originally subscribed on the 31st. A subtraction that sees only that timestamp must return the same answer for both subscriptions. It cannot undo both additions.
+
+This is also a warning about grouping operations. Two separate one-month steps consult February's calendar before reaching March. A single two-month step can go directly to March. A rewrite that combines the additions would need to prove that the intermediate date never loses information.
+
+For recurring billing, keep the original subscription date if each due date should follow the original day number. Compute the target relative to that anchor. If the agreement instead measures each period from the last actual renewal, the intermediate date belongs in the calculation.
+
+## Worked example: compare clocks with counters
+
+The session zone is `America/New_York`. Every present input starts at local noon. The input strings include the offset in effect on their starting dates.
+
+| ID | Local start date | Offset | Purpose |
 | --- | --- | --- | --- |
-| `DATE32` | `i32` days since 1970-01-01 | 1 integer add for `+ N days` | Month/year extraction requires Howard Hinnant's civil-from-days algorithm |
-| `TIMESTAMP(us, tz)` | `i64` UTC microseconds + **schema-level** timezone string | Comparisons & `DATE_TRUNC('hour')` in UTC are pure `i64` ops | `i64` nanoseconds overflows in **year 2262** (`±292 years` from 1970)! |
-| `INTERVAL(MonthDayNano)` | 128-bit struct: `(months: i32, days: i32, nanos: i64)` | Separate calendar vs. duration fields | `1 month` is 28, 29, 30, or 31 days; `1 day` across DST is 23 or 25 hours! |
+| 1 | March 9, 2024 | −05:00 | Spring clock change |
+| 2 | November 2, 2024 | −04:00 | Autumn clock change |
+| 3 | January 31, 2024 | −05:00 | Last day of January |
+| 4 | January 30, 2024 | −05:00 | Another day absent from February |
+| 5 | NULL | — | Missing timestamp |
 
-Notice why Arrow's `MonthDayNano` interval stores **three separate integers** instead of converting everything to nanoseconds:
-- `2026-01-31 + INTERVAL '1 month'` must yield `2026-02-28` (clamping to end-of-month), not `30 * 86400` seconds!
-- `2026-03-08 01:00 America/New_York + INTERVAL '1 day'` yields `2026-03-09 01:00` (only **23 elapsed hours** because of spring-forward DST), whereas `+ INTERVAL '24 hours'` yields `02:00`!
+Choose **Day**, then **Hours**. The elapsed panel comes from subtracting the actual integer timestamps in the result. The rows below show the local clock readings. Compare the first two IDs with the January controls.
 
-## Interactive lab: Epoch-based timestamp arithmetic & timezone display
+<CalendarStepsLab />
 
-Add days to `2026-01-01T00:00:00Z` and shift the display timezone offset to observe how the underlying UTC `int64` epoch changes linearly while local calendar rendering applies the offset.
+Here is the calendar query from DataFusion 56.0.0. The inner query converts each string to a timestamp. The outer query keeps the starting value so the program can measure the difference.
 
-<TimestampArithLab />
+```sql
+SELECT id, t, t + INTERVAL '1' DAY AS finish
+FROM (SELECT id, CAST(stamp AS TIMESTAMP WITH TIME ZONE) AS t FROM events) e
+ORDER BY id
+```
 
-<Aside type="tip" title="Always store TIMESTAMPTZ in UTC and push range filters in UTC">
-Because `Timestamp(Microsecond, Some("UTC"))` stores a single monotonic `i64`, Parquet min/max statistics can prune entire row groups on `WHERE created_at >= TIMESTAMPTZ '2026-01-01 00:00:00+05:30'` by converting the literal to UTC *once* at plan time—never converting the column!
-</Aside>
+The elapsed panel reads as follows.
+
+```text
+Type: Timestamp(ns, "America/New_York")
+ID 1: 23 hours
+ID 2: 25 hours
+ID 3: 24 hours
+ID 4: 24 hours
+ID 5: NULL
+```
+
+The physical projection carries three separate interval fields (abridged).
+
+```text
+  ProjectionExec: expr=[id@0 as id, t@1 as t, t@1 + IntervalMonthDayNano { months: 0, days: 1, nanoseconds: 0 } as finish]
+```
+
+Switch to **Hours**. Only the interval expression in the query changes. Here is the corresponding projection (abridged).
+
+```text
+  ProjectionExec: expr=[id@0 as id, t@1 as t, t@1 + IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 86400000000000 } as finish]
+```
+
+The fixed duration now occupies the nanoseconds field. All four present rows span 24 hours. ID 1 ends at 13:00 local time and ID 2 at 11:00. The unchanged January rows explain why a test suite confined to ordinary dates can pass with the wrong expression.
+
+### Try to reverse the month
+
+Select **Month**. Both January dates land on February 29, 2024. **Back** applies another calendar operation to that result.
+
+```sql
+SELECT id, t, t + INTERVAL '1' MONTH - INTERVAL '1' MONTH AS finish
+FROM (SELECT id, CAST(stamp AS TIMESTAMP WITH TIME ZONE) AS t FROM events) e
+ORDER BY id
+```
+
+Both subscriptions now finish on January 29. The elapsed values are negative because the results precede their respective inputs. ID 3 moved back 48 hours overall and ID 4 moved back 24 hours.
+
+Finally compare **Twice** and **Together**. Starting on January 31 yields March 29 through February and March 31 directly. Starting on January 30 also yields March 29 through February, but March 30 directly. The two-step calculation lost exactly the distinction the direct one retained.
+
+## In real engines
+
+The Python program sets the same named session zone in DuckDB, PostgreSQL and Spark. Spark uses `TIMESTAMP` for the input cast in this session. It renders each endpoint as a string inside Spark and subtracts Unix second counts separately. This avoids relying on the Python process's local display zone.
+
+The table gives the local finishing clock for each query. The first time in each cell is the spring result and the second is the autumn result.
+
+| Engine | One day | Twenty-four hours |
+| --- | --- | --- |
+| DataFusion 56.0.0 | 12:00 and 12:00 | 13:00 and 11:00 |
+| DuckDB 2.0.1 | 12:00 and 12:00 | 13:00 and 11:00 |
+| PostgreSQL 16.2 | 12:00 and 12:00 | 13:00 and 11:00 |
+| Spark 4.3.0 | 12:00 and 12:00 | 12:00 and 12:00 |
+
+Arrow Rust 60.2.0's `add_month_day_nano` resolves the timestamp in its zone. It applies months, then days, then a signed nanosecond duration. Its day helper uses calendar-day arithmetic. The separate fields in DataFusion's physical expressions therefore carry information the kernel needs.
+
+PostgreSQL documents successive month, day and time adjustments. DuckDB's interval documentation likewise keeps months, days and microseconds as separate units. Their returned endpoints agree with DataFusion on these inputs.
+
+### Spark still prints hours
+
+Spark's optimized projection for **Hours** retains the requested unit (abridged).
+
+```text
++- Project [id#0L, t#20, t#20 + INTERVAL '24' HOUR AS finish#21]
+```
+
+Yet the first two rows of the Spark measurement show a short and a long day (abridged). The final column is elapsed hours.
+
+```text
+|1  |2024-03-09 12:00:00|2024-03-10 12:00:00|23.0 |
+|2  |2024-11-02 12:00:00|2024-11-03 12:00:00|25.0 |
+```
+
+Spark's `DateTimeUtils.timestampAddDayTime` divides the interval's microseconds into whole days and a remainder. It calls `plusDays` in the session zone before applying the remaining microseconds. For this interval the whole-day component consumes the entire duration. The remainder is zero.
+
+That behavior explains why reading the plan alone gave the wrong prediction. If your contract requires a fixed duration, test the elapsed difference on both sides of a clock change. Do this in the actual engine and session configuration used by the application.
+
+## Costs and trade-offs
+
+A fixed-duration addition can operate on the integer representation after checking units and range. A local calendar calculation has to account for month lengths and the zone rules at the relevant instants. Eliminating those steps is safe only when they cannot affect the requested answer.
+
+A stored instant is convenient for ordering events across regions. For a future appointment, retaining the named zone and intended local time also preserves the scheduling decision. Storing only the current offset would lose the rules needed for a later calendar step.
+
+For a daily report, form the start of the requested local date and the start of the following local date in the report's zone. Include the first boundary and exclude the second. Adjacent reports then share a boundary without counting an event twice. Adding a fixed duration to the first boundary can place the second in the wrong local day.
+
+## In Rust
+
+Run from `lab/`.
+
+```bash
+cargo run -p m06-expressions --example calendar_ops
+python3 crates/m06-expressions/python/calendar_ops.py
+```
+
+The example configures the zone before planning the casts.
+
+```rust
+    ctx.sql("SET datafusion.execution.time_zone = 'America/New_York'")
+        .await?;
+```
+
+It reads both result columns as timestamp arrays. Here is the conversion from the ordered output batch.
+
+```rust
+        let timestamps = |i| {
+            output
+                .column(i)
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .unwrap()
+        };
+```
+
+The program pairs corresponding valid positions, subtracts their nanosecond counters and divides by the number of nanoseconds per hour. The fixture spans short intervals with whole-hour differences. For arbitrary timestamps, check subtraction for overflow and preserve integer precision before formatting a duration.
 
 ## Check yourself
 
 <details>
-<summary>1. Why do Arrow and Parquet store <code>TIMESTAMPTZ</code> as a UTC <code>i64</code> integer with the timezone string in schema metadata rather than per row?</summary>
-Because every row in a column shares one timezone metadata tag, storing raw UTC ticks allows SIMD integer sorting, hashing, and Parquet min/max pruning without parsing timezone offsets per row.
+<summary>Why does the spring reminder arrive after only 23 hours?</summary>
+
+The ending noon is one hour closer to UTC than the starting noon. Keeping local noon shortens the elapsed interval by an hour.
+
 </details>
 
 <details>
-<summary>2. Why does Arrow's <code>Interval(MonthDayNano)</code> keep <code>months</code>, <code>days</code>, and <code>nanoseconds</code> as three separate fields instead of one <code>i64</code>?</summary>
-Because calendar months have variable length (28–31 days) and calendar days across Daylight Saving Time transitions can be 23 or 25 hours long—so they cannot be collapsed into a fixed nanosecond count without knowing the anchor timestamp and timezone.
+<summary>Which DataFusion plan field distinguishes Hours from Day?</summary>
+
+Hours puts the entire interval in nanoseconds. Day sets the calendar day field to one and leaves nanoseconds at zero.
+
 </details>
 
 <details>
-<summary>3. What is the range limit of a signed 64-bit nanosecond timestamp (<code>Timestamp(Nanosecond)</code>)?</summary>
-<code>±2^63 - 1</code> nanoseconds ≈ <code>±292.47 years</code> from 1970, covering roughly years <strong>1677 to 2262</strong>. Historical or far-future timestamps must use microsecond or millisecond precision.
+<summary>Why can the two January inputs never both survive the round trip?</summary>
+
+February maps both to the same day. Subtracting a month has no record of the original day numbers.
+
 </details>
 
 <details>
-<summary>4. How fast is <code>DATE_TRUNC('hour', ts)</code> on a UTC <code>Timestamp(Second)</code> column?</summary>
-It reduces to a pure vectorized integer calculation (<code>ts - ts.rem_euclid(3600)</code>) with zero calendar decomposition or timezone table lookups.
+<summary>What evidence rules out a display-only difference in Spark?</summary>
+
+Subtracting Unix second counts gives 23 and 25 elapsed hours. The difference persists independently of the formatted local times.
+
 </details>
 
 <details>
-<summary>5. Why does <code>WHERE DATE_TRUNC('day', created_at) = DATE '2026-06-01'</code> often run slower than <code>WHERE created_at &gt;= '2026-06-01' AND created_at &lt; '2026-06-02'</code>?</summary>
-Wrapping the column in <code>DATE_TRUNC</code> can block Parquet min/max zone-map pruning unless the optimizer explicitly rewrites it into a half-open range predicate on the raw column.
+<summary>Which input dates would miss the daylight-saving distinction?</summary>
+
+The January controls span ordinary days. Both operations advance from noon to noon in 24 elapsed hours there.
+
 </details>
 
 ## Further reading
 
-- Howard Hinnant, *Chrono-Compatible Low-Level Date Algorithms* — the branchless O(1) civil-from-days / days-from-civil algorithms used by DuckDB, Arrow, and C++20.
-- Apache Arrow Specification, *Temporal Types (`Date`, `Timestamp`, `Interval`)*.
+- [Arrow Rust 60.2.0, timestamp semantics](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-schema/src/datatype.rs), [interval addition](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-array/src/types.rs) and [calendar helpers](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-array/src/delta.rs)
+- [DataFusion 56.0.0, execution time zone](https://github.com/apache/datafusion/blob/56.0.0/datafusion/common/src/config.rs)
+- [PostgreSQL 16, date and time operators](https://www.postgresql.org/docs/16/functions-datetime.html)
+- [DuckDB 2.0, interval units](https://duckdb.org/docs/2.0/sql/data_types/interval.html)
+- [Spark 4.3.0, timestampAddDayTime](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/DateTimeUtils.scala)

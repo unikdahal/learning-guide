@@ -1,13 +1,4 @@
-// Pure simulation models for Module 06 (3 remaining expression-evaluation articles).
-
-export function timestampArithmetic({ epochSecs = 1767225600, addDays = 30, tzOffsetHours = 5.5 } = {}) {
-  // 1767225600 = 2026-01-01T00:00:00Z
-  const added = epochSecs + addDays * 86400;
-  const utcIso = new Date(added * 1000).toISOString();
-  const localMs = (added + tzOffsetHours * 3600) * 1000;
-  const localIso = new Date(localMs).toISOString().replace('Z', tzOffsetHours >= 0 ? `+${tzOffsetHours}h` : `${tzOffsetHours}h`);
-  return { epochSecs, added, utcIso, localIso };
-}
+// Pure simulation models for Module 06 (2 remaining expression-evaluation articles).
 
 export function jitBreakeven({ rows = 1_000_000, compileMs = 35, interpNsPerRow = 12, jitNsPerRow = 2 } = {}) {
   const interpMs = Number(((rows * interpNsPerRow) / 1e6).toFixed(2));

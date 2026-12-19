@@ -171,3 +171,20 @@ test('Decimal payloads depend on scale, coercion and rounding location', () => {
   assert.match(perLine.result, /0\.02/);
   assert.match(end.result, /0\.01/);
 });
+
+import { cases as calendar } from '../../src/components/visuals/expressions/calendar-ops-data.mjs';
+
+test('New York calendar operations preserve different invariants than elapsed durations', () => {
+  complete(calendar, 6);
+  const [day, hours, month, back, twice, together] = calendar;
+  assert.match(day.full, /ID 1: 23 hours\nID 2: 25 hours/);
+  assert.match(day.physical, /days: 1, nanoseconds: 0/);
+  assert.match(hours.physical, /days: 0, nanoseconds: 86400000000000/);
+  assert.match(hours.result, /13:00:00-04:00/);
+  assert.match(hours.result, /11:00:00-05:00/);
+  assert.equal(month.result.match(/2024-02-29/g).length, 2);
+  assert.match(back.full, /ID 3: -48 hours\nID 4: -24 hours/);
+  assert.equal(twice.result.match(/2024-03-29/g).length, 2);
+  assert.match(together.result, /2024-03-31/);
+  assert.match(together.result, /2024-03-30/);
+});
