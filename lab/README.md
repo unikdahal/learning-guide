@@ -107,6 +107,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Projection pruning | `cargo run -p m12-logical-opt --example columns` and `python3 crates/m12-logical-opt/python/columns.py` |
 | Simplifying expressions in plans | `cargo run -p m12-logical-opt --example folding` and `python3 crates/m12-logical-opt/python/folding.py` |
 | Simplifying outer joins | `cargo run -p m12-logical-opt --example outer` and `python3 crates/m12-logical-opt/python/outer.py` |
+| Join elimination | `cargo run -p m12-logical-opt --example remove_join` and `python3 crates/m12-logical-opt/python/remove_join.py` |
 
 The Module 02 examples measure the hardware, so run them one at a time on an otherwise idle machine; `storage` writes a 1 GiB file under `data/`. Timings depend on your machine. The articles say what hardware produced theirs; compare shapes and
 ratios, not absolute numbers.

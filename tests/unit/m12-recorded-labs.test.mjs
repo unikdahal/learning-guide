@@ -175,3 +175,27 @@ test('Full join reduction preserves exactly the required unmatched rows', () => 
   assert.equal(outer[2].result, outer[6].result);
   assert.match(outer[3].full, /Inner Join:.*\n[\s\S]*Filter: buyers.active[\s\S]*Filter: sales.fee/);
 });
+
+import { cases as removal } from '../../src/components/visuals/optimizer/remove-join-data.mjs';
+
+test('Join removal needs at most one match or a consumer insensitive to copies', () => {
+  assert.equal(removal.length, 9);
+  for (const c of removal) {
+    for (const key of ['name', 'sql', 'before', 'after', 'full', 'result']) assert.ok(c[key].trim());
+  }
+  const [base, left, grouped, distinct, limit, count, min, inner, foreign] = removal;
+  assert.match(left.result, /^5 row/);
+  for (const c of [grouped, distinct, min]) {
+    assert.match(c.before, /Left Join:/);
+    assert.doesNotMatch(c.full, /sales|Join:/);
+  }
+  assert.equal(grouped.result, base.result);
+  assert.equal(distinct.result, base.result);
+  assert.match(limit.full, /Left Join:/);
+  assert.match(limit.result, /^1 row/);
+  assert.match(count.full, /Left Join:/);
+  assert.match(count.result, /\| 5 \|/);
+  assert.match(inner.full, /LeftSemi Join:/);
+  assert.match(inner.result, /^3 row/);
+  assert.doesNotMatch(foreign.result, /14/);
+});

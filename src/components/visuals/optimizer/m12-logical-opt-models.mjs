@@ -1,40 +1,4 @@
-// Pure deterministic simulation models for Module 12 (Logical optimization, articles 7–10).
-
-export function joinEliminationCheck({
-  joinType = 'LEFT',
-  rightUnique = true,
-  rightColsReferenced = false,
-  fkNotNull = true,
-} = {}) {
-  if (rightColsReferenced) {
-    return {
-      eliminated: false,
-      reason: 'Cannot eliminate: output or filter references columns from the right table.',
-    };
-  }
-  if (!rightUnique) {
-    return {
-      eliminated: false,
-      reason: 'Cannot eliminate: join key is not unique on the right table, so the join could duplicate left rows.',
-    };
-  }
-  if (joinType === 'LEFT') {
-    return {
-      eliminated: true,
-      reason: 'Eliminated! LEFT JOIN to a unique key with no right columns used preserves every left row exactly once.',
-    };
-  }
-  if (joinType === 'INNER' && fkNotNull) {
-    return {
-      eliminated: true,
-      reason: 'Eliminated! Validated NOT NULL foreign key guarantees every left row matches exactly one unique right row.',
-    };
-  }
-  return {
-    eliminated: false,
-    reason: 'Cannot eliminate INNER JOIN without a validated NOT NULL foreign-key constraint (unmatched or NULL keys would be filtered out).',
-  };
-}
+// Pure deterministic simulation models for Module 12 (Logical optimization, articles 8–10).
 
 export function subqueryUnnestingSim({
   subqKind = 'EXISTS',

@@ -8,67 +8,325 @@ pagefind: true
 sidebar:
   order: 7
 ---
-
 import ArticleMeta from '@components/ArticleMeta.astro';
-import JoinEliminationLab from '@components/visuals/optimizer/JoinEliminationLab.astro';
+import RemoveJoinLab from '@components/visuals/optimizer/RemoveJoinLab.astro';
 
-<ArticleMeta module="12" slug="join-elimination" minutes={11} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="join-elimination" minutes={10} lab="m12-logical-opt/examples/remove_join.rs" />
 
-Enterprise data warehouses are full of "denormalized" semantic views—a single view joining `fact_orders` to 12 dimension tables (`customers`, `products`, `stores`, `regions`, `currencies`, ...). When an analyst runs `SELECT order_date, SUM(amount) FROM orders_wide_view GROUP BY order_date`, **11 of those 12 joins contribute zero columns to the query**.
+A report selects only buyer IDs. The query also joins the sales table, but never displays
+a sale. Can the engine skip sales altogether? In the lab, removing that join loses a row.
+Adding `DISTINCT` makes removal safe. Putting a limit in the middle makes it wrong again.
 
-Can the optimizer simply delete those 11 joins? **Only if it can mathematically prove that removing the join changes neither the set of rows nor their multiplicity!**
+## The question
 
-## When join elimination is legal
+What evidence lets an optimizer remove an entire input? When do uniqueness and foreign keys
+supply that evidence, and when can the operation above the join supply it instead?
 
-Suppose we join `orders o` with `customers c` on `o.cust_id = c.id`, and the outer query references **zero columns** from `c` (neither in `SELECT`, `WHERE`, `GROUP BY`, nor `ORDER BY`):
+## Account for every copy
 
-1. **`LEFT OUTER JOIN` Elimination (Uniqueness only)**:
-   - If `c.id` is proven **UNIQUE** (e.g., `PRIMARY KEY`, `UNIQUE` index, or `GROUP BY c.id`), every row of `o` matches **at most one** row of `c`—and because it's a `LEFT JOIN`, unmatched rows of `o` are preserved once too!
-   - Therefore, every row of `o` appears **exactly once** in the join output. The entire scan and hash join on `c` can be **deleted completely**!
-   - *Trap*: If `c.id` is NOT unique, a left row matching 3 rows in `c` would be duplicated 3×, changing `SUM(o.amount)`—so elimination is illegal!
-2. **`INNER JOIN` Elimination (Uniqueness + Validated NOT NULL Foreign Key)**:
-   - An `INNER JOIN` can drop unmatched rows of `o` (or rows where `o.cust_id IS NULL`).
-   - Elimination is legal only if:
-     1. `c.id` is **UNIQUE**,
-     2. `o.cust_id` has an enforced **`NOT NULL`** constraint, and
-     3. There is a **validated `FOREIGN KEY (o.cust_id) REFERENCES customers(id)`** guaranteeing every `o.cust_id` exists in `c`.
-   - If `o.cust_id` is nullable (even with a foreign key!), an `INNER JOIN` still filters out `o.cust_id IS NULL`—so the optimizer can replace the join with `Filter(orders, o.cust_id IS NOT NULL)` instead of deleting it completely!
+Start with the [buyers and sales](../simplifying-outer-joins/) from the previous example.
+There are four buyers. Buyer 1 has two sales, buyers 2 and 3 have one each,
+and buyer 4 has none. Sale 14 has a missing buyer ID.
 
-<JoinEliminationLab />
+```sql
+SELECT id FROM buyers LEFT JOIN sales ON id = buyer ORDER BY id
+```
 
-## Why data-lake engines struggle with join elimination
+Here is the result in DataFusion 56.0.0.
 
-In OLTP databases (PostgreSQL, Oracle, SQL Server), `PRIMARY KEY` and `FOREIGN KEY` constraints are enforced on every write, so the optimizer trusts them. In data lakes (Parquet/Iceberg/Delta), constraints are often **unenforced (`RELY` vs. `NORELY`)** or absent—so engines either require explicit `RELY` metadata hints or only eliminate joins whose uniqueness is proved structurally (e.g., joining against a `GROUP BY` or `DISTINCT` subquery).
+```text
++----+
+| id |
++----+
+| 1  |
+| 1  |
+| 2  |
+| 3  |
+| 4  |
++----+
+```
 
-## Check your understanding
+A join can influence a report in three ways. It can supply values, remove rows
+and make extra copies of rows. The projection above this join rules out only the first.
+We also have to look for uses in filters, sort keys and other expressions above the join.
+Here all of them read only the buyer ID.
+
+Take one particular left row. Call the number of matching right rows *m*.
+An inner join produces *m* copies of its left values.
+A left join does the same whenever there is a match. With no match it emits one padded row.
+Deleting the join would always leave exactly one copy of that input row.
+
+| Matching sales | Inner join copies | Left join copies | Buyers alone |
+| ---: | ---: | ---: | ---: |
+| None, buyer 4 | 0 | 1 | 1 |
+| One, buyer 2 | 1 | 1 | 1 |
+| Two, buyer 1 | 2 | 2 | 1 |
+
+This reasoning applies separately to every occurrence of a buyer row.
+Even if the buyers table itself contained repeated IDs, we would have to preserve
+each input occurrence whenever the parent can observe duplicates.
+
+For a left join, proof of **at most one** right match is enough.
+The join already guarantees at least one output per left row.
+For an inner join we need **exactly one** match to replace the join with its left input
+without any further filtering. That extra requirement is where foreign keys enter.
+
+## Get an upper bound from a key
+
+A **unique key** rules out two rows with the same key under the applicable uniqueness rules.
+For ordinary equality on a non-NULL primary key, looking up one key can find at most one row.
+The key must cover the actual comparison. Uniqueness of a sale ID tells us nothing
+about how many sales share the same buyer.
+
+We can create the needed guarantee inside the query.
+
+```sql
+SELECT id FROM buyers LEFT JOIN
+(SELECT buyer FROM sales GROUP BY buyer) s ON id = buyer ORDER BY id
+```
+
+The grouped table has one row for each distinct buyer value.
+Both sales for buyer 1 now belong to the same group.
+Even if a group exists for the NULL buyer ID, equality cannot match that key.
+Every buyer contributes exactly one output row, including buyer 4.
+Since the query needs no values from the grouped table, the entire branch can disappear.
+
+This is a different query from the opening one. Adding the grouping by hand changes its
+answer. The optimization begins **after** the grouping is part of the requested semantics.
+It recognizes that the join against the grouped input cannot affect the result.
+
+A primary key on the lookup table gives a similar guarantee without grouping.
+For the PostgreSQL part of the lab we reverse the lookup. Each sale looks for its buyer.
+The program declares `buyers.id` a primary key and `sales.buyer` a foreign key referencing it.
+
+```sql
+SELECT sid FROM sales LEFT JOIN buyers ON buyer = id ORDER BY sid
+```
+
+All five sale IDs survive, including 14. The primary key prevents multiplication.
+The foreign key is unnecessary for this left join because a missing match still yields a row.
+
+## Prove existence separately
+
+A **foreign key** requires a referencing value to have a corresponding key in another table.
+The single-column foreign key in this PostgreSQL example allows NULL.
+It guarantees a match for each known buyer ID in sales. It makes no such promise for sale 14.
+
+```sql
+SELECT sid FROM sales JOIN buyers ON buyer = id ORDER BY sid
+```
+
+The inner join returned sale IDs 10, 11, 12 and 13.
+Simply scanning sales would bring back 14. With the enforced constraints and no other
+join conditions, we can replace this join with a filter.
+
+```sql
+SELECT sid FROM sales WHERE buyer IS NOT NULL ORDER BY sid
+```
+
+The PostgreSQL run returned the same four IDs.
+For every known buyer ID the foreign key supplies existence and the primary key supplies uniqueness.
+For a NULL buyer ID the filter and the equality join both reject the sale.
+A `NOT NULL` guarantee on the referencing column would discharge the remaining check.
+
+The proof assumes the constraints hold for the data visible to the query.
+It also assumes that every referenced buyer can participate.
+If the join additionally requires an active buyer, existence of a buyer alone no longer suffices.
+Sale 12 belongs to buyer 2, who is inactive.
+
+The other engines in this comparison received the same values without those declared keys.
+Four matching sales in one run cannot establish a constraint for future data.
+The shared grouping example lets us compare optimizers without relying on different catalogs.
+
+## When the consumer ignores duplicates
+
+There is a second route to eliminating a left join.
+Suppose the consumer gives the same answer whether it sees a row once or many times.
+We call it **duplicate-insensitive** for those rows.
+
+```sql
+SELECT DISTINCT id FROM buyers LEFT JOIN sales ON id = buyer ORDER BY id
+```
+
+The join can repeat an ID but cannot introduce a new buyer ID or lose an existing one.
+After duplicate elimination the set of IDs is identical.
+No upper bound on the number of sales per buyer is required.
+
+The minimum buyer ID has the same property. Adding another copy of a value already
+in the input cannot change the minimum. A row count is different.
+It counts the extra occurrence of buyer 1 and returns 5.
+The buyers table alone has four rows.
+
+Now insert an operation between the join and duplicate elimination.
+
+```sql
+SELECT DISTINCT id FROM
+(SELECT id FROM buyers LEFT JOIN sales ON id = buyer ORDER BY id LIMIT 2) t ORDER BY id
+```
+
+The two copies of buyer 1 occupy both positions.
+The outer query returns one row containing 1. Removing the join would let buyer 2
+into the second position. The outer `DISTINCT` cannot undo that change.
+Even ties in the sort are harmless to this demonstration because the tied rows
+carry the same projected ID.
+
+## Worked example: remove a table or keep an existence check
+
+<RemoveJoinLab />
+
+Compare **Left join** and **Grouped sales**. The latter still shows the join after
+the isolated rule. The full DataFusion 56.0.0 plan has just these lines.
+
+```text
+Sort: buyers.id ASC NULLS LAST
+  TableScan: buyers projection=[id]
+```
+
+Now try **Distinct**. The isolated rule itself removes sales this time.
+The distinct operation remains. Removing the join does not prove that the buyers
+input has unique IDs.
+
+Finally switch to **Inner**. This query also asks for distinct buyer IDs,
+but only buyers with sales qualify. Here is the full optimized logical plan.
+
+```text
+Sort: buyers.id ASC NULLS LAST
+  Aggregate: groupBy=[[buyers.id]], aggr=[[]]
+    LeftSemi Join: buyers.id = sales.buyer
+      TableScan: buyers projection=[id]
+      TableScan: sales projection=[buyer]
+```
+
+A **semi join** keeps a left row if any right row matches.
+It needs only the existence of a match and outputs no right columns.
+It can forget how many sales buyer 1 has. It must still learn that buyer 4 has none.
+This is why the right scan survives even after the optimizer has removed the source
+of extra copies.
+
+## In real engines
+
+These results come from the four-buyer, five-sale run.
+The columns report whether the join remained in the optimized logical plan,
+or in the execution plan for PostgreSQL.
+
+| Buyer query | DataFusion 56.0.0 | Spark 4.3.0 | DuckDB 2.0.1 | PostgreSQL 16.2 |
+| --- | --- | --- | --- | --- |
+| Left join to raw sales | Kept | Kept | Kept | Kept |
+| Left join to grouped sales | Removed | Removed | Removed | Removed |
+| Distinct buyer IDs after left join | Removed | Removed | Removed | Kept |
+| Limit before DISTINCT | Kept | Kept | Kept | Kept |
+| Minimum buyer ID | Removed | Removed | Kept | Kept |
+| Count of joined rows | Kept | Kept | Kept | Kept |
+
+**DataFusion** threads two pieces of information down the tree in `EliminateJoin`.
+The live columns are the ones referenced above the current node.
+A second flag records whether extra copies can affect the result.
+A limit can clear that flag. The helper `rewritten_join_type` also tests uniqueness
+using the equality keys in the join's `on` list.
+
+That detail helps explain **Grouped sales**. In the isolated input the equality still
+appears as a filter on the join (abridged).
+
+```text
+    Left Join:  Filter: buyers.id = s.buyer
+```
+
+A separate rule, `ExtractEquijoinPredicate`, can move equalities into the key list.
+The single-rule experiment lacks that step. The full optimizer has both rules.
+
+**Spark** implements the outer join cases in `EliminateOuterJoin`.
+One branch checks distinct keys on the unused input.
+Other branches recognize aggregates that ignore repeated values.
+The minimum query is a case where Spark and DataFusion dropped the join but DuckDB
+kept it. DuckDB's `JoinElimination` code tracks distinct groups and grouping columns.
+The ordinary `DISTINCT` case lost its sales input there too.
+
+**PostgreSQL** checks in `join_is_removable` whether the inner side of a left join
+can match more than once and whether it supplies needed values.
+For the primary-key lookup with a left join, the execution plan ends with this scan
+(abridged).
+
+```text
+  ->  Seq Scan on sales (actual rows=5 loops=1)
+```
+
+The foreign-key inner join still used a hash join. The explicit non-NULL filter was
+a separate query run to check the proof. An equivalence can hold even when the optimizer
+does not choose it.
+
+## Costs and trade-offs
+
+Eliminating the grouped sales branch saves both the grouping and the join.
+Eliminating a join below `DISTINCT` can also prevent repeated rows from reaching the
+duplicate elimination step. Neither transformation requires estimating how many sales
+each buyer has.
+
+A semi join saves less. The engine still needs evidence of a match.
+The scan in the recorded plan requests only the buyer key from sales.
+That narrower requirement is visible even without measuring execution time.
+
+The safeguards matter as much as the opportunity. A column used only to order a limited
+result is still live. A changing expression evaluated once per joined pair may observe
+extra copies even if duplicate elimination follows. Check the whole path from the join
+to the consumer before ignoring multiplicity.
+
+## In Rust
+
+The example isolates the rule and compares ordered results from the original and rewritten
+plans, as in [rule-based rewriting](../rule-based-rewriting/).
+
+```rust title="remove_join.rs (excerpt)"
+    let optimizer = Optimizer::with_rules(vec![Arc::new(EliminateJoin::new())]);
+    let config = OptimizerContext::new().with_max_passes(1);
+```
+
+Run from `lab/`. The Python program adds the two key constraints only in PostgreSQL
+and runs the left lookup and explicit filter there as controls.
+
+```sh
+cargo run -p m12-logical-opt --example remove_join
+python3 crates/m12-logical-opt/python/remove_join.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why does eliminating a `LEFT OUTER JOIN` require uniqueness on the right-side join key even if no right columns are selected?</summary>
-Because if a right-side key has duplicates, the join multiplies matching left rows, changing row counts and aggregates like `SUM` or `COUNT`. Uniqueness guarantees each left row appears at most once (and `LEFT JOIN` guarantees at least once, so exactly once).
+<summary>Does a unique sale ID prevent a buyer from appearing twice?</summary>
+
+No. The join compares buyer IDs. Two different sales can reference the same buyer.
 </details>
 
 <details>
-<summary>2. Why isn't right-side uniqueness alone enough to eliminate an `INNER JOIN`?</summary>
-Because an `INNER JOIN` also acts as a semi-join filter, dropping left rows whose join key is `NULL` or missing from the right table. You need a validated `FOREIGN KEY` (and `NOT NULL`, or an equivalent `IS NOT NULL` filter) to prove no left rows would be dropped.
+<summary>Why does the grouped left join need no foreign key?</summary>
+
+Grouping gives at most one match. A left join produces a row even with no match.
+Together these facts guarantee one output per buyer row.
 </details>
 
 <details>
-<summary>3. If `o.cust_id` has a valid `FOREIGN KEY` to `c.id` (unique) but `o.cust_id` is nullable, how can the optimizer still eliminate the `INNER JOIN`?</summary>
-By replacing the `INNER JOIN` with `Filter(orders, o.cust_id IS NOT NULL)`—avoiding the scan and join on `customers` while still dropping rows with `NULL` foreign keys.
+<summary>Why does the foreign-key inner join lose sale 14?</summary>
+
+Its referencing value is NULL. The constraint permits that value, but equality cannot match it.
 </details>
 
 <details>
-<summary>4. Why is join elimination especially valuable for BI semantic-layer views?</summary>
-BI views routinely pre-join a fact table to 10+ dimension tables; join elimination automatically strips every unreferenced dimension join when a dashboard only queries metrics from the fact table.
+<summary>Why can the minimum ignore the join while the count needs it?</summary>
+
+Repeating buyer 1 leaves the minimum unchanged. It increases the number of joined rows.
 </details>
 
 <details>
-<summary>5. Why must a data-lake engine refuse to eliminate a join using an unvalidated `NORELY` foreign key?</summary>
-Because if ETL pipelines inserted orphan keys or duplicate dimension keys without enforcement, eliminating the join would silently return different row counts and wrong aggregates.
+<summary>Why does DISTINCT above a limit fail to protect the rewrite?</summary>
+
+The two copies of buyer 1 occupy both places before duplicates are removed.
+Without the join, buyer 2 gets a place.
 </details>
 
 ## Further reading
 
-- Oracle / SQL Server / PostgreSQL Query Optimizer docs, *Redundant Join Elimination (`remove_useless_joins`)*.
-- Snowflake Documentation, *`RELY` Constraint Property for Join Elimination*.
-- DuckDB & Apache Calcite, *`JoinElimination` and Functional Dependencies in Relational Algebra*.
+- DataFusion 56.0.0 [EliminateJoin](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/eliminate_join.rs)
+  and [ExtractEquijoinPredicate](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/extract_equijoin_predicate.rs).
+- PostgreSQL 16 [foreign keys](https://www.postgresql.org/docs/16/ddl-constraints.html)
+  and [join_is_removable](https://github.com/postgres/postgres/blob/REL_16_2/src/backend/optimizer/plan/analyzejoins.c).
+- Spark 4.3.0 [EliminateOuterJoin](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/joins.scala).
+- DuckDB 2.0.1 [JoinElimination](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/join_elimination.cpp).
