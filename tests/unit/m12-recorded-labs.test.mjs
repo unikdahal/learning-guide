@@ -305,3 +305,25 @@ test('Early grouping preserves weights, padding and join dependencies', () => {
   assert.match(threshold.after, /groupBy=\[\[sales.buyer, sales.fee/);
   assert.match(threshold.result, /14/);
 });
+
+import { cases as passes } from '../../src/components/visuals/optimizer/passes-data.mjs';
+
+test('Rule schedules expose the same final plan after different visit counts', () => {
+  checkRecords(passes, 6);
+  for (const [i, c] of passes.entries()) {
+    assert.equal(c.forward, c.end);
+    assert.equal(c.reverseLog.match(/^Pass /gm).length, [12, 9, 9, 9, 12, 3][i]);
+    assert.equal(c.forwardLog.match(/^Pass /gm).length, i === 5 ? 3 : 6);
+    assert.ok(c.forwardLog.endsWith(c.end));
+    assert.ok(c.reverseLog.endsWith(c.end));
+  }
+  const [fold, literal, truth, count, groups, stable] = passes;
+  assert.match(fold.after, /Filter: Boolean\(false\)/);
+  assert.equal(fold.second, literal.after);
+  assert.equal(fold.end, 'EmptyRelation: rows=0');
+  assert.doesNotMatch(truth.end, /Filter:/);
+  assert.match(count.end, /Aggregate:.*\n +EmptyRelation/);
+  assert.match(count.result, /\| 0 /);
+  assert.match(groups.result, /^0 row/);
+  assert.equal(stable.before, stable.end);
+});

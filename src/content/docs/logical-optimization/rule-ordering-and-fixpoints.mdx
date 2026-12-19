@@ -10,81 +10,227 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import RuleFixpointLab from '@components/visuals/optimizer/RuleFixpointLab.astro';
+import PassOrderLab from '@components/visuals/optimizer/PassOrderLab.astro';
 
-<ArticleMeta module="12" slug="rule-ordering-and-fixpoints" minutes={12} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="rule-ordering-and-fixpoints" minutes={10} lab="m12-logical-opt/examples/passes.rs" />
 
-Writing 30 individual logical optimizer rules is the easy part. Making them **compose cleanly without missing optimizations or looping forever** is where real optimizer engineering begins.
+A three-rule optimizer finishes a query in two passes. Reverse the rules and it takes four. Both runs end with exactly the same empty plan.
 
-Consider this classic chain reaction:
-1. `SimplifyExpressions` folds `1 + 1 = 2` and discovers a filter is `r.amount > 100`.
-2. `EliminateOuterJoin` sees `r.amount > 100` is null-rejecting and converts `LEFT OUTER JOIN` → `INNER JOIN`.
-3. `PushDownFilter` can *now* push `r.amount > 100` down below the newly converted `INNER JOIN`.
-4. `OptimizeProjections` sees `r.amount` is no longer needed above the scan and prunes it from the join payload!
+The extra passes have a specific cause. Each rule in the slower order inspects the plan just before another rule creates the condition it needs.
 
-If your optimizer ran `PushDownFilter` *before* `EliminateOuterJoin` in a single pass, steps 3 and 4 would never fire!
+## The question
 
-## Batches and fixpoint iteration
+How do we order rewrites that enable one another? How can we tell when repeating them will do no more useful work?
 
-Production rule-based optimizers (Spark Catalyst, DataFusion `Optimizer`, Calcite `HepPlanner`) organize rules into **ordered batches**, each configured with a strategy:
+The experiment uses DataFusion 56.0.0 with two deliberately small rule lists. We'll track what each rule receives and hands on. The distinction between a rule making no change and a whole pass making no change is the key to reading the traces.
 
-- **`Once` batches**: Normalization passes that only need to run once at the start or end (e.g., subquery decorrelation, type coercion, final column-pruning cleanup).
-- **`FixedPoint(max_passes)` batches**: Repeatedly apply the batch of interacting rules until either **a full pass produces zero transformations** (true fixpoint) or `max_passes` (e.g., `3` to `100`) is reached.
+## Give each rule one job
 
-```rust
-for pass in 0..max_passes {
-    let mut changed = false;
-    for rule in &rules {
-        let res = rule.rewrite(plan)?;
-        plan = res.data;
-        changed |= res.transformed;
-    }
-    if !changed {
-        break; // Fixpoint reached!
-    }
-}
+The tickets table has IDs 1, 2 and 3. The first two fees are 7 and the last is NULL. No ticket can pass this filter.
+
+```sql
+SELECT id FROM tickets WHERE 1 = 0 ORDER BY id
 ```
 
-<RuleFixpointLab />
+The analyzed plan still contains all the machinery needed for an ordinary query.
 
-## The oscillation hazard: rules that undo each other
+```text
+Sort: tickets.id ASC NULLS LAST
+  Projection: tickets.id
+    Filter: Int64(1) = Int64(0)
+      TableScan: tickets
+```
 
-Fixpoint loops carry one deadly failure mode: **infinite oscillation**. Suppose Rule A rewrites `a + b` → `b + a` (commutativity), or Rule A splits `Filter(p1 AND p2)` into two nested filters while Rule B merges `Filter(Filter(x, p1), p2)` back into `Filter(x, p1 AND p2)`!
+Three separate arguments justify replacing this tree with an empty relation, a plan that knows its columns and produces no rows.
 
-Engines prevent non-termination using three defenses:
-1. **Strict canonical ordering (directionality)**: Every algebraic rewrite must move strictly *down* a well-founded measure (fewer nodes, smaller depth, canonical operand order `col op literal`). Never put symmetric/reversible rules (like join commutativity) inside a heuristic fixpoint loop—those belong in a cost-based search (Cascades/DP)!
-2. **Phase separation**: Split mutually inverse rules into separate sequential batches (e.g., split conjuncts in Phase 1, push filters in Phase 2, merge remaining adjacent filters in Phase 3).
-3. **`max_passes` hard ceiling + debug assertion**: Always enforce a finite pass cap and log/fail in CI tests if a query hits `max_passes`, catching accidental rule cycles immediately.
+First, the two integer constants have the same values on every input row. Evaluating their equality once gives false. Substitution of that literal leaves the decision for every row unchanged. This is [expression simplification](../simplifying-expressions-in-plans/).
 
-## Check your understanding
+Second, a filter keeps only rows for which its condition is true. A literal false cannot accept a row. Replace the entire filter and its input with an empty relation carrying the filter's schema. The operator above it still expects the input columns to exist.
+
+Third, projecting an ID from each of zero rows produces zero IDs. Sorting those rows also yields zero rows. The empty relation can replace both operators, provided its final schema is the projection's output schema. A request for ID alone must still expose only ID.
+
+Each argument has a limit. The first relies on knowing the comparison without reading a ticket. The second needs a condition that cannot pass. The third needs a parent whose output really is empty on empty input. A global count will challenge that last assumption.
+
+The corresponding DataFusion rules in our experiment are `SimplifyExpressions`, `EliminateFilter` and `PropagateEmptyRelation`. Each rule can rely on a simpler input shape if its predecessor runs first.
+
+## Trace one pass in each direction
+
+A **pass** here means visiting the whole ordered list once. One rule visit can inspect many nodes. The observer in the program captures the tree after each rule finishes. Its visit count measures calls at that boundary, not the number of operators examined.
+
+Call the order above **forward**. In its first pass, simplification hands a literal false to elimination. Elimination hands an empty input to propagation. Propagation removes the projection and sort. By the end of the pass the plan has one node.
+
+Now reverse the list. Propagation sees a scan and has no empty input to work with. Elimination sees a comparison. In this run it leaves that comparison in place. Simplification finally evaluates the equality. Here is the end of reverse pass one.
+
+```text
+Sort: tickets.id ASC NULLS LAST
+  Projection: tickets.id
+    Filter: Boolean(false)
+      TableScan: tickets
+```
+
+The result is already correct. The missed opportunity is visible in the shape of the tree. A rule we have already visited would now remove the filter and scan.
+
+Start the second pass. Propagation again arrives too early. Elimination replaces the filter subtree. Simplification has no remaining comparison to evaluate. The second pass ends here.
+
+```text
+Sort: tickets.id ASC NULLS LAST
+  Projection: tickets.id
+    EmptyRelation: rows=0
+```
+
+Propagation finally sees the empty relation in pass three. Its recorded output is below (abridged from the trace).
+
+```text
+Pass 3 / propagate_empty_relation
+EmptyRelation: rows=0
+```
+
+The fourth pass is worth studying. Nothing changes during any of its three visits. Without inspecting the rules or trying another pass, how would a general driver know the third pass had exposed no further opportunity?
+
+## Define what it means to finish
+
+Think of the whole list as a function that accepts a plan and returns another plan. A **fixpoint** is a plan that comes back unchanged when we apply that function again. This definition assumes a fixed rule list, configuration and relevant planning context.
+
+Equality of query answers would be a useless stopping test. Every correct rewrite should preserve the answer, including the very first one. The driver needs a comparison of plan structure or a practical way to recognize a previously seen structure.
+
+A rule is **idempotent** when applying it twice gives the same result as applying it once. Even if every rule individually has that property, the list can need several passes. Another rule can change the input a previously satisfied rule receives. The reverse trace shows the dependency directly.
+
+There is also a distinction between stability at a pass boundary and stability inside the pass. Imagine two conventions for which operand of an equality should hold a constant. One rule prefers the constant on the left and another prefers it on the right. Applied in sequence they could return to the starting arrangement while each does work. This is a design example, separate from the recorded rules.
+
+A longer **cycle** returns to an earlier plan after visiting a different plan at a pass boundary. Repeating a deterministic schedule from that earlier state would revisit the same sequence. Detecting repetition can stop the cycle even though one more pass would change the plan. A pass limit also protects against rules that keep growing the tree without repeating it.
+
+These stopping reasons have different meanings. Reaching a fixed point establishes stability under that schedule. Detecting a cycle establishes repetition. Reaching a budget establishes only that the available passes were spent.
+
+## Worked example: find the enabling rewrite
+
+<PassOrderLab />
+
+Start with **Fold first**. Compare **Reverse 1** with **Forward 1**. Open the reverse trace and locate the first appearance of false, then the first empty relation, then the disappearance of the sort. The trace includes visits that leave the plan unchanged.
+
+The program allows up to eight passes per schedule. These are the actual completed passes, including the last pass that confirms stability. Each contains three observed rule visits.
+
+| Case | Forward passes | Reverse passes | What changes the dependency |
+| --- | ---: | ---: | --- |
+| Fold first | 2 | 4 | The comparison must become a literal |
+| Already false | 2 | 3 | Elimination can act in the first pass |
+| Always true | 2 | 3 | Removing the filter exposes the original input |
+| Count | 2 | 3 | The aggregate must produce one row |
+| Groups | 2 | 4 | Ordinary groups disappear with the input |
+| Stable | 1 | 1 | None of the three rules rewrites the query |
+
+Try **Already false**. The first reverse pass now ends at exactly the tree that took two passes in Fold first. Writing the literal in SQL provided the condition elimination was waiting for.
+
+**Count** and **Groups** differ by more than a pass. Here is Count.
+
+```sql
+SELECT count(*) AS n FROM tickets WHERE 1 = 0
+```
+
+A global count reports the size of the input even when that size is zero. Replacing the whole aggregate with an empty relation would lose the report row. The reverse schedule stops with the following plan.
+
+```text
+Projection: count(Int64(1)) AS count(*) AS n
+  Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+    EmptyRelation: rows=0
+```
+
+Groups asks for one count per fee present in the surviving rows. No fee occurs, so there is no row to report. Propagation can remove that grouped aggregate. See [eager aggregation](../eager-aggregation/) for another case where a missing group differs from a count of zero.
+
+Finally compare **Stable** under the restricted schedule and **Default optimizer**. The default scan has a projection list. A fixpoint for three rules can still be changed by a fourth. Stability says nothing about whether some other schedule could find a cheaper plan.
+
+## In real engines
+
+DataFusion 56.0.0 runs the configured rules in sequence. Its `Optimizer::optimize` stores an initial `LogicalPlanSignature` and inserts another at the end of each pass. If insertion finds a signature already present, the loop breaks. This can recognize a return to an older state as well as an immediately unchanged plan.
+
+A signature includes the number of plan nodes and a hash. The implementation documents that different plans can have the same signature, including plans differing only in metadata. The trace lets us inspect the visible structure directly for these small cases. The custom lists omit many rules from the default optimizer.
+
+Spark 4.3.0 organizes rules into **batches**, named groups with their own repetition strategies. In `Optimizer.scala`, a batch of operator optimizations runs to a fixpoint before filter inference. Inference runs once. A further operator batch runs to a fixpoint afterward. Think of [transitive predicates](../inferring-filters-and-transitive-predicates/). An inferred condition can give simplification or pushdown another job.
+
+Spark's `RuleExecutor` compares the current plan with the preceding iteration using `fastEquals` and checks an iteration limit. Its extended explain output shows the resulting optimized plan. We didn't count Spark iterations from those snapshots.
+
+DuckDB 2.0.1's optimizer driver places expression rewriting before filter pushdown and later runs `EMPTY_RESULT_PULLUP`. PostgreSQL 16.2's execution plan for Fold first keeps a sort above a Result with a one-time false filter. Compare the evidence available for the same query.
+
+| Engine | Recorded evidence for Fold first |
+| --- | --- |
+| DataFusion 56.0.0 | Default optimized plan is EmptyRelation |
+| Spark 4.3.0 | Optimized logical plan is an empty LocalRelation |
+| DuckDB 2.0.1 | Optimized logical plan shows Empty Result |
+| PostgreSQL 16.2 | Result produces zero rows and there is no tickets scan |
+
+All four returned zero rows. A single remaining operator in one plan and a retained sort in another cannot tell us which optimizer made more passes. Only the DataFusion observer in this experiment records that history.
+
+## Costs and trade-offs
+
+The reverse Fold first run makes twelve rule visits. The forward run makes six. This is a count of planning events. It does not imply twice the elapsed time. Several later visits see only an empty leaf, whereas the first visits traverse a larger tree.
+
+Ordering a producer of useful facts before a consumer reduces waiting in this example. Real dependencies can run both ways. A pushed filter may expose a contradiction. An eliminated branch may simplify another filter. Repeating a small batch can contain that interaction without repeating unrelated expensive analysis.
+
+When diagnosing a slow optimizer, first find the earliest pass that produces the final structure. Then look at which subsequent visits actually change anything. A late expensive pass with no visible changes calls for a different investigation from a pair of rules undoing each other.
+
+## In Rust
+
+The observer saves the rule name and the plan after each successful visit.
+
+```rust
+            let mut trace = Vec::new();
+            let end = optimizer.optimize(before.clone(), &config, |plan, rule| {
+                trace.push((rule.name().to_string(), plan.display_indent().to_string()));
+            })?;
+            let width = optimizer.rules.len();
+            assert_eq!(trace.len() % width, 0);
+```
+
+Both schedules start from clones of the same analyzed plan. The program checks the final schemas and executes both outputs through normal planning. It compares their tables with the original query's result. The printed pass numbers start at one.
+
+Run from `lab/`. The comparison program uses DuckDB, pgserver with psycopg, and PySpark.
+
+```bash
+cargo run -p m12-logical-opt --example passes
+python3 crates/m12-logical-opt/python/passes.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why does running every optimizer rule exactly once miss major optimizations?</summary>
-Because rules unlock one another: simplifying an expression can expose a null-rejecting predicate, which turns an outer join into an inner join, which then unlocks predicate pushdown and projection pruning.
+<summary>What would a one-pass budget leave in reverse Fold first?</summary>
+
+A literal false filter over the scan. Elimination has already run when simplification creates that literal.
+
 </details>
 
 <details>
-<summary>2. What is a fixpoint in a rule-based optimizer?</summary>
-A plan state where running every rule in the batch produces zero changes (`transformed == false`), proving no further rewrites in that batch apply.
+<summary>Why does the forward schedule report two passes?</summary>
+
+The first creates the final empty plan. The next produces the same signature and confirms stability.
+
 </details>
 
 <details>
-<summary>3. Why must symmetric rules like join commutativity (`A ⋈ B ↔ B ⋈ A`) NEVER be placed in an unguarded fixpoint loop?</summary>
-Because flipping `A ⋈ B` to `B ⋈ A` and back oscillates infinitely until the `max_passes` limit aborts the loop. Bidirectional equivalences require a memoized cost-based search (like Cascades or DP).
+<summary>Can two individually idempotent rules need another pass together?</summary>
+
+Yes. The later rule can expose new input for the earlier one.
+
 </details>
 
 <details>
-<summary>4. How does Spark Catalyst organize rules to balance convergence speed and safety?</summary>
-It groups rules into named `Batch`es—some `Once` (like subquery rewriting) and some `FixedPoint(100)` (like expression simplification + filter pushdown + column pruning)—ordered so upstream normalizations feed downstream pushdowns.
+<summary>Why does Count stop with an aggregate?</summary>
+
+It must emit a single row containing zero. An empty relation alone would emit no rows.
+
 </details>
 
 <details>
-<summary>5. Why should CI test suites fail if an optimizer batch hits its `max_passes` limit?</summary>
-Hitting `max_passes` almost always signals a bug—two rules undoing each other or a rule falsely returning `Transformed::yes` when nothing changed—which silently wastes compile-time CPU on every query.
+<summary>Does a repeated signature prove a fixpoint?</summary>
+
+No. It can match an older state in a cycle. The signature itself is also a non-unique identifier.
+
 </details>
 
 ## Further reading
 
-- Apache DataFusion, `Optimizer::optimize` (`datafusion-optimizer/src/optimizer.rs`).
-- Apache Spark Catalyst, `RuleExecutor` (`FixedPoint` vs. `Once` batches).
-- Franz Baader and Tobias Nipkow, *Term Rewriting and All That* (Termination & Confluence).
+- [DataFusion 56.0.0, optimizer loop and observer](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/optimizer.rs)
+- [DataFusion 56.0.0, plan signatures](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/plan_signature.rs)
+- [DataFusion 56.0.0, propagating empty relations](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/propagate_empty_relation.rs)
+- [Spark 4.3.0, optimizer batches](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/Optimizer.scala)
+- [Spark 4.3.0, RuleExecutor](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/rules/RuleExecutor.scala)
+- [DuckDB 2.0.1, optimizer pass order](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/optimizer.cpp)

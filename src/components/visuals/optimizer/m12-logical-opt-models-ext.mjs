@@ -1,36 +1,4 @@
-// Pure deterministic simulation models for Module 12 (Logical optimization, articles 13–14).
-
-export function ruleFixpointSim({
-  scenario = 'converges',
-  maxPasses = 8,
-} = {}) {
-  if (scenario === 'oscillate') {
-    return {
-      converged: false,
-      passesUsed: maxPasses,
-      trace: ['Pass 1: Rule A rewrites X → Y', 'Pass 2: Rule B rewrites Y → X', `Pass ${maxPasses}: Hit max_passes guard — aborted cycle!`],
-      note: 'Two opposing rules undo each other forever unless ordered into separate batches or bounded by max_passes.',
-    };
-  }
-  if (scenario === 'single-pass') {
-    return {
-      converged: true,
-      passesUsed: 1,
-      trace: ['Pass 1: SimplifyOuterJoin fires, but PushDownFilter already ran earlier in Pass 1 (missed opportunity!)'],
-      note: 'Running only 1 pass misses newly unlocked optimizations when a later rule enables an earlier rule.',
-    };
-  }
-  return {
-    converged: true,
-    passesUsed: 3,
-    trace: [
-      'Pass 1: SimplifyOuterJoin converts LEFT → INNER',
-      'Pass 2: PushDownFilter pushes right predicate + PruneColumns trims scan',
-      'Pass 3: Zero rules fire → fixpoint reached!',
-    ],
-    note: 'Fixpoint iteration naturally chains unlocked rules and terminates cleanly as soon as a full pass produces zero changes.',
-  };
-}
+// Pure deterministic simulation models for Module 12 (Logical optimization, article 14).
 
 export function datafusionRuleSim({
   rule = 'eliminate-redundant-filter',
