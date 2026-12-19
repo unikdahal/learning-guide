@@ -114,6 +114,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Operator fusion and specialization | `cargo run --release -p m05-execution --example fusion`, then `python3 crates/m05-execution/python/fusion_code_size.py target/release/examples/fusion` |
 | Interpreting expression trees | `cargo run -p m06-expressions --example tree` and `python3 crates/m06-expressions/python/tree.py` |
 | Vectorized expression kernels | `cargo run -p m06-expressions --example kernels` and `python3 crates/m06-expressions/python/kernels.py` |
+| Null handling in kernels | `cargo run -p m06-expressions --example validity` and `python3 crates/m06-expressions/python/validity.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

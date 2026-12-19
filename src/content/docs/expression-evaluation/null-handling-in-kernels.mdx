@@ -8,205 +8,262 @@ pagefind: true
 sidebar:
   order: 3
 ---
-import ArticleMeta from '@components/ArticleMeta.astro';
-import NullBitmapSandbox from '@components/visuals/expression/NullBitmapSandbox.astro';
-import NullKernelLab from '@components/visuals/expression/NullKernelLab.astro';
-import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="06" slug="null-handling-in-kernels" minutes={19} lab="m06-expressions/src/lib.rs" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ValidityTraceLab from '@components/visuals/expressions/ValidityTraceLab.astro';
+
+<ArticleMeta module="06" slug="null-handling-in-kernels" minutes={10} lab="m06-expressions/examples/validity.rs" />
+
+The denominator buffer contains a zero. Dividing by it would raise an error in Arrow's checked integer kernel. Yet the kernel completes successfully, and the answer at that position is NULL.
+
+The same thing happens at another position where the denominator really is zero. This time the missing value is on the other side of the division.
 
 ## The question
 
-A query computes a sum or quotient over a million nullable integers. Must the engine branch on NULL for every row? Sometimes no: the data buffer can be processed independently from its validity bitmap. But a divide-by-zero exception from a logically absent value is still an exception, even if the output would have been masked.
+When can a kernel run arithmetic over every position and apply a NULL mask afterward? When must it decide which positions are valid before doing the work?
 
-Prerequisites: [SQL NULL and three-valued logic](../../relational-model-and-sql/null-and-three-valued-logic/), [Arrow physical layout](../../data-representation/arrow-physical-layout/), and [vectorized expression kernels](../vectorized-expression-kernels/). This article uses equal-length, flat, initialized Int32 buffers. It distinguishes an explicitly wrapping addition from checked signed integer division; actual SQL coercion and overflow policies depend on the engine.
+We'll look inside two Arrow integer arrays, change the stored numbers under their missing entries and compare the answers with SQL. The interesting test is whether changing a number that SQL cannot see can make an operation fail.
 
-## The idea: two parallel streams
+## Read a value and its validity together
 
-A nullable fixed-width Arrow array has a value buffer and an optional validity bitmap. Bit i, starting at the least significant bit of byte i / 8, is one for a present value and zero for NULL. An absent bitmap on an all-valid primitive array represents all ones over the logical length. NULL is not a sentinel integer: zero, -1, and every other Int32 value can be legitimate data.
+Our table records a cost shared across a number of units. The requested rate is cost divided by units.
 
-For a strict binary operation f that returns a present result on two present operands, the output validity is the intersection of the input validities:
+```sql
+SELECT id, cost / units AS rate FROM shares
+WHERE id BETWEEN 1 AND 6 ORDER BY id
+```
 
-`Vout = Va & Vb`
+These are the logical inputs and the DataFusion 56.0.0 results. All the known quotients here are exact integers.
 
-The word-level AND describes which rows may produce logical values. It is not an instruction to evaluate f on every row, and it is not the SQL Boolean AND operator. If f is fallible, the result might instead be an error; if f can introduce NULLs, the mask must also exclude those rows.
+| ID | Cost | Units | Rate |
+| --- | ---: | ---: | ---: |
+| 1 | 12 | 3 | 4 |
+| 2 | 8 | NULL | NULL |
+| 3 | NULL | 0 | NULL |
+| 4 | NULL | NULL | NULL |
+| 5 | 0 | 2 | 0 |
+| 6 | 18 | 3 | 6 |
 
-There are three distinct contracts:
+The fixed-width integer array used in the lab reserves a slot for each position. A separate **validity bitmap** records which positions have a value. Each bit answers one question. Does the integer stored here represent a SQL value?
 
-| Operation | Validity rule | Value execution |
-| --- | --- | --- |
-| Wrapping integer add | Input intersection | Safe on every initialized Int32 lane |
-| Checked integer division | Input intersection on success | Evaluate only valid lanes, or sanitize before evaluation |
-| Try-style division | Intersection minus error lanes | Invalid divisors or overflow can become NULL under that explicit policy |
+A one means yes. A zero means the slot is missing. The number in a missing slot is sometimes called its **payload**. Our program deliberately fills those slots with recognizable numbers so we can tell when a calculation has accidentally used them.
 
-In the first case the engine may run a dense value loop and attach the mask. In the second it must use validity to prevent hidden invalid operands from producing observable errors. In the third it also creates new nulls.
+Read these bits in the order the program prints them, from the first row to the last. This is a display of logical positions. It doesn't require interpreting a byte as a binary number.
 
-## Worked example
+```text
+cost slots   [12, 8, 99, 99, 0, 18]
+units slots  [3, 0, 0, 0, 2, 3]
+cost valid   110011
+units valid  101011
+rate valid   100011
+```
 
-Consider six rows with the following **physical** buffers. Boldly distinguish the hidden integers from their logical values: row 1's A is NULL, not 99.
+The first 99 occupies the cost slot for ID 3. The corresponding cost bit is zero. The query cannot observe a cost of 99. By contrast, the cost slot for ID 5 holds zero and its bit is one. That is a real cost of zero and produces a real rate of zero.
 
-| Row | A physical | A valid | B physical | B valid |
-| --- | ---: | ---: | ---: | ---: |
-| 0 | 12 | 1 | 3 | 1 |
-| 1 | 99 | 0 | 0 | 1 |
-| 2 | 8 | 1 | 0 | 0 |
-| 3 | 20 | 1 | 5 | 1 |
-| 4 | -2147483648 | 0 | -1 | 0 |
-| 5 | 9 | 1 | 3 | 1 |
+Reserving a particular integer as the missing marker would make that integer harder to represent as a legitimate value. Keeping presence separate lets the column use its full integer range.
 
-The low six bits in row order are A = 101101 and B = 110101 (row 0 on the left). In conventional byte notation with bit 7 on the left, A is 00101101 (0x2d), B is 00101011 (0x2b), and their AND is 00101001 (0x29). Padding bits 6 and 7 are zero in this example.
+## Derive the result mask
 
-<NullKernelLab />
+For this division, a missing input on either side produces a missing answer. A known pair still has to pass the arithmetic checks. Assuming those checks succeed, the result is present exactly where both inputs are present.
 
-Step 1 reads the input buffers; step 2 intersects validity; step 3 computes physical values; step 4 exposes only logically valid results. Try toggling A's validity at row 1 while keeping B valid. The zero divisor becomes a genuine checked-division error. Toggle A and B at row 4 to expose signed overflow (minimum Int32 divided by -1). Reset restores the original batch.
+Take the bitwise AND of the two validity sequences. At each position, write one if both bits are one and zero otherwise. IDs 1, 5 and 6 survive. You can work out the result validity without reading a single cost or divisor.
 
-### Trace the results
+Arrow's `NullBuffer::union` can seem oddly named at first. It takes the union of the sets of **missing** positions. A position goes missing if it was missing in either input. Expressed with bits for **present** positions, the same operation is an intersection. That's why the implementation can use AND.
 
-| Row | Output valid | Wrapping add, physical | Logical add | Checked integer divide |
-| --- | ---: | ---: | ---: | ---: |
-| 0 | 1 | 15 | 15 | 4 |
-| 1 | 0 | 99 | NULL | NULL |
-| 2 | 0 | 8 | NULL | NULL |
-| 3 | 1 | 25 | 25 | 4 |
-| 4 | 0 | 2147483647 | NULL | NULL |
-| 5 | 1 | 12 | 12 | 3 |
+An array with no missing values can omit the bitmap. In that case the validity of the other input is enough for this operation. If neither has missing positions, an output bitmap may be unnecessary too.
 
-The add loop really can compute 99 at row 1 and wrap the hidden minimum integer at row 4. Neither result is visible. The checked divide loop skips rows 1, 2, and 4 entirely. A dense divide followed by masking would raise an error before the mask could help.
+Slicing adds one more detail. [Vectorized expression kernels](../vectorized-expression-kernels/) split a batch into ranges. A slice can start in the middle of a byte of validity information. Starting the value buffer at the right position while reading the bits from the beginning would silently associate the wrong facts with the data.
 
-The logical output retains six positions; it does not compact to three rows. Filtering is a different operation. For example, a subsequent WHERE predicate retains only rows where its own validity bit and Boolean value bit are both one.
+The **Middle slice** in the lab begins at offset 1. Its first displayed bit belongs to ID 2. Check the last position carefully. It belongs to ID 5, the known zero. A shifted mask can turn that real answer into a missing one.
 
-### Correctness invariant
+## Decide whether the arithmetic can run first
 
-For every logical index i in a successful strict kernel, a zero output validity means the output payload is irrelevant to the logical consumer. A one bit means the payload equals f applied to the two logical inputs. All reads, writes and operations must independently satisfy memory and error safety, even on masked rows.
+Suppose a kernel combines two initialized integer buffers by a bitwise operation defined for every input pair. It could process all positions, even the ones whose answers will be hidden. Provided there are no side effects or errors, replacing the hidden results with NULL afterward gives the same observable values.
 
-This proves why two passes (bitmap AND, then dense wrapping addition) are equivalent to a per-row nullable add under the stated policy: every valid row gets the same result, and every invalid row is invisible to a conforming consumer. The proof fails if the operation can trap, observe side effects, or introduce additional nulls.
+That reasoning requires more than knowing the output mask. The operation must be safe on every physical pair it might encounter. Checked division fails this test.
 
-<Aside type="caution" title="Garbage does not mean uninitialized memory">
-The example uses arbitrary initialized integer payloads. A validity bit does not authorize reading uninitialized Rust memory, dereferencing arbitrary pointers, reading outside the buffer, or violating a type's representation invariants. Padding and alignment are separate from logical validity. For variable-length and nested arrays, follow their layout rules rather than applying this primitive-array loop blindly.
-</Aside>
+Consider ID 2. Our first representation puts zero in the missing denominator slot. Dividing 8 by that zero before consulting validity could abort the entire batch. Discarding the answer later is impossible because the computation never produced an answer.
 
-## Edge cases and execution strategies
+Now consider ID 3. The denominator is present and zero. If we guarded only against missing denominators, the implementation could try to divide the hidden cost 99 by a real zero. That also fails. The guard needs to account for missing values on both sides.
 
-- **All valid:** absent masks can be treated as logical ones. Reuse the other immutable bitmap when only one operand is nullable; no bitmap AND is required.
-- **All null:** a strict pure operation can return an all-null result without computing payloads, provided it respects the engine's expression/error semantics. A checked operation must not report a hidden divide-by-zero.
-- **Empty arrays:** output length is zero; do not read a bitmap word. Length mismatch should be rejected, unless an explicitly supported scalar broadcast applies.
-- **Slices:** the input values and bitmap may have offsets. A slice starting at bit 3 of an underlying byte must align its logical row zero with the other operand's logical row zero, not AND raw bytes at the two underlying addresses. Shift/combine words or use an offset-aware bitmap API.
-- **Tail bits:** when the length is not a multiple of a machine word, mask unused bits before counting valid lanes or iterating set bits. Null count is logical length minus the population count of logical valid bits.
-- **Overflow and invalid data:** checked add, integer divide (zero and signed MIN / -1), fallible casts and decimal precision checks must not fail from absent operands. A null-on-error cast adds another validity mask; a throwing cast reports only relevant errors.
-- **Non-strict functions:** COALESCE, IS NULL, null-safe equality and Boolean AND/OR do not generally use the intersection rule. For Boolean AND, a known false operand determines a present false result even if the other is unknown.
-- **Nested and dictionary arrays:** a parent struct's validity can hide an otherwise present child; dictionary entries may themselves be null. Logical validity can require more than the physical bitmap of one buffer.
+One solution is to evaluate only positions selected by the combined validity mask. Another possible design supplies safe temporary operands at invalid positions before invoking a routine that processes every position. For integer division that means choosing a harmless pair, allowing the calculation to finish and preserving the missing result bit.
 
-For Boolean inputs with validity A and B and value bits X and Y, define known false masks as `FA = A & !X` and `FB = B & !Y`. Boolean AND is valid wherever both operands are valid or either is known false: `V = (A & B) | FA | FB`. Its true mask is `(A & X) & (B & Y)`. All complements are restricted to logical rows. This differs from the arithmetic rule and explains why blindly intersecting masks breaks FALSE AND NULL.
+Both strategies must still report a genuine arithmetic error on a valid pair when the operation requires it. Replacing every zero divisor with a safe temporary value would silently change the query.
 
-For fallible operations, engines have alternatives. Iterate the valid bits, use a vector instruction with genuine masked execution if the target supports it, or replace **both** invalid-row operands with safe values (for division, 0 and 1) before executing a dense loop. Blending results after an unmasked divide is too late. A vector mask that suppresses a store does not necessarily suppress an arithmetic fault.
+## Check the operator before reusing the mask
+
+Arithmetic is a poor guide to Boolean validity. Consider a condition that asks whether a negative cost was shared across a positive number of units.
+
+```sql
+SELECT id, (cost < 0) AND (units > 0) AS answer
+FROM shares ORDER BY id
+```
+
+ID 2 has a known positive cost. The first comparison is false. Whatever the missing number of units might have been, the conjunction cannot be true. Its result is a known false.
+
+ID 3 has an unknown cost and zero units. Now the second comparison settles the answer. ID 4 has neither fact available, so its result remains unknown.
+
+The recorded DataFusion validity strings make the difference visible.
+
+```text
+cost valid   110011
+units valid  101011
+AND valid    111011
+```
+
+The validity of a Boolean AND can depend on the values themselves. Either input being known false is enough to produce a known result. Otherwise both inputs must be known to settle it. Simply intersecting input validity would lose two definite answers here.
+
+## Worked example: change the hidden bytes
+
+<ValidityTraceLab />
+
+Start with **Missing units**. The Rust driver slices out just ID 2. It first calls Arrow 60.2.0 division on the arrays with their real validity. It then creates two arrays pointing to the same integer values with the validity information removed. The second call is a deliberate control.
+
+```text
+offset 1, length 1
+cost slots   [8]
+units slots  [0]
+cost valid   1
+units valid  0
+rate valid   0
+Without masks: Divide by zero error
+```
+
+Switch to **Repacked**. The SQL and its result remain identical. Only the stored denominator in the missing position changes.
+
+```text
+offset 1, length 1
+cost slots   [8]
+units slots  [42]
+cost valid   1
+units valid  0
+rate valid   0
+Without masks: success
+```
+
+This time the incorrect calculation succeeds. An implementation that simply checks for exceptions would miss the mistake. The correct kernel must return a missing answer for both representations.
+
+Now switch between **Hidden zero** and **Hidden 42**. The unmasked control fails on the full input in both cases. ID 3 still has the valid zero denominator and a missing numerator. Isolating a single position was necessary to see the effect of the changed payload.
+
+The slots printed here belong to the arrays explicitly constructed in Rust. The SQL table has the same logical values. Its own representation of a missing entry is free to differ. The program checks the Arrow answers against DataFusion at the level of observable values.
 
 ## In real engines
 
-The [Arrow columnar format, version 22](https://arrow.apache.org/docs/22.0/format/Columnar.html#validity-bitmaps) specifies bit order, optional all-valid bitmaps and unspecified null-slot payloads. The format specifies storage, not SQL evaluation or error behavior.
+### Arrow and DataFusion
 
-In arrow-rs, inspect [arity.rs at commit 979a070d](https://apache.googlesource.com/arrow-rs/+/979a070dc82eeb26b38a8651cac879b2c276c0ed/arrow-arith/src/arity.rs): the binary helper computes every lane and combines validity, whereas the fallible helper try_binary has a no-null path and a path iterating valid indices. The [59.2.0 try_binary API](https://arrow.apache.org/rust/arrow/compute/kernels/arity/fn.try_binary.html) documents the latter contract. The [numeric implementation](https://arrow.apache.org/rust/src/arrow_arith/numeric.rs.html) distinguishes add from add_wrapping and dispatches fallible arithmetic through helpers that also account for scalar inputs. These are kernel contracts, not a claim about the exact implementation of every future arrow-rs version.
+Arrow Rust 60.2.0 provides two useful paths in `arity.rs`. The primitive `binary` helper combines validity and maps an infallible operation over the underlying value pairs. Its `try_binary` counterpart accepts an operation that can return an error.
 
-DataFusion represents a binary SQL expression in its expression tree; its [type coercion source](https://github.com/apache/datafusion/blob/main/datafusion/expr-common/src/type_coercion/binary.rs) uses Arrow numeric functions when deriving arithmetic result types. Thus type coercion must precede the kernel's value and validity contract. This source is a moving main-branch reference, not a claim that every DataFusion operator dispatches identically.
+For nullable inputs the latter obtains the combined logical nulls. When it has a mask, it applies the fallible operation through `try_for_each_valid_idx`. The integer division implementation in `numeric.rs` uses checked division. DataFusion's physical binary expression dispatches division to Arrow.
 
-Spark 3.5.8 documents strict expressions and the exceptions in its [NULL semantics reference](https://spark.apache.org/docs/3.5.8/sql-ref-null-semantics.html). Catalyst's [Expression.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala) exposes null-aware evaluation and code generation in BinaryExpression: the JVM expression path can guard evaluation with null flags rather than combining Arrow bitmap words. Specialized operators can override this behavior. The SQL guarantee is shared, but physical representation and execution are not.
+This distinction helps when reviewing a new kernel. Check which operand pairs reach the operation, especially if it can report an error. Inspecting only the output bitmap misses the failure that occurs before an output exists.
+
+### A real zero in a valid pair
+
+The comparison program also runs a control with a known cost of 12.
+
+```sql
+SELECT cost / 0 AS rate FROM shares WHERE id = 1
+```
+
+Here are the recorded outcomes. The programs capture different forms of diagnostics, identified in the table.
+
+| Engine | Outcome |
+| --- | --- |
+| DataFusion 56.0.0 | `Arrow error: Divide by zero error` |
+| PostgreSQL 16.2 | SQLSTATE `22012`, primary message `division by zero` |
+| Spark 4.3.0, ANSI enabled | Error condition `DIVIDE_BY_ZERO` |
+| DuckDB 2.0.1 | Python fetched `[(inf,)]` |
+
+All four returned NULL for ID 3 in the original query. A valid zero denominator paired with a missing numerator therefore needs a different test from this control.
+
+The slash operator also selects different arithmetic across engines. PostgreSQL documents integer division for integral operands. DuckDB distinguishes floating-point division with slash from integer division with a double slash in its default settings. The Spark analyzed plan explicitly converts the columns (abridged).
+
+```text
++- Project [id#0L, (cast(cost#1L as double) / cast(units#2L as double)) AS rate#3]
+```
+
+Floating-point operands alone don't settle the error policy. Spark's `DivModLike.eval` checks the divisor and the numerator and has a separate error path for a zero divisor. The recorded ANSI run raised an error where DuckDB returned infinity.
 
 ## Costs and trade-offs
 
-For N Int32 rows, two dense input buffers account for 8N bytes and the output for 4N bytes. With three materialized masks, bitmap traffic is about 3N/8 bytes before padding, or 3.125% of the dense value traffic. For N = 1,048,576, that is 12 MiB of value buffers and 384 KiB of masks. These are analytical buffer sizes, not measured memory-bus traffic or benchmark results.
+Skipping invalid positions avoids dangerous work. It can also introduce an extra decision or require finding the next valid index. An inexpensive operation defined for every input pair can benefit from a simple loop over the values with a separate bitmap calculation.
 
-Computing validity with 64-bit words requires about N/64 AND operations; the value kernel still performs N additions. Extra output allocation is O(N) values and O(N/8) mask bytes. Dense loops have predictable access and can be easier for compilers to vectorize. A branch per row can be unpredictable with randomly distributed nulls; a sparse-validity loop can avoid expensive work when few rows are present, but may give up contiguous vectorization. For costly functions, skipping nulls can dominate the tiny bitmap cost. The best strategy depends on the operator, null density and distribution, batch size, available vector instructions, and whether values or computation limit throughput.
+The distribution matters. A batch of known values may need no per-position validity checks. A batch with few known pairs may offer little useful arithmetic. A mask containing long runs of ones presents a different traversal problem from a mask with isolated valid bits.
 
-A practical kernel commonly separates the all-valid fast path, the dense infallible path, and the nullable fallible path. For batches processed in parallel, each task can compute its own output bitmap; sharing writable words across tasks requires synchronization or disjoint ranges. No performance improvement is asserted without measurement.
-
-<NullBitmapSandbox />
+The lab deliberately uses short arrays so that every decision is visible. It measures no performance difference. Its strongest test is that changing an irrelevant stored number cannot change the logical result or cause a new failure.
 
 ## In Rust
 
-This dependency-free example uses a single byte for at most eight equal-length Int32 rows. It is an educational model, not an Arrow buffer API. The masks are normalized to logical length. Integer division truncates toward zero and reports the index of the first error in this serial implementation. The Rust assertions are reproducible expected results, not a recorded compiler run.
+The example prints bits through the array interface. That keeps the display in logical order even for a slice with a nonzero offset.
 
-```rust title="null_kernel.rs"
-fn intersection(a: &[i32], b: &[i32], va: u8, vb: u8) -> u8 {
-    assert_eq!(a.len(), b.len());
-    assert!(a.len() <= 8);
-    let tail = ((1u16 << a.len()) - 1) as u8;
-    va & vb & tail
-}
-
-fn add(a: &[i32], b: &[i32], va: u8, vb: u8) -> Vec<Option<i32>> {
-    let mask = intersection(a, b, va, vb);
-    a.iter().zip(b).enumerate().map(|(i, (&x, &y))| {
-        let raw = x.wrapping_add(y);
-        (mask & (1 << i) != 0).then_some(raw)
-    }).collect()
-}
-
-fn divide(a: &[i32], b: &[i32], va: u8, vb: u8)
-    -> Result<Vec<Option<i32>>, usize>
-{
-    let mask = intersection(a, b, va, vb);
-    let mut out = vec![None; a.len()];
-    for i in 0..a.len() {
-        if mask & (1 << i) != 0 {
-            out[i] = Some(a[i].checked_div(b[i]).ok_or(i)?);
-        }
-    }
-    Ok(out)
-}
-
-fn main() {
-    let a = [12, 99, 8, 20, i32::MIN, 9];
-    let b = [3, 0, 0, 5, -1, 3];
-    let (va, vb) = (0x2d, 0x2b);
-    assert_eq!(intersection(&a, &b, va, vb), 0x29);
-    assert_eq!(add(&a, &b, va, vb),
-        vec![Some(15), None, None, Some(25), None, Some(12)]);
-    assert_eq!(divide(&a, &b, va, vb),
-        Ok(vec![Some(4), None, None, Some(4), None, Some(3)]));
-    assert_eq!(divide(&a, &b, va | 2, vb), Err(1));
-    assert_eq!(divide(&a, &b, va | 16, vb | 16), Err(4));
-    assert_eq!(divide(&a, &b, 0, 255), Ok(vec![None; 6]));
-    assert_eq!(divide(&[], &[], 255, 255), Ok(vec![]));
-    assert_eq!(intersection(&[1], &[2], 255, 255), 1);
-    assert_eq!(add(&[i32::MAX], &[1], 1, 1), vec![Some(i32::MIN)]);
+```rust
+fn bits(array: &dyn Array) -> String {
+    (0..array.len())
+        .map(|i| if array.is_valid(i) { '1' } else { '0' })
+        .collect()
 }
 ```
 
-Save as null_kernel.rs and run `rustc null_kernel.rs && ./null_kernel`. Expected: exit successfully with no output. The code intentionally uses eager then_some only after a total wrapping operation; replacing that operation with checked division and unwrapping before then_some would reintroduce the bug. A production kernel would return separate buffers instead of a Vec of Option values.
+The control drops both masks explicitly. This is the intentionally incorrect part of the experiment.
+
+```rust
+        let raw = div(
+            &Int64Array::new(a.values().clone(), None),
+            &Int64Array::new(b.values().clone(), None),
+        );
+```
+
+Run from `lab/`. The companion uses DuckDB, pgserver with psycopg, and PySpark. The final Spark query deliberately exercises its division error path.
+
+```bash
+cargo run -p m06-expressions --example validity
+python3 crates/m06-expressions/python/validity.py
+```
 
 ## Check yourself
 
 <details>
-<summary>A validity byte is 0x0f and B is 0x35 for eight rows. Which output lanes are valid?</summary>
+<summary>Why can't the kernel interpret every stored zero as missing?</summary>
 
-0x05, rows 0 and 2. Bit numbering starts at the least significant end.
+ID 5 has a valid cost of zero. Its rate is a known zero. Presence comes from the validity information.
+
 </details>
 
 <details>
-<summary>A null lane physically contains a zero divisor. Why does masking the quotient afterward not fix a throwing integer division?</summary>
+<summary>Why does NullBuffer::union use AND?</summary>
 
-The error occurs before the output validity is consulted. Skip that lane, or sanitize its inputs before the division.
+The union describes missing positions. The bits describe present positions. Both inputs must be present to keep a one.
+
 </details>
 
 <details>
-<summary>Why is an AND of input masks wrong for SQL FALSE AND NULL?</summary>
+<summary>Why does the unmasked control still fail after replacing the hidden divisors?</summary>
 
-The output is known false. Its validity bit must be one despite the other operand being absent.
+ID 3 has a valid zero divisor. Removing the cost mask exposes the hidden numerator and makes the invalid calculation possible.
+
 </details>
 
 <details>
-<summary>Two five-row slices have bitmap offsets 1 and 3. Can you AND their backing bytes without adjustment?</summary>
+<summary>Which rows disprove simple validity intersection for Boolean AND?</summary>
 
-No. Align logical bit indices first and ignore tail bits beyond row four.
+IDs 2 and 3 each have one unknown comparison and one false comparison. Both results are known false.
+
 </details>
 
 <details>
-<summary>Can a kernel use wrapping add just because the invalid lanes are masked?</summary>
+<summary>Can a kernel discard invalid answers after doing checked arithmetic?</summary>
 
-Only if wrapping is also the correct policy on valid lanes, or if valid-lane overflow is detected separately. Masking must not change the semantics of present values.
+Only if executing the operation on the hidden inputs is itself safe. A zero divisor can raise an error before masking takes place.
+
 </details>
 
-## Summary and further reading
+## Further reading
 
-Validity describes the meaning of a slot, not permission to execute arbitrary operations on it. Separate the mask rule from the value rule, align logical positions, suppress errors in invalid lanes, and explicitly handle operators that create or consume NULLs.
-
-Primary references: [Arrow columnar format](https://arrow.apache.org/docs/22.0/format/Columnar.html), [arrow-rs arity source](https://apache.googlesource.com/arrow-rs/+/979a070dc82eeb26b38a8651cac879b2c276c0ed/arrow-arith/src/arity.rs), [Spark 3.5.8 NULL semantics](https://spark.apache.org/docs/3.5.8/sql-ref-null-semantics.html), and [Spark Catalyst Expression.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala). Continue with [conditional expressions](../conditional-expressions-case-and-or/) for evaluation of selected branches.
+- [Arrow Rust 60.2.0, NullBuffer](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-buffer/src/buffer/null.rs)
+- [Arrow Rust 60.2.0, binary and try_binary](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-arith/src/arity.rs)
+- [Arrow Rust 60.2.0, numeric operations](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-arith/src/numeric.rs)
+- [Arrow Rust 60.2.0, Boolean kernels](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-arith/src/boolean.rs)
+- [DataFusion 56.0.0, binary expression execution](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/expressions/binary.rs)
+- [PostgreSQL 16, mathematical operators](https://www.postgresql.org/docs/16/functions-math.html)
+- [DuckDB 2.0, division operators](https://duckdb.org/docs/2.0/sql/functions/numeric.html)
+- [Spark 4.3.0, division and remainder](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/arithmetic.scala)

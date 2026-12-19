@@ -51,3 +51,22 @@ test('Slicing preserves alignment, and a scalar supplies every position', () => 
   assert.match(empty.full, /amount +\[\]/);
   assert.equal(empty.physical, 'EmptyExec');
 });
+
+import { cases as masks } from '../../src/components/visuals/expressions/validity-data.mjs';
+
+test('Hidden integers cannot create division errors or determine Boolean validity', () => {
+  complete(masks, 8);
+  const [zero, other, hidden, repacked, numerator, slice, valid, and] = masks;
+  assert.equal(zero.result, other.result);
+  assert.match(zero.full, /rate valid +100011/);
+  assert.match(other.full, /units slots +\[3, 42, 0, 42, 2, 3\]/);
+  assert.equal(hidden.result, repacked.result);
+  assert.match(hidden.full, /Without masks: Divide by zero error/);
+  assert.match(repacked.full, /Without masks: success/);
+  assert.match(numerator.full, /units valid +1\nrate valid +0/);
+  assert.match(slice.full, /rate valid +0001/);
+  assert.match(valid.result, /\| 5 +\| 0 +\|/);
+  assert.match(and.full, /AND valid +111011/);
+  assert.match(and.result, /\| 2 +\| false/);
+  assert.match(and.result, /\| 4 +\| +\|/);
+});
