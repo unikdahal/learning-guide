@@ -103,3 +103,21 @@ test('Folding a child and removing its parent need different proofs', () => {
   assert.match(arm.physical, /ELSE 1 \/ 0 END/);
   assert.equal(identity.result, arm.result);
 });
+
+import { cases as reuse } from '../../src/components/visuals/expressions/reuse-data.mjs';
+
+test('Sharing depends on volatility, conditional evaluation and operator boundaries', () => {
+  complete(reuse, 7);
+  const [once, twice, changing, guarded, mixed, filter, repeated] = reuse;
+  assert.equal(once.full, 'known: 1, 2, 3, 4, 5, 6');
+  assert.equal(twice.full, once.full);
+  assert.match(twice.after, /known\(jobs.id\) AS __common_expr/);
+  assert.equal(changing.result, twice.result);
+  assert.equal(changing.full.split('\n').length, 2);
+  assert.doesNotMatch(changing.physical, /__common_expr/);
+  assert.equal(guarded.full, 'known: 1, 4\nknown: 1, 4');
+  assert.equal(mixed.full, once.full);
+  assert.match(mixed.after, /THEN __common_expr/);
+  assert.equal(filter.full, once.full + '\nknown: 1, 2');
+  assert.equal(repeated.full, 'known: 1, 0, NULL, 2, 0, NULL');
+});

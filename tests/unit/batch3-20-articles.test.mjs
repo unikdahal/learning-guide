@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  cseSavings,
   castKernelSim,
   stringAccelPath,
   timestampArithmetic,
@@ -26,8 +25,7 @@ import {
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
 
-test('M06 models: CSE, casts, strings, timestamps, JIT, UDF', () => {
-  assert.equal(cseSavings({ rows: 100_000, repeatedOps: 4 }).reductionPct, 75);
+test('M06 models: casts, strings, timestamps, JIT, UDF', () => {
   assert.equal(castKernelSim({ input: 'abc', target: 'INT32', mode: 'strict' }).ok, false);
   assert.equal(castKernelSim({ input: 'abc', target: 'INT32', mode: 'safe' }).out, 'NULL (TRY_CAST)');
   assert.ok(stringAccelPath('foo%').fastPath.includes('Prefix'));

@@ -1,16 +1,4 @@
-// Pure simulation models for Module 06 (6 remaining expression-evaluation articles).
-
-export function cseSavings({ rows = 100_000, repeatedOps = 4 } = {}) {
-  // e.g. (price*qty) used 4 times in SELECT/WHERE
-  const withoutCse = rows * repeatedOps;
-  const withCse = rows;
-  return {
-    withoutCse,
-    withCse,
-    savedOps: withoutCse - withCse,
-    reductionPct: Number((((withoutCse - withCse) / withoutCse) * 100).toFixed(1)),
-  };
-}
+// Pure simulation models for Module 06 (5 remaining expression-evaluation articles).
 
 export function castKernelSim({ input = '42', target = 'INT32', mode = 'safe' } = {}) {
   const trimmed = String(input).trim();
