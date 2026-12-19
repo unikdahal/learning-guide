@@ -9,127 +9,239 @@ sidebar:
   order: 14
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import EarlyVsLateMatLab from '@components/visuals/execution/EarlyVsLateMatLab.astro';
+import LateMatLab from '@components/visuals/execution/LateMatLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import LateMatFusionSvgLab from '@components/visuals/execution/LateMatFusionSvgLab.astro';
 
-<ArticleMeta module="05" slug="early-vs-late-materialization" minutes={12} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="early-vs-late-materialization" minutes={16} lab="m05-execution/examples/late_materialization.rs" />
 
-Suppose a query reads a 20-column Parquet table with 10,000,000 rows:
-```sql
-SELECT user_id, email, address, notes, total
-FROM orders
-WHERE status = 'FRAUD' AND amount > 5000;
-```
-Only 0.5% of rows (50,000 rows) pass the `WHERE` filter. If the scan decodes `email`, `address`, and `notes` (wide variable-length strings!) for all 10,000,000 rows *before* running the filter, **99.5% of your CPU decompression and RAM bandwidth is thrown straight into the trash**.
-
-**Late materialization** flips the order: read and filter *only* the predicate columns first, carry compact passing **row IDs** (or selection vectors), and defer decoding/fetching the wide payload columns until as late as possible.
+A column store keeps each column separately, but a query result is made of rows. Somewhere between the scan and the
+client, the engine has to put each row's values back together: it *materializes* the rows. It can do that **early**,
+reading every column a query needs and assembling rows before filtering them, or **late**, working with one column at a
+time for as long as possible and fetching the other columns only for the rows that survive. Late materialization does
+less work when a filter is selective. How much less depends on more than the selectivity, as this article's
+measurements show, and that is why DataFusion still leaves its Parquet version switched off by default.
 
 ## The question
 
-How does late materialization save I/O and CPU on selective queries, and at what selectivity threshold does early materialization become faster?
+When should an engine stitch columns into rows, and what decides whether waiting pays off?
 
-## Early vs. Late materialization step by step
+## The two strategies
 
-- **Early materialization**: at the scan, read and decompress all referenced columns (`status`, `amount`, `user_id`, `email`, `address`, `notes`, `total`) together into rows or full column batches, then evaluate `Filter` and drop 99.5% of them.
-- **Late materialization** (Abadi et al., SIGMOD 2007; Parquet `RowSelection` in DataFusion/DuckDB):
-  1. Read & decode **only** `status` → produce passing row IDs `sel_1` (say 2% of rows).
-  2. Read **only** the pages/positions of `amount` needed for `sel_1` → narrow to `sel_2` (0.5% of rows).
-  3. Only now fetch & decode `user_id`, `email`, `address`, `notes`, `total` for the surviving `sel_2` positions!
+Take `SELECT p0, …, p7 FROM t WHERE f < X` over a table stored as columns.
 
-## Interactive lab: Early vs. late materialization bandwidth calculator
+**Early materialization** reads `f` and all eight payload columns, builds a row for every input row, and then keeps the
+rows that pass. Every value of every column is read, whether its row survives or not.
 
-Adjust filter selectivity (1% → 100%) and payload column count on 1,000,000 rows to compare bytes read under early vs. late materialization and find the exact crossover point.
+**Late materialization** reads only `f` first and produces a list of the positions that pass, a *selection vector* or
+*position list*. Then, for each payload column, it fetches the values at those positions, and only at the end assembles
+rows. Columns that the filter doesn't need are read only where it passed.
 
-<EarlyVsLateMatLab />
+Daniel Abadi, Daniel Myers, David DeWitt and Samuel Madden compared these strategies in the C-Store column store in 2007.
+Late materialization won when predicates were selective, when the query ended in an aggregate (so rows were never needed
+at all), and when the engine could filter compressed data directly. Early materialization won when most rows passed,
+because then late materialization reads nearly everything anyway, plus the position lists.
 
-## When early materialization wins (the crossover)
+## Worked example: in memory
 
-Late materialization is not free: looking up sparse row positions inside payload columns requires **random/gather accesses** (and in compressed Parquet pages, if even 1 row per page survives, you may still have to decompress the whole page!).
+`late_materialization.rs` runs the query above over 4,194,304 rows in memory: a 4-byte `f` column and eight 8-byte
+payload columns, processed in vectors of 1,024 rows. The early version stitches all nine columns of a vector into rows
+and then filters them; the late version builds a selection vector from `f` and then gathers the payload at those
+positions. Both produce identical results, checked on every run.
 
-- **Low selectivity (`< 10–25%` passing) + wide payload columns (strings/structs)**: **Late materialization crushes** early materialization—often 5–20× faster.
-- **High selectivity (`> 50–80%` passing) + narrow fixed-width columns**: random gather overhead and extra row-ID arrays cost more than sequential scan, so **early materialization wins**.
+<LateMatLab />
 
-<Aside type="tip" title="Late materialization in Parquet & DuckDB">
-Modern Parquet readers (such as `arrow-rs` `RowFilter` / `RowSelection` in DataFusion) combine Parquet's **Offset Index** with late materialization: if a predicate eliminates every row in pages 4–11 of a row group, the payload columns skip downloading and decompressing pages 4–11 completely!
+| Rows passing | Payload cache lines late reads | Early | Late |
+| --- | --- | --- | --- |
+| 0.1% | 0.8% | 5.77 ns per row | 1.46 ns per row |
+| 1% | 8.0% | 5.86 | 2.25 |
+| 5% | 40.0% | 6.22 | 4.99 |
+| 12.5% | 77.8% | 6.78 | 6.16 |
+| 25% | 97.0% | 8.15 | 6.89 |
+| 50% | 100% | 10.34 | 8.88 |
+| 100% | 100% | 14.55 | 14.12 |
+
+At 0.1%, late materialization was four times faster: it read `f`, 4 bytes per row, and almost nothing else. But the
+advantage shrank quickly, and the reason is in the second column. Memory is read in 64-byte cache lines, and a line holds
+8 payload values. Late materialization skips a line only if *none* of its 8 rows passes. With 1% of rows passing, it
+still read 8% of the lines; with 5%, 40%; with 12.5%, 78%; and with 25%, nearly all of them. From there on, both
+versions read the same memory, and late was only slightly faster, because early copies every row once into a row buffer
+and again into the output.
+
+The lesson generalizes: the unit of saving is never one value. In memory it's a cache line, in a file it's a page, and
+late materialization saves work only where whole units can be skipped.
+
+## Worked example: Parquet in DataFusion
+
+DataFusion implements late materialization inside its Parquet reader, behind the setting
+`datafusion.execution.parquet.pushdown_filters`. With it on, the reader decodes the filter's columns first, evaluates the
+filter, and decodes the other columns only for the rows that pass; without it, it decodes everything and a `FilterExec`
+filters afterwards. The lab writes 4,000,000 rows with three string columns to a 132 MiB Parquet file and runs
+`SELECT id, name, address, note, amount FROM t WHERE …` both ways, with two kinds of predicate:
+
+- **scattered**: `f < X`, where `f` is a hash of the row number, so passing rows are spread evenly over the file;
+- **clustered**: `id % 1000000 < X`, which selects the first rows of every block of a million. The planner can't use
+  statistics for a modulo, so no page is skipped before the filter runs.
+
+| Predicate | Rows passing | Filter after decoding | Filter while decoding | MiB read, after / while |
+| --- | --- | --- | --- | --- |
+| scattered | 0.1% | 481 ms | 501 ms | 131.9 / 131.9 |
+| scattered | 1% | 501 ms | 514 ms | 131.9 / 131.9 |
+| scattered | 12.5% | 548 ms | 539 ms | 131.9 / 131.9 |
+| scattered | 50% | 657 ms | 576 ms | 131.9 / 131.9 |
+| clustered | 0.1% | 439 ms | **61 ms** | 123.9 / **9.7** |
+| clustered | 1% | 451 ms | **68 ms** | 123.9 / **11.6** |
+| clustered | 12.5% | 458 ms | **120 ms** | 123.9 / **23.8** |
+| clustered | 50% | 469 ms | 282 ms | 123.9 / 68.0 |
+
+With scattered rows, filtering while decoding saved nothing at low selectivity, and cost a little: 501 ms against
+481. Every page of every column held some passing row, so every page was still read and decompressed, and building a
+fragmented row selection added its own work. Only at 50%, where it avoided copying half the strings twice, did it come
+out ahead.
+
+With clustered rows, the same setting made the query about seven times faster at 0.1% and 1%, and read 9.7 MiB of the file
+instead of 123.9. When the passing rows are together, whole pages of the string columns contain none of them, and the
+reader can skip those pages entirely: no I/O, no decompression, no decoding.
+
+That matches the arrow-rs developers' own account of their reader: selecting a single row in a page forces the whole page
+to be decompressed, so the benefit depends on how well the data's clustering matches the predicate. It's also why
+DataFusion's documentation describes `pushdown_filters` as late materialization but leaves it off by default: turned on,
+some queries get much faster and some get slower, and the project tracks the regressions it must remove before changing
+the default.
+
+<Aside type="note" title="Late materialization and pruning work together">
+Statistics-based pruning skips row groups and pages before reading them; late materialization skips pages of other
+columns after evaluating the filter. Data sorted or clustered on the columns people filter by helps both, which is one
+reason table formats encourage sorting or clustering data on write.
 </Aside>
 
-## Worked example
+## Beyond scans
 
-Consider a wide analytics table with **10M rows**, 1 filter column (`status`, 8 B), and **12 payload columns** (`col1..col12`, 8 B each = 96 B/row) at **5% filter selectivity**:
+The same choice appears wherever rows are reduced:
 
-- **Early materialization**: The scan reads all 13 columns for all 10M rows up front, moving `10M * 104 B = 1,040 MB` from DRAM/Parquet before discarding 95% of those rows in the filter!
-- **Late materialization**: The scan reads *only* `status` (`10M * 8 B = 80 MB`), builds a `row_id` list of the 500K matching rows (`500K * 4 B = 2 MB`), and then gathers the 12 payload columns *only* for those 500K rows (`500K * 96 B = 48 MB`, ~65 MB accounting for cache-line granularity). Total DRAM touched: **~145 MB**—an **86% reduction** in memory bandwidth!
-- **The crossover point**: At **70%–90% selectivity**, random `gather` cache-line waste (loading a full 64-byte cache line just to read one 8-byte value) plus `row_id` indirection overhead makes late materialization touch *more* bytes and cycles than a sequential early scan. Smart engines switch dynamically around ~20%–50% selectivity depending on payload width.
-
-<LateMatFusionSvgLab />
+- **Inside vectorized pipelines.** A filter that outputs a selection vector instead of copying its passing rows is late
+  materialization between operators: later operators touch only the selected positions, and the batch is compacted only
+  when it becomes worth it. DuckDB and Velox both pass selection vectors this way.
+- **Joins.** A join can carry row identifiers instead of payload columns, and fetch the payload only for rows that
+  matched. That pays off when few rows match and the payload is wide, and costs random accesses when many do.
+- **Top-k.** For `SELECT * … ORDER BY a LIMIT 10`, an engine can find the top ten using only `a` and a row identifier,
+  then fetch the other columns for just those ten rows. Firebolt and Apache Doris both describe two-phase top-k plans of
+  this kind, reading the full rows in a second scan by row id.
 
 ## In real engines
 
-- **C-Store / Vertica** (Abadi et al., ICDE 2007) formalized late materialization for column stores, showing 2x–10x speedups on selective queries by passing `(position, value)` pairs and delaying tuple reconstruction until after joins and filters.
-- **DuckDB** uses **late materialization** inside both its Parquet/table scans (evaluating pushed-down filters column-by-column before decoding remaining columns) and its `ORDER BY ... LIMIT K` Top-N optimization (sorting only `(sort_key, row_id)` pairs and fetching wide string/struct payload columns only for the winning `K` rows!).
-- **Apache DataFusion** implements **Parquet RowFilter pushdown** (`pushdown_filters = true`): it decodes only predicate columns first, computes a `RowSelection` bitmask/range list, and skips decoding all other Parquet column pages for non-matching rows.
-- **ClickHouse** uses `PREWHERE`: it reads and filters the most selective column first, then reads only the matching granules/rows of the remaining `SELECT` columns.
+**C-Store and Vertica** introduced position lists and late tuple reconstruction as core to column-store execution.
+
+**MonetDB** materializes intermediate results column by column, passing *candidate lists* of positions between operators,
+as the [materialization model](../the-materialization-model/) article measured.
+
+**DataFusion** has late materialization at the Parquet scan (`pushdown_filters`), evaluated by arrow-rs's reader, which
+builds a `RowSelection` from each predicate in turn and reads later columns only for surviving rows. It's off by default.
+Its top-k dynamic filters, from the [pipelines](../pipelines-and-pipeline-breakers/) article, are a related idea: the
+scan skips row groups that can no longer qualify.
+
+**DuckDB and Velox** use selection vectors throughout their vectorized pipelines.
 
 ## Costs and trade-offs
 
-| Factor | Early Materialization | Late Materialization |
-| :--- | :--- | :--- |
-| **Low selectivity (1%–20%) & wide payload** | Wastes 80%–99% of I/O and decompression on discarded rows. | Massive win (5x–20x less DRAM/disk traffic). |
-| **High selectivity (60%–100%)** | Optimal sequential scan + hardware prefetcher friendly. | Slower due to random gather cache misses and `row_id` tracking. |
-| **Wide `LIMIT K` after `ORDER BY`** | Copies megabytes of strings during every sort swap. | Sorts tiny 16-byte `(key, row_id)` pairs, then gathers `K` rows once. |
-| **Compressed / RLE storage** | Forces full decompression before filtering. | Enables skipping entire compressed pages/blocks. |
+**Late materialization pays when whole units can be skipped.** Cache lines in memory, pages and row groups in files. A
+selective predicate whose passing rows are scattered skips little; a clustered one can skip almost everything.
+
+**It adds bookkeeping.** Selection vectors, position lists and row selections must be built and followed, and random
+access by position costs more than a sequential scan once most units are touched anyway.
+
+**Some columns are read twice.** A column used both in the filter and in the output may be decoded twice unless the
+reader caches it, a problem the arrow-rs reader addresses with a cache for exactly this case.
+
+**Early materialization is simple and predictable.** Its cost doesn't depend on the data's order or the predicate's
+selectivity, which is part of why engines default to it, or switch adaptively.
 
 ## In Rust
 
-Late materialization in a Top-N sort sorts only `(score, row_id)` pairs and gathers wide payload strings once for the final `k` winners:
+The two strategies from `late_materialization.rs`, for one vector of rows:
 
-```rust
-pub fn top_k_late_mat<'a>(scores: &[i64], payloads: &'a [String], k: usize) -> Vec<(i64, &'a str)> {
-    let mut pairs: Vec<(i64, u32)> = scores
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| (s, i as u32))
-        .collect();
-    // Partial sort only 16-byte (score, row_id) pairs—never moving String payloads
-    let nth = k.min(pairs.len()).saturating_sub(1);
-    if !pairs.is_empty() {
-        pairs.select_nth_unstable_by(nth, |a, b| b.0.cmp(&a.0));
-        pairs.truncate(k);
-        pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+```rust title="late_materialization.rs (simplified)"
+// Early: stitch every row, then filter.
+for (i, row) in rows.iter_mut().enumerate().take(n) {
+    row.0 = cols.f[start + i];
+    for (v, col) in row.1.iter_mut().zip(&cols.p) {
+        *v = col[start + i];
     }
-    pairs.into_iter().map(|(s, id)| (s, payloads[id as usize].as_str())).collect()
 }
+for row in &rows[..n] {
+    if row.0 < threshold {
+        out.push(row.1);
+    }
+}
+
+// Late: build a selection vector from f alone, then fetch the payload at those positions.
+let mut k = 0;
+for (i, &f) in cols.f[start..start + n].iter().enumerate() {
+    sel[k] = i as u32;
+    k += usize::from(f < threshold); // branch-free
+}
+for &i in &sel[..k] {
+    let mut row = [0i64; PAYLOAD];
+    for (v, col) in row.iter_mut().zip(&cols.p) {
+        *v = col[start + i as usize];
+    }
+    out.push(row);
+}
+```
+
+And the DataFusion version is one setting:
+
+```sql
+SET datafusion.execution.parquet.pushdown_filters = true;
+```
+
+```sh
+cargo run --release -p m05-execution --example late_materialization
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does late materialization yield its biggest speedups when a query selects wide <code>VARCHAR</code> columns alongside a selective integer filter?</summary>
-Evaluating the compact integer filter first eliminates most rows before the engine ever decompresses, decodes, or allocates memory for the expensive variable-length string columns.
+<summary>With 12.5% of rows passing, late materialization still read 78% of the payload's cache lines. Why?</summary>
+
+A cache line holds 8 payload values. It can be skipped only if none of its 8 rows passes. With each row passing with
+probability 1/8, most lines contain at least one passing row, so most are read.
 </details>
 
 <details>
-<summary>2. What intermediate representation does a late-materialization pipeline pass between filter stages instead of full tuples?</summary>
-Compact <strong>row IDs</strong> (position lists / selection vectors / bitmaps) identifying only the surviving row offsets.
+<summary>Why did DataFusion's filter pushdown make the scattered 0.1% query slower, not faster?</summary>
+
+Every page of the string columns contained some passing rows, so every page still had to be read and decompressed. The
+reader saved only the decoding of unselected values, and paid for evaluating the filter separately and following a
+fragmented selection.
 </details>
 
 <details>
-<summary>3. Why can late materialization actually be slower than early materialization when 95% of rows pass the filter?</summary>
-At 95% selectivity, almost every payload value and compressed page must be decoded anyway—so maintaining row-ID lists and performing indexed gather lookups adds overhead without skipping meaningful I/O or decompression.
+<summary>What made the clustered queries about seven times faster with pushdown?</summary>
+
+The passing rows were contiguous, so whole pages of the other columns held none of them. The reader skipped those pages:
+it read 9.7 MiB of the file instead of 123.9, and decompressed and decoded only what was needed.
 </details>
 
 <details>
-<summary>4. How does a Parquet Offset Index make late materialization even more effective on cloud object stores?</summary>
-By mapping surviving row ranges directly to specific Parquet data pages, allowing the reader to issue smaller HTTP range requests and skip downloading/decompressing payload pages that contain zero passing rows.
+<summary>How can a top-k query use late materialization?</summary>
+
+Find the top k rows using only the sort columns and a row identifier, then fetch the remaining columns for those k rows.
+The wide columns are read for k rows instead of the whole table.
 </details>
 
 <details>
-<summary>5. Beyond scans, where else does late materialization help inside a query plan?</summary>
-In <strong>Top-K sorting</strong> (<code>ORDER BY score DESC LIMIT 10</code>): sorting only <code>(score, row_id)</code> pairs and fetching wide payload columns for just the final 10 winning row IDs avoids shuffling megabytes of strings during the sort.
+<summary>When does early materialization win?</summary>
+
+When most rows pass the filter, so late materialization would read nearly everything anyway and add the cost of
+positions and random access; and when the data's layout means no whole pages or lines can be skipped.
 </details>
 
 ## Further reading
 
-- Daniel J. Abadi, Daniel S. Myers, David J. DeWitt, Samuel R. Madden, *Materialization Strategies in a Column-Oriented DBMS* (ICDE 2007) — the foundational analysis of early vs. late materialization.
-- Apache Arrow `arrow-rs` Parquet `RowFilter` & `RowSelection` documentation — production late materialization over Parquet pages.
+- Daniel J. Abadi, Daniel S. Myers, David J. DeWitt, Samuel R. Madden, "Materialization Strategies in a Column-Oriented
+  DBMS", ICDE 2007.
+- Daniel J. Abadi, Samuel R. Madden, Nabil Hachem, "Column-Stores vs. Row-Stores: How Different Are They Really?",
+  SIGMOD 2008.
+- Qiwei Huang, Andrew Lamb, "A Practical Dive Into Late Materialization in arrow-rs Parquet Reads", Apache Arrow blog,
+  December 2025.
+- Xiangpeng Hao, "Efficient Filter Pushdown in Parquet", Apache DataFusion blog, March 2025.

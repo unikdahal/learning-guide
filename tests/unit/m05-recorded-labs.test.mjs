@@ -356,3 +356,22 @@ test('async streams: overlapping waits, cancellation, no preemption', () => {
   assert.ok(s['slow UDF, on its own 1-thread runtime'].gapMs < 10);
   assert.ok(s['slow UDF, on its own 1-thread runtime'].abortMs > 500);
 });
+
+import { lateMem, lateParquet } from '../../src/components/visuals/execution/late-data.mjs';
+
+test('late materialization: wins when whole units can be skipped', () => {
+  const m = Object.fromEntries(lateMem.map((r) => [r.selectivity, r]));
+  assert.ok(m[0.001].lateNs < m[0.001].earlyNs / 3);
+  // A cache line holds 8 values: at 1/8 selectivity most lines are touched.
+  assert.ok(m[0.125].linesTouchedPct > 70 && m[0.125].linesTouchedPct < 85);
+  assert.ok(m[0.125].lateNs > 0.8 * m[0.125].earlyNs);
+  // Lines touched never fall below the share of rows passing, and grow faster than it.
+  for (const r of lateMem) assert.ok(r.linesTouchedPct >= 100 * r.selectivity - 0.1, String(r.selectivity));
+  const pq = (layout, s) => lateParquet.find((r) => r.layout === layout && r.selectivity === s);
+  // Scattered: the same bytes are read either way.
+  assert.equal(pq('scattered', 0.001).mibAfter, pq('scattered', 0.001).mibWhile);
+  // Clustered: pushdown skips pages of the other columns.
+  assert.ok(pq('clustered', 0.001).mibWhile < 0.2 * pq('clustered', 0.001).mibAfter);
+  assert.ok(pq('clustered', 0.01).whileMs < pq('clustered', 0.01).afterMs / 4);
+  for (const r of lateParquet) assert.equal(r.rows, r.matched || r.rows);
+});

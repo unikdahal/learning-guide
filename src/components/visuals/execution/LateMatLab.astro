@@ -1,0 +1,180 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import { lateMem } from './late-data.mjs';
+
+type Mem = { selectivity: number; rows: number; linesTouchedPct: number; earlyNs: number; lateNs: number };
+const uid = uniqueId(Astro.locals, 'qe-lm');
+const mem = lateMem as Mem[];
+const pct = (s: number) => `${+(s * 100).toFixed(1)}%`;
+const maxNs = Math.max(...mem.map((m) => Math.max(m.earlyNs, m.lateNs)));
+---
+<qe-late class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="Early and late materialization">
+    <p class="qe-lab-h">Which values get read</p>
+    <p class="qe-lab-cap">The first 128 rows of the in-memory lab's table, left to right: the filter column <code>f</code> and eight 8-byte payload columns. A 64-byte cache line holds 8 payload values, so each column is drawn in lines of 8 rows. Choose a selectivity for <code>WHERE f &lt; X</code>; passing rows are marked, and shaded lines are read.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Selectivity">
+      {mem.map((m, i) => <button type="button" data-s={m.selectivity} aria-pressed={i === 3 ? 'true' : 'false'}>{pct(m.selectivity)}</button>)}
+    </div>
+    <div class="lm-grids">
+      <div>
+        <p class="lm-sub">Early: every payload value is read</p>
+        <div class="lm-grid" data-grid="early" aria-hidden="true"></div>
+      </div>
+      <div>
+        <p class="lm-sub">Late: only lines holding a passing row are read</p>
+        <div class="lm-grid" data-grid="late" aria-hidden="true"></div>
+      </div>
+    </div>
+    <p class="lm-note" data-note aria-live="polite"></p>
+  </section>
+  <section class="qe-lab-part" aria-label="Measured times">
+    <p class="qe-lab-h">Measured</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Measurement">
+      <button type="button" data-view="mem" aria-pressed="true">In memory</button>
+      <button type="button" data-view="scattered" aria-pressed="false">Parquet, passing rows scattered</button>
+      <button type="button" data-view="clustered" aria-pressed="false">Parquet, passing rows clustered</button>
+    </div>
+    <p class="qe-lab-cap" data-cap>late_materialization.rs: 4,194,304 rows in memory; nanoseconds per input row, medians of 6 runs.</p>
+    <div class="lm-bars" data-bars>
+      {mem.map((m) => (
+        <div class="lm-row">
+          <span class="lm-n">{pct(m.selectivity)}</span>
+          <span class="lm-pair">
+            <span class="lm-track"><span class="lm-e" style={`width:${(100 * m.earlyNs / maxNs).toFixed(1)}%`}></span></span>
+            <span class="lm-track"><span class="lm-l" style={`width:${(100 * m.lateNs / maxNs).toFixed(1)}%`}></span></span>
+          </span>
+          <span class="lm-v">{m.earlyNs} / {m.lateNs} ns</span>
+        </div>
+      ))}
+    </div>
+    <p class="lm-legend"><span class="lm-key lm-e"></span> <span data-k1>early</span> <span class="lm-key lm-l"></span> <span data-k2>late</span></p>
+  </section>
+</qe-late>
+
+<script>
+  import { lateMem, lateParquet } from './late-data.mjs';
+  import { enhanceLab } from '../../../lib/lab-enhance';
+
+  type Mem = { selectivity: number; rows: number; linesTouchedPct: number; earlyNs: number; lateNs: number };
+  type Pq = { layout: string; selectivity: number; predicate: string; rows: number; mibAfter: number; mibWhile: number; afterMs: number; whileMs: number };
+  const ROWS = 128, F_RANGE = 1_000_000n, COLS = 8;
+  // The lab's f column: (i * 0x9E3779B97F4A7C15 mod 2^64) >> 32, mod 1,000,000.
+  const f = Array.from({ length: ROWS }, (_, i) =>
+    Number(((BigInt(i) * 0x9E3779B97F4A7C15n) & 0xFFFFFFFFFFFFFFFFn) >> 32n) % Number(F_RANGE));
+  const pct = (s: number) => `${+(s * 100).toFixed(1)}%`;
+
+  class QeLate extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const mem = lateMem as Mem[];
+      const pq = lateParquet as Pq[];
+
+      const grid = (s: number) => {
+        const threshold = s * Number(F_RANGE);
+        const pass = f.map((v) => v < threshold);
+        const lineHit = (l: number) => pass.slice(l * 8, l * 8 + 8).some(Boolean);
+        for (const kind of ['early', 'late']) {
+          const g = this.querySelector<HTMLElement>(`[data-grid="${kind}"]`)!;
+          const lanes: HTMLElement[] = [];
+          for (let c = -1; c < COLS; c++) {
+            const lane = document.createElement('div');
+            lane.className = 'lm-lane';
+            const label = document.createElement('span');
+            label.className = 'lm-lab';
+            label.textContent = c < 0 ? 'f' : `p${c}`;
+            lane.append(label);
+            for (let l = 0; l < ROWS / 8; l++) {
+              const line = document.createElement('span');
+              line.className = 'lm-line';
+              for (let r = l * 8; r < l * 8 + 8; r++) {
+                const cell = document.createElement('span');
+                const read = c < 0 || kind === 'early' || lineHit(l);
+                cell.className = `lm-c${read ? ' lm-read' : ''}${pass[r] ? ' lm-pass' : ''}${c < 0 ? ' lm-f' : ''}`;
+                line.append(cell);
+              }
+              lane.append(line);
+            }
+            lanes.push(lane);
+          }
+          g.replaceChildren(...lanes);
+        }
+        const passing = pass.filter(Boolean).length;
+        const lines = Array.from({ length: ROWS / 8 }, (_, l) => pass.slice(l * 8, l * 8 + 8).some(Boolean)).filter(Boolean).length;
+        const m = mem.find((x) => x.selectivity === s)!;
+        this.querySelector('[data-note]')!.textContent =
+          `Here ${passing} of the first ${ROWS} rows pass, and late materialization reads ${lines} of ${ROWS / 8} payload lines per column. Over the whole table it read ${m.linesTouchedPct}% of the payload lines and took ${m.lateNs} ns per row, against ${m.earlyNs} ns for early.`;
+        this.querySelectorAll<HTMLButtonElement>('[data-s]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.s) === s)));
+      };
+
+      const bars = (view: string) => {
+        this.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === view)));
+        type Row = { label: string; a: number; b: number; text: string };
+        let rows: Row[];
+        if (view === 'mem') {
+          rows = mem.map((m) => ({ label: pct(m.selectivity), a: m.earlyNs, b: m.lateNs, text: `${m.earlyNs} / ${m.lateNs} ns` }));
+          this.querySelector('[data-cap]')!.textContent = 'late_materialization.rs: 4,194,304 rows in memory; nanoseconds per input row, medians of 6 runs.';
+          this.querySelector('[data-k1]')!.textContent = 'early';
+          this.querySelector('[data-k2]')!.textContent = 'late';
+        } else {
+          rows = pq.filter((p) => p.layout === view).map((p) => ({
+            label: pct(p.selectivity), a: p.afterMs, b: p.whileMs,
+            text: `${p.afterMs} / ${p.whileMs} ms; ${p.mibAfter} / ${p.mibWhile} MiB read`,
+          }));
+          const ex = pq.find((p) => p.layout === view)!;
+          this.querySelector('[data-cap]')!.textContent = `DataFusion 56, 4,000,000 rows of Parquet, predicate like ${ex.predicate}; milliseconds and MiB read from the file, medians of 6 runs.`;
+          this.querySelector('[data-k1]')!.textContent = 'filter after decoding (pushdown_filters = false)';
+          this.querySelector('[data-k2]')!.textContent = 'filter while decoding (pushdown_filters = true)';
+        }
+        const max = Math.max(...rows.map((r) => Math.max(r.a, r.b)));
+        this.querySelector('[data-bars]')!.replaceChildren(...rows.map((r) => {
+          const d = document.createElement('div');
+          d.className = 'lm-row';
+          const n = document.createElement('span'); n.className = 'lm-n'; n.textContent = r.label;
+          const pair = document.createElement('span'); pair.className = 'lm-pair';
+          for (const [cls, v] of [['lm-e', r.a], ['lm-l', r.b]] as const) {
+            const t = document.createElement('span'); t.className = 'lm-track';
+            const f2 = document.createElement('span'); f2.className = cls; f2.style.width = `${(100 * v / max).toFixed(1)}%`;
+            t.append(f2); pair.append(t);
+          }
+          const v = document.createElement('span'); v.className = 'lm-v'; v.textContent = r.text;
+          d.append(n, pair, v);
+          return d;
+        }));
+      };
+
+      this.querySelectorAll<HTMLButtonElement>('[data-s]').forEach((b) => b.addEventListener('click', () => grid(Number(b.dataset.s))));
+      this.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => b.addEventListener('click', () => bars(b.dataset.view!)));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
+      grid(0.125);
+      bars('mem');
+      enhanceLab(this);
+    }
+  }
+  if (!customElements.get('qe-late')) customElements.define('qe-late', QeLate);
+</script>
+
+<style is:global>
+  .lm-grids { display: grid; gap: 0.8rem; grid-template-columns: minmax(0, 1fr); margin-top: 0.6rem; }
+  @media (min-width: 46rem) { .lm-grids { grid-template-columns: 1fr 1fr; } }
+  .lm-sub { font-size: 0.76rem; font-weight: 600; margin: 0 0 0.3rem; }
+  .lm-grid { display: grid; gap: 3px; }
+  .lm-lane { display: grid; grid-template-columns: 1.4rem repeat(16, minmax(0, 1fr)); gap: 2px; align-items: center; }
+  .lm-lab { font-size: 0.62rem; font-family: var(--sl-font-mono); }
+  .lm-line { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); height: 0.55rem; }
+  .lm-c { background: var(--sl-color-gray-5); opacity: 0.45; }
+  .lm-c.lm-read { background: var(--qe-pipe-build); opacity: 1; }
+  .lm-c.lm-f.lm-read { background: var(--sl-color-gray-3); }
+  .lm-c.lm-pass, .lm-c.lm-f.lm-pass { background: var(--qe-warn); opacity: 1; }
+  .lm-note { font-size: 0.8rem; margin: 0.6rem 0 0; }
+  .lm-bars { display: grid; gap: 0.35rem; }
+  .lm-row { display: grid; grid-template-columns: 3.2rem minmax(0, 1fr); gap: 0.15rem 0.5rem; align-items: center; font-size: 0.72rem; font-family: var(--sl-font-mono); }
+  .lm-pair { display: grid; gap: 2px; }
+  .lm-v { grid-column: 2; }
+  .lm-track { height: 0.5rem; background: var(--sl-color-gray-6); border-radius: 2px; overflow: hidden; }
+  .lm-track > span { display: block; height: 100%; }
+  .lm-e { background: var(--qe-pipe-build); }
+  .lm-l { background: var(--qe-pipe-probe); }
+  .lm-legend { font-size: 0.72rem; margin: 0.4rem 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
+  .lm-key { display: inline-block; width: 1.1rem; height: 0.6rem; border-radius: 2px; }
+</style>
