@@ -14,6 +14,8 @@ def generate(program):
     source = crate / "recordings" / f"{program}-56.txt"
     header, *blocks = source.read_text().split("=== ")
     assert header.startswith("DataFusion 56.0.0\n") and blocks
+    if program == "defer":
+        blocks.extend((source.parent / "defer-bare.txt").read_text().split("=== ")[1:])
     cases = []
     for block in blocks:
         name, sql, plans = block.strip().split("\n", 2)

@@ -129,3 +129,23 @@ test('Partition paths expose a padded integer equality discrepancy in the 56.0.0
   assert.match(either.full, /Result rows: 8/);
   assert.match(absent.physical, /EmptyExec/);
 });
+
+import { cases as notes } from '../../src/components/visuals/scans/defer-data.mjs';
+
+test('Eight tags can require one, two or eight note pages', () => {
+  complete(notes, 7);
+  notes.forEach((c, i) => {
+    const pages = [8, 1, 8, 2, 1, 0, 8][i];
+    assert.ok(c.full.includes('bytes_scanned: ' + (8352 + pages * 33302)));
+    assert.match(c.full, /"note" chunk: 266416 bytes/);
+    if (i < 6) assert.equal(c.full.match(/: 33302 bytes/g).length, 8);
+    if (i !== 5) assert.match(c.full, /Result rows: 8/);
+  });
+  for (const i of [1, 4, 6]) assert.equal(notes[0].result, notes[i].result);
+  assert.match(notes[0].physical, /FilterExec/);
+  assert.doesNotMatch(notes[1].physical, /FilterExec/);
+  assert.match(notes[2].result, /0896/);
+  assert.match(notes[3].result, /0127 .*\n.*0128/);
+  assert.match(notes[5].full, /pushdown_rows_pruned: 1024/);
+  assert.match(notes[6].full, /No note offset index/);
+});

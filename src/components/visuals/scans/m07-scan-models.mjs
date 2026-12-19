@@ -1,17 +1,8 @@
-// Pure simulation models for Module 07 (4 remaining scans & pruning articles).
+// Pure simulation models for Module 07 (3 remaining scans & pruning articles).
 
 
 
 
-export function scanLateMatSim({ selectivityPct = 2, payloadMB = 400, filterMB = 20 } = {}) {
-  const earlyMB = filterMB + payloadMB;
-  const lateMB = Number((filterMB + (payloadMB * selectivityPct) / 100).toFixed(1));
-  return {
-    earlyMB,
-    lateMB,
-    savedPct: Number((((earlyMB - lateMB) / earlyMB) * 100).toFixed(1)),
-  };
-}
 
 export function asyncIoPrefetchSim({ requests = 32, rttMs = 40, concurrency = 8 } = {}) {
   const serialMs = requests * rttMs;

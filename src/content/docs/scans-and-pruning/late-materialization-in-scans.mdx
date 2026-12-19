@@ -8,65 +8,281 @@ pagefind: true
 sidebar:
   order: 7
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ScanLateMatLab from '@components/visuals/scans/ScanLateMatLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import NotePagesLab from '@components/visuals/scans/NotePagesLab.astro';
 
-<ArticleMeta module="07" slug="late-materialization-in-scans" minutes={12} lab="m07-scans/src/lib.rs" />
+<ArticleMeta module="07" slug="late-materialization-in-scans" minutes={10} lab="m07-scans/examples/defer.rs" />
 
-Projection pushdown skips columns you *never* select. Zone maps skip row groups where *zero* rows match. But what about a surviving row group where **only 1% of rows pass `WHERE status = 'FRAUD'`** and the query selects 15 wide string/JSON payload columns?
+Eight adjacent orders and eight widely spaced orders pass the same fraction of a file.
+In DataFusion 56.0.0 the first scan counts 41,654 bytes. The second counts 274,768 bytes.
+Both readers reject 1,016 rows before handing the result to the next operator.
 
-Without **late materialization inside the scan**, the Parquet reader decompresses and decodes all 15 wide columns for 100% of rows in that row group—only for the `Filter` operator right above it to throw away 99% of them!
+The difference lies in where the eight surviving notes sit inside the file.
+To predict the cost of retrieving a column, count how many of its pages contain a wanted position.
 
 ## The question
 
-How does a Parquet scanner implement late materialization using **`RowFilter` + `RowSelection` + `OffsetIndex`**, and when should a scanner skip it?
+When can a reader delay fetching a wide column until a filter on a narrow column has run?
+What work can it still save if every page contains a match?
 
-## Inside a late-materializing Parquet scan (`arrow-rs` / DuckDB)
+## Carry positions across columns
 
-1. **Split projected columns into filter columns vs. payload columns**: for `SELECT id, payload_json, notes FROM events WHERE status = 'FRAUD'`, `status` is the filter column; `id, payload_json, notes` are payload columns.
-2. **Decode ONLY `status` first** (often tiny RLE/dictionary-encoded integers—only a few KB!) and evaluate `status == 'FRAUD'`, producing a compact **`RowSelection`** (run-length encoded ranges of `Select(k)` / `Skip(m)` row counts, e.g., `[Skip(12400), Select(3), Skip(88000), ...]`).
-3. **Skip entire payload pages via `OffsetIndex`**: for each payload column (`payload_json`, `notes`), intersect `RowSelection` with that column's Parquet `OffsetIndex`. Any compressed data page covered 100% by `Skip(...)` is **never downloaded and never decompressed**!
-4. **Skip decoding inside surviving pages**: even inside a partially surviving page, fixed-width/RLE decoders advance past skipped runs without allocating output strings for discarded rows.
+An order has an integer ID and a shipping note.
+The test file contains one row group with 1,024 orders, numbered from zero through 1,023.
+Each note starts with the order number as four digits and continues with 252 copies of the letter x.
+The digits let us check that the right note came back without printing the padding.
 
-## Interactive lab: Parquet `RowFilter` late-materialization I/O savings
+```sql
+SELECT substr(note, 1, 4) AS tag FROM orders
+WHERE id % 1024 < 8 ORDER BY tag
+```
 
-Slide filter selectivity over a 420 MB row group (20 MB predicate column + 400 MB wide payload columns) to measure bytes skipped by late materialization.
+The remainder of each ID after division by 1,024 is the ID itself on this input.
+Only the first eight orders pass. The query uses a remainder so the reader has a calculation to perform on the IDs.
+The scan plan in this run has no group pruning expression for it.
 
-<ScanLateMatLab />
+One way to answer the query is to build arrays for both columns, test each ID and keep the notes at the passing positions.
+Building the arrays converts stored bytes into values an operator can use. That step is **materialization**.
 
-<Aside type="caution" title="When late materialization hurts inside a scan">
-If 80% of rows pass the filter (scattered randomly across every page), almost every payload page still has to be fetched and decompressed—and now the scanner paid for **two separate I/O phases** (filter column GET → wait → payload column GET) instead of one coalesced GET! Production readers therefore gate late materialization on **estimated selectivity** and **column width**.
-</Aside>
+**Late materialization** changes when the reader builds the note values.
+First evaluate the predicate on the IDs. Preserve the positions where it is true.
+Then supply just those positions to the reader for the notes.
+
+Why does this work? For each input position, the decision to keep the row depends entirely on the ID.
+The note cannot change that decision. A surviving position refers to the same order in both columns.
+Fetching its note later gives the same tag as fetching it before the comparison.
+
+The position is an ordinal within the input, even when the ID happens to equal that ordinal here.
+Two orders with the same ID could have different notes. Recording only distinct passing IDs would lose the association.
+Likewise, removing NULL entries from a column before applying positions would shift every subsequent lookup.
+A missing note must occupy its own logical position.
+
+## Translate positions into page locations
+
+A **selection** describes which input rows to keep. One representation is a mask, with one true or false entry per row.
+Another describes runs of skipped and selected rows.
+The first query has a short description in runs. Select eight rows and skip the remaining 1,016.
+
+That instruction still says nothing about byte addresses.
+Variable-length strings can occupy different amounts of space, and encoded values can share storage inside a page.
+A reader needs another way to locate the bytes for a set of rows.
+
+The Parquet **offset index** gives each page's starting row, byte offset and stored size.
+For a flat column, successive starting rows tell us which rows belong to each page.
+Here are the first three note pages from the program's index dump (abridged).
+
+```text
+Note page at row 0: 33302 bytes
+Note page at row 128: 33302 bytes
+Note page at row 256: 33302 bytes
+```
+
+Every position below 128 lies in the first page.
+Positions 124 through 131 straddle the boundary. Four are on the first page and four on the second.
+A reader fetching complete pages would have to retrieve twice as many note bytes for that second selection.
+
+This is a different use of metadata from comparing page bounds with a literal.
+With [predicate pushdown](../predicate-pushdown/), the reader may know which **IDs** passed from evaluating actual values.
+The offset index on **notes** helps it find those positions even though the SQL never tests a note.
+
+## Separate three kinds of savings
+
+The word “skipped” can describe several events during a scan.
+A reader might avoid fetching a page. It might fetch the page but avoid constructing some of its values.
+It might construct values internally and pass only a few rows to the parent.
+
+Those outcomes call for different evidence.
+A counter on the scan's output establishes how many rows crossed the operator boundary.
+A byte counter helps check how much input the reader requested.
+Neither tells you how many individual strings a decoder constructed or how many CPU instructions it executed.
+
+The **selectivity** here is the fraction of input rows that survive the predicate.
+Keeping eight of 1,024 fixes that fraction. It places no constraint on how far apart the selected positions lie.
+We can vary their spacing while holding the file, output width and number of results fixed.
+
+## Worked example: move the eight matches
+
+Start with **Early** and **Late**.
+The SQL is identical. Compare the tag lists before looking at the plans.
+Then switch to **Boundary** and **Spread**. Use the tag numbers to locate the needed pages.
+
+<NotePagesLab />
+
+The file has no dictionary encoding. Its ID chunk occupies 8,352 bytes.
+The note chunk occupies 266,416 bytes across eight pages of 33,302 bytes each.
+These sizes come from the written file. The four visible digits in a result row are a poor guide to the stored size.
+
+| DataFusion 56.0.0 run | Selected positions | Scan output rows | `bytes_scanned` |
+| --- | --- | ---: | ---: |
+| Early | 0 through 7 | 1,024 | 274,768 bytes |
+| Late | 0 through 7 | 8 | 41,654 bytes |
+| Boundary | 124 through 131 | 8 | 74,956 bytes |
+| Spread | Multiples of 128 | 8 | 274,768 bytes |
+| SettingOff | 0 through 7 | 8 | 41,654 bytes |
+| Bare | 0 through 7 | 8 | 274,768 bytes |
+| None | Empty | 0 | 8,352 bytes |
+
+Subtract the ID chunk from Late's count. The remainder is exactly 33,302 bytes, one note page.
+For Boundary the difference is 66,604 bytes, two pages.
+Spread selects the first position on every page. Its count equals both complete chunks combined.
+
+The last tag in Spread is `0896`. It starts the final page.
+A strategy that stopped after finding eight consecutive positions would produce the wrong tags.
+Counting rows alone would miss that error, which is why the lab shows the projected values.
+
+### Turn off a setting, then remove the index
+
+**SettingOff** changes `enable_page_index` to false in the session. The file still contains its offset index.
+The scan counts the same bytes as Late. A configuration switch alone did not force a full read.
+
+**Bare** uses a second file with chunk statistics enabled and offset indexes disabled.
+The program still reports the same two chunk lengths, but finds no note offset index.
+With reader filtering enabled it returns the same tags while counting both complete chunks.
+
+DataFusion's `DFParquetMetadata::effective_page_index_policy` allows optional index loading when metadata caching is active.
+The scan opener also has a separate check for loading indexes during pruning.
+The experiment does not trace which metadata path provided the locations in SettingOff.
+The stronger control here is the file whose index is physically absent.
+
+## In real engines
+
+### DataFusion 56.0.0
+
+In Early, the scan supplies both columns. The parent checks the ID and passes the surviving notes to a projection (abridged).
+
+```text
+  ProjectionExec: expr=[substr(note@0, 1, 4) as tag]
+    FilterExec: id@0 % 1024 < 8, projection=[note@1]
+```
+
+In Late the scan itself advertises the substring projection and the remainder predicate (abridged).
+
+```text
+projection=[substr(note@1, 1, 4) as tag], file_type=parquet, predicate=id@0 % 1024 < 8
+```
+
+DataFusion's `row_filter.rs` builds a Parquet `RowFilter` from suitable predicates.
+An Arrow predicate evaluates its inputs to produce a mask for later reads.
+With several predicates, the first one can shrink the input to the next.
+A cheap condition that removes long runs of rows can save work in every remaining column.
+
+### DuckDB 2.0.1 and Spark 4.3.0
+
+The comparison runs the SQL on the indexed file.
+DuckDB shows the remainder comparison in a filter above a Parquet scan projecting both columns (abridged).
+
+```text
+│ Expression: (id % 1024) < 8 │
+│ ~204 rows                   │
+╰──────────────┬──────────────╯
+╭─ Parquet Scan ──────────────╮
+│ Function: PARQUET_SCAN      │
+│ Projections: id, note       │
+```
+
+Spark's extended plan asks Parquet for both columns and lists just the ID null check among the pushed filters (abridged).
+
+```text
+PushedFilters: [IsNotNull(id)], ReadSchema: struct<id:bigint,note:string>
+```
+
+Both return the same eight tags as DataFusion for the first query.
+The plans show where the comparison appears. They supply no equivalent byte measurements in these recordings.
+
+The **None** case produces a more visible difference.
+
+```sql
+SELECT substr(note, 1, 4) AS tag FROM orders WHERE id % 128 = 129 ORDER BY tag
+```
+
+A nonnegative integer divided by 128 cannot leave a remainder of 129.
+DuckDB already shows `Empty Result` in its optimized logical plan.
+Spark's initial physical plan includes a file scan and its final adaptive plan shows `EmptyRelation`.
+DataFusion evaluates the predicate on all 1,024 IDs and rejects them all.
+Its byte count equals the ID chunk alone. All three queries return zero rows.
+
+## Costs and trade-offs
+
+Delaying a column requires a selection, a way to preserve row alignment and another stage of reading.
+The reader may have to wait for one set of values before knowing which byte ranges to request next.
+Fetching both columns together could expose more opportunities for concurrent reads.
+
+The potential savings depend on the width of the deferred columns and how many pages the selection misses.
+For Spread the reader still cuts the number of rows delivered to the parent.
+The byte count gives no evidence of reduced input volume in that case.
+
+For a workload with many small, scattered matches, examine the page boundaries before changing batch size.
+Changing how many output rows fit in an execution batch leaves the page boundaries of an existing file untouched.
+These recordings measure counts, so they cannot establish which strategy finishes faster.
+
+## In Rust
+
+From `lab/` run the indexed case, the second file and the DuckDB and Spark comparison.
+
+```sh
+cargo run -p m07-scans --example defer
+cargo run -p m07-scans --example defer -- --bare
+python3 crates/m07-scans/python/defer.py
+```
+
+The program varies two reader options independently of the writer's file settings.
+
+```rust
+        let mut config = SessionConfig::new();
+        let parquet = &mut config.options_mut().execution.parquet;
+        parquet.pushdown_filters = enabled;
+        parquet.enable_page_index = index;
+        let ctx = file.session(config).await?;
+```
+
+The separate `ParquetRecordBatchReaderBuilder` opens the completed file to report page locations.
+Its metadata inspection is outside the measured scan.
+To test another boundary, move the interval in Boundary a few rows to the right until all eight positions fall on the second page.
+Predict the new tag list and the note bytes separately.
 
 ## Check yourself
 
 <details>
-<summary>1. What is a Parquet <code>RowSelection</code>, and why is it stored as run-length <code>Skip(m) / Select(k)</code> ranges?</summary>
-A <code>RowSelection</code> encodes which rows in a row group survived the predicate columns. Run-length encoding makes skipping contiguous blocks of thousands of rejected rows <code>O(1)</code> and lets the reader check directly against Parquet page row boundaries in the <code>OffsetIndex</code>.
+<summary>Why use positions instead of the distinct IDs that passed?</summary>
+
+Each surviving position identifies a particular note. Distinct IDs could collapse multiple rows carrying different notes.
+
 </details>
 
 <details>
-<summary>2. How does a Parquet <code>OffsetIndex</code> turn a <code>RowSelection</code> into actual network/disk I/O savings?</summary>
-The <code>OffsetIndex</code> maps each compressed data page to its starting row index and byte offset. Any payload page whose entire row range falls inside a <code>Skip</code> segment is omitted from the byte-range read list completely.
+<summary>Why does Boundary count one extra page compared with Late?</summary>
+
+Rows 124 through 127 precede the boundary at 128. Rows 128 through 131 follow it. Late stays entirely inside the first page.
+
 </details>
 
 <details>
-<summary>3. If a query has two filters (<code>WHERE status = 'FRAUD' AND region = 'EU'</code>), in what order should a late-materializing scan evaluate them?</summary>
-Cheapest and most selective column first (e.g., narrow dictionary-encoded <code>status</code>), feeding its narrowed <code>RowSelection</code> into <code>region</code>, and only decoding wide payload columns after both filters have run.
+<summary>Does Spread show that reader filtering accomplished nothing?</summary>
+
+The scan emits eight rows instead of 1,024. Its byte count still covers both chunks because every note page contains a match.
+
 </details>
 
 <details>
-<summary>4. Why can late materialization add latency on S3 when selectivity is high (e.g., 70% passing scattered uniformly)?</summary>
-Because evaluating the filter column first adds an extra sequential network round trip before payload reads begin, while scattered passing rows still force fetching nearly 100% of payload pages anyway.
+<summary>Which run demonstrates that the note offset index is absent?</summary>
+
+Bare inspects a file written without the index. SettingOff changes the session while retaining the original file.
+
 </details>
 
 <details>
-<summary>5. What happens if a row group has 0 rows surviving the filter column?</summary>
-The resulting <code>RowSelection</code> is completely empty, so the scanner immediately skips all payload column reads and decodes for that entire row group.
+<summary>Why does DataFusion count bytes for an impossible remainder?</summary>
+
+The executed plan retains a scan and evaluates the test on the ID values. No position survives to require a note.
+
 </details>
 
 ## Further reading
 
-- Apache Arrow `arrow-rs` Blog, *Querying Parquet with Millisecond Latency (RowFilter & RowSelection)* — exact architecture used by Apache DataFusion.
-- DuckDB Parquet Reader — adaptive filter pushdown and column-chunk late materialization.
+- [DataFusion 56.0.0, constructing row filters](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/row_filter.rs)
+- [DataFusion 56.0.0, metadata loading policy](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/metadata.rs) and [page index loading in the opener](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/opener/mod.rs)
+- [Arrow Rust 60.2.0, page locations](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/file/page_index/offset_index.rs) and [reader options](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/arrow/arrow_reader/mod.rs)
+- [Apache Arrow, late materialization in the Parquet reader](https://arrow.apache.org/blog/2025/12/11/parquet-late-materialization-deep-dive/)
+- [DuckDB 2.0, reading Parquet](https://duckdb.org/docs/2.0/data/parquet/overview.html)
+- [Spark 4.3.0, Parquet filtering](https://spark.apache.org/docs/4.3.0/sql-data-sources-parquet.html)
