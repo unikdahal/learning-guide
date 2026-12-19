@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  limitPushdownSim,
   eagerAggregationSim,
   ruleFixpointSim,
   datafusionRuleSim,
@@ -27,10 +26,7 @@ import {
   dpJoinRustLabSim,
 } from '../../src/components/visuals/cbo/m13-cbo-models.mjs';
 
-test('Module 12 extended models (4 articles)', () => {
-  const lim = limitPushdownSim({ operator: 'UNION ALL', limitK: 20 });
-  assert.equal(lim.canPush, true);
-
+test('Module 12 extended models (3 articles)', () => {
   const eager = eagerAggregationSim({ factRowsM: 20, distinctGroupsK: 10, dimRowsK: 50, enabled: true });
   assert.ok(eager.speedup > 100);
 

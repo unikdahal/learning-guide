@@ -10,55 +10,235 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import LimitPushdownLab from '@components/visuals/optimizer/LimitPushdownLab.astro';
+import TopKLab from '@components/visuals/optimizer/TopKLab.astro';
 
-<ArticleMeta module="12" slug="pushing-down-limits-and-top-k" minutes={11} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="pushing-down-limits-and-top-k" minutes={10} lab="m12-logical-opt/examples/topk.rs" />
 
-When a user previews a 500-million-row table with `SELECT id, amount FROM orders LIMIT 20`, scanning all 500 million rows only to discard 499,999,980 of them at the root operator is inexcusable. **Limit pushdown** moves `LIMIT k` (and `LIMIT k OFFSET m` as a combined `fetch = k + m`) as far down the logical plan as algebraically safe, turning multi-second scans into sub-millisecond short-circuits.
+The first page of a sales report asks for two rows. So does the second. PostgreSQL 16.2 used a different sort method for each page, even though both scans read the same five sales.
 
-## Where `LIMIT` can—and cannot—push
+The clue is in the number of rows the sort must deliver. The second page needs the winners from the first page too, if only to throw them away.
 
-1. **1-to-1 `Projection`**: Always safe! `Limit(Project(x), k) → Project(Limit(x, k))`. Evaluating expensive projection expressions (`JSON_EXTRACT`, `REGEXP_REPLACE`) on 20 rows instead of 50 million is a huge win.
-2. **`UNION ALL`**: Safe with a retained outer cap! `Limit(UnionAll(A, B), k)` rewrites to `Limit(UnionAll(Limit(A, k), Limit(B, k)), k)`. Each branch never needs to emit more than `k` rows, and the outer `Limit(k)` still enforces the total cap across branches. (Note: `UNION` *without* `ALL` deduplicates, so pushing `LIMIT` into branches would be **wrong**!)
-3. **`LEFT OUTER JOIN` (with care)**: Every left row produces **at least one** output row in a `LEFT OUTER JOIN` (either its matches or a single NULL-padded row). Therefore, pushing `Limit(k)` to the **left** input of a `LEFT OUTER JOIN` *without* an outer filter above the join is safe—because `k` left rows always yield at least `k` joined rows! You can **never** push `LIMIT` to the right input of a `LEFT JOIN`, nor to *either* side of an `INNER JOIN` (where the first `k` rows might have zero matches!).
-4. **`Sort` + `Limit` → `TopK` fusion**: `Limit(Sort(x, key), k)` fuses into a bounded **$O(N \log k)$ min/max heap** (`TopK`), slashing memory from $O(N)$ to $O(k)$ and eliminating external sorting completely.
-5. **`Filter` & `Aggregate` barriers**: You can **never** push `LIMIT k` below a `Filter` (the first `k` scanned rows might all fail the predicate) or below a `GROUP BY` aggregate (all rows must be scanned to compute exact group totals).
+## The question
 
-<LimitPushdownLab />
+How far down a plan can an optimizer place a row bound without losing a winner? When does an earlier bound replace the original one, and when do we need both?
 
-## Handling `OFFSET m` safely
+A **limit** caps the number of output rows. An **offset** skips a prefix before returning any rows. A **top-K** operation selects the first K rows under a specified ordering. The ordering is what makes a limit into a ranking problem.
 
-If a query has `LIMIT 20 OFFSET 100`, pushing `OFFSET 100` down into a `UNION ALL` branch would skip 100 rows from *each* branch—returning the wrong slice! Always push only `fetch = k + m` (`120`) into child branches, and keep `OFFSET 100 LIMIT 20` at the top.
+## Define the winners before discarding rows
 
-## Check your understanding
+Here is the first page.
+
+```sql
+SELECT sid, fee FROM sales
+ORDER BY fee DESC NULLS LAST, sid LIMIT 2
+```
+
+The lab has two sales with fee 7. Sorting by fee alone would leave the second position open to either sale. The second sort key, sale ID, breaks that tie. Every sale ID in this input is distinct. NULLS LAST also settles where a missing fee belongs.
+
+Work through the table in rank order. The buyer column explains a later experiment.
+
+| Rank | Sale ID | Fee | Buyer |
+| --- | --- | --- | --- |
+| 1 | 14 | 9 | NULL |
+| 2 | 10 | 7 | 1 |
+| 3 | 11 | 7 | 1 |
+| 4 | 12 | 2 | 2 |
+| 5 | 13 | NULL | 3 |
+
+A plan could sort all five rows and take the first two. Alternatively, keep just the best two seen so far. Once two rows outrank a sale, that sale can never become a winner. Further input can only add competitors. This is the proof behind a bounded sort.
+
+The proof lets us discard **candidates**. It gives no permission to stop reading an unordered input. Sale 14 appears last in the program's VALUES list and wins outright. An implementation reading that sequence would miss the winner if it stopped after two rows.
+
+If the input already arrives in exactly the requested order, the argument changes. Every unread row ranks behind the prefix already seen. Check the direction, tie breaker and NULL placement before relying on that fact.
+
+Without ORDER BY the query allows any qualifying subset of the requested size, assuming enough rows exist. A plain projection of column references maps one input row to one output row. Taking a prefix before such a projection works. Computing an expression that can fail on some rows raises a separate question about which evaluations occur.
+
+## Carry the offset until the final order is known
+
+The second page adds one clause.
+
+```sql
+SELECT sid, fee FROM sales
+ORDER BY fee DESC NULLS LAST, sid LIMIT 2 OFFSET 2
+```
+
+The desired rows occupy positions three and four. Keeping only the two best rows loses both. The sort needs a bound of four. A separate operation skips the first two winners and delivers IDs 11 and 12.
+
+In general, with a positive page size, add the offset to the requested count. That many candidates suffice even if the input ends early. Applying the offset before ranking could discard a winner. Performing it twice would skip too many rows.
+
+Consider a report split between two sources. The lab uses a UNION ALL of sales below ID 12 and sales starting at ID 12. Each sale occurs in exactly one branch. Could each branch discard rows independently?
+
+A row below fourth place within its own branch already has four competitors ahead of it in the combined order. It cannot enter the global top four. Each branch can therefore keep its own top four under the same ordering. The parent must still compare the candidates across branches.
+
+Skipping the first two **per branch** fails here. One branch contains only sales 10 and 11. Both would disappear, including sale 11 from the requested page. Even when each branch can enforce a local bound, the offset belongs above the merge.
+
+This argument counts occurrences. If a later operator removes duplicates, four earlier occurrences might collapse into fewer distinct rows. A local bound based solely on the desired number of distinct values needs another proof.
+
+## Ask what each input row guarantees
+
+A filter can discard every row in a prefix. Compare these two questions.
+
+```sql
+SELECT sid, fee FROM sales WHERE buyer IS NOT NULL
+ORDER BY fee DESC NULLS LAST, sid LIMIT 2
+```
+
+```sql
+SELECT sid, fee FROM
+(SELECT sid, fee, buyer FROM sales
+ ORDER BY fee DESC NULLS LAST, sid LIMIT 2) t
+WHERE buyer IS NOT NULL ORDER BY fee DESC NULLS LAST, sid
+```
+
+The first asks for the two highest fees among identified buyers. It returns sales 10 and 11. The second asks which of the two highest fees have identified buyers. It loses sale 14 and returns only sale 10. Moving the bound across the filter changes the question.
+
+A join requires more care. Suppose we rank a left join solely by descending buyer ID. Every buyer contributes at least one output row. A buyer without sales contributes a padded row, as in [simplifying outer joins](../simplifying-outer-joins/).
+
+This gives a lower bound. The first two buyers in that order produce at least two joined rows ahead of all lower IDs. Keeping those buyers before joining is safe. For this proof the buyer IDs are distinct, and the requested output contains only the buyer ID. Copies for the same buyer are indistinguishable.
+
+The join supplies no upper bound of one row per buyer. In ascending order buyer 1 comes first and has two sales. The first two buyers together produce three rows. We must still apply the final top two after joining.
+
+Now change the join to inner. Buyer 4 disappears in descending order. Keeping just buyers 4 and 3 would leave one result. Buyer 2 is needed to fill the page. The decisive property was the guarantee of at least one output per retained buyer.
+
+## Worked example: follow the two bounds
+
+<TopKLab />
+
+Compare **First page** and **Next page** at the middle stage. DataFusion 56.0.0 absorbs the first limit into the sort. On the second page it retains a limit above the sort (abridged).
+
+```text
+Limit: skip=2, fetch=2
+  Sort: sales.fee DESC NULLS LAST, sales.sid ASC NULLS LAST, fetch=4
+```
+
+Switch to **Two sources**. There's a single bounded sort above the union in the full logical plan. The proof about branch-local ranking describes a legal option. This recording doesn't show the optimizer taking it.
+
+Next select **Left join**. Here is the complete optimized plan.
+
+```text
+Sort: buyers.id DESC NULLS FIRST, fetch=2
+  Projection: buyers.id
+    Left Join: buyers.id = sales.buyer
+      Sort: buyers.id DESC NULLS FIRST, fetch=2
+        TableScan: buyers projection=[id]
+      TableScan: sales projection=[buyer]
+```
+
+The two sorts have different jobs. The lower one limits the buyers offered to the join. The upper one selects from the rows the join actually produced. Compare **Inner join**, where the lower sort disappears. Finally select **Copies** and check the two identical output IDs.
+
+## In real engines
+
+The next-page comparison uses the same SQL and data. The plans expose the offset at different levels.
+
+| Engine | Evidence for the second page |
+| --- | --- |
+| DataFusion 56.0.0 | Logical sort fetches four, then Limit skips two |
+| PostgreSQL 16.2 | Executed sort supplies four rows to Limit |
+| Spark 4.3.0 | Physical TakeOrderedAndProject carries limit 4 and offset 2 |
+| DuckDB 2.0.1 | Physical Top N displays Top 2 and Offset 2 |
+
+DataFusion's `PushDownLimit` handles a limit above a sort and delegates the join case to `push_topk_through_join`. Its source explicitly keeps the outer sort for one-to-many joins. The rule also distinguishes an ordinary limit over UNION ALL from a ranked limit. Taking arbitrary rows from each input would give no guarantee about the best fees.
+
+Spark's `SpecialLimits` strategy matches a sort with a limit and offset. The physical plan line for Next page is below (abridged).
+
+```text
+TakeOrderedAndProject(limit=4, offset=2, orderBy=[fee#4 DESC NULLS LAST,sid#2 ASC NULLS FIRST], output=[sid#2,fee#4])
+```
+
+Spark puts NULL sale IDs first by that printed ordering. DataFusion prints them last. No sale ID here is NULL, so the discrepancy cannot change this result. The fee ordering explicitly covers the missing fee in both runs.
+
+DuckDB's `TopN::CanOptimize` considers the offset when assessing a constant limit. Its logical Top N constructor receives the two quantities separately. Reading the printed Top value alone would miss the extra positions.
+
+PostgreSQL exposes a different distinction. The first page produced this execution plan.
+
+```text
+Limit (actual rows=2 loops=1)
+  ->  Sort (actual rows=2 loops=1)
+        Sort Key: fee DESC NULLS LAST, sid
+        Sort Method: top-N heapsort  Memory: 25kB
+        ->  Seq Scan on sales (actual rows=5 loops=1)
+```
+
+The same five sales supplied the second page.
+
+```text
+Limit (actual rows=2 loops=1)
+  ->  Sort (actual rows=4 loops=1)
+        Sort Key: fee DESC NULLS LAST, sid
+        Sort Method: quicksort  Memory: 25kB
+        ->  Seq Scan on sales (actual rows=5 loops=1)
+```
+
+In `tuplesort.c`, one trigger for switching to bounded heapsort is accumulating more than twice the requested bound. There is also a memory-pressure condition. Five exceeds twice two. Five does not exceed twice four. The change in method fits this heuristic. The same reported memory in both tiny runs gives no evidence of a memory saving here.
+
+## Costs and trade-offs
+
+A heap can keep the worst current winner at its root. Once full, it can reject a worse candidate with a comparison against that root. A better candidate replaces the root and may require moving through several heap levels. The final winners still need to come out in order.
+
+The retained set grows with the offset. Deep pages can therefore cost more than their output size suggests. If a caller knows the last fee and sale ID from the previous page, another design asks for rows strictly after that pair. Such a cursor must respect both directions and handle NULL fees. It also needs a policy for data changing between requests.
+
+A lower sort before a join introduces work of its own. Its potential benefit depends on how many rows and matches it keeps out of the join. The lab records plans and answers without timing either strategy.
+
+## In Rust
+
+The example isolates one pass of the DataFusion rule.
+
+```rust
+    let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownLimit::new())]);
+    let config = OptimizerContext::new().with_max_passes(1);
+```
+
+It compares the output schema and ordered tables after submitting the original and transformed plans for normal execution. Read the middle plan to attribute a change to this rule. The full optimizer can also prune columns and extract join keys.
+
+Run from `lab/`. The Python program reads the same SQL and uses DuckDB, pgserver with psycopg, and PySpark.
+
+```bash
+cargo run -p m12-logical-opt --example topk
+python3 crates/m12-logical-opt/python/topk.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why must an outer `Limit(k)` remain above `UNION ALL` even after pushing `Limit(k)` into each branch?</summary>
-Because two branches each emitting `k` rows produce up to `2k` rows combined; the outer `Limit(k)` is still needed to trim the final output to `k` rows.
+<summary>Why does sale 10 precede sale 11?</summary>
+
+Both fees are 7. The second key orders sale IDs ascending.
+
 </details>
 
 <details>
-<summary>2. Why can't `LIMIT k` be pushed into the branches of a `UNION` (distinct)?</summary>
-Because `UNION` deduplicates rows across branches. If Branch A's first `k` rows are all duplicates of one value, trimming Branch A early could leave fewer than `k` distinct rows in the final output.
+<summary>Can the second page keep two rows per source and then merge?</summary>
+
+That is unsafe in general. All four leading rows could belong to one source. Each source can safely keep four here.
+
 </details>
 
 <details>
-<summary>3. Why is pushing `LIMIT k` below an `INNER JOIN` illegal, whereas pushing it to the left input of a `LEFT OUTER JOIN` (with no outer filter) is legal?</summary>
-In an `INNER JOIN`, the first `k` rows of either table might have zero matches on the other side, yielding fewer than `k` output rows. In a `LEFT OUTER JOIN`, every left row is guaranteed to emit at least one output row (matched or NULL-padded), so `k` left rows always produce at least `k` output rows.
+<summary>Why does Limit first return only one sale?</summary>
+
+Sale 14 wins a position and then fails the buyer test. Sale 11 is already outside the selected prefix.
+
 </details>
 
 <details>
-<summary>4. How should `LIMIT 20 OFFSET 100` be pushed through a `Sort` or `UNION ALL`?</summary>
-Push `fetch = 100 + 20 = 120` (never the `OFFSET` itself!) into the child `TopK` or `UNION ALL` branches, and apply `OFFSET 100` only once at the top.
+<summary>Does pushing top-K into buyers require at most one sale per buyer?</summary>
+
+No. Every buyer contributes at least one row under the left join. The upper sort handles extra copies.
+
 </details>
 
 <details>
-<summary>5. Why is fusing `Sort + Limit` into a `TopK` operator a bigger win than just moving `Limit`?</summary>
-It changes the asymptotic memory complexity from $O(N)$ (potentially spilling gigabytes to disk) to $O(k)$ (a tiny heap fitting inside L1/L2 CPU cache) and reduces CPU comparisons from $O(N \log N)$ to $O(N \log k)$.
+<summary>Did PostgreSQL stop reading sales after finding the first two winners?</summary>
+
+The sequential scan supplied all five rows on both pages. The sort's output count measures a different boundary.
+
 </details>
 
 ## Further reading
 
-- Apache DataFusion, `PushDownLimit` (`datafusion-optimizer/src/push_down_limit.rs`).
-- DuckDB Optimizer, `TopN` and `LimitPushdown` rules.
-- PostgreSQL Planner, *Bounded Heap Sort (`tuplesort_set_bound`)*.
+- [DataFusion 56.0.0, PushDownLimit](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/push_down_limit.rs)
+- [DataFusion 56.0.0, top-K through joins](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/push_down_limit/topk_through_join.rs)
+- [PostgreSQL 16, LIMIT and OFFSET](https://www.postgresql.org/docs/16/queries-limit.html)
+- [PostgreSQL 16.2, bounded heapsort decision](https://github.com/postgres/postgres/blob/REL_16_2/src/backend/utils/sort/tuplesort.c)
+- [Spark 4.3.0, SpecialLimits](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala)
+- [DuckDB 2.0.1, Top N optimizer](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/topn_optimizer.cpp)

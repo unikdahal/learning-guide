@@ -267,3 +267,22 @@ test('Inference follows equal keys but respects the preserved branch', () => {
   assert.equal(conflict.full, 'EmptyRelation: rows=0');
   assert.match(conflict.result, /^0 row/);
 });
+
+import { cases as topk } from '../../src/components/visuals/optimizer/topk-data.mjs';
+
+test('Top-K preserves the offset, ordering and join multiplicity', () => {
+  checkRecords(topk, 8);
+  const [first, next, filter, limit, union, left, inner, copies] = topk;
+  assert.match(first.before, /Limit: .*fetch=2/);
+  assert.match(first.after, /^Sort: .*fetch=2/);
+  assert.match(next.full, /Limit: skip=2, fetch=2\n +Sort: .*fetch=4/);
+  assert.equal(next.result, union.result);
+  assert.match(next.result, /11 .*\n.*12 /);
+  assert.match(filter.result, /^2 row/);
+  assert.match(limit.result, /^1 row/);
+  assert.equal(left.full.match(/Sort: .*fetch=2/g).length, 2);
+  assert.equal(inner.full.match(/Sort: .*fetch=2/g).length, 1);
+  assert.match(left.result, /\| 4  \|/);
+  assert.match(inner.result, /\| 2  \|/);
+  assert.equal(copies.result.match(/\| 1  \|/g).length, 2);
+});
