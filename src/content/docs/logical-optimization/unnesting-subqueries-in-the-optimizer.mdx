@@ -10,72 +10,242 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import SubqueryUnnestLab from '@components/visuals/optimizer/SubqueryUnnestLab.astro';
+import MembershipLab from '@components/visuals/optimizer/MembershipLab.astro';
 
-<ArticleMeta module="12" slug="unnesting-subqueries-in-the-optimizer" minutes={14} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="unnesting-subqueries-in-the-optimizer" minutes={10} lab="m12-logical-opt/examples/membership.rs" />
 
-A **correlated subquery** references a column from an outer query block—for example:
+Buyer 4 has no recorded purchase. One sale has no buyer ID. Ask which buyers appear in sales and four engines leave buyer 4 out. Ask for a column saying whether each buyer appears and the engines disagree about what to print.
+
+The difference comes down to one decision during unnesting. Once the optimizer replaces a subquery with a join, what information must travel up the tree?
+
+## The question
+
+When can the join discard a row, when must it keep the row with a flag, and when must that flag admit NULL?
+
+Start with [Module 04's account of decorrelation](../../query-frontend/decorrelating-subqueries/). A correlated subquery reads a column from an enclosing query. Decorrelation removes that dependency. Unnesting moves the work of a nested query into the surrounding plan. Even an independent subquery can need unnesting.
+
+We'll work with one integer comparison at a time. The comparisons have no side effects and each input relation is fixed during the query. This matters if you're tempted to generalize the argument to a subquery that draws a new random number.
+
+## Turn a reference into a condition
+
+The buyers table contains one row per ID from 1 through 4. These are the sales in the program, in sale ID order.
+
+| Sale ID | Buyer ID | Fee |
+| --- | --- | --- |
+| 10 | 1 | 7 |
+| 11 | 1 | 7 |
+| 12 | 2 | 2 |
+| 13 | 3 | NULL |
+| 14 | NULL | 9 |
+
+Consider this request for buyers who made a purchase.
 
 ```sql
-SELECT c.id, c.name
-FROM customers c
-WHERE EXISTS (
-  SELECT 1 FROM orders o
-  WHERE o.cust_id = c.id AND o.amount > 100
-);
+SELECT id FROM buyers
+WHERE EXISTS (SELECT 1 FROM sales WHERE buyer = id)
+ORDER BY id
 ```
 
-Executed literally, the engine must re-run the inner `orders` scan once for **every single outer customer row**—$O(|C| \times |O|)$ work! On 100k customers and 50k orders, that is **5 billion row evaluations**. **Subquery unnesting (decorrelation)** rewrites correlated subqueries into set-oriented relational joins (`LEFT SEMI`, `LEFT ANTI`, `LEFT OUTER + GROUP BY`) that run in $O(|C| + |O|)$ time via hash or merge joins—often **1,000× to 50,000× faster**.
+The inner query supplies only `buyer` in the comparison. The name `id` belongs to the enclosing buyers row. Fix that row for a moment. Does at least one sale make the equality true? That's the whole test. The selected constant never reaches the caller.
 
-## Classic rule-based decorrelation patterns
+Now let sales supply its buyer IDs independently. Move the equality up to the boundary where the two tables meet. For any particular buyers row the set of successful comparisons stays the same. We've removed the need to pass an outer variable into the sales branch.
 
-1. **Correlated `EXISTS` → `LEFT SEMI JOIN`**:
-   - Pulls the correlation predicate `o.cust_id = c.id` out as a join key; keeps the non-correlated predicate `o.amount > 100` on `orders`.
-2. **Correlated `NOT EXISTS` → `LEFT ANTI JOIN`**:
-   - Emits outer rows that have zero matching inner rows—running in a single hash probe pass!
-3. **Correlated Scalar Aggregate → `LEFT OUTER JOIN` + `GROUP BY` correlation key**:
-   - Rewrite `(SELECT SUM(o.amount) FROM orders o WHERE o.cust_id = c.id)` into `customers LEFT JOIN (SELECT cust_id, SUM(amount) FROM orders GROUP BY cust_id) ON c.id = o.cust_id`.
-   - **The famous `COUNT(*)` bug (Kim 1982 / Ganski & Wong 1987)**: If a customer has *zero* orders, a correlated `SELECT COUNT(*) FROM orders WHERE o.cust_id = c.id` returns **`0`**, whereas `LEFT OUTER JOIN` pads unmatched rows with **`NULL`**! The optimizer must wrap `COUNT` results in `COALESCE(cnt, 0)` (and watch out for `WHERE 0 = (SELECT COUNT(*) ...)`!).
-4. **`NOT IN` vs. `NOT EXISTS` NULL trap**:
-   - In SQL, `x NOT IN (1, 2, NULL)` evaluates to `NULL` (filtering out *every* row!) because `x <> NULL` is `NULL`. A naive rewrite of `NOT IN` into standard `LEFT ANTI JOIN` is **wrong** unless the subquery column is proven `NOT NULL` or the engine uses a **Null-Aware Anti Join (NAAJ)**!
+We still need a **semi join**. It emits a left row once if any right row matches. An ordinary inner join would emit buyer 1 twice. Trying to repair that with a final DISTINCT introduces a different risk. Two separate copies already present on the left must each survive if they qualify. DISTINCT can erase that distinction. This is the multiplicity problem from [join elimination](../join-elimination/).
 
-<SubqueryUnnestLab />
+Reversing the existence test gives an **anti join**. It emits a left row when no right row matches. Sale 14 makes the equality unknown for every buyer. That sale supplies no evidence of a match. Buyer 4 therefore survives `NOT EXISTS`.
 
-## Limits of pattern-based rules & general unnesting (Neumann & Kemper)
+## Distinguish a missing match from an unknown answer
 
-Ad-hoc pattern matching breaks down on arbitrarily nested subqueries, `OR` disjunctions containing subqueries, `LIMIT` inside correlated subqueries, or non-equality correlations (`o.ts > c.signup_ts`). Modern engines like **HyPer, Umbra, DuckDB, and DataFusion** adopt **Neumann & Kemper's general unnesting algorithm (2015)** using a **Dependent Join (`⋈_d`)** and **Mark Join**:
-- Extract the distinct set of correlated values $D = \delta(\text{outer.corr\_keys})$,
-- Push the dependent join systematically down through `Filter`, `Project`, `Aggregate`, and `Join` nodes until it becomes an ordinary join against $D$.
+Take the correlation out of the SQL itself.
 
-## Check your understanding
+```sql
+SELECT id FROM buyers
+WHERE id IN (SELECT buyer FROM sales)
+ORDER BY id
+```
+
+Imagine comparing one ID with each returned value and joining the answers with OR. Any true comparison settles the matter. If all comparisons are false the answer is false. With no true comparison and at least one unknown, the answer is unknown.
+
+Buyer 1 has a true comparison even though sale 14 also contributes an unknown. Buyer 4 has false comparisons with every known buyer ID and an unknown comparison with NULL. A WHERE clause keeps only true. The semi join therefore gives exactly the right survivors for this query.
+
+Try negating the test. To pass `NOT IN`, **every comparison must be false**. An ordinary equality anti join establishes only that none was true. Buyer 4 separates these tests. No matching sale exists, yet the unidentified buyer could be buyer 4. Negating unknown still yields unknown.
+
+One way to implement the stronger test is to make either a true or an unknown comparison disqualify the left row. An anti join using that condition keeps precisely the rows we want. A plan may instead request a **null-aware** anti join, which carries this requirement as part of the join.
+
+What if the right side is empty? There is no comparison to disqualify the left row, even if the left value is NULL. The OR over no comparisons is false. This makes an unconditional rejection of NULL probes incorrect. The lab includes a sale with a missing buyer tested against an empty set.
+
+## Decide who owns the row
+
+Now change the enclosing condition.
+
+```sql
+SELECT id FROM buyers
+WHERE id = 4 OR id IN (SELECT buyer FROM sales)
+ORDER BY id
+```
+
+A semi join would drop buyer 4 before the other arm of OR could rescue the row. Instead a **mark join** keeps each left row once and attaches a column describing the outcome. The enclosing filter can combine the mark with the other condition. A projection then drops the temporary column.
+
+How much information must this mark carry? Suppose the other arm is true. The row passes whatever the mark says. Suppose the other arm is false or unknown. Only a true mark can get the row through. Here the optimizer can represent both false and unknown as a single failed match.
+
+Move the same expression into the output and that proof disappears.
+
+```sql
+SELECT id, id IN (SELECT buyer FROM sales) AS seen
+FROM buyers ORDER BY id
+```
+
+The caller can read the mark. It might count non-NULL answers or display an explicit warning for missing information. A flag recording only whether a match occurred loses the difference between a definite no and an unresolved question.
+
+This local reasoning has a useful limit. Finding an OR immediately above membership isn't sufficient by itself. Trace the path all the way to the consumer. Negation above that OR could turn false into true while leaving unknown unchanged.
+
+## Worked example: follow buyer 4
+
+<MembershipLab />
+
+Start with **Exists** and switch to **Unnest only**. Look for the equality on the join. Compare **In** at the same stage. Its operands appear in the opposite order. Under **Full optimizer** the two plans coincide.
+
+Next compare **Either** with **Show truth**. Both keep four rows. DataFusion 56.0.0 gives the filter a mark in Either (abridged).
+
+```text
+    Filter: buyers.id = Int32(4) OR __correlated_sq_1.mark
+      LeftMark Join: buyers.id = __correlated_sq_1.buyer
+```
+
+In Show truth the join has the extra `null_aware` annotation. Here is the complete result table from that execution. The formatter leaves NULL blank.
+
+```text
++----+------+
+| id | seen |
++----+------+
+| 1  | true |
+| 2  | true |
+| 3  | true |
+| 4  |      |
++----+------+
+```
+
+Finally compare **Not in** with **Reject NULL**. Removing sale 14 inside the subquery brings buyer 4 back. Both plans retain the annotation. A plan can still request the stronger semantics even when the particular input makes the distinction irrelevant. Adding the inner filter is a decision about how to treat unidentified sales. It changes the query.
+
+## In real engines
+
+The second program runs the same SQL over the same rows. Read these as observations at different stages. PostgreSQL shows executable operators. The other columns describe optimized logical plans.
+
+| Query | DataFusion 56.0.0 | PostgreSQL 16.2 | Spark 4.3.0 | DuckDB 2.0.1 |
+| --- | --- | --- | --- | --- |
+| In | LeftSemi | Hash Join with HashAggregate | LeftSemi | RIGHT_SEMI |
+| Either | LeftMark | hashed SubPlan | ExistenceJoin | MARK |
+| Not in | null-aware LeftAnti | hashed SubPlan | LeftAnti with an extra test | MARK |
+
+DataFusion's `DecorrelatePredicateSubquery` considers how a filter uses the subquery. Its helper `in_subquery_value_mark_join` handles value expressions. The source also describes a fallback that combines evidence of a match, a NULL and a nonempty input. The Show truth recording needs just one join.
+
+DuckDB's `plan_subquery.cpp` builds a MARK join for an ANY comparison. Follow In through the recorded stages. Its initial MARK becomes RIGHT_SEMI with buyers on the right. Check the retained input before interpreting the direction. For Not in the mark remains.
+
+PostgreSQL's hashed subplan can look like repeated execution if you read only the nesting. Check the loop count for Not in (abridged).
+
+```text
+        Filter: (NOT (hashed SubPlan 1))
+        Rows Removed by Filter: 4
+        SubPlan 1
+          ->  Seq Scan on sales (actual rows=5 loops=1)
+```
+
+The sales scan ran once. Four rejected buyers did not require four scans. For positive membership the sales branch instead passed five rows to a HashAggregate that produced four groups. Look for the handling of duplicate keys even when the printed join name omits “semi”.
+
+Spark's `RewritePredicateSubquery` spells out the stronger exclusion condition for Not in (abridged).
+
+```text
++- Join LeftAnti, ((id#0 = buyer#3) OR isnull((id#0 = buyer#3)))
+```
+
+All four engines returned zero rows there. The disagreement appears in Show truth. PostgreSQL, DuckDB and DataFusion returned NULL for buyer 4. Spark returned false. Here is the smaller reproduction from the Spark 4.3.0 run, with `spark.sql.ansi.enabled` true.
+
+```sql
+SELECT 4 IN (SELECT CAST(NULL AS INT)) AS seen
+```
+
+The only comparison is unknown. Spark collected `[Row(seen=False)]`. Its optimized plan (abridged) exposes the information loss.
+
+```text
+Project [exists#27 AS seen#25]
++- Join ExistenceJoin(exists#27)
+   :- OneRowRelation
+   +- Filter null
+      +- OneRowRelation
+```
+
+The filter admits no witness. The existence flag correctly says there was no witness, but that flag cannot represent the requested value. The upstream discussion of SPARK-58442 describes this issue. This result concerns the tested release and expression.
+
+## Costs and trade-offs
+
+A semi join can stop looking for witnesses for a given row after the first match. That tells you little about how much work preceded the lookup. A hash implementation might already have read the entire sales input to build its lookup table.
+
+For this independent, single-column membership test, consider an implementation storing distinct known keys. Add a flag for whether a NULL occurred. A missing non-NULL key now has a definite answer if that flag is clear. To handle a NULL probe, also check whether the set of known keys is empty and the flag is clear.
+
+Change the question to membership among sales in the buyer's own region. Evidence about missing IDs must now refer to the qualifying region. A single global flag could make an unrelated region's answer unknown. This is a reason to inspect which conditions moved with a correlated subquery.
+
+A mark also keeps unsuccessful probes alive for downstream work. In Either that is essential. In a simple membership filter an earlier semi join can reduce the rows passed to the sort. These tiny runs check answers and plan shapes. They measure no speed advantage.
+
+## In Rust
+
+The program starts from the analyzed plan and gives the isolated rule one pass. This check catches a temporary mark leaking into the public schema.
+
+```rust
+        let after = optimizer.optimize(before.clone(), &config, |_, _| {})?;
+        assert_eq!(before.schema(), after.schema());
+```
+
+It separately obtains the default optimized plan and submits both the original query and the rewritten plan for execution. Normal planning still runs at execution time. Comparing their ordered tables checks agreement between those paths. Both could share a mistake, which is why the hand-derived answer for buyer 4 matters.
+
+Run from `lab/`. The Python program reads the SQL from the checked-in Rust recording. It uses DuckDB, pgserver with psycopg, and PySpark with Java.
+
+```bash
+cargo run -p m12-logical-opt --example membership
+python3 crates/m12-logical-opt/python/membership.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why can a correlated subquery be 10,000× slower if the optimizer fails to unnest it?</summary>
-Because naive execution evaluates the entire inner subquery once per outer row ($O(N \times M)$ nested-loop work), whereas unnesting turns it into a hash semi/anti/outer join running in $O(N + M)$ time.
+<summary>Why does buyer 1 survive In even with a NULL in sales?</summary>
+
+A successful comparison makes the OR true. Further unknown comparisons cannot undo it.
+
 </details>
 
 <details>
-<summary>2. What is the famous "COUNT bug" when unnesting correlated scalar aggregate subqueries?</summary>
-For an outer row with zero matching inner rows, a correlated `COUNT(*)` subquery returns `0`, whereas a `LEFT OUTER JOIN` against a grouped inner table produces `NULL`—so the optimizer must emit `COALESCE(count_col, 0)` to preserve semantics.
+<summary>Would two copies of buyer 1 on the left produce one row under EXISTS?</summary>
+
+Both copies would survive. Each has a witness. The semi join limits output per left occurrence.
+
 </details>
 
 <details>
-<summary>3. Why can't `WHERE a.x NOT IN (SELECT b.y FROM b)` be blindly rewritten as a standard `LEFT ANTI JOIN`?</summary>
-If `b.y` contains even a single `NULL` value, SQL's three-valued logic makes `a.x NOT IN (...)` return `UNKNOWN` (empty result set), whereas a standard anti-join would still emit rows of `a`. Engines must use a Null-Aware Anti Join or prove `b.y IS NOT NULL`.
+<summary>Why does a two-valued mark work in Either?</summary>
+
+When the ID test passes, either mark passes. Otherwise only true can admit the row. Unknown and false therefore have identical effects on survival.
+
 </details>
 
 <details>
-<summary>4. What operator does DuckDB/Umbra use to unnest `EXISTS` inside an `OR` predicate like `WHERE c.vip = TRUE OR EXISTS (...)`?</summary>
-A **Mark Join**, which outputs every outer row plus a boolean `mark` column (`TRUE`/`FALSE`/`NULL`) indicating whether a match existed, allowing the `OR` predicate to evaluate cleanly above the join.
+<summary>What does sale 14 contribute to Empty set?</summary>
+
+Its buyer is NULL, but there are no comparisons. Its row carries false like the other four rows.
+
 </details>
 
 <details>
-<summary>5. How does Neumann & Kemper's general unnesting handle arbitrarily deep correlated subqueries?</summary>
-It represents correlation as an explicit Dependent Join against the deduplicated domain $D$ of outer correlation keys, then applies systematic algebraic pushdown rules through every relational operator until no correlation remains.
+<summary>Does a hashed SubPlan prove a scan per buyer?</summary>
+
+No. The recorded PostgreSQL sales scan reports one loop for all four buyers.
+
 </details>
 
 ## Further reading
 
-- Thomas Neumann and Alfons Kemper, *Unnesting Arbitrary Queries* (BTW, 2015).
-- Richard A. Ganski and Harry K. T. Wong, *Optimization of Nested SQL Queries Revisited* (SIGMOD, 1987) — the COUNT bug.
-- Apache DataFusion, `DecorrelatePredicateSubquery` and `DecorrelateLateralJoin`.
+- [DataFusion 56.0.0, DecorrelatePredicateSubquery](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/decorrelate_predicate_subquery.rs)
+- [PostgreSQL 16, subquery expressions](https://www.postgresql.org/docs/16/functions-subquery.html)
+- [DuckDB 2.0.1, planning subqueries](https://github.com/duckdb/duckdb/blob/v2.0.1/src/planner/binder/query_node/plan_subquery.cpp)
+- [Spark 4.3.0, predicate subquery rewrites](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/subquery.scala)
+- [Spark 4.3.0, NULL semantics](https://github.com/apache/spark/blob/v4.3.0/docs/sql-ref-null-semantics.md)
+- [SPARK-58442, observable NULL in membership tests](https://github.com/apache/spark/pull/58186)

@@ -199,3 +199,32 @@ test('Join removal needs at most one match or a consumer insensitive to copies',
   assert.match(inner.result, /^3 row/);
   assert.doesNotMatch(foreign.result, /14/);
 });
+
+import { cases as membership } from '../../src/components/visuals/optimizer/membership-data.mjs';
+
+function checkRecords(cases, size) {
+  assert.equal(cases.length, size);
+  assert.equal(new Set(cases.map(c => c.name)).size, size);
+  for (const c of cases) {
+    for (const key of ['name', 'sql', 'before', 'after', 'full', 'result']) assert.ok(c[key].trim());
+  }
+}
+
+test('Unnesting preserves the truth values visible to the consumer', () => {
+  checkRecords(membership, 8);
+  const [exists, includes, either, absent, excluded, filtered, shown, empty] = membership;
+  for (const c of membership) assert.match(c.before, /Subquery:/);
+  assert.equal(exists.full, includes.full);
+  assert.match(includes.after, /LeftSemi Join/);
+  assert.match(either.full, /OR .*mark\n +LeftMark Join/);
+  assert.match(either.result, /^4 row/);
+  assert.match(absent.full, /LeftAnti Join/);
+  assert.doesNotMatch(absent.full, /null_aware/);
+  assert.match(excluded.full, /LeftAnti Join: .*null_aware/);
+  assert.match(excluded.result, /^0 row/);
+  assert.equal(filtered.result, absent.result);
+  assert.match(filtered.result, /\| 4 +\|/);
+  assert.match(shown.full, /LeftMark Join: .*null_aware/);
+  assert.match(shown.result, /\| 4 +\| +\|/);
+  assert.match(empty.result, /\| 14 +\| false/);
+});

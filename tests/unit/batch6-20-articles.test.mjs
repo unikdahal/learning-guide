@@ -15,7 +15,6 @@ import {
 } from '../../src/components/visuals/memory/m11-memory-models-ext.mjs';
 
 import {
-  subqueryUnnestingSim,
   cteStrategySim,
   transitiveFilterSim,
 } from '../../src/components/visuals/optimizer/m12-logical-opt-models.mjs';
@@ -66,10 +65,7 @@ test('Module 11 extended models (10 articles)', () => {
   assert.ok(hj.spilledPartitions > 0);
 });
 
-test('Module 12 logical optimization models (3 articles)', () => {
-  const sq = subqueryUnnestingSim({ subqKind: 'EXISTS', outerRowsK: 100, innerRowsK: 50 });
-  assert.ok(sq.speedup > 1000);
-
+test('Module 12 logical optimization models (2 articles)', () => {
   const cte = cteStrategySim({ refCount: 3, cteCostUnits: 100, pushdownGainPct: 70, strategy: 'auto' });
   assert.equal(cte.chosen, 'inline');
 

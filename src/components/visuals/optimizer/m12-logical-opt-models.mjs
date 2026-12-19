@@ -1,28 +1,4 @@
-// Pure deterministic simulation models for Module 12 (Logical optimization, articles 8–10).
-
-export function subqueryUnnestingSim({
-  subqKind = 'EXISTS',
-  outerRowsK = 100,
-  innerRowsK = 50,
-} = {}) {
-  const correlatedOpsM = Number((outerRowsK * innerRowsK).toFixed(1));
-  const unnestedOpsM = Number(((outerRowsK + innerRowsK) / 1000).toFixed(2));
-  const speedup = Math.round(correlatedOpsM / Math.max(0.01, unnestedOpsM));
-  const rewriteMap = {
-    EXISTS: 'LEFT SEMI JOIN (hash)',
-    'NOT EXISTS': 'LEFT ANTI JOIN (hash)',
-    'SCALAR-AGG': 'LEFT OUTER JOIN + GROUP BY correlation key (watch COUNT(*) = 0 vs NULL!)',
-    IN: 'LEFT SEMI JOIN (watch NULL semantics for NOT IN!)',
-  };
-  return {
-    subqKind,
-    rewrite: rewriteMap[subqKind] || rewriteMap.EXISTS,
-    correlatedOpsM,
-    unnestedOpsM,
-    speedup,
-    note: `Rewrites correlated ${subqKind} into ${rewriteMap[subqKind]}, cutting work from ${correlatedOpsM}M probes to ${unnestedOpsM}M (~${speedup}× faster).`,
-  };
-}
+// Pure deterministic simulation models for Module 12 (Logical optimization, articles 9–10).
 
 export function cteStrategySim({
   refCount = 3,
