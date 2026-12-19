@@ -75,3 +75,21 @@ test('Group pruning survives disabled reader filtering and OR needs all groups',
   assert.doesNotMatch(either.physical, /pruning_predicate/);
   assert.match(either.full, /Sorted IDs: \[2, 4, 5, 6, 8, 9, 10\]/);
 });
+
+import { cases as bounds } from '../../src/components/visuals/scans/bounds-data.mjs';
+
+test('Missing bounds, missing values and inclusive endpoints have distinct consequences', () => {
+  complete(bounds, 7);
+  const groups = ['1', '0, 1, 2, 3', '0, 1, 2, 3', '0', '0, 1', '3', '0, 1, 2, 3'];
+  bounds.forEach((c, i) => {
+    assert.ok(c.full.includes('PyArrow groups [' + groups[i] + ']'));
+    assert.ok(c.full.includes('4 total → ' + groups[i].split(',').length + ' matched'));
+    assert.ok(c.full.includes('bytes_scanned: ' + [73, 260, 257, 73, 146, 38, 260][i]));
+    assert.ok(c.full.includes('Result rows: ' + [1, 1, 1, 4, 5, 4, 4][i]));
+    if (i < 3) assert.match(c.result, /\| 6 +\|/);
+  });
+  assert.match(bounds[0].full, /min=None max=None nulls=Some\(4\)/);
+  assert.equal(bounds[2].full.match(/no statistics/g).length, 4);
+  assert.match(bounds[2].physical, /pruning_predicate=blind/);
+  assert.match(bounds[4].full, /2 matched -> 1 fully matched/);
+});

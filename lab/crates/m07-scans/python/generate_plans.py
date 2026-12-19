@@ -20,6 +20,11 @@ def generate(program):
         sections = re.split(r"^-- (\w+)\n", plans, flags=re.M)
         fields = dict(zip(sections[1::2], map(str.rstrip, sections[2::2]), strict=True))
         assert all(fields[k] for k in ("before", "after", "result"))
+        if program == "bounds":
+            other = (source.parent / "bounds-other.txt").read_text().split("=== ")[1:]
+            trace, = [case.splitlines()[1] for case in other if case.startswith(name + " ")]
+            lines = fields["full"].splitlines()
+            fields["full"] = "\n".join(lines[-4:] + [trace] + lines[:-4])
         if program == "scan_path":
             other = (source.parent / "scan_path-other.txt").read_text().splitlines()
             trace = [line for line in other if line.startswith(name + " ")]

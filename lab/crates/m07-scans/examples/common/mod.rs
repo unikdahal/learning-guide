@@ -56,6 +56,7 @@ impl Drop for Fixture {
     }
 }
 
+#[allow(dead_code)]
 pub fn orders() -> RecordBatch {
     RecordBatch::try_from_iter(vec![
         ("id", Arc::new(Int64Array::from_iter_values(1..=10)) as _),

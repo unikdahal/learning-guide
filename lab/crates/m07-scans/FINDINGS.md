@@ -23,3 +23,10 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - One might expect disabling pushdown to send all ten rows to the parent. DataFusion 56.0.0 still drops the first group. The scan emits six rows with filtering off and three with it on. Both count 238 bytes and return IDs 5, 8 and 9.
 - Add `AND id % 2 = 0`. DuckDB 2.0.1 leaves the remainder test outside the reader. DataFusion with reader filtering on takes both terms. Spark 4.3.0 retains both above the scan. The engines agree on ID 8. Expected behavior per the distinct filtering contracts. Tracker not checked.
 - [Rust trace](recordings/predicates-56.txt) · [Companion runs](recordings/predicates-other.txt)
+
+## 4. A pruning predicate can exist without any statistics
+
+- Run `cargo run -p m07-scans --example bounds` and `python3 crates/m07-scans/python/bounds.py`. Compare Packed with Blind. Each stores 1 through 12 followed by four NULLs.
+- For equality to 6, DataFusion 56.0.0 prints a pruning predicate for both columns. With statistics it retains one group. With statistics disabled it retains all four. PyArrow 26.0.1 returns the same candidate counts. DuckDB 2.0.1 returns the same value in both cases.
+- A planned test alone cannot demonstrate successful skipping. This conservative fallback is correct. Tracker not checked.
+- [Rust trace](recordings/bounds-56.txt) · [Companion runs](recordings/bounds-other.txt)

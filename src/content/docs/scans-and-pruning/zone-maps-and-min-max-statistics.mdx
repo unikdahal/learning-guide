@@ -8,199 +8,285 @@ pagefind: true
 sidebar:
   order: 4
 ---
-import ArticleMeta from '@components/ArticleMeta.astro';
-import ZoneMapExplorer from '@components/visuals/ZoneMapExplorer.astro';
-import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="07" slug="zone-maps-and-min-max-statistics" minutes={15} lab="m03-representation/examples/parquet_stats.rs" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ScanBoundsLab from '@components/visuals/scans/ScanBoundsLab.astro';
+
+<ArticleMeta module="07" slug="zone-maps-and-min-max-statistics" minutes={10} lab="m07-scans/examples/bounds.rs" />
+
+A lookup for the integer six finds one row in each of three columns.
+DataFusion 56.0.0 scans four rows for the first lookup and sixteen for each of the others.
+Two of those columns contain exactly the same values in exactly the same order.
+
+The difference is visible before the reader opens a single data page. One column tells the reader where six cannot be.
+Another leaves almost every possibility open. The third says nothing at all.
 
 ## The question
 
-A table contains a billion events, but your query asks for a few minutes of activity. How can a scan know which blocks cannot contribute to the answer before fetching or decompressing them? A zone map is a compact summary of the range of values in a physical region. Unlike a row-level index, it tells us where we **need not look**.
+What can the smallest and largest values in a block prove about a SQL filter?
+How can we tell whether a disappointing scan comes from the layout of the values or the absence of statistics?
 
-Prerequisites: basic SQL comparisons and NULL semantics, [Parquet row groups and statistics](../../data-representation/parquet-row-groups-pages-and-statistics/), and the distinction between predicate pushdown and exact row filtering. We use a single flat nullable integer column; nested values, floating-point NaNs and string collations require additional rules.
+## Enclose the values in an interval
 
-## The idea
+A **zone map** records a summary for each region of a table.
+For an integer column the useful parts here are the least and greatest non-NULL values, the NULL count and the number of rows.
+In this Parquet file the region is a row group. Its column chunks have separate statistics in the file metadata.
 
-A writer groups rows into blocks. While writing each block it tracks a lower bound $m$, upper bound $M$, and optionally a null count. The bounds enclose every non-null value. At query time a reader compares the predicate against these summaries, typically before fetching the block's column data.
+The summary can be much smaller than a list of the values.
+The price is that the summary forgets the interior of the interval.
+If a group runs from one to nine, six might occur once, several times or never.
+A group running from one to four rules six out.
 
-For an inclusive interval $[L,H]$ with $L$ no greater than $H$, a block is safely prunable when its maximum is below $L$ or its minimum is above $H$. This is a proof of disjointness, not a prediction about selectivity. If bounds overlap, the block may still have zero matching rows.
+That distinction gives us a way to derive skip tests.
+Imagine picking any non-NULL value `x` from a group with valid lower bound `lo` and upper bound `hi`.
+We know `lo <= x` and `x <= hi`. Suppose the filter asks for `x < 5`.
+If `lo` is already five, then every possible `x` is at least five. The group can go.
 
-| Predicate on x | Sufficient proof to skip a non-all-null block |
+Repeat the argument for the other end of the interval.
+Here `k` is a non-NULL integer and each test uses the same integer ordering as the writer.
+
+| SQL condition | Sufficient evidence to discard a group |
 | --- | --- |
-| x = k | k below min or above max |
-| x &lt; k | min ≥ k |
-| x ≤ k | min > k |
-| x > k | max ≤ k |
-| x ≥ k | max &lt; k |
-| x BETWEEN L AND H | max &lt; L or min > H |
+| `x = k` | `hi < k` or `lo > k` |
+| `x < k` | `lo >= k` |
+| `x <= k` | `lo > k` |
+| `x >= k` | `hi < k` |
+| `x BETWEEN a AND b` | `hi < a` or `lo > b` |
 
-An exact filter still evaluates surviving rows. If a non-null count is known to be zero, ordinary comparisons reject the entire block, since SQL WHERE retains only TRUE. Conversely, for IS NULL, a known null count of zero proves there are no matches. Missing null counts are unknown, never zero by default.
+The endpoint matters. For the inclusive comparison a value equal to the threshold can qualify.
+Skipping on equality would lose that value and every duplicate of it.
+These arguments apply to integer bounds. Using a different ordering to evaluate a string comparison would need its own proof.
 
-A writer can update min/max in a single pass, using comparisons and a null counter; it need not sort merely to calculate statistics. Sorting changes the *distribution of values within blocks*, not the definition of the summary.
+There is a second useful proof. Can we guarantee **every** row passes?
+For `x < 5` an upper bound of four settles the question for non-NULL values.
+To include the whole group without checking any row, we must also establish that it has no NULLs.
 
-## Worked example
+## Distinguish missing values from missing evidence
 
-Consider sixteen rows r1 through r16, initially with x equal to the row ID. Four rows form each block. Ask:
+The last group of the ordered column produced this line in the Rust footer dump (abridged).
 
-~~~sql
-SELECT id, x FROM events WHERE x BETWEEN 6 AND 7;
-~~~
+```text
+Group 3: min=None max=None nulls=Some(4)
+```
 
-No ORDER BY is specified; compare the output as a set of row identities. First write rows in x order:
+`Some` wraps a recorded number. `None` means that the Rust accessor returned no value.
+The group has four rows, so a count of four NULLs accounts for every position.
+There is no smallest non-NULL integer to report.
 
-| Block | x values | Bounds | Decision |
-| --- | --- | --- | --- |
-| 1 | 1, 2, 3, 4 | [1, 4] | skip: 4 &lt; 6 |
-| 2 | 5, 6, 7, 8 | [5, 8] | read: overlap |
-| 3 | 9, 10, 11, 12 | [9, 12] | skip: 9 > 7 |
-| 4 | 13, 14, 15, 16 | [13, 16] | skip: 13 > 7 |
+For equality to six the whole group can go. For `IS NULL` all four rows qualify.
+The same group is useless to one query and the entire answer to another.
 
-Only block 2 is read in our model. Four candidate rows reach the exact filter; r5 and r8 are rejected and r6 and r7 are returned. Three quarters of blocks are eliminated.
+Now compare the last group of the column called `blind` (abridged).
 
-Now write the same rows in a deliberately striped (unsorted) layout:
+```text
+Group 3: no statistics
+```
 
-| Block | x values | Bounds | Exact matches |
-| --- | --- | --- | --- |
-| 1 | 1, 5, 9, 13 | [1, 13] | none |
-| 2 | 2, 6, 10, 14 | [2, 14] | r6 |
-| 3 | 3, 7, 11, 15 | [3, 15] | r7 |
-| 4 | 4, 8, 12, 16 | [4, 16] | none |
+Here the writer omitted the statistics object. The reader lacks even the NULL count.
+It would be wrong to treat the group as empty, all NULL or free of NULLs.
+Both queries have to allow for a match unless some other source of evidence rules it out.
 
-All four ranges overlap [6, 7]. Every block must be considered, even though the first and fourth have no matches. The output is unchanged; candidate rows increase from four to sixteen. These are exact counts in the teaching model, not measured storage bytes or runtime.
+There are thus two kinds of uncertainty in this example.
+SQL gives unknown for a comparison with a missing quantity, and `WHERE` discards that row.
+A reader that cannot establish a fact about a group's contents must keep the group as a candidate.
+Using SQL's rejection rule for the reader's uncertainty would silently drop data.
 
-<ZoneMapExplorer />
+## Change the neighborhood of each value
 
-Try predicting each decision before pressing Next block. Switch to the striped layout and finish the same query. Set interval width to zero to explore equality, or change the lower bound to 17 to test a range outside all values. Enable the nullable scenario: r8 now duplicates value 7, and r13–r16 are NULL. With sorted layout, block 4 has no non-null bounds but its known null count allows skipping it for a comparison. Hide block 1 bounds to see how missing statistics force a conservative read. Changing any input restarts the scan; Reset restores the original example.
+The experiment stores three versions of a nullable integer sequence in one file.
+Each contains the integers one through twelve once each, plus four NULLs.
+The program searches one column at a time. This isolates the effect of local ordering without changing the group boundaries.
 
-<Aside type="caution" title="Overlap does not imply a match">
-For a block containing only 2 and 10, the range [2, 10] overlaps equality x = 6. The reader must keep the block, then reject both rows. Zone maps may produce false positives but must never produce false negatives.
-</Aside>
+| Group index | `packed` and `blind` | `mixed` |
+| ---: | --- | --- |
+| 0 | 1, 2, 3, 4 | 1, 5, 9, NULL |
+| 1 | 5, 6, 7, 8 | 2, 6, 10, NULL |
+| 2 | 9, 10, 11, 12 | 3, 7, 11, NULL |
+| 3 | NULL, NULL, NULL, NULL | 4, 8, 12, NULL |
 
-## Correctness: what must the reader know?
+Look for six in the middle row group with index 1. In both layouts it happens to occupy the second position there.
+Its neighbors make the difference.
+In `packed` the preceding group ends at four and the following group starts at nine.
+In `mixed` every group contains a small integer and a large one.
 
-The proof assumes the metadata is sound for the comparison's type and ordering. A lower bound may be smaller than the true minimum, and an upper bound may be larger than the true maximum; the resulting extra reads are safe. Rounding bounds inward is not safe. Consider actual values 1.04 and 1.09: rounding the maximum to 1.0 could incorrectly discard an equality query on 1.09. The visual uses exact integers to avoid that issue.
+The whole-file minimum, maximum and NULL count would be identical across these sequences if computed from the values.
+A single file-wide summary could never explain the difference between the two scans.
+The reader benefits from how tightly each **local** interval surrounds its values.
 
-- **Missing or invalid metadata:** keep the block unless another independent proof rejects it. A missing bound is not an empty block. For a flat column, an exact null count equal to row count proves all rows are NULL.
-- **Duplicates and empty inputs:** repeated values still yield the same bounds; preserve every matching row. A truly empty block contributes no rows and must be distinguished from unknown statistics.
-- **Type and ordering:** signed integers, unsigned integers, decimals, strings and timestamps must be interpreted in the correct order. NaN and signed zero have format- and engine-specific rules. A collation or cast incompatible with the stored order can invalidate the proof. Avoid arithmetic rewrites that overflow.
-- **Compound filters:** for AND, either impossible conjunct suffices to reject the block. For OR, every disjunct must be impossible. Independent column bounds do not retain row-level correlation: rows (1, 9) and (9, 1) cannot satisfy x = 1 AND y = 1, yet both marginal ranges allow it.
-- **Negation:** never invert an overlap result to prune NOT. An interval that might contain a value says nothing about whether every row equals that value. Use a separate proof and respect SQL three-valued logic.
+The experiment changes one column independently because it only compares single-column queries.
+Applying that trick to a live orders table would scramble which customer bought which item.
+To cluster real orders by quantity, sort complete rows together before writing their columns.
 
-A stronger optimization can sometimes establish that *all* rows match, e.g. a trusted interval entirely inside the query interval with a known zero null count for this simple predicate. That is distinct from ordinary may-match pruning and is not implemented by our model.
+## Worked example: explain the extra three groups
+
+Open **Packed** and predict the candidates using the four footer lines.
+The PyArrow line gives their zero-based group indexes.
+Next find `row_groups_pruned_statistics` for the count DataFusion retained during execution.
+The [predicate pushdown](../predicate-pushdown/) lab explains why that count can include groups without a qualifying row.
+
+<ScanBoundsLab />
+
+**Mixed** and **Blind** retain the same four groups for different reasons.
+In Mixed all four pairs of bounds are useful facts, but none excludes six.
+In Blind the writer has withheld those facts. Reordering Blind again could never fix that omission by itself.
+
+Here are the measured counts from the DataFusion scan.
+Reader row filtering stays at its default of off. A separate filter handles the surviving rows.
+
+| Case | Groups retained | Scan output rows | Final rows | `bytes_scanned` |
+| --- | ---: | ---: | ---: | ---: |
+| Packed | 1 | 4 | 1 | 73 bytes |
+| Mixed | 4 | 16 | 1 | 260 bytes |
+| Blind | 4 | 16 | 1 | 257 bytes |
+| Strict | 1 | 4 | 4 | 73 bytes |
+| Inclusive | 2 | 8 | 5 | 146 bytes |
+| Nulls | 1 | 4 | 4 | 38 bytes |
+| Scattered | 4 | 16 | 4 | 260 bytes |
+
+Switch between **Strict** and **Inclusive**. Changing `<` to `<=` admits one extra value, five.
+That value starts a new group. The scan emits four more rows, and the parent rejects the other three.
+The jump in work comes from crossing a physical boundary.
+
+Finally compare **Nulls** and **Scattered**. Both outputs contain four blank cells.
+In the ordered layout a single NULL count finds the group containing the entire answer.
+In the mixed layout each group contributes a row. No correct reader can skip any of those groups and still retrieve all four positions from the data.
 
 ## In real engines
 
-**Apache Parquet.** The footer's column chunk statistics summarize each leaf column for a row group. The modern min_value and max_value fields use the column's defined ordering; readers must honor the metadata contract and distinguish missing statistics from real values. Page indexes provide finer-grained lower/upper bounds and an offset index locates pages and row ranges. The Parquet specification explicitly supports ordered and unordered columns; ordered bounds can allow more efficient page selection, but overlapping adjacent bounds are still possible.
+### DataFusion 56.0.0
 
-**Apache DataFusion.** In the version 46.0.0 source, PruningPredicate transforms an expression into a predicate over min/max, null counts and row counts supplied through PruningStatistics. The result identifies containers that cannot satisfy the original predicate; unknown outcomes are retained. In the Parquet scan path these containers can be row groups. The engine can additionally apply page indexes, Bloom filters and row-level filtering. See the source and the official scan walkthrough below.
+Check the physical plan for Blind. It includes a real pruning expression (abridged).
 
-**DuckDB.** Its native storage automatically maintains zone maps for general-purpose column types. Its documentation demonstrates why ordered columns improve skipping and compression. This is a native-storage summary, not a requirement to write Parquet or maintain a separate B-tree index. A B-tree-like row lookup and a coarse min/max test have different costs and guarantees.
+```text
+pruning_predicate=blind_null_count@2 != row_count@3 AND blind_min@0 <= 6 AND 6 <= blind_max@1
+```
+
+The expression names the inputs a reader would need. Its presence leaves open whether the file supplies them.
+`RowGroupAccessPlanFilter::prune_by_statistics_inner` obtains the current candidate indexes and evaluates a pruning predicate over their statistics.
+A negative decision removes an index from the access plan. The remaining candidates can undergo a further test for full containment.
+
+For Inclusive, the counters distinguish the two positive outcomes (abridged).
+
+```text
+row_groups_pruned_statistics: 4 total → 2 matched -> 1 fully matched
+```
+
+The first group has no NULLs and ends at four. Every value passes.
+The next begins at five and ends at eight. Only part passes.
+The fully matched group is included in the two matched groups. Adding those counts would count it twice.
+
+### PyArrow 26.0.1 and DuckDB 2.0.1
+
+PyArrow exposes the candidate decision directly.
+`ParquetFileFragment.split_by_row_group(filter=...)` returns fragments for groups the metadata cannot exclude.
+The companion also executes the filtered read separately.
+For Mixed the two steps produce these lines alongside DuckDB's actual result (abridged).
+
+```text
+PyArrow groups [0, 1, 2, 3]
+PyArrow [6] DuckDB [(6,)]
+```
+
+PyArrow's candidate counts agree with DataFusion in all seven cases.
+The fragment list describes a metadata decision. It does not measure filesystem calls.
+
+DuckDB shows a filter inside its Parquet scan even for Blind (abridged).
+
+```text
+│ Function: PARQUET_SCAN │
+│ Projections: blind     │
+│ Filters: blind = 6     │
+│ ~3 rows                │
+```
+
+The estimate concerns output cardinality, the number of rows expected.
+The measured result has one row. Neither number establishes how many groups DuckDB opened.
+For that question the other two interfaces supply stronger evidence than this particular plan.
 
 ## Costs and trade-offs
 
-For N rows partitioned into G blocks, building bounds for one column requires O(N) comparisons and O(G) stored metadata. A linear metadata scan costs O(G) comparisons for one range. If R blocks survive and contain C candidate rows, exact filtering costs O(C) for this simple predicate, in addition to data I/O and decode. These are asymptotic costs, not benchmark timings.
+Grouping nearby values helps the comparisons that follow that ordering.
+Sorting orders by quantity may scatter the dates of those same orders.
+Before paying to reorder a dataset, identify the conditions that appear repeatedly and examine the bounds for their columns.
 
-Sorted blocks often have narrower, mostly disjoint ranges. For roughly uniform distinct values, a selective contiguous range can touch only a few adjacent blocks; at most two boundary blocks extend beyond a contiguous matching run in a fully ordered non-null column. Randomly scattered values tend to create wide overlapping ranges, particularly as block size grows. Skew, duplicates spanning boundaries, broad predicates, and clustering on a different column can reduce skipping.
+Smaller groups offer more opportunities to end a scan region close to a query boundary.
+They also produce more summaries for the writer to store and the reader to inspect.
+For a column with widely overlapping intervals, extra summaries can leave almost every region eligible.
 
-Smaller blocks give finer pruning and more units of parallel work, but increase metadata size, request overhead and scheduling costs. Larger blocks often compress better and allow more sequential I/O, but may read more irrelevant rows. Remote storage magnifies request latency; range coalescing can trade some extra bytes for fewer requests. Actual savings depend on compressed sizes, projected columns, page indexes, cache state and whether reads are coalesced. A 75% reduction in candidate blocks is not necessarily a 75% reduction in bytes or elapsed time.
+Group counts alone give a poor estimate of bytes.
+Nulls and Packed each retain one group with four rows. Their scan counters differ by 35 bytes.
+These are reader range counts for this file, excluding the cost of writing and sorting.
+They give no timing comparison.
 
-Maintaining sorted or clustered data is also not free: sorting or repartitioning during writes and compaction costs CPU, memory and potentially network traffic. Choose clustering columns from observed filter patterns. A useful time order does not automatically make customer-ID predicates selective at the block level.
-
-For a real experiment, run the existing lab example [parquet_stats.rs](https://github.com/unikdahal/learning-guide/blob/main/lab/crates/m03-representation/examples/parquet_stats.rs). It writes sorted and shuffled timestamps, varies row-group sizes and reports DataFusion pruning and scan metrics. The companion [Parquet article](../../data-representation/parquet-row-groups-pages-and-statistics/) describes the setup. This article reports no new benchmark.
+For equality searches on a scattered column, another option is to record evidence about membership inside each interval.
+[Bloom filters](../bloom-filters-for-pruning/) address that particular gap.
 
 ## In Rust
 
-The following standalone model uses exact bounds for nullable i64 values. It assumes valid inclusive query endpoints and a known null count derived from the rows at write time. For the example, rows themselves carry values, so the assertion compares output values including duplicates, not row identities. The real scan retains row identities as shown in the explorer.
+From `lab/` run the writer and scan, then the comparison using PyArrow 26.0.1 and DuckDB 2.0.1.
 
-~~~rust
-#[derive(Clone, Copy)]
-struct Stats {
-    bounds: Option<(i64, i64)>,
-    all_null: bool,
-}
+```sh
+cargo run -p m07-scans --example bounds
+python3 crates/m07-scans/python/bounds.py
+```
 
-fn summarize(rows: &[Option<i64>]) -> Stats {
-    let mut bounds: Option<(i64, i64)> = None;
-    for x in rows.iter().flatten().copied() {
-        bounds = Some(match bounds {
-            None => (x, x),
-            Some((lo, hi)) => (lo.min(x), hi.max(x)),
-        });
-    }
-    Stats { bounds, all_null: bounds.is_none() }
-}
+The writer chooses four rows per group and records chunk statistics with one explicit exception.
 
-fn may_match(s: Stats, lo: i64, hi: i64) -> bool {
-    assert!(lo <= hi);
-    !s.all_null && s.bounds.is_none_or(|(m, big_m)| big_m >= lo && m <= hi)
-}
+```rust
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(4))
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_column_statistics_enabled("blind".into(), EnabledStatistics::None)
+        .build();
+```
 
-fn scan(rows: &[Option<i64>], lo: i64, hi: i64) -> (usize, Vec<i64>) {
-    let mut read = 0;
-    let mut result = Vec::new();
-    for block in rows.chunks(4) {
-        if may_match(summarize(block), lo, hi) {
-            read += 1;
-            result.extend(block.iter().flatten().copied().filter(|x| lo <= *x && *x <= hi));
-        }
-    }
-    (read, result)
-}
+The reader opens the completed file again and inspects each column chunk through `statistics()`.
+It prints the optional bounds and NULL count separately.
+This lets you check what the writer stored independently of how the scan interpreted it.
 
-fn main() {
-    let sorted: Vec<_> = (1..=16).map(Some).collect();
-    let striped: Vec<_> = (1..=4)
-        .flat_map(|i| (0..4).map(move |j| Some(i + j * 4)))
-        .collect();
-    assert_eq!(scan(&sorted, 6, 7), (1, vec![6, 7]));
-    assert_eq!(scan(&striped, 6, 7), (4, vec![6, 7]));
-    assert_eq!(scan(&[None, None], 6, 7), (0, vec![]));
-    assert_eq!(scan(&[Some(7), None, Some(7)], 7, 7), (1, vec![7, 7]));
-    assert!(may_match(Stats { bounds: None, all_null: false }, 6, 7));
-    assert_eq!(scan(&[Some(2), Some(10)], 6, 6), (1, vec![]));
-    assert_eq!(scan(&[], 6, 7), (0, vec![]));
-}
-~~~
-
-In production the writer serializes metadata and the reader obtains it without touching the underlying rows. Calling summarize inside scan is only a compact demonstration of the two phases; doing it on the scan's data path would defeat the I/O optimization. The standalone example targets Rust 1.82 or newer for Option::is_none_or.
+To explore another endpoint, change the threshold in Strict and Inclusive together.
+Choose a value inside a group instead of its first value. Predict the candidate groups before comparing the counters.
 
 ## Check yourself
 
 <details>
-<summary>Can a block with min 5 and max 8 be pruned for x = 8? What about x &gt; 8?</summary>
+<summary>Why can every mixed group survive a lookup that returns one row?</summary>
 
-Equality cannot prune: the maximum is on the inclusive boundary. The strict greater-than predicate can prune because no value exceeds 8.
+Every interval contains six. Only the group with index 1 stores it. Minima and maxima leave the interior unspecified.
+
 </details>
 
 <details>
-<summary>Why does the striped layout read four blocks when only two rows match?</summary>
+<summary>Can a missing minimum prove that the group is all NULL?</summary>
 
-Every summary overlaps [6, 7]. It loses information about holes between stored values, so block 1 and block 4 are false positives, not incorrect outputs.
+The missing minimum alone cannot. In Packed the recorded NULL count equals the row count. Blind lacks that evidence.
+
 </details>
 
 <details>
-<summary>Can missing min/max imply that every row is NULL?</summary>
+<summary>Which comparison can discard a group starting at five, less than five or at most five?</summary>
 
-No. Metadata may be absent or unusable even when values exist. A separately trusted count proving all rows are NULL permits pruning a comparison.
+Less than five can discard it. At most five must allow equality and therefore keep the group.
+
 </details>
 
 <details>
-<summary>Two blocks have x ranges [1, 5] and [6, 10]. Which survive x = 2 OR x = 9?</summary>
+<summary>Why does one fully matched group plus two matched groups give only eight candidate rows?</summary>
 
-Both. The first may satisfy x = 2 and the second may satisfy x = 9. For OR, a block is rejectable only when both branches are impossible.
+The fully matched group is already one of the two retained groups. Each contains four rows.
+
 </details>
 
 <details>
-<summary>Would shrinking every row group always improve performance?</summary>
+<summary>Would sorting Blind make its current pruning predicate useful?</summary>
 
-No. Finer summaries can skip more data but increase metadata, scheduling and storage requests. Measure candidate rows, actual bytes, requests and elapsed time together.
+It is already ordered. The writer must supply usable statistics for that test to exploit the order.
+
 </details>
-
-**Takeaway:** a zone map is a conservative proof of absence; ordering makes that proof stronger, while exact filtering keeps the result correct.
 
 ## Further reading
 
-- Apache Parquet, [format specification and statistics](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift) and [page index specification](https://github.com/apache/parquet-format/blob/master/PageIndex.md).
-- Apache DataFusion 46.0.0, [pruning implementation](https://github.com/apache/datafusion/blob/46.0.0/datafusion/physical-optimizer/src/pruning.rs) and [Parquet pruning walkthrough](https://datafusion.apache.org/blog/2025/03/20/parquet-pruning/).
-- DuckDB, [indexing and ordering guide](https://duckdb.org/docs/current/guides/performance/indexing).
+- [Arrow Rust 60.2.0, writer statistics settings](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/file/properties.rs) and [optional bounds and counts](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/file/statistics.rs)
+- [DataFusion 56.0.0, row group filtering](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/row_group_filter.rs) and [scan accounting](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/reader.rs)
+- [PyArrow, ParquetFileFragment and split_by_row_group](https://arrow.apache.org/docs/python/generated/pyarrow.dataset.ParquetFileFragment.html)
+- [DuckDB 2.0, Parquet filter pushdown and zonemaps](https://duckdb.org/docs/2.0/data/parquet/overview.html)
