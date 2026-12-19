@@ -8,73 +8,288 @@ pagefind: true
 sidebar:
   order: 6
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import PartitionPruningLab from '@components/visuals/scans/PartitionPruningLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import ShopFilesLab from '@components/visuals/scans/ShopFilesLab.astro';
 
-<ArticleMeta module="07" slug="partition-pruning" minutes={12} lab="m07-scans/src/lib.rs" />
+<ArticleMeta module="07" slug="partition-pruning" minutes={10} lab="m07-scans/examples/shops.rs" />
 
-Row-group pruning skips blocks *inside* a Parquet file—which still requires opening the file and reading its footer. **Partition pruning** works one level higher: it eliminates **entire directories and files before a single Parquet footer is ever opened**.
+A Parquet file contains order IDs, quantities and cities. A query asks for every order from shop 2.
+The reader can discard two files even though none of the files contains a column named `shop`.
+
+The shop comes from the directory name. That shortcut works for shop 2 in this experiment.
+For shop 1, DataFusion 56.0.0 drops an order that its own unfiltered scan assigns to shop 1.
 
 ## The question
 
-How do Hive-style directory partitioning and Iceberg/Delta metadata partitioning prune files, and why does over-partitioning silently destroy query performance?
+When can a directory name settle a SQL condition for every row in a file?
+What extra guarantee does a reader need before it can go straight to one directory and ignore its siblings?
 
-## Hive directory partitioning vs. Lakehouse hidden partitioning
+## Supply a column from the path
 
-- **Hive-style directory partitioning** (`s3://bucket/orders/dt=2026-12-17/region=US/part-0.parquet`):
-  - The partition column values (`dt`, `region`) live in the **directory path**, not even repeated inside the Parquet file.
-  - A query with `WHERE dt = '2026-12-17'` skips listing and opening the other 364 day directories!
-  - **Big weakness**: users must filter on the *exact* physical partition column (`dt`). Filtering on `WHERE event_ts >= '2026-12-17 00:00:00'` **cannot prune** Hive `dt=` directories unless the user manually adds a redundant `AND dt >= '2026-12-17'` predicate!
-- **Metadata / Hidden partitioning (Apache Iceberg / Delta Liquid Clustering)**:
-  - Stores partition transforms (`days(event_ts)`) and per-file min/max bounds inside compact Avro/Parquet **manifest files**—zero slow S3 `LIST` calls!
-  - The planner automatically maps `WHERE event_ts >= '2026-12-17 00:00:00'` to `days(event_ts) >= 2026-12-17`, pruning manifests and files transparently.
+A **partition** here is a subset of a table identified by shared values, called partition keys.
+In a Hive-style layout the writer places files under directories named `key=value`.
+An order file inside `shop=2` inherits a shop number of two when the reader interprets that key as an integer.
 
-## Interactive lab: Partition pruning & over-partitioning small-files lab
+The lab splits the ten orders from [Reading a file end to end](../reading-a-file-end-to-end/) across these paths.
+It writes only `id`, `units` and `city` inside each file.
 
-Adjust queried days and toggle hourly over-partitioning on a 1-year table to compare file-pruning gains against the small-files metadata explosion.
+| Path below the table root | Stored IDs | Integer shop in the unfiltered scan |
+| --- | --- | ---: |
+| `shop=01/orders.parquet` | 1 | 1 |
+| `shop=1/orders.parquet` | 2, 3, 4 | 1 |
+| `shop=2/orders.parquet` | 5, 6, 7, 8, 9, 10 | 2 |
 
-<PartitionPruningLab />
+To make a table from these files, bind a name and type to the path component.
+For each file, parse the value once conceptually and attach it to every row of that file.
+The resulting **partition column** behaves like a column in SQL. Its value is constant within a file.
 
-## The over-partitioning trap (the small-files problem)
+A path supplies information that would otherwise have to live somewhere else.
+It is also a claim by the writer. If a writer puts an order in the wrong directory, there is no independent shop field here to expose the mistake.
+Moving the same bytes to a different shop directory changes the row a reader sees.
 
-Partitioning by `(year, month, day, hour, country, tenant_id)` sounds great in theory—until a 10 GB table shatters into **500,000 tiny 20 KB Parquet files**:
-- S3 `LIST` and footer fetches take **longer than scanning the actual data**.
-- Parquet dictionary and ZSTD compression ratios collapse because each file holds only a few hundred rows.
-- Every query hitting a 30-day window opens tens of thousands of tiny files.
+A file partition and a Parquet row group answer different questions.
+A directory can contain many files. A file can contain many row groups.
+A partition key can eliminate every one of those files together. The [row group statistics](../zone-maps-and-min-max-statistics/) can then narrow the search within surviving files.
 
-<Aside type="tip" title="Rule of thumb for healthy partitions">
-Target **128 MB to 1 GB per Parquet file** inside each partition. If a partition holds less than ~100 MB of data, coarsen the partition key (e.g., daily or monthly instead of hourly) and rely on **sorting + Parquet row-group min/max pruning** for finer-grained filtering inside those large files.
-</Aside>
+## Decide once for a whole file
+
+Consider this query first.
+
+```sql
+SELECT id, shop FROM orders WHERE shop = 2 ORDER BY id
+```
+
+For any two rows in a file, substitute the file's shop value into the equality.
+Both rows give the same answer. If it is true, every row passes.
+If it is false or unknown, no row passes. Skipping the file in the latter case is **partition pruning**.
+
+This argument relies on the condition depending only on the partition value and fixed inputs.
+It remains valid if a file contains duplicate rows. A passing file contributes every occurrence.
+It also explains why a missing key interpreted as SQL NULL would need a different test for `IS NULL`.
+
+Now add a quantity condition.
+
+```sql
+SELECT id, shop FROM orders WHERE shop = 2 AND units >= 5 ORDER BY id
+```
+
+The shop test is necessary for the conjunction. It can eliminate the first two paths.
+For the remaining file, substituting two leaves a comparison on `units`.
+Of the six orders, IDs 5, 8 and 9 pass. Order 7 has a missing quantity, so it fails the comparison.
+
+The distinction is visible in the optimized logical plan (abridged).
+
+```text
+TableScan: orders projection=[id, units, shop], full_filters=[orders.shop = Int64(2)], partial_filters=[orders.units >= Int64(5)]
+```
+
+`full_filters` records the condition the source promises to enforce.
+The quantity comparison still needs an exact check, as in [Predicate pushdown](../predicate-pushdown/).
+The scan has to supply a column the final output will discard.
+
+## Finding a path is a separate problem
+
+There are two ways to use the partition value.
+A reader could discover all paths, decode each value and evaluate the SQL condition on the decoded values.
+Alternatively, for equality it could construct a directory name directly from the SQL literal and list files under just that prefix.
+
+A **prefix** is the initial part of a path shared by a collection of files.
+Going straight to a prefix can avoid discovering unrelated files.
+It also imposes another correctness condition. Every matching file must lie under the prefix the reader chose.
+
+For an integer key, converting the literal one to text gives `1`.
+Parsing the path components `01` and `1` as integers gives one in both cases.
+Formatting that number again loses the leading zero.
+If a reader only considers the spelling it produces itself, it cannot discover every file in the table above.
+
+There are two distinct choices for a dataset designer.
+If leading zeros distinguish shops, a string key can preserve that distinction.
+If these names identify the same shop, an integer key expresses that intent.
+Writers can agree on a single representation for each integer, but existing data may already contain several spellings.
+
+This issue has the same underlying requirement as the [signed-zero Bloom example](../bloom-filters-for-pruning/).
+Any shortcut that excludes storage must cover every representation that can satisfy the comparison.
+
+## Worked example: track order 1 through the plans
+
+Start with **All** and find the first row. Then choose **Equal**.
+Compare the planned paths to the input inventory before checking the returned IDs.
+Finally switch to **Range**. In this dataset no shop number is below one.
+
+<ShopFilesLab />
+
+The first three cases isolate a discrepancy.
+The complete scan reports four orders belonging to shop 1.
+The equality scan finds only IDs 2, 3 and 4.
+The range scan restores ID 1. Both queries should return four rows on this particular input.
+
+| DataFusion 56.0.0 case | Files in scan plan | Rows emitted by scan | Final rows |
+| --- | ---: | ---: | ---: |
+| All | 3 | 10 | 10 |
+| Equal | 1 | 3 | 3 |
+| Range | 2 | 4 | 4 |
+| Second | 1 | 6 | 6 |
+| Both | 1 | 6 | 3 |
+| Either | 3 | 10 | 8 |
+| Absent | 0 | No scan | 0 |
+
+For **Either**, the query asks for shop 2 or a quantity of at least two.
+Orders 1 and 3 satisfy the quantity test in the other shop.
+Order 7 qualifies through the shop test even though its quantity is NULL.
+Eliminating files on the strength of either term alone could drop a match.
+
+**Absent** asks for shop 7. No input path supplies that value.
+An empty physical source is appropriate in that case.
+The same operator appears in the reduced equality reproduction below, where an eligible file exists.
+
+Read `file_groups` in the physical plan carefully.
+One execution group can contain several file paths. The example configures one target execution partition.
+Counting execution groups would give the same answer for All and Second even though their file lists differ.
+
+## In real engines
+
+### DataFusion 56.0.0
+
+`ListingTable` checks whether a filter is applicable to the partition columns.
+In the listing helpers, `populate_partition_values` recognizes equality between a column and a literal.
+It records the literal's string form. `evaluate_partition_prefix` builds path components from consecutive partition keys with suitable single values.
+
+`pruned_partition_list` passes the resulting prefix to `list_prefixed_files`.
+The equality plan containing only `shop=1` is consistent with this code path.
+The plans establish which files reached the scan. The experiment does not trace individual directory listing calls.
+
+The smaller reproduction writes just order 1 under `shop=01`.
+An unfiltered query returns the row (abridged).
+
+```text
++----+------+
+| id | shop |
++----+------+
+| 1  | 1    |
++----+------+
+```
+
+Apply the following condition to that same registered table.
+
+```sql
+SELECT id, shop FROM orders WHERE shop = 1 ORDER BY id
+```
+
+Here is the complete physical plan for the single-file equality query.
+
+```text
+SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+  EmptyExec
+```
+
+The result is empty. The comparison `shop <= 1` returns the original row.
+The one-file case rules out duplicate shop directories as a necessary condition for the discrepancy.
+A single padded spelling suffices in this setup.
+
+### DuckDB 2.0.1 and Spark 4.3.0
+
+The companion opens the three-file dataset using DuckDB's Hive partitioning with `shop` explicitly declared `BIGINT`.
+The physical plan for equality shows how many files survived (abridged).
+
+```text
+│ File Filters: shop = 1 │
+│ Scanning Files: 2/3    │
+```
+
+DuckDB returns IDs 1 through 4. Spark discovers the column as an integer when reading the table root and returns the same four IDs.
+Its extended physical plan separates the path condition from filters sent to the Parquet reader (abridged).
+
+```text
+PartitionFilters: [isnotnull(shop#3), (shop#3 = 1)], PushedFilters: [], ReadSchema: struct<id:bigint>
+```
+
+The empty pushed list is compatible with pruning.
+The read schema asks the file for `id` alone. The projected `shop` comes from the partition.
+With the additional quantity condition, the plan also requests `units` and lists a pushed quantity comparison.
+
+## Costs and trade-offs
+
+A reader may spend work discovering paths, reading metadata and fetching column data.
+Those costs respond differently to a change in partition layout.
+A file missing from the final plan need not have been invisible throughout planning.
+
+For example, DataFusion counts 59 bytes in `bytes_scanned` for both Equal and Range.
+One plan includes an extra single-row file and returns an extra row.
+The byte counter alone cannot validate the file inventory or the answer.
+
+A useful partition key should frequently let queries reject large parts of the table.
+A very fine key can leave each file with little data while increasing the number of names and file footers to manage.
+A coarse key may keep the file count small but force frequent queries to inspect nearly every partition.
+
+Before changing a layout, compare the paths selected by common predicates with the complete inventory.
+Check the types inferred by each reader. For numeric keys, include values written with the actual formatting rules of every producer.
+
+## In Rust
+
+Run from `lab/`. The comparison uses DuckDB 2.0.1 and PySpark 4.3.0.
+
+```sh
+cargo run -p m07-scans --example shops
+python3 crates/m07-scans/python/shops.py
+cargo run -p m07-scans --example shops -- --single
+```
+
+The writer slices the orders into files and registers their common root.
+The partition type is explicit.
+
+```rust
+    let opts =
+        ParquetReadOptions::default().table_partition_cols(vec![("shop".into(), DataType::Int64)]);
+    ctx.register_parquet("orders", root.to_str().unwrap(), opts)
+        .await?;
+```
+
+The last command stops writing after the first file.
+The program prints both the input inventory and the executed plan.
+For a regression check, compare the ordered pairs from All and Equal in that run.
+Every row in the reduced table belongs to shop 1.
 
 ## Check yourself
 
 <details>
-<summary>1. Why is partition pruning even faster than Parquet row-group pruning?</summary>
-Partition pruning eliminates entire files at the directory or manifest level before the engine ever issues a network GET to open those Parquet files or read their footers.
+<summary>How can Spark return two columns while reading just id from Parquet?</summary>
+
+It supplies the shop number from the path. The file only needs to supply the order ID.
+
 </details>
 
 <details>
-<summary>2. Why does filtering on <code>WHERE event_ts &gt;= '2026-12-01'</code> fail to prune Hive-style <code>dt=YYYY-MM-DD/</code> partitions?</summary>
-Hive partitioning has no declared transform linking <code>event_ts</code> to the separate string column <code>dt</code>; the user must explicitly filter on <code>dt</code> (unlike Iceberg hidden partitioning, which knows <code>dt = days(event_ts)</code>).
+<summary>Why does Both still need units after selecting the right shop?</summary>
+
+The directory fixes shop for every row. Quantities vary within that file, so the second condition still needs evaluation.
+
 </details>
 
 <details>
-<summary>3. What are two ways over-partitioning (creating thousands of 50 KB files) hurts analytical performance?</summary>
-It explodes metadata listing/footer-fetch latency (one HTTP GET per file) and destroys Parquet compression/dictionary efficiency because each tiny file has too few rows per row group.
+<summary>Why is the range a valid control for equality here?</summary>
+
+The complete scan shows only shops 1 and 2. A table that included shop 0 would make the range and equality different queries.
+
 </details>
 
 <details>
-<summary>4. How does Apache Iceberg eliminate expensive S3 <code>LIST</code> operations during partition pruning?</summary>
-It tracks every active data file, its partition tuple, and its column min/max bounds inside versioned manifest lists and manifest files, so pruning reads a handful of sequential manifest files instead of listing S3 prefixes.
+<summary>Does a single execution group mean that one file survived?</summary>
+
+All puts three paths in one group. Count the paths, or use an explicit file counter when available.
+
 </details>
 
 <details>
-<summary>5. What is <em>dynamic partition pruning</em> (DPP) in a star-schema join?</summary>
-When joining a huge partitioned fact table (<code>orders</code> partitioned by <code>dt</code>) with a filtered dimension table (<code>dates WHERE quarter = 'Q4'</code>), the engine executes the small dimension side first and sends its surviving <code>dt</code> keys as a runtime filter to prune the fact table's partitions before scanning them.
+<summary>What does the one-file reproduction rule out?</summary>
+
+The missing row does not require a collision between two directory names. The equality query loses it even with only the padded path present.
+
 </details>
 
 ## Further reading
 
-- Apache Iceberg Specification, *Hidden Partitioning & Manifest Pruning*.
-- Apache Spark SQL *Dynamic Partition Pruning (DPP)* design doc.
+- [DataFusion 56.0.0, listing table filters](https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/table.rs) and [prefix construction and file discovery](https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/helpers.rs)
+- [DataFusion 56.0.0, ParquetReadOptions](https://github.com/apache/datafusion/blob/56.0.0/datafusion/core/src/datasource/file_format/options.rs)
+- [DuckDB 2.0, Hive partitioning and explicit key types](https://duckdb.org/docs/2.0/data/partitioning/hive_partitioning)
+- [Spark 4.3.0, partition discovery](https://spark.apache.org/docs/4.3.0/sql-data-sources-parquet.html#partition-discovery)

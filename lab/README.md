@@ -132,6 +132,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Predicate pushdown | `cargo run -p m07-scans --example predicates` and `python3 crates/m07-scans/python/predicates.py` |
 | Zone maps and min/max statistics | `cargo run -p m07-scans --example bounds` and `python3 crates/m07-scans/python/bounds.py` |
 | Bloom filters for pruning | `cargo run -p m07-scans --example bloom` and `python3 crates/m07-scans/python/bloom.py` |
+| Partition pruning | `cargo run -p m07-scans --example shops` and `python3 crates/m07-scans/python/shops.py` |
 | Join types: inner, outer, semi, anti, mark | `cargo run -p m08-joins --example join_types`, then `python3 crates/m08-joins/python/join_types_engines.py` |
 | Nested loop join | `cargo run --release -p m08-joins --example nested_loop`, then `python3 crates/m08-joins/python/nested_loop_engines.py` |
 | Index nested loop join | `cargo run --release -p m08-joins --example index_join`, then `python3 crates/m08-joins/python/index_join_engines.py` |

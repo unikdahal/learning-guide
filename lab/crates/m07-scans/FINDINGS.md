@@ -41,3 +41,13 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - In the larger `cargo run -p m07-scans --example bloom` run all three raw filters answer true for -0.0 and false for +0.0. DataFusion returns SKUs 0, 1 and 2 with Bloom reads off and none with them on. `python3 crates/m07-scans/python/bloom.py` returns all three in DuckDB 2.0.1 and PyArrow 26.0.1.
 - Inspect [BloomFilterStatistics::check_scalar](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/bloom_filter.rs) and [Sbbf::check](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/bloom_filter/mod.rs). The floating-point arm passes a scalar to a byte-based probe. This is a likely explanation. The integer false positive for SKU 3 is expected and does not lose rows.
 - [Two-row reproduction](recordings/bloom-zero.txt) · [Rust trace](recordings/bloom-56.txt) · [Companion runs](recordings/bloom-other.txt)
+
+## 6. Integer partition equality omits a zero-padded directory
+
+**DataFusion 56.0.0, local Parquet listing table.** Upstream tracker not checked. No issue filed.
+
+- Run `cargo run -p m07-scans --example shops -- --single`. Register a directory containing just `shop=01/orders.parquet` with one row and an Int64 partition column named shop.
+- `SELECT id, shop FROM orders ORDER BY id` gives (1, 1). Expect that same row with `WHERE shop = 1`. Instead the plan contains EmptyExec and returns no rows. With `WHERE shop <= 1` the row reappears.
+- Run `cargo run -p m07-scans --example shops` and `python3 crates/m07-scans/python/shops.py` for the larger case. With shop=01, shop=1 and shop=2, equality returns only IDs 2–4 in DataFusion. DuckDB 2.0.1 and Spark 4.3.0 return IDs 1–4.
+- [Listing helpers](https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/helpers.rs) construct a prefix from the literal's string form. This is consistent with the missing path. The plans establish which files survived, without tracing individual directory requests.
+- [One-row reproduction](recordings/shops-single.txt) · [Rust trace](recordings/shops-56.txt) · [Companion runs](recordings/shops-other.txt)

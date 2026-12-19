@@ -111,3 +111,21 @@ test('Distinguish ordinary Bloom false positives from the recorded 56.0.0 signed
   assert.match(zeroOn.full, /Result rows: 0/);
   assert.equal(zeroOn.full.match(/-0.0=true \+0.0=false/g).length, 3);
 });
+
+import { cases as shops } from '../../src/components/visuals/scans/shops-data.mjs';
+
+test('Partition paths expose a padded integer equality discrepancy in the 56.0.0 recording', () => {
+  complete(shops, 7);
+  const [all, equal, range, second, both, either, absent] = shops;
+  assert.match(all.result, /\| 1 +\| 1 +\|/);
+  assert.doesNotMatch(equal.physical, /shop=01/);
+  assert.match(range.physical, /shop=01/);
+  assert.match(equal.full, /Result rows: 3/);
+  assert.match(range.full, /Result rows: 4/);
+  assert.match(second.full, /Result rows: 6/);
+  assert.match(both.after, /full_filters=.*shop.*partial_filters=.*units/);
+  assert.match(both.full, /Result rows: 3/);
+  assert.equal(either.full.match(/Planned:/g).length, 3);
+  assert.match(either.full, /Result rows: 8/);
+  assert.match(absent.physical, /EmptyExec/);
+});

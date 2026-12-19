@@ -1,24 +1,7 @@
-// Pure simulation models for Module 07 (5 remaining scans & pruning articles).
+// Pure simulation models for Module 07 (4 remaining scans & pruning articles).
 
 
 
-export function partitionPruningSim({ totalDays = 365, queriedDays = 7, filesPerPartition = 2, overPartitioned = false } = {}) {
-  const partitions = overPartitioned ? totalDays * 24 : totalDays; // hourly vs daily
-  const keptPartitions = overPartitioned ? queriedDays * 24 : queriedDays;
-  const totalFiles = partitions * filesPerPartition;
-  const scannedFiles = keptPartitions * filesPerPartition;
-  const prunedPct = Number((((totalFiles - scannedFiles) / totalFiles) * 100).toFixed(1));
-  return {
-    partitions,
-    keptPartitions,
-    totalFiles,
-    scannedFiles,
-    prunedPct,
-    warning: overPartitioned
-      ? 'OVER-PARTITIONING TRAP: 8,760 hourly partitions create tiny files and slow metadata listing!'
-      : 'Healthy partition granularity: large Parquet files with crisp pruning.',
-  };
-}
 
 export function scanLateMatSim({ selectivityPct = 2, payloadMB = 400, filterMB = 20 } = {}) {
   const earlyMB = filterMB + payloadMB;

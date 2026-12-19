@@ -20,6 +20,11 @@ def generate(program):
         sections = re.split(r"^-- (\w+)\n", plans, flags=re.M)
         fields = dict(zip(sections[1::2], map(str.rstrip, sections[2::2]), strict=True))
         assert all(fields[k] for k in ("before", "after", "result"))
+        if program == "shops":
+            paths = re.findall(r"sales/(shop=\d+/orders.parquet)", fields["physical"])
+            assert paths or "EmptyExec" in fields["physical"]
+            selected = ["Planned: " + path for path in paths] or ["EmptyExec"]
+            fields["full"] = "\n".join(selected + [fields["full"]])
         if program == "bounds":
             other = (source.parent / "bounds-other.txt").read_text().split("=== ")[1:]
             trace, = [case.splitlines()[1] for case in other if case.startswith(name + " ")]

@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  partitionPruningSim,
   scanLateMatSim,
   asyncIoPrefetchSim,
   coalesceRanges,
@@ -15,8 +14,7 @@ import {
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
 
-test('M07 models: partitions, late mat, async IO, coalescing, scanner', () => {
-  assert.ok(partitionPruningSim({ overPartitioned: true }).warning.includes('OVER-PARTITIONING'));
+test('M07 models: late mat, async IO, coalescing, scanner', () => {
   assert.ok(scanLateMatSim({ selectivityPct: 2 }).savedPct > 90);
   assert.equal(asyncIoPrefetchSim({ requests: 32, rttMs: 40, concurrency: 8 }).speedup, 8);
   const cr = coalesceRanges([[0, 100], [120, 200], [500, 600]], 64);
