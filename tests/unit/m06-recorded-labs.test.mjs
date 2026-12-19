@@ -121,3 +121,19 @@ test('Sharing depends on volatility, conditional evaluation and operator boundar
   assert.equal(filter.full, once.full + '\nknown: 1, 2');
   assert.equal(repeated.full, 'known: 1, 0, NULL, 2, 0, NULL');
 });
+
+import { cases as casts } from '../../src/components/visuals/expressions/casts-data.mjs';
+
+test('Parsing depends on the target type and the path to it', () => {
+  complete(casts, 6);
+  const [integer, wider, decimal, steps, rejected, fallback] = casts;
+  assert.match(integer.full, /Output NULLs: 6\n.*\[3, 4, 5, 6, 9\]/);
+  assert.match(wider.result, /2147483648 +\| 2147483648/);
+  assert.match(decimal.full, /\[6\]$/);
+  assert.match(steps.result, /-2\.5 +\| -2 +\|/);
+  assert.match(steps.result, /1e2 +\| 100 +\|/);
+  assert.match(rejected.result, /bad +\| true/);
+  assert.match(rejected.result, /\| 7 +\| +\| false/);
+  assert.match(fallback.after, /CAST\(TRY_CAST\(incoming.raw AS Int32\) AS Int64\)/);
+  assert.match(fallback.result, /2147483648 +\| 0 +\|/);
+});

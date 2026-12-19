@@ -1,24 +1,4 @@
-// Pure simulation models for Module 06 (5 remaining expression-evaluation articles).
-
-export function castKernelSim({ input = '42', target = 'INT32', mode = 'safe' } = {}) {
-  const trimmed = String(input).trim();
-  const num = Number(trimmed);
-  const isInt = /^-?\d+$/.test(trimmed);
-  if (target === 'INT32') {
-    if (!isInt) {
-      return mode === 'safe'
-        ? { ok: true, out: 'NULL (TRY_CAST)', note: 'Invalid numeric string becomes NULL instead of aborting the query.' }
-        : { ok: false, out: 'RUNTIME ERROR', note: `Strict CAST("${input}" AS INT32) aborts query on invalid syntax.` };
-    }
-    if (num > 2147483647 || num < -2147483648) {
-      return mode === 'safe'
-        ? { ok: true, out: 'NULL (overflow caught)', note: 'Value exceeds INT32 range [-2^31, 2^31-1]; TRY_CAST returns NULL.' }
-        : { ok: false, out: 'OVERFLOW ERROR', note: `${num} overflows 32-bit signed integer!` };
-    }
-    return { ok: true, out: String(num), note: 'Exact fit in INT32.' };
-  }
-  return { ok: true, out: String(input), note: 'String cast always succeeds.' };
-}
+// Pure simulation models for Module 06 (4 remaining expression-evaluation articles).
 
 export function stringAccelPath(pattern = 'foo%') {
   if (!pattern.includes('%') && !pattern.includes('_')) {

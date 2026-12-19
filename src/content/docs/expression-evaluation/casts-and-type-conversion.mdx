@@ -8,72 +8,219 @@ pagefind: true
 sidebar:
   order: 7
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import CastKernelLab from '@components/visuals/expressions/CastKernelLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import ParseInputsLab from '@components/visuals/expressions/ParseInputsLab.astro';
 
-<ArticleMeta module="06" slug="casts-and-type-conversion" minutes={12} lab="m06-expressions/src/lib.rs" />
+<ArticleMeta module="06" slug="casts-and-type-conversion" minutes={10} lab="m06-expressions/examples/casts.rs" />
 
-Casting looks simple in SQL (`CAST(x AS INT32)`), yet cast kernels are among the trickiest code in a query engine. A single `CAST` must handle **checked overflow** (`3,000,000,000` into `INT32`), **dirty string parsing** (`"N/A"`, `" 42 "`, `""`), **NaN/Infinity to integer conversion**, **timestamp/timezone formatting**, and **two completely different error policies**: strict `CAST` (abort on failure) vs. safe `TRY_CAST` (turn failures into `NULL`).
+A shipment file contains the quantity `2147483648`. The import finishes, the destination column is a 64-bit integer, and the report shows zero. The value fits. Where did it go?
+
+The import first tried to parse a 32-bit integer. That failed and produced NULL. A later conversion widened the NULL, and a default replaced it with zero. The final column type hid the decision that mattered.
 
 ## The question
 
-How do vectorized cast kernels handle overflow and invalid inputs cleanly without slowing down the valid fast path?
+How does a cast turn a column of text into numbers? What evidence distinguishes a missing field, an invalid spelling, a value outside the target range and a successful conversion that lost information?
 
-## Strict `CAST` vs. Safe `TRY_CAST`
+## Separate spelling from range
 
-| Input | Target | Strict `CAST` (ANSI SQL) | Safe `TRY_CAST` (DuckDB / DataFusion / Spark) |
-| --- | --- | --- | --- |
-| `"42"` | `INT32` | `42` | `42` |
-| `"3000000000"` | `INT32` | **Error: integer overflow** | `NULL` (bit cleared in validity bitmap) |
-| `"N/A"` | `INT32` | **Error: invalid digit** | `NULL` |
-| `3.9` (`FLOAT64`) | `INT32` | `3` or `4` (dialect-dependent: truncate vs round!) | `3` or `4` |
-| `NaN` (`FLOAT64`) | `INT64` | **Error: cannot cast NaN** | `NULL` |
+A **cast** asks for the value of an expression in a specified type. A text-to-integer cast needs a **parser**, a procedure that recognizes acceptable sequences of characters and computes their numeric value. It also needs a range check. Passing one test does not imply passing the other.
 
-## Interactive lab: Safe (`TRY_CAST`) vs. strict `CAST` kernel simulator
+Consider a signed 32-bit integer. One bit distinguishes the two halves of the range. In two's complement the representable values run from −2³¹ through 2³¹ − 1. The shipment quantity is exactly 2³¹. Its digits form a valid positive whole number, but that number exceeds the largest positive value of the target type.
 
-Test valid strings, 32-bit overflow values, and non-numeric text under strict `CAST` vs. null-returning `TRY_CAST`.
+A wider integer solves this range problem. It cannot tell a parser what to do with a decimal point or an exponent. Should the field `2.5` be rejected as an invalid count? Should it become a whole number, and if so, which one? A file format needs a rule even if the SQL engine already has one.
 
-<CastKernelLab />
+There is another choice before parsing. Are these strings really quantities? A product code may use leading zeros to distinguish labels. Once `007` and `7` become the same integer, printing the integer as text cannot recover which spelling appeared in the file. A conversion can succeed on every row and still destroy a key.
 
-## Fast vectorized casting tricks
+## Decide how a failed position travels
 
-1. **Zero-copy metadata-only casts**: casting `Timestamp(Microsecond, None)` to `Int64` or `Dictionary<Int32, Utf8>` keys when underlying bytes are identical requires **zero data copy**—just swap the Arrow `DataType` wrapper!
-2. **Dictionary-preserving casts**: casting a 1,000,000-row dictionary-encoded `Utf8` column (with only 50 distinct strings) to `INT32` casts the **50 dictionary entries** instead of parsing 1,000,000 strings—a **20,000× speedup**.
-3. **SIMD string-to-integer parsing**: fast ASCII parsers (`lexical-core` / `fast_float` / SWAR 8-byte digit checks) parse 8 digits in parallel before falling back to scalar parsing for rare scientific notation or leading whitespace.
+A **strict cast** in this experiment reports a conversion error to the caller. A **tolerant cast**, written `TRY_CAST` in the lab, can return NULL at the failing position and continue. Both still need an operation that understands the source and target types. A request for a conversion that the planner cannot resolve is a different problem.
 
-<Aside type="caution" title="Dialect trap: FLOAT → INT rounding vs. truncation">
-Casting `3.7::INT` returns **`4`** (round half away from zero) in PostgreSQL and DuckDB, but **`3`** (truncate toward zero) in Apache Spark, DataFusion, and C/Rust `as i32`. Always verify float-to-int cast semantics when migrating SQL between engines!
-</Aside>
+Think of the [validity information](../null-handling-in-kernels/) for a text array. The input already marks missing fields. For each present string, the conversion kernel must decide whether it can produce a valid target value. For this tolerant integer conversion, the output is valid exactly when the input is present and the conversion succeeds.
+
+That gives a useful audit rule.
+
+| Source field | Converted field | Interpretation |
+| --- | --- | --- |
+| NULL | NULL | Missing at the source |
+| Present | NULL | Conversion rejected a present value |
+| Present | Present | Conversion succeeded under this engine's rules |
+
+The last category still needs a check against the file contract. The first two categories look identical if you discard the source. Keep the original field, or at least a flag recording which inputs were present.
+
+```sql
+SELECT id, raw, raw IS NOT NULL AND TRY_CAST(raw AS INTEGER) IS NULL AS parsed FROM incoming ORDER BY id
+```
+
+Here `parsed` is a Boolean flag. True identifies a rejection. Both tests use `IS NULL` or its negation, so the flag itself has a definite answer even when the source is missing.
+
+## Follow the path through intermediate types
+
+You could accept decimal text first and convert the resulting number to an integer.
+
+```sql
+SELECT id, raw, TRY_CAST(TRY_CAST(raw AS DECIMAL(12,1)) AS INTEGER) AS parsed FROM incoming ORDER BY id
+```
+
+Read from the inner call out. The **precision** of the decimal is its total capacity in digits. Its **scale** is the number of places to the right of the decimal point. This type allows twelve digits, one fractional. The ten digits in the shipment quantity fit in the remaining eleven places.
+
+The second conversion receives a number. It never sees the original characters. An exponent that the decimal parser accepted has already done its job. A fractional value can lose its fractional part. A value that exceeds the final integer range can still fail.
+
+Replacing these nested calls with a direct integer cast would require a proof. Both paths must accept the same inputs, compute the same values and agree on missing and failed inputs. Testing only strings made of a few digits would miss all three interesting boundaries in this file.
+
+## Worked example: investigate a lost quantity
+
+The recording uses nine rows in ID order. Rows 1, 2 and 8 spell seven with leading zeros, surrounding spaces and plain digits respectively. Rows 3 and 4 contain 2.5 and −2.5. Row 5 contains the large shipment. Rows 6 through 9 contain `bad`, NULL, `7` and `1e2`.
+
+Start with **Integer**. Count the blank output cells. Then look at **Validity** to separate failures from a missing source. Switch to **Wider** and find the one position that changed.
+
+<ParseInputsLab />
+
+DataFusion 56.0.0 reported the following for **Integer**.
+
+```text
+Result type: Int32
+Input NULLs: 1
+Output NULLs: 6
+New NULL positions (1-based): [3, 4, 5, 6, 9]
+```
+
+The six blank outputs include row 7. Only five present strings failed. **Wider** recovers row 5. It still rejects the fractions, the word and the exponent. **Decimal** recovers the fractions and exponent too. Only the word creates a new NULL.
+
+Now switch to **Two steps**. Row 9 becomes 100. Row 5 disappears again because the outer conversion has the original range limit. Rows 3 and 4 return 2 and −2. Those are valid outputs according to the conversion, even though neither equals its original decimal value.
+
+### The 64-bit zero
+
+**Default** uses a fallback for each failed or missing quantity.
+
+```sql
+SELECT id, raw, COALESCE(TRY_CAST(raw AS INTEGER), 0) AS parsed FROM incoming ORDER BY id
+```
+
+The optimized logical plan explains the apparent contradiction in the opening example (abridged).
+
+```text
+  Projection: incoming.id, incoming.raw, CASE WHEN __common_expr_2 IS NOT NULL THEN __common_expr_2 ELSE Int64(0) END AS parsed
+    Projection: CAST(TRY_CAST(incoming.raw AS Int32) AS Int64) AS __common_expr_2, incoming.id, incoming.raw
+```
+
+The [shared expression](../common-subexpression-elimination/) in the lower projection makes the order visible. First comes the tolerant parse to `Int32`. Then an **implicit cast**, a conversion introduced by the engine, supplies an `Int64` value compatible with the fallback literal. The upper projection tests that temporary for NULL.
+
+Widening a missing value leaves it missing. To recover row 5, change the target of the call that consumes the text. Changing only the destination after that call is too late.
+
+## In real engines
+
+The table reports direct conversion to SQL `INTEGER`. DataFusion, DuckDB and Spark ran `TRY_CAST`. PostgreSQL used a validation guard described below. Quotes show where a text field begins and ends.
+
+| Input | DataFusion 56.0.0 | DuckDB 2.0.1 | Spark 4.3.0 | PostgreSQL 16.2 |
+| --- | ---: | ---: | ---: | ---: |
+| `'007'` | 7 | 7 | 7 | 7 |
+| `' 7 '` | 7 | 7 | 7 | 7 |
+| `'2.5'` | NULL | 3 | NULL | NULL |
+| `'-2.5'` | NULL | −3 | NULL | NULL |
+| `'2147483648'` | NULL | NULL | NULL | NULL |
+| `'bad'` | NULL | NULL | NULL | NULL |
+| NULL | NULL | NULL | NULL | NULL |
+| `'7'` | 7 | 7 | 7 | 7 |
+| `'1e2'` | NULL | 100 | NULL | NULL |
+
+DuckDB's documented `TRY_CAST` returns NULL on failure. The key question is what counts as a failure. In this sample DuckDB accepted both signed fractional strings and the exponent. Using a rejection count as the only import check would admit values the other three probes quarantined.
+
+Spark's `Cast.scala` distinguishes text and numeric sources in `castToInt`. The distinction matters in the second run. With the decimal intermediate, Spark and DataFusion produced 2 and −2 for the half cases. DuckDB produced 3 and −3. All three returned 100 for the exponent through that path. These observations cover the tested values. They do not determine a rounding policy for every source type.
+
+The PostgreSQL program uses its type input routine through `pg_input_is_valid`.
+
+```sql
+SELECT id, raw, CASE WHEN pg_input_is_valid(raw, 'INTEGER') THEN CAST(raw AS INTEGER) END AS parsed FROM incoming ORDER BY id
+```
+
+A false or unknown guard leaves the result NULL. The check concerns text input to the named type. It would provide no range guarantee for a subsequent decimal-to-integer conversion. The PostgreSQL run therefore omits the two-step case.
+
+### Locate a strict error
+
+DataFusion's physical `CastExpr` and `TryCastExpr` use Arrow cast options. For these conversions, Arrow's `safe` flag selects whether failure yields NULL or an error. The tolerant expression requests `safe: true`. A safe conversion in this sense can still lose information.
+
+The Rust program isolated rows 5 and 6 with separate filters. It obtained an optimized plan in each case. Collecting the row for the shipment then failed.
+
+```text
+Failed to cast field 'raw' from Utf8View to Int32
+caused by
+Arrow error: Cast error: Cannot cast string '2147483648' to value of Int32 type
+```
+
+The word `bad` produced the same diagnostic structure with different text. The direct error identifies the source and target. Trying a wider target supplies the evidence that distinguishes the range failure here. Contrast the [literal cast](../constant-folding-and-simplification/) that failed before collection.
+
+## Costs and trade-offs
+
+A strict import can stop at a bad field. That is useful when a file must be accepted as a unit. It gives an operator little information about later failures. A tolerant import can produce a rejection report in the same pass over the input values, provided you retain the necessary evidence.
+
+Keeping source text alongside parsed numbers increases the data carried downstream. One option is to preserve the file and stable row identifiers, then retain raw strings only for suspect rows. That works for failures you can detect. It cannot repair accepted spellings that merged distinct identifiers unless you also know which original records contributed.
+
+Validation followed by a second parse can repeat work. Reading a plan tells you where conversions appear. Establishing whether the implementation shares parsing work requires a trace or a measurement. The lab compares values and validity only.
+
+## In Rust
+
+Run the programs from `lab/`.
+
+```bash
+cargo run -p m06-expressions --example casts
+python3 crates/m06-expressions/python/casts.py
+```
+
+The audit pairs the original and converted arrays from the same ordered output batch.
+
+```rust
+        let input = output.column(1);
+        let parsed = output.column(2);
+        let rejected = (0..output.num_rows())
+            .filter(|&i| input.is_valid(i) && parsed.is_null(i))
+            .map(|i| i + 1)
+            .collect::<Vec<_>>();
+```
+
+The reported positions coincide with IDs because the fixture uses consecutive IDs and sorts by them. In a real import, take the identifier from the row. For **Default** this code sees only the final array, after the fallback removed every NULL. Use **Rejected** to audit the original conversion.
 
 ## Check yourself
 
 <details>
-<summary>1. What is the difference between <code>CAST(col AS INT32)</code> and <code>TRY_CAST(col AS INT32)</code> when a single row contains <code>"N/A"</code>?</summary>
-Strict <code>CAST</code> aborts the entire query with a runtime parse error, whereas <code>TRY_CAST</code> records <code>NULL</code> in the output validity bitmap for that row and continues processing the rest of the batch.
+<summary>Why do six missing outputs represent five failed integer parses?</summary>
+
+One source field was already missing. The audit counts only positions with present input and missing output.
+
 </details>
 
 <details>
-<summary>2. How can casting a 1,000,000-row dictionary-encoded <code>VARCHAR</code> column to <code>INT64</code> run orders of magnitude faster than casting a flat string column?</summary>
-By casting only the tiny deduplicated dictionary values array (e.g. 50 unique strings) and reusing the existing 1,000,000 integer dictionary indices unchanged.
+<summary>What evidence points to a range problem on row 5?</summary>
+
+The same text succeeds as a 64-bit integer. Its value is one above the maximum signed 32-bit integer.
+
 </details>
 
 <details>
-<summary>3. Why can casting <code>FLOAT64</code> to <code>INT32</code> silently produce different results in DuckDB vs. Spark?</summary>
-DuckDB and PostgreSQL round floats to the nearest integer, whereas Spark and DataFusion truncate toward zero (<code>3.7 → 3</code>).
+<summary>Can a wider destination recover row 5 after Default?</summary>
+
+The first parse has already discarded the digits. Parse the original text directly into a sufficiently wide type.
+
 </details>
 
 <details>
-<summary>4. When is a cast truly zero-copy in an Arrow-based engine?</summary>
-When the source and target types share the exact same physical byte layout (such as <code>Date32 ↔ Int32</code> or <code>Timestamp(ns) ↔ Int64</code>), allowing the engine to reuse the existing <code>Buffer</code> with a new schema type.
+<summary>Which row shows that a decimal intermediate changes accepted syntax?</summary>
+
+Row 9 contains an exponent. DataFusion's direct integer conversion rejects it. The decimal path produces 100.
+
 </details>
 
 <details>
-<summary>5. Why must a checked widening/narrowing cast inspect the validity bitmap before raising an overflow error?</summary>
-A <code>NULL</code> lane's uninitialized value slot might hold garbage bytes that exceed <code>INT32::MAX</code>; strict <code>CAST</code> must ignore garbage values in <code>NULL</code> lanes and propagate <code>NULL</code> instead of throwing a spurious overflow error.
+<summary>Would a rejection flag catch a product code that lost leading zeros?</summary>
+
+No. Both spellings converted successfully. Preserving the distinction requires a separate format rule or a text key.
+
 </details>
 
 ## Further reading
 
-- Apache Arrow `arrow-cast` crate (`src/cast/mod.rs`) — production Rust cast kernels with `CastOptions { safe: bool }`.
-- Daniel Lemire, *Number Parsing at a Gigabyte per Second* (Software: Practice and Experience, 2021) — the `fast_float` algorithm used by DuckDB, Arrow, and Rust.
+- [DataFusion 56.0.0, ordinary cast options](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/expressions/cast.rs) and [TryCastExpr](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/expressions/try_cast.rs)
+- [Arrow Rust 60.2.0, CastOptions](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-cast/src/cast/mod.rs)
+- [DuckDB 2.0, CAST and TRY_CAST](https://duckdb.org/docs/2.0/sql/expressions/cast.html)
+- [Spark 4.3.0, Cast.scala](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Cast.scala)
+- [PostgreSQL 16, input validity checking functions](https://www.postgresql.org/docs/16/functions-info.html)

@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  castKernelSim,
   stringAccelPath,
   timestampArithmetic,
   jitBreakeven,
@@ -25,9 +24,7 @@ import {
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
 
-test('M06 models: casts, strings, timestamps, JIT, UDF', () => {
-  assert.equal(castKernelSim({ input: 'abc', target: 'INT32', mode: 'strict' }).ok, false);
-  assert.equal(castKernelSim({ input: 'abc', target: 'INT32', mode: 'safe' }).out, 'NULL (TRY_CAST)');
+test('M06 models: strings, timestamps, JIT, UDF', () => {
   assert.ok(stringAccelPath('foo%').fastPath.includes('Prefix'));
   assert.equal(timestampArithmetic({ epochSecs: 1767225600, addDays: 1 }).added, 1767225600 + 86400);
   assert.equal(jitBreakeven({ rows: 10_000_000 }).winner, 'JIT Compiled');
