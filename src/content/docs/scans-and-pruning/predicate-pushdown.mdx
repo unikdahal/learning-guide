@@ -8,70 +8,288 @@ pagefind: true
 sidebar:
   order: 3
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import PredicatePushdownLab from '@components/visuals/scans/PredicatePushdownLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import ScanPredicateLab from '@components/visuals/scans/ScanPredicateLab.astro';
 
-<ArticleMeta module="07" slug="predicate-pushdown" minutes={12} lab="m07-scans/src/lib.rs" />
+<ArticleMeta module="07" slug="predicate-pushdown" minutes={10} lab="m07-scans/examples/predicates.rs" />
 
-The fastest row your query engine will ever process is the row it **never reads from disk**. **Predicate pushdown** moves `WHERE` filters as close to storage as possible—into table partition manifests, Parquet row-group zone maps, Bloom filters, and page-level `RowFilter`s—so irrelevant megabytes are skipped before decompression.
+Turn off Parquet filter pushdown in DataFusion 56.0.0 and run a query against ten orders.
+The scan emits six rows. Turn it on and the scan emits three.
+Both runs count 238 bytes and return the same three order IDs.
+
+Where did the other four orders go in the first run?
+To account for them, separate two decisions a reader can make with the same SQL condition.
 
 ## The question
 
-Which predicates can be pushed into a columnar scan, which expressions silently block pushdown, and what is the critical difference between **exact** and **inexact** pushdown?
+When a scan advertises a predicate, which rows may it discard, and when can the operator above it stop checking?
 
-## Exact vs. Inexact pushdown
+## Two questions about the same orders
 
-When an optimizer pushes `WHERE amount > 100` into `ParquetExec`, the scan can respond in one of three ways:
+A **predicate** is an expression such as `units >= 5` that can evaluate to true, false or unknown.
+A `WHERE` clause keeps just the rows where the predicate is true.
+[Projection pushdown](../projection-pushdown/) established why the reader can need `units` even when the customer only wants an ID.
 
-- **Exact pushdown**: the scan guarantees that **100% of rows it emits satisfy the predicate** (for example, a row group whose zone map is `[150, 900]` satisfies `amount > 100` for every row, or the scan applied an exact row-level `RowFilter`). The parent `Filter` node above the scan can be **removed**!
-- **Inexact pushdown**: the scan uses metadata (min/max zone maps, Bloom filters) to **skip guaranteed non-matching row groups**, while surviving row groups may still contain a mix of matching and non-matching rows (`[50, 500]`). The parent `Filter` **must remain above the scan** to filter surviving rows accurately!
-- **Unsupported / Blocked**: the scan cannot evaluate the predicate against single-column statistics (e.g., `CAST(ts_str AS DATE) >= ...`, `LOWER(email) = ...`, `amount + fee > 500`, or volatile UDFs). Zero row groups are pruned!
+```sql
+SELECT id FROM orders WHERE units >= 5
+```
 
-## Interactive lab: Predicate pushdown classifier
+Use the file from [Reading a file end to end](../reading-a-file-end-to-end/).
+A Parquet **row group** covers a consecutive stretch of rows. Each column has its own stored values for that stretch.
+Here are the two relevant columns side by side, in file order.
 
-Click common `WHERE` predicates to see whether they qualify for zone-map/Bloom pushdown or get blocked by casts and multi-column expressions.
+| Order IDs | Units in the same order | Largest known units | IDs that qualify |
+| --- | --- | --- | --- |
+| 1, 2, 3, 4 | 2, NULL, 2, 0 | 2 | None |
+| 5, 6, 7, 8 | 5, 3, NULL, 9 | 9 | 5, 8 |
+| 9, 10 | 9, 1 | 9 | 9 |
 
-<PredicatePushdownLab />
+First ask whether a group **could contain** a match.
+The maximum of the first group bounds every non-NULL value from above.
+Even its largest value falls short. A missing value cannot make the comparison true either.
+The reader can cross out four orders without locating the NULL or decoding individual quantities.
 
-## Handling `NULL` and `NaN` safely in pushdown
+This is **pruning**. Its unit of rejection here is a whole group.
+A group that survives becomes a candidate. For the second group, knowing that someone ordered nine units tells us nothing about order 6.
+An implementation that returned all six candidates would include an order for three units, one missing quantity and an order for one unit.
 
-Two subtle correctness traps every scan pushdown implementation must honor:
-1. **`IS NULL` / `IS NOT NULL`**: a row group with `null_count == 0` can safely be pruned for `WHERE col IS NULL`, and a row group with `null_count == num_rows` can be pruned for `WHERE col IS NOT NULL` or `col > 100`.
-2. **Missing statistics or `NaN` floats**: if a Parquet writer omitted min/max stats (or a float column contains `NaN` without clean min/max ordering), the pruner **must conservatively return `true` (keep the row group)**—never falsely prune valid data!
+Now ask which individual orders qualify. This requires enough information to identify the matching positions.
+Both orders for nine units must survive, even if the query later projects away their IDs.
+Ordinary filtering preserves the multiplicity of the rows it keeps.
 
-<Aside type="tip" title="Rewriting predicates to unlock pushdown">
-Optimizers routinely rewrite `WHERE amount + 10 > 110` → `WHERE amount > 100` and `WHERE region IN ('US', 'CA')` → `region >= 'CA' AND region <= 'US'` (or multi-point Bloom/zone-map checks) specifically so the predicate can push into Parquet statistics.
-</Aside>
+The two decisions have different failure modes. Keeping a group unnecessarily wastes work.
+Discarding the second group loses two answers. No later check on the remaining rows could recover them.
+
+## What a source promises
+
+**Predicate pushdown** gives a condition to an operator closer to the data.
+The operator can exploit information unavailable to its parent, such as the maximum stored alongside a column chunk.
+The parent needs to know how much responsibility the child accepts.
+
+DataFusion names three possible answers in `TableProviderFilterPushDown`.
+A table provider supplies the engine with a way to scan a table.
+
+| Provider answer | What the parent can rely on | Work left for this predicate |
+| --- | --- | --- |
+| `Unsupported` | No help from this source | Check every row it supplies |
+| `Inexact` | All qualifying rows survive, possibly alongside others | Check the candidates |
+| `Exact` | The source enforces the condition | No further check required |
+
+A condition that still needs evaluation is a **residual**.
+For the group test alone the entire comparison remains a residual.
+Even a group containing an actual maximum of nine might have only one matching row among thousands.
+
+To see why an inexact test is safe, call the SQL test P and the candidate test C.
+Require that whenever P is true, C accepts the row. Treat a missing bound as a reason to keep looking.
+Applying C followed by P then gives the same rows as P alone.
+Every match gets through both steps. Every extra row that passes C fails the final check.
+
+That argument assumes the same P on the same values.
+Sampling a fresh random number for each check would break it. A row could pass one draw and fail the next.
+The argument also says nothing about suppressing an error in a cast by changing which rows reach it.
+The integer comparisons here are deterministic and defined for every input, including NULL.
+
+## Split an AND carefully
+
+A source can also accept one part of a condition. Consider the order numbers themselves.
+
+```sql
+SELECT id FROM orders WHERE units >= 5 AND id % 2 = 0
+```
+
+The remainder test selects even IDs. A true conjunction needs both terms to be true.
+A reader that understands only the quantity comparison can still discard the first group.
+If it checks quantities exactly, its parent can restrict itself to testing evenness.
+If it only checks group maxima, the parent must enforce both terms.
+
+Change one word.
+
+```sql
+SELECT id FROM orders WHERE units >= 5 OR id % 2 = 0
+```
+
+Order 2 is a useful witness. Its quantity is missing, so the left side is unknown.
+The right side is true. SQL gives true for unknown OR true, and the order belongs in the result.
+Order 4 also qualifies despite its zero quantity.
+
+Sending just the left term as a mandatory test would now lose both rows.
+Even retaining the complete OR above the scan would leave that mistake in place.
+A reader could still skip a group if it could rule out **both** ways of matching.
+A low maximum alone no longer suffices.
+
+## Worked example: account for every rejected row
+
+Start with **Off**. Open **Optimized**, then **Physical**.
+Find the operator that consumes the six candidates.
+Switch to **On** and repeat. Both optimized logical plans describe the same obligation.
+Only the physical plans tell you which operator took it on.
+
+<ScanPredicateLab />
+
+The counters belong to `DataSourceExec`, the scan operator.
+Read `row_groups_pruned_statistics` as a count of groups tested and retained.
+The word `matched` there means that a group passed the statistical test.
+The row counts tell a separate story.
+
+| DataFusion 56.0.0 run | Groups retained | Rows rejected by reader filtering | Rows emitted by scan | Final rows |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 2 of 3 | 0 | 6 | 3 |
+| On | 2 of 3 | 3 | 3 | 3 |
+| Gap | 2 of 3 | 6 | 0 | 0 |
+| Missing | 2 of 3 | 6 | 2 | 2 |
+| Both | 2 of 3 | 5 | 1 | 1 |
+| Either | 3 of 3 | 3 | 7 | 7 |
+
+**Gap** asks for exactly four units. The surviving groups span three through nine and one through nine.
+Neither contains four. The scan rejects all six remaining rows and the program prints an empty ID list.
+A group count alone would make Gap and On look equally successful.
+
+**Missing** keeps a different pair of groups. Only the first and second have a positive NULL count.
+That identifies eight candidates. The reader still needs to find the two missing positions, IDs 2 and 7.
+Subtracting the six reader rejections from the original ten would give the wrong answer.
+Two rows left before reader filtering began.
+
+## In real engines
+
+### DataFusion 56.0.0
+
+Here is the optimized logical plan common to Off and On.
+
+```text
+Projection: orders.id
+  Filter: orders.units >= Int64(5)
+    TableScan: orders projection=[id, units], partial_filters=[orders.units >= Int64(5)]
+```
+
+`partial_filters` and the parent `Filter` agree that an exact check remains.
+During physical planning, `ParquetSource::try_pushdown_filters` can attach an accepted predicate even when `pushdown_filters` is false.
+In that branch it tells its parent to keep handling the filter.
+The parent in Off performs the comparison and projects away the quantity (abridged).
+
+```text
+FilterExec: units@1 >= 5, projection=[id@0]
+```
+
+With the option enabled, the reader accepts responsibility for this comparison.
+The physical plan consists of a single scan emitting `id`.
+Its `predicate` acts on values. Its `pruning_predicate` uses counts and a maximum.
+For Both, look for the remainder operator in the former and try to find it in the latter.
+The reader can evaluate a condition even when the group statistics supply no useful test for it.
+
+### DuckDB 2.0.1 and Spark 4.3.0
+
+The companion program runs the same SQL on the same file layout.
+Off and On are labels inherited from Rust. Only the Rust program switches that setting.
+DuckDB splits Both across two operators. Here is its physical plan.
+
+```text
+╭─ Filter ─────────────────╮
+│ Expression: (id % 2) = 0 │
+│ ~1 row                   │
+╰─────────────┬────────────╯
+╭─ Parquet Scan ───────────╮
+│ Function: PARQUET_SCAN   │
+│ Projections: id          │
+│ Filters: units >= 5      │
+│ ~2 rows                  │
+╰──────────────────────────╯
+```
+
+The tilde marks an estimate. We can count three qualifying quantities directly in the file.
+The filter above the scan only needs `id`. For Either, DuckDB projects both columns and checks the whole OR above the scan.
+
+Spark's `explain("extended")` lists these pushed filters for Both (abridged).
+
+```text
+PushedFilters: [IsNotNull(units), IsNotNull(id), GreaterThanOrEqual(units,5)]
+```
+
+The physical `Filter` still checks both terms. For Either the pushed list is empty.
+Spark documents separate settings for Parquet filter pushdown and native record-level filtering.
+The latter defaults to false and requires a non-vectorized reader. This run shows `Batched: true`.
+Reading `PushedFilters` alone as proof of exact enforcement would miss the work above the scan.
+
+All three engines return only ID 8 for Both and seven IDs for Either.
+Their plans differ on where to check evenness and whether to recheck the range.
+
+## Costs and trade-offs
+
+On halves the rows crossing the scan boundary relative to Off. Both count 238 bytes in `bytes_scanned`.
+Each surviving group contains at least one qualifying ID. Reading fewer output rows did not reduce that byte counter here.
+It measures ranges accounted for by the reader. It cannot tell us how much came from a filesystem cache.
+
+Gap counts 121 bytes. A reader that finds no qualifying positions can avoid fetching the corresponding output values.
+Before attributing a difference to row filtering, compare the groups retained, the columns requested and the actual output.
+The next article examines [what bounds can establish](../zone-maps-and-min-max-statistics/).
+
+Reader filtering also costs work. It must evaluate expressions and carry the selected positions into the other columns.
+If most rows pass, very little output disappears. These small runs measure counts and give no speed ranking.
+
+## In Rust
+
+From `lab/` run the example and its companion. The latter uses DuckDB 2.0.1 and PySpark 4.3.0 with Java 21.
+
+```sh
+cargo run -p m07-scans --example predicates
+python3 crates/m07-scans/python/predicates.py
+```
+
+The example creates a new session for each case over the same private file.
+The following lines run inside the case loop.
+
+```rust
+        let mut config = SessionConfig::new();
+        config.options_mut().execution.parquet.pushdown_filters = enabled;
+        let ctx = file.session(config).await?;
+        let out = observe(&ctx, label, sql, counters::counters).await?;
+```
+
+`observe` collects the displayed physical plan and then inspects its metrics.
+The program sorts the resulting IDs before comparing Off with On.
+There is no `ORDER BY`, so an order change should pass. Sorting also preserves duplicate occurrences that a set comparison would hide.
 
 ## Check yourself
 
 <details>
-<summary>1. Why must the engine keep a <code>Filter</code> operator above <code>ParquetExec</code> when pushdown is <em>inexact</em>?</summary>
-Inexact pushdown (like row-group min/max pruning) only drops blocks guaranteed to contain zero matches. Surviving row groups whose range overlaps the predicate still contain non-matching rows that must be filtered row-by-row.
+<summary>Why does Off emit six rows instead of ten?</summary>
+
+The first group's maximum is two. Statistics eliminate four rows before the six candidates reach the separate filter.
+
 </details>
 
 <details>
-<summary>2. What must a zone-map pruner do when a Parquet column chunk has missing min/max statistics?</summary>
-Conservatively keep the row group (return <code>may_overlap = true</code>). Pruning can tolerate false positives (reading an extra row group), but never false negatives (dropping matching rows).
+<summary>Can a group with minimum three and maximum nine answer whether four occurs?</summary>
+
+Those bounds admit four. Gap shows a group with those bounds and no four. An equality check still needs more evidence.
+
 </details>
 
 <details>
-<summary>3. Why does <code>WHERE CAST(order_date_str AS DATE) &gt;= DATE '2026-01-01'</code> usually fail to prune Parquet row groups?</summary>
-Because wrapping the column in a cast or function hides the raw column value from the single-column min/max comparator (unless the optimizer proves the cast is order-preserving on ISO-8601 strings and rewrites the predicate).
+<summary>Can the reader reject NULL quantities for Either?</summary>
+
+Only if it can also rule out even IDs for those rows. Order 2 passes through the right side of the OR.
+
 </details>
 
 <details>
-<summary>4. When can <code>WHERE col IS NULL</code> prune an entire Parquet row group?</summary>
-Whenever the row group's column statistics record <code>null_count == 0</code> (every value in that row group is guaranteed non-null).
+<summary>Which operator evaluates the remainder in Both?</summary>
+
+DataFusion with reader filtering on evaluates it inside the scan. DuckDB and Spark show it in a filter above the scan.
+
 </details>
 
 <details>
-<summary>5. How can an optimizer push <code>WHERE price &#42; 2 &gt; 200</code> into a scan?</summary>
-By algebraically isolating the column on one side (<code>WHERE price &gt; 100</code>) during logical simplification before handing the predicate to the scan pruner.
+<summary>What does the identical byte count in Off and On establish?</summary>
+
+The scan counter recorded the same volume for those runs. It gives no equality guarantee for CPU work, elapsed time or rows delivered.
+
 </details>
 
 ## Further reading
 
-- Apache DataFusion `datafusion-pruning` (`PruningPredicate`) — general Rust framework translating arbitrary SQL predicates into min/max/null-count pruning expressions.
-- `lab/crates/m07-scans/src/lib.rs` — `zone_may_overlap` implementation and unit tests.
+- [DataFusion 56.0.0, TableProviderFilterPushDown](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr/src/table_source.rs)
+- [DataFusion 56.0.0, ParquetSource and try_pushdown_filters](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/source.rs)
+- [DataFusion 56.0.0, Parquet configuration](https://github.com/apache/datafusion/blob/56.0.0/datafusion/common/src/config.rs) and [range accounting](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/reader.rs)
+- [DuckDB 2.0, filter pushdown](https://duckdb.org/docs/2.0/data/parquet/overview.html)
+- [Spark 4.3.0, Parquet configuration](https://spark.apache.org/docs/4.3.0/sql-data-sources-parquet.html)

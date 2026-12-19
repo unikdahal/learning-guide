@@ -50,3 +50,28 @@ test('Projection bytes follow distinct inputs, including filter-only columns', (
   assert.equal(bytes(constant), 0);
   assert.match(constant.full, /Result rows: 10/);
 });
+
+import { cases as predicates } from '../../src/components/visuals/scans/predicates-data.mjs';
+
+test('Group pruning survives disabled reader filtering and OR needs all groups', () => {
+  complete(predicates, 6);
+  const [off, on, gap, missing, both, either] = predicates;
+  assert.equal(off.result, on.result);
+  assert.equal(off.after, on.after);
+  for (const c of [off, on]) {
+    assert.match(c.full, /bytes_scanned: 238/);
+    assert.match(c.full, /Sorted IDs: \[5, 8, 9\]/);
+    assert.match(c.full, /row_groups_pruned_statistics: 3 total → 2 matched/);
+  }
+  assert.match(off.physical, /FilterExec/);
+  assert.match(off.full, /output_rows: 6/);
+  assert.doesNotMatch(on.physical, /FilterExec/);
+  assert.match(on.full, /output_rows: 3/);
+  assert.match(gap.full, /pushdown_rows_pruned: 6/);
+  assert.match(gap.full, /Sorted IDs: \[\]/);
+  assert.match(missing.full, /Sorted IDs: \[2, 7\]/);
+  assert.match(both.physical, /id@0 % 2 = 0, pruning_predicate=units/);
+  assert.match(both.full, /Sorted IDs: \[8\]/);
+  assert.doesNotMatch(either.physical, /pruning_predicate/);
+  assert.match(either.full, /Sorted IDs: \[2, 4, 5, 6, 8, 9, 10\]/);
+});

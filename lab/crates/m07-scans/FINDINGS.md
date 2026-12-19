@@ -16,3 +16,10 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - The logical plan for `SELECT COUNT(units) AS n FROM orders` requests units. DataFusion 56.0.0 replaces the physical scan with a literal 8 using exact statistics. DuckDB 2.0.1 and Spark 4.3.0 retain units in their Parquet plans.
 - Conversely, `SELECT 1 AS marker FROM orders` retains a scan with zero counted bytes and ten rows. A missing counter and a measured zero answer different questions. No evidence of a bug. Tracker not checked.
 - [Rust trace](recordings/columns-56.txt) · [Companion runs](recordings/columns-other.txt)
+
+## 3. Turning off reader filtering still prunes groups
+
+- Run `cargo run -p m07-scans --example predicates` and `python3 crates/m07-scans/python/predicates.py`. Compare Off and On for `SELECT id FROM orders WHERE units >= 5`.
+- One might expect disabling pushdown to send all ten rows to the parent. DataFusion 56.0.0 still drops the first group. The scan emits six rows with filtering off and three with it on. Both count 238 bytes and return IDs 5, 8 and 9.
+- Add `AND id % 2 = 0`. DuckDB 2.0.1 leaves the remainder test outside the reader. DataFusion with reader filtering on takes both terms. Spark 4.3.0 retains both above the scan. The engines agree on ID 8. Expected behavior per the distinct filtering contracts. Tracker not checked.
+- [Rust trace](recordings/predicates-56.txt) · [Companion runs](recordings/predicates-other.txt)

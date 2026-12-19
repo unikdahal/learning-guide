@@ -1,14 +1,5 @@
-// Pure simulation models for Module 07 (7 remaining scans & pruning articles).
+// Pure simulation models for Module 07 (6 remaining scans & pruning articles).
 
-export function predicatePushdownClassify(expr = 'amount > 100') {
-  const map = {
-    'amount > 100': { pushable: 'Inexact (Zone Map) + Exact (RowFilter)', reason: 'Min/max prunes entire row groups; surviving groups still re-verify row-by-row unless min > 100 (exact).' },
-    'region = "US"': { pushable: 'Inexact (Zone Map + Dictionary + Bloom)', reason: 'Dictionary page and Bloom filter can skip row groups where "US" is absent.' },
-    'CAST(ts_str AS DATE) >= 2026-01-01': { pushable: 'Blocked!', reason: 'Non-monotonic / opaque function wrapping column prevents min/max range pushdown.' },
-    'amount + fee > 500': { pushable: 'Blocked at single-column stats', reason: 'Multi-column expression cannot be evaluated against single-column min/max without derived bounds.' },
-  };
-  return map[expr] || map['amount > 100'];
-}
 
 export function bloomFalsePositiveRate({ bitsPerKey = 10, hashes = 7 } = {}) {
   // Standard formula: (1 - e^(-k / (m/n)))^k
