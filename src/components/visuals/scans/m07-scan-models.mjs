@@ -1,18 +1,9 @@
-// Pure simulation models for Module 07 (3 remaining scans & pruning articles).
+// Pure simulation models for Module 07 (2 remaining scans & pruning articles).
 
 
 
 
 
-export function asyncIoPrefetchSim({ requests = 32, rttMs = 40, concurrency = 8 } = {}) {
-  const serialMs = requests * rttMs;
-  const concurrentMs = Math.ceil(requests / concurrency) * rttMs;
-  return {
-    serialMs,
-    concurrentMs,
-    speedup: Number((serialMs / Math.max(1, concurrentMs)).toFixed(1)),
-  };
-}
 
 export function coalesceRanges(ranges, maxGapKB = 64) {
   const sorted = [...ranges].sort((a, b) => a[0] - b[0]);

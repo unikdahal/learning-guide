@@ -71,3 +71,9 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - DataFusion 56.0.0, Arrow Rust 60.2.0, DuckDB 2.0.1 and PyArrow 26.0.1 in drop mode keep four true positions. PyArrow emit_null returns seven slots including three NULLs. For flag AND NOT flag it emits three NULLs while SQL returns nothing.
 - The difference follows the explicit null selection policy. No evidence of a bug. Tracker not checked.
 - [Rust trace](recordings/masks-56.txt) · [Companion runs](recordings/masks-other.txt)
+
+## 10. A file scan that emits rows with zero counted bytes
+
+- Run `cargo run -p m07-scans --example ahead` and repeat with `-- --plain`. Six one-row files make each projected column constant within its file. DataFusion 56.0.0 emits six rows with zero counted bytes. Without writer statistics it counts 492 bytes. Both return the same IDs and cities.
+- `python3 crates/m07-scans/python/ahead.py` records actual PyArrow 26.0.1 callbacks with an intentional sleep. Readahead values 1, 2, 4 and 8 gave peaks of 1, 2, 4 and 6 outstanding reads. This measures callback overlap, not disk parallelism or speedup. No evidence of a bug. Tracker not checked.
+- [File groups](recordings/ahead-56.txt) · [No statistics](recordings/ahead-plain.txt) · [Read events](recordings/ahead-other.txt)

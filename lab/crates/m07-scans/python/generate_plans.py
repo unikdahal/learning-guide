@@ -14,6 +14,8 @@ def generate(program):
     source = crate / "recordings" / f"{program}-56.txt"
     header, *blocks = source.read_text().split("=== ")
     assert header.startswith("DataFusion 56.0.0\n") and blocks
+    if program == "ahead":
+        blocks.extend((source.parent / "ahead-plain.txt").read_text().split("=== ")[1:])
     if program == "defer":
         blocks.extend((source.parent / "defer-bare.txt").read_text().split("=== ")[1:])
     cases = []
@@ -22,6 +24,14 @@ def generate(program):
         sections = re.split(r"^-- (\w+)\n", plans, flags=re.M)
         fields = dict(zip(sections[1::2], map(str.rstrip, sections[2::2]), strict=True))
         assert all(fields[k] for k in ("before", "after", "result"))
+        if program == "ahead":
+            groups = re.search(r"file_groups=\{(\d+ groups?)", fields["physical"])[1]
+            trace = ["DataFusion: " + groups]
+            if name != "Plain":
+                other = (source.parent / "ahead-other.txt").read_text().split("=== ")[1:]
+                bench, = [case for case in other if case.startswith(name + "\n")]
+                trace += ["PyArrow"] + bench.splitlines()[1:-1]
+            fields["full"] = "\n".join(trace + [fields["full"]])
         if program == "branches":
             other = (source.parent / "branches-other.txt").read_text().split("=== ")[1:]
             bench, = [case for case in other if case.startswith(name + "\n")]

@@ -8,77 +8,271 @@ pagefind: true
 sidebar:
   order: 10
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import AsyncIoPrefetchLab from '@components/visuals/scans/AsyncIoPrefetchLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import ReadWindowLab from '@components/visuals/scans/ReadWindowLab.astro';
 
-<ArticleMeta module="07" slug="async-i-o-and-prefetching" minutes={12} lab="m07-scans/src/lib.rs" />
+<ArticleMeta module="07" slug="async-i-o-and-prefetching" minutes={10} lab="m07-scans/examples/ahead.rs" />
 
-Reading a Parquet file from local NVMe takes ~100 microseconds per request. Reading from S3, GCS, or ADLS Gen2 takes **20–60 milliseconds of time-to-first-byte (TTFB)** per HTTP GET! If a scanner reads row group 1, waits 40 ms, decodes it on CPU for 10 ms, then requests row group 2 and waits another 40 ms, **your CPU sits idle 80% of the time**.
+A scan makes twelve read calls on six Parquet files.
+In one recording every call ends before the next begins.
+In another, six calls have started before any of them finishes. The query returns the same six orders.
 
-**Async I/O and read-ahead prefetching** overlap network latency with CPU decompression/execution so both the network pipe and CPU cores stay saturated simultaneously.
+Counting calls tells us how much work the reader requested at one interface.
+To see whether the reader spent each wait doing something useful, we also need to know which calls overlapped.
 
 ## The question
 
-How do bounded async prefetch pipelines hide cloud object-store latency—and what breaks if you set prefetch concurrency too high?
+What allows a scan to start work on another file while a read is outstanding?
+How can we distinguish a plan that permits concurrency from evidence that reads actually overlapped?
 
-## Latency hiding via bounded read-ahead
+## Separate starting a read from consuming the result
 
-To saturate a 10 Gbps (1.25 GB/s) network link at `40 ms` RTT, Little's Law tells us the required **Bandwidth-Delay Product (BDP)**:
+A blocking read occupies the calling thread until it returns data or reports an error.
+One way to keep a scan moving is to let another worker handle an independent file.
+The first thread can still be blocked while the second makes progress.
 
-$$\text{In-flight bytes} = \text{Bandwidth} \times \text{RTT} = 1.25\text{ GB/s} \times 0.04\text{ s} = 50\text{ MB}$$
+An **asynchronous** interface separates initiating work from waiting for its result.
+In Rust a **future** represents a computation that may produce a result later.
+An executor polls it to ask whether it can make progress.
+A pending future can arrange to wake the task when there is more work to do.
 
-With 2 MB range reads, you need roughly **25 concurrent in-flight HTTP GETs** just to keep the pipe full!
+The executor can then spend the wait on another ready task.
+An asynchronous interface alone gives no guarantee of overlap.
+If a loop waits for the entire first file before starting the second, there is still only one file in progress.
 
-A clean async prefetch scanner runs two decoupled stages connected by a **bounded channel** (capacity `K`, e.g., 4–8 row groups):
-1. **Prefetcher task**: issues up to `C` concurrent async HTTP range GETs ahead of the cursor and pushes raw compressed page buffers into the bounded channel.
-2. **Decoder / Executor task**: pulls ready compressed buffers from the channel, decompresses/decodes into Arrow batches, and feeds downstream operators—never stalling on S3 RTT as long as the channel isn't empty.
+**Concurrency** means several operations are in progress over intersecting intervals.
+**Parallelism** means work actually executes simultaneously.
+Two calls can be outstanding while neither is using a CPU.
+They can also queue behind the same disk. The experiment below observes outstanding calls at the reader interface.
 
-## Interactive lab: Object-store async prefetch & concurrency simulator
+That distinction matters when choosing a measurement.
+A plan can show several independent inputs.
+A trace of starts and finishes can establish overlap.
+To claim a reduction in elapsed time we would need a separate controlled timing comparison.
 
-Adjust in-flight HTTP GET concurrency across 32 cloud range reads (40 ms RTT each) to see how latency hiding scales wall-clock throughput.
+## Read ahead of a consumer
 
-<AsyncIoPrefetchLab />
+A scan has a consumer, such as a filter or an aggregation.
+The consumer asks for a batch. The reader returns one when it is ready.
+If the reader begins the next request only after the consumer finishes the current batch, the two stages take turns.
 
-## Why concurrency MUST be bounded
+**Prefetching** starts a later read before the consumer explicitly needs its result.
+A reader might fetch the next batch of the same file or start another file entirely.
+Decoding the current batch can then overlap a wait for future input.
 
-Unbounded prefetching (`join_all` over 500 row groups) causes three production failures:
-1. **Memory explosion (OOM)**: 500 prefetched compressed row groups × 10 MB = **5 GB of raw buffers** sitting in RAM before the executor decodes row group #1!
-2. **S3/ADLS `503 SlowDown` / throttling**: blasting thousands of simultaneous GETs per prefix triggers cloud rate limits and exponential backoff tails.
-3. **Wasted I/O on `LIMIT 10`**: if the query stops after 10 rows, every prefetched megabyte already in flight is wasted bandwidth and egress cost.
+There is a limit to the independent work available.
+A reader may need a footer to find a column chunk.
+It may need to evaluate a predicate before knowing which pages of a second column to fetch, as in [Late materialization](../late-materialization-in-scans/).
+Issuing those requests early could undo the savings from filtering.
 
-<Aside type="tip" title="Smart read-ahead ramps up exponentially">
-Modern object-store readers start with small prefetch depth (`1 → 2 → 4 → 8`) so `LIMIT 10` queries only fetch 1 chunk, while full table scans ramp smoothly up to full BDP concurrency!
-</Aside>
+A **readahead window** controls how far the producer may get ahead.
+When the window fills, the reader must wait for capacity before starting more work.
+This is a form of **backpressure**. It prevents a slow consumer from accumulating an unlimited queue of ready data.
+
+Different windows can count different things.
+A file can produce multiple batches. A batch can need several byte ranges.
+Raising the number of files eligible for scanning and raising the number of queued batches per file need not have the same effect.
+
+## Keep query order separate from completion order
+
+The lab takes the first six rows from the [orders file](../reading-a-file-end-to-end/) and writes each row to a separate file.
+Each contributes an ID and a city.
+
+```sql
+SELECT id, city FROM orders ORDER BY id
+```
+
+An independent scan of each file is safe if every qualifying input row reaches the result exactly once.
+The reader can complete file 1 before file 0 without changing which orders exist.
+The final ordering requirement still applies. A consumer cannot simply publish whichever file finished first.
+
+Here ID is unique. Sorting on it gives a definite order, including for the three orders whose city is Oslo.
+A scan that accidentally removed repeated cities would fail this check.
+A system that retries a failed read must also avoid delivering the same rows twice.
+
+An ordered consumer may have to wait for an earlier result while later results occupy memory.
+A different plan can sort independent streams and merge them.
+Both approaches need a way to distinguish a slow input from one that has reached its end.
+
+## Worked example: reconstruct the number of outstanding calls
+
+The lab puts two independent observations next to each other.
+The Rust program varies DataFusion's target partition count.
+The Python program varies PyArrow's file readahead on the same six-file layout.
+Neither setting controls the other engine.
+
+<ReadWindowLab />
+
+Start on **One**. Every start takes the active count to one and every end brings it back to zero.
+Choose **Four**. The first eight events of the PyArrow 26.0.1 recording look like this (abridged).
+
+```text
+start batch0 active 1
+start batch1 active 2
+start batch2 active 3
+start batch3 active 4
+end batch1 active 3
+end batch0 active 2
+end batch2 active 1
+end batch3 active 0
+```
+
+Here `batch0` denotes the filename stem. Each line records entry to or exit from a file object's `read` method.
+The second file finishes its first call before the first file does.
+The active count is the number of starts so far minus the number of ends.
+
+The wrapper increments that count under a lock, releases the lock, then requests a 10 millisecond sleep before the local read.
+It decrements the count in a `finally` block.
+The deliberate wait makes overlap visible even with tiny files.
+Holding the lock across the sleep would accidentally serialize the very calls we want to observe.
+
+The companion sets the CPU and I/O pools to eight threads each and batch readahead to one.
+It constructs a fresh set of file objects for each run.
+A separate schema read happens before tracing. The table is sorted by ID after collection.
+
+| Lab choice | DataFusion target partitions | Planned file groups | PyArrow fragment readahead | Read calls | Peak active calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One | 1 | 1 | 1 | 12 | 1 |
+| Two | 2 | 2 | 2 | 12 | 2 |
+| Four | 4 | 3 | 4 | 12 | 4 |
+| Eight | 8 | 6 | 8 | 12 | 6 |
+
+The Four row shows why these measurements deserve separate columns.
+DataFusion groups the six files in three pairs. PyArrow reaches four simultaneous outstanding callbacks in a different execution.
+Interpreting the three groups as an observed peak of three reads would invent a measurement.
+
+Eight has fewer files than its requested window.
+Each of the six files has a call outstanding at the peak in this run.
+The result says nothing about a universal limit of six calls or how many requests a remote storage service could handle.
+
+## In real engines
+
+### DataFusion 56.0.0
+
+The physical plan for Two has these operators above the scan (abridged).
+
+```text
+SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+  SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[true]
+```
+
+The sort preserves separate partitions. The merge combines the ordered streams.
+One instead shows a single sort above the source.
+Inspect the file groups on the scan to see the initial assignment of work.
+`FileScanConfig` also documents circumstances where work stealing can reassign files at runtime.
+
+The file stream's `ScanState::poll_scan` illustrates asynchronous scheduling at a smaller scale.
+It checks pending planner I/O before polling the active reader.
+If planning is still waiting, the state can check the reader and ready work.
+It holds off starting another planning operation while that planner I/O is outstanding.
+
+That restriction belongs to one scan state and one kind of pending work.
+It cannot establish a limit on all reads across execution partitions.
+
+### Why a scan can report zero bytes
+
+Look at `bytes_scanned` for Four. The counter is zero, although the result includes all six orders.
+Each file has just one row. Both requested columns have exact equal minima and maxima within each file, with no NULLs.
+
+DataFusion's `constant_value_from_stats` checks for exact equal bounds and an exact zero NULL count.
+In that situation the metadata supplies a constant value.
+A reader still needs the row count to know how often to emit that value.
+
+Choose **Plain**. The Rust writer now disables statistics and keeps the same six rows and target of four partitions.
+The scan counts 492 bytes. The result is unchanged.
+
+This control explains why a byte counter alone is a poor way to study concurrency.
+The original scan still needed information about the files.
+The counter does not cover every step of file discovery and metadata acquisition.
+
+### PyArrow 26.0.1
+
+The companion constructs a Parquet fragment for each logged file object.
+A **fragment** is a unit of the dataset that the scanner can read independently.
+`fragment_readahead` controls reading ahead across files. `batch_readahead` concerns batches within a file.
+
+PyArrow also exposes `pre_buffer` on Parquet fragment scan options.
+It can combine reads within a file and issue them through a background I/O pool.
+The trace here counts Python callbacks. A callback can be served from a buffer and need no corresponding physical disk operation.
+
+## Costs and trade-offs
+
+Increasing a window can leave more data in flight and more completed batches waiting for a consumer.
+It can also increase wasted work if a later operator stops after a small number of rows.
+A useful experiment should record the number of bytes requested before that stop as well as the number eventually consumed.
+
+When every request must finish, overlap and request count remain separate concerns.
+All four traces have twelve starts and twelve ends. The program changed how many waits could overlap.
+[Coalescing range reads](../coalescing-range-reads/) changes which byte ranges share a request.
+
+For a production experiment, keep the files and projection fixed, report cache conditions and measure end-to-end time alongside outstanding work.
+The injected sleep here is a scheduling aid. Dividing the two observed peaks would give no defensible speedup estimate.
+
+## In Rust
+
+Run the two DataFusion controls and the Python companion from `lab/`.
+
+```sh
+cargo run -p m07-scans --example ahead
+cargo run -p m07-scans --example ahead -- --plain
+python3 crates/m07-scans/python/ahead.py
+```
+
+The Rust example varies the target while disabling file scan repartitioning.
+
+```rust
+        let config = SessionConfig::new()
+            .with_target_partitions(n)
+            .with_repartition_file_scans(false);
+        let ctx = SessionContext::new_with_config(config);
+```
+
+The companion checks that the sorted tables agree across windows.
+On a rerun, compare the active count after each event with your own running balance.
+The event order can change across runs. Each complete trace must end with zero outstanding calls.
 
 ## Check yourself
 
 <details>
-<summary>1. Why does a single-threaded synchronous scanner leave the CPU mostly idle when reading from S3 or ADLS Gen2?</summary>
-Each sequential HTTP range request stalls the thread for 20–60 ms of network round-trip latency before bytes arrive, preventing CPU decompression and execution from overlapping with I/O.
+<summary>Does an asynchronous read guarantee two files are active together?</summary>
+
+A caller can await the first file completely before initiating the second. Overlap requires independent work to be started.
+
 </details>
 
 <details>
-<summary>2. Using Little's Law (Bandwidth-Delay Product), how many megabytes must be in flight to saturate a 1 GB/s link with 50 ms RTT?</summary>
-<code>1,000 MB/s × 0.05 s = 50 MB</code> in flight simultaneously.
+<summary>What proves overlap in the Four trace?</summary>
+
+Four start events precede the first end. All four read callbacks are outstanding at that point.
+
 </details>
 
 <details>
-<summary>3. Why must the buffer channel between an async prefetcher and a Parquet decoder have a strict memory/count bound?</summary>
-Without backpressure, a fast network prefetcher will buffer gigabytes of unread compressed chunks in RAM faster than a slower downstream join or aggregate can consume them, causing OOM crashes.
+<summary>Why release the trace lock before the sleep?</summary>
+
+Other callbacks must be able to enter and update the counter while the first call waits. Holding the lock would hide that concurrency.
+
 </details>
 
 <details>
-<summary>4. How does ramping prefetch depth gradually (1 → 2 → 4 → 8) protect <code>LIMIT</code> queries?</summary>
-Short <code>LIMIT</code> queries finish after the first chunk before aggressive prefetching kicks in, avoiding wasted S3 GET requests and egress bytes, while long scans still reach peak concurrency within milliseconds.
+<summary>Why did a target of four produce three groups?</summary>
+
+The recorded plan assigns six whole files in pairs. A target does not promise that exactly that many groups will appear.
+
 </details>
 
 <details>
-<summary>5. What happens on cloud object storage if a query launches 2,000 simultaneous GET requests against one prefix?</summary>
-Object stores throttle requests with HTTP <code>503 SlowDown</code> / <code>429 Too Many Requests</code>, increasing tail latency via retries and backoff.
+<summary>Can the zero byte counter establish that no file information was read?</summary>
+
+The reader can use exact metadata to recover the values. The scan byte counter omits work needed to obtain that information.
+
 </details>
 
 ## Further reading
 
-- Viktor Leis, *Cloud-Native Database Systems & Object Storage I/O* (AnyBlob, VLDB 2023) — sizing concurrency and request sizes on AWS S3.
-- Rust `object_store` crate (`get_ranges`) — production async bounded concurrent range fetching used by DataFusion and Iceberg-Rust.
+- [Rust, Future and polling](https://doc.rust-lang.org/std/future/trait.Future.html)
+- [DataFusion 56.0.0, file group assignment](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource/src/file_scan_config/mod.rs) and [scan state scheduling](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource/src/file_stream/scan_state.rs)
+- [DataFusion 56.0.0, constants from statistics](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/opener/mod.rs)
+- [PyArrow Dataset, scanner readahead](https://arrow.apache.org/docs/python/generated/pyarrow.dataset.Dataset.html)
+- [PyArrow Parquet fragment scan options](https://arrow.apache.org/docs/python/generated/pyarrow.dataset.ParquetFragmentScanOptions.html)

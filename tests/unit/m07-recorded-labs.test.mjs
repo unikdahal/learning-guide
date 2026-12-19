@@ -182,3 +182,26 @@ test('Sliced Boolean predicates pack the same positions as the filtered SQL IDs'
   assert.match(masks[3].physical, /IS DISTINCT FROM false/);
   assert.match(masks[4].full, /Predicate: F\?FFF\?FF\?F/);
 });
+
+import { cases as ahead } from '../../src/components/visuals/scans/ahead-data.mjs';
+
+test('Scan groups and observed PyArrow read overlap are distinct measurements', () => {
+  complete(ahead, 5);
+  for (const [i, c] of ahead.entries()) {
+    assert.equal(c.result, ahead[0].result);
+    assert.ok(c.physical.includes('file_groups={' + [1, 2, 3, 6, 3][i] + ' group'));
+    assert.ok(c.full.includes('bytes_scanned: ' + (i === 4 ? 492 : 0)));
+    if (i === 4) continue;
+    let active = 0, peak = 0, calls = 0;
+    for (const [, action, count] of c.full.matchAll(/^(start|end) batch\d active (\d+)$/gm)) {
+      active += action === 'start' ? 1 : -1;
+      if (action === 'start') calls++;
+      assert.equal(active, Number(count));
+      peak = Math.max(peak, active);
+    }
+    assert.equal(active, 0);
+    assert.equal(calls, 12);
+    assert.equal(peak, [1, 2, 4, 6][i]);
+    assert.ok(c.full.includes('Peak outstanding reads: ' + peak));
+  }
+});
