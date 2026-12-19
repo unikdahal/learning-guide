@@ -303,3 +303,31 @@ test('morsels: balance skewed work, size trade-off, elasticity', () => {
   }
   assert.ok(morselDataFusion.onMs < morselDataFusion.offMs);
 });
+
+import { exchangePlans, exchangeScale, exchangeSkew, exchangeCross } from '../../src/components/visuals/execution/exchange-data.mjs';
+
+test('exchange: plans, scaling, what crosses, hot keys', () => {
+  const ex = (lines) => lines.filter((l) => /^\s*(RepartitionExec|CoalescePartitionsExec|SortPreservingMergeExec)/.test(l));
+  // One partition needs no exchange; more partitions add a hash repartition.
+  for (const q of Object.keys(exchangePlans)) {
+    assert.equal(ex(exchangePlans[q]['1']).length, 0, q);
+    assert.ok(ex(exchangePlans[q]['2']).some((l) => l.includes('Hash(')), q);
+  }
+  assert.ok(exchangePlans['join, aggregate, sort']['2'].some((l) => l.includes('mode=CollectLeft')));
+  // Memory grows with partitions; the join scales on 2 cores.
+  const agg = exchangeScale.aggregate;
+  assert.ok(agg[3].peakMiB > 3 * agg[0].peakMiB);
+  const join = exchangeScale['join, aggregate, sort'];
+  assert.ok(join[1].ms < 0.7 * join[0].ms);
+  // Forcing partial aggregation shrinks what crosses the exchange to one row per group per partition.
+  assert.equal(exchangeCross['partial aggregation always on'].rowsExchanged, 200000);
+  assert.ok(exchangeCross['partial aggregation adaptive (default)'].rowsExchanged > 7900000);
+  assert.ok(exchangeCross['partial aggregation always on'].ms < exchangeCross['partial aggregation adaptive (default)'].ms);
+  // A hot key unbalances hash partitions; a shared table does not.
+  const hot = exchangeSkew['window: hot key'].partitions;
+  assert.deepEqual(hot.map((p) => p.rows), [2000000, 6000000]);
+  assert.ok(hot[1].ms > 2 * hot[0].ms);
+  assert.ok(exchangeSkew['window: hot key'].ms > exchangeSkew['window: even keys'].ms);
+  assert.deepEqual(exchangeSkew['join: hot key, one shared table'].partitions.map((p) => p.rows), [4000000, 4000000]);
+  assert.equal(exchangeSkew['join: hot key, partitioned join'].mode, 'Partitioned');
+});

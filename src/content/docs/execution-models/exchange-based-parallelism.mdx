@@ -9,117 +9,279 @@ sidebar:
   order: 12
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ExchangeParallelismLab from '@components/visuals/execution/ExchangeParallelismLab.astro';
+import ExchangePlanLab from '@components/visuals/execution/ExchangePlanLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import MorselVsExchangeSvgLab from '@components/visuals/execution/MorselVsExchangeSvgLab.astro';
 
-<ArticleMeta module="05" slug="exchange-based-parallelism" minutes={11} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="exchange-based-parallelism" minutes={17} lab="m05-execution/examples/exchange.rs" />
 
-Long before morsel-driven parallelism existed, Goetz Graefe showed how to parallelize an entire single-threaded Volcano query engine **without modifying a single existing operator** (`Scan`, `Filter`, `HashJoin`, `Sort`). His trick was the **`Exchange` operator**: drop an `Exchange` node into the plan tree to decouple producer threads below it from consumer threads above it using bounded queues.
-
-The elegance of `Exchange` made it the foundation of PostgreSQL parallel query (`Gather` / `Gather Merge`), Trino (`LocalExchange`), Spark (`ShuffleExchange`), and DataFusion (`RepartitionExec`). Inside a single many-core machine, however, `Exchange` has real structural limits.
+In 1990, Goetz Graefe made parallelism an operator. His **exchange** operator, built for the Volcano system, sits
+between two parts of a plan and moves rows from one set of streams to another. Below it, several copies of a subplan
+each produce a share of the rows; above it, several copies of the rest of the plan each consume the rows that belong to
+them. The operators themselves stay exactly as they were in a single-threaded engine: a hash aggregate doesn't know that
+other copies of it run on other cores, because the exchange below it has already sent it only the rows for its own
+groups. This idea, *encapsulating* parallelism, is still how most engines parallelize across machines, and how
+DataFusion parallelizes inside one. This article looks at what exchanges do, where DataFusion puts them, and the limits
+that led HyPer and DuckDB to morsels instead.
 
 ## The question
 
-How does the Volcano `Exchange` operator encapsulate parallelism, and why does it struggle on high-core-count single-node machines compared to morsel-driven execution?
+How does an exchange operator parallelize a plan without changing its other operators, and where does that approach
+run out?
 
-## How Volcano `Exchange` works
+## The exchange operator
 
-An `Exchange` node has two halves connected by in-memory (or network) channels:
+An exchange has a *producer* side and a *consumer* side. Each producer reads its input and sends every row (in
+practice, every batch) to one of the consumers, through buffers that let producers run ahead of consumers, but not too
+far. What distinguishes exchanges is how they route rows:
 
-- **Producer side**: pulls batches from its child subplan and routes each row (or batch) to one of `P` consumer queues via **round-robin**, **hash-partitioning (`hash(key) % P`)**, or **broadcast**.
-- **Consumer side**: implements the exact same `next()` iterator interface as any other operator, dequeuing batches from its assigned queue and feeding its parent operator.
+| Exchange | Routes rows | Used for | DataFusion operator |
+| --- | --- | --- | --- |
+| Hash repartition | to consumer `hash(key) % n` | aggregates, joins and windows that need all rows of a key together | `RepartitionExec: partitioning=Hash(...)` |
+| Round-robin repartition | to each consumer in turn | spreading uneven input over more streams | `RepartitionExec: partitioning=RoundRobinBatch(...)` |
+| Gather | from n producers into one stream | returning a result, or an operator that must see everything | `CoalescePartitionsExec` |
+| Merging gather | n sorted streams into one sorted stream | `ORDER BY` after sorting each partition | `SortPreservingMergeExec` |
+| Broadcast | every row to every consumer | a small join input needed by all partitions | (a `CollectLeft` hash join builds one table that all partitions share) |
 
-Because every operator above and below `Exchange` still thinks it is running single-threaded, you get intra-query parallelism almost for free—and the **exact same `Exchange` abstraction generalizes seamlessly to distributed multi-node shuffles over TCP**.
+With these, a planner parallelizes a plan mechanically. It decides on a number of partitions, runs each operator once
+per partition, and inserts an exchange wherever an operator needs its input partitioned differently from how it
+arrives. Operators that can work on any share of the rows, such as scans, filters and projections, need none. A grouped
+aggregate is split in two: a *partial* aggregate in each partition, a hash exchange on the group key, and a *final*
+aggregate that combines the partial results for its own keys. A sort becomes a sort per partition followed by a merging
+gather.
 
-## Four limits of intra-node `Exchange` parallelism
+## Worked example: DataFusion's exchanges, measured
 
-1. **Static degree of parallelism**: the plan hardcodes `P` producer/consumer threads up front. If partition 3 gets a skewed hot key, the other `P - 1` consumer threads finish early and sit idle—they cannot steal rows from partition 3's queue.
-2. **Thread explosion & context switching**: a deep query with 3 `Exchange` stages and `P = 16` partitions spawns `4 × 16 = 64` threads competing for 16 CPU cores, thrashing OS schedulers and L1/L2 caches.
-3. **Cache-line bouncing & queue synchronization**: passing batches through bounded MPSC/SPSC queues between producer and consumer threads moves data across CPU cores—triggering L1/L2 cache invalidations on every hop.
-4. **No elastic concurrency**: you cannot shrink or grow `P` mid-query when other queries arrive.
+`exchange.rs` plans and runs queries over 8,000,000 orders in 8 Parquet files with DataFusion 56, changing only
+`target_partitions`, the number of partitions DataFusion plans for. It prints each plan, measures time and peak memory
+on this machine's 2 cores, and reads the operators' metrics to see how rows were distributed. Each table's settings take
+turns, round by round, and the figures are medians of six runs of seven rounds. The machine's speed drifts between
+sections, so compare rows within a table, not across tables.
 
-## Interactive lab: Volcano `Exchange` queue & thread-boundary counter
+<ExchangePlanLab />
 
-Scale partition count and exchange stages to see how quickly inter-thread queues and cross-core row hops multiply inside a single machine.
+In the aggregate's plan, the scan is split into partitions directly: DataFusion gives each partition a set of files and
+byte ranges, so no exchange is needed below the partial aggregate. The one exchange is the hash repartition between
+the partial and the final aggregate. In the join's plan, the hash join builds one table from the customers that all
+partitions share (`mode=CollectLeft`), so the orders never need repartitioning. The exchanges come after the join: a hash
+repartition before the final aggregate, and a `SortPreservingMergeExec` at the top that merges the sorted partitions.
 
-<ExchangeParallelismLab />
+| Partitions | Aggregate | Peak memory | Join, aggregate, sort | Peak memory |
+| --- | --- | --- | --- | --- |
+| 1 | 108.4 ms | 8.0 MiB | 130.4 ms | 6.1 MiB |
+| 2 | 100.2 ms | 15.6 MiB | 74.2 ms | 9.8 MiB |
+| 4 | 92.4 ms | 27.9 MiB | 69.9 ms | 15.2 MiB |
+| 8 | 87.8 ms | 50.8 MiB | 63.8 ms | 21.6 MiB |
+| 16 | 84.3 ms | 45.8 MiB | 65.1 ms | 21.4 MiB |
 
-<Aside type="note" title="Where Exchange still wins: distributed clusters">
-Across *multiple machines* over a network (Spark, Trino, Ballista, ClickHouse distributed), you **must** serialize and ship hash-partitioned data across nodes—making `Exchange` indispensable at cluster boundaries. Modern distributed engines therefore use a two-level design: **network `Exchange` between nodes, and morsel-driven (or work-stealing) parallelism inside each node**.
-</Aside>
+Three things stand out:
 
-## Worked example
+- **The join scaled, the aggregate barely did.** Two partitions made the join 1.76 times faster, close to the 2 cores
+  available. The aggregate gained 8%.
+- **More partitions than cores still helped a little.** On 2 cores, the aggregate kept getting faster up to 16
+  partitions and the join up to 8.
+  DataFusion runs partitions as tasks on Tokio's work-stealing scheduler, so with more partitions than cores, a core
+  that finishes its partitions early takes another. Over-partitioning makes fixed partitions behave a little like
+  morsels.
+- **Every partition carries its own state.** The aggregate's memory grew from 8.0 MiB to 50.8 MiB: each partition's
+  partial aggregate holds its own hash table, and since every file contains every customer, each table holds all
+  100,000 groups.
 
-Trace a distributed `HashJoin` between `orders` (100M rows, 800 MB) and `customers` (10M rows, 160 MB) across **8 worker nodes** using Graefe's `Exchange` operator:
+### What crosses the exchange
 
-1. **Hash Exchange (`Repartition(hash(cust_id) % 8)`)**: Every worker hashes each row's `cust_id` and routes it into 1 of 8 output buffers. Once a buffer hits 64 KB (or 8,192 rows), it is flushed across the network (or cross-thread ring buffer) to the target worker. Total bytes shuffled: `800 MB + 160 MB = 960 MB` (`~120 MB` per node).
-2. **Partition-local Join**: Because all rows with the same `cust_id` now land on the same worker, each worker runs an ordinary single-threaded `HashJoin` on its 1/8th slice with **zero locks** and **zero awareness** of the other 7 nodes!
-3. **Skew failure mode**: If 40% of `orders` have `cust_id = NULL` or belong to a single mega-merchant, `hash(key) % 8` routes 40M rows to Worker 3 while the other 7 workers process 8.5M rows each—causing a **4.7x straggler slowdown** and potential OOM on Worker 3 unless the engine applies skew-join salting or dynamic splitting.
+The aggregate's problem was what it sent through its exchange. DataFusion's partial aggregate is adaptive: it looks at
+the first 100,000 rows of each partition, and if they contain more than 0.8 groups per row, it stops aggregating and
+passes rows straight through, on the theory that aggregating wouldn't shrink them. In this data, the first 100,000 rows
+cycle through all 100,000 customers, so the check saw one group per row and switched partial aggregation off. Over a
+whole partition of 4 million rows, though, aggregating would have shrunk the rows 40-fold. The lab measured both, on 2
+partitions:
 
-<MorselVsExchangeSvgLab />
+| Partial aggregate | Rows through the exchange | Time |
+| --- | --- | --- |
+| Adaptive (the default) | 7,987,008 | 127.9 ms |
+| Always on (`skip_partial_aggregation_probe_ratio_threshold = 1.0`) | 200,000 | 88.4 ms |
+
+With partial aggregation on, each partition sent its 100,000 partial sums through the exchange, and the query took 31%
+less time. An exchange isn't free: every row it moves is hashed, copied into an output batch for its destination,
+queued and picked up by another task. The best exchange moves as few rows as possible, which is why partial aggregation,
+projection and filtering below an exchange matter so much.
+
+### A hot key
+
+A hash exchange sends all rows with the same key to the same partition. That is exactly what a grouped aggregate, a
+window function or a partitioned join needs, and it is exactly what goes wrong when one key is far more common than the
+others. The orders have a second key column, `hot_customer`, in which half of all orders belong to customer 0.
+
+A window function partitioned by the key must see all of a key's rows in one partition, sorted:
+
+| `row_number() OVER (PARTITION BY key ORDER BY amount, id)` | Rows sorted per partition | Sort time per partition | Query |
+| --- | --- | --- | --- |
+| Even keys | 4,000,160 and 3,999,840 | 867 and 874 ms | 1,320.9 ms |
+| Hot key | 2,000,000 and 6,000,000 | 345 and 1,135 ms | 1,556.2 ms |
+
+With the hot key, the partition that received customer 0 had three times the rows of the other and sorted for 0.8
+seconds after the other was done, leaving one core idle. No setting can fix that inside a hash exchange: the rows of
+customer 0 must end up together.
+
+A join can avoid the problem by not partitioning by key at all. The lab forced DataFusion to hash-partition both sides
+of a join (`mode=Partitioned`), and compared that with its default for a small build side, one shared table
+(`mode=CollectLeft`):
+
+| Join on the key | Probe rows per partition | Query |
+| --- | --- | --- |
+| Even keys, partitioned | 4,000,160 and 3,999,840 | 78.0 ms |
+| Hot key, partitioned | 2,000,000 and 6,000,000 | 67.9 ms |
+| Even keys, one shared table | 4,000,000 and 4,000,000 | 54.8 ms |
+| Hot key, one shared table | 4,000,000 and 4,000,000 | 49.1 ms |
+
+Partitioning by the hot key split the probe rows 2 million to 6 million. Here that cost little, because all the hot rows
+looked up the same entry, which stayed in the cache: the busy partition's probe took 22.5 ms against 10.8 ms. With a
+shared table, the orders were split by file, not by key, so the hot key couldn't unbalance them, and the 8 million
+orders never went through an exchange at all. That made the shared table the fastest plan for both keys.
+
+## The limits of exchanges
+
+Leis and his coauthors set out the case against exchange-based parallelism when they proposed
+[morsels](../morsel-driven-parallelism/). The lab shows most of it:
+
+- **The degree of parallelism is fixed when the plan is made.** Each partition gets a fixed share of the work. If one
+  share turns out to be bigger, as with the hot key, its core works alone while the others wait, and a new query can't
+  take cores from a running one. Morsels decide the shares at run time.
+- **Hash partitioning inherits the data's skew.** No exchange can split one key's rows between partitions if the
+  operator above needs them together.
+- **Exchanges move data.** Every repartition hashes, copies and queues its rows. That cost is paid even when the next
+  operator could have used the rows where they were.
+- **State is per partition.** Every partition of a hash aggregate or a partitioned join holds its own tables, so memory
+  grows with the number of partitions.
+- **Classic Volcano used a thread per operator copy.** A plan with several exchanges and many partitions needed many
+  threads, all competing for the cores. DataFusion avoids this by running partitions as async tasks on a fixed pool of
+  threads ([async streams](../async-streams-as-an-execution-model/)).
+
+Exchanges remain the natural model in one place: between machines, where moving data is unavoidable and a hash exchange,
+called a *shuffle*, is how rows with the same key meet. The distributed-execution modules return to it.
 
 ## In real engines
 
-- **Volcano (Graefe, 1990)** invented the `Exchange` operator so any sequential operator (`HashJoin`, `Sort`, `Aggregate`) could run in parallel without rewriting a single line of operator code—separating *data distribution* from *operator logic*.
-- **Apache Spark** (`ShuffleExchangeExec` / `BroadcastExchangeExec`) and **Trino / Presto** (`ExchangeOperator` + `PartitionedOutputOperator`) use Exchange as the backbone of distributed multi-node execution across hundreds of machines.
-- **Apache DataFusion** uses `RepartitionExec` (RoundRobinBatch, Hash) and `CoalescePartitionsExec` as in-process Exchange operators backed by bounded `tokio::sync::mpsc` channels for backpressure.
-- **PostgreSQL** parallel query uses `Gather` and `Gather Merge` (essentially 1-to-N / N-to-1 Exchange operators over shared-memory tuple queues) to combine parallel worker streams back into the leader backend.
+**DataFusion** is exchange-based within a machine: `RepartitionExec`, `CoalescePartitionsExec` and
+`SortPreservingMergeExec`, placed by the physical optimizer to meet each operator's required input distribution, as
+[physical planning](../from-logical-to-physical-plans/) described. Its file scans now rebalance work between partitions at
+run time, a step towards morsels.
+
+**Spark** calls its exchanges `ShuffleExchangeExec` and `BroadcastExchangeExec`, and each shuffle ends a stage. Its
+adaptive query execution works around the limits above at run time: it merges small post-shuffle partitions, switches a
+join to a broadcast once it sees that one side is small, and splits skewed partitions of a join into smaller ones.
+
+**SQL Server** has one physical operator, *Parallelism*, with three logical forms: Distribute Streams, Repartition Streams
+and Gather Streams.
+
+**PostgreSQL** uses only the gathering kind. Parallel workers each run a copy of the plan below a `Gather` or
+`Gather Merge` node, typically with a partial aggregate that the leader finalizes. There is no repartitioning exchange;
+for joins, workers can instead build one shared hash table together (Parallel Hash).
+
+**DuckDB, HyPer and Umbra** use morsels instead of exchanges inside a machine.
 
 ## Costs and trade-offs
 
-| Property | Exchange-Based Parallelism | Morsel-Driven Parallelism |
-| :--- | :--- | :--- |
-| **Multi-node distributed scaling** | Native—network shuffle is just an `Exchange` over TCP/RDMA. | Not directly applicable across machines without adding an Exchange layer. |
-| **Operator isolation** | Operators stay 100% single-threaded and lock-free. | Operators must implement thread-local/global merge or concurrent structures. |
-| **Buffer & copy overhead** | Copies/serializes every tuple across producer-consumer queues. | Zero inter-operator copying within a pipeline. |
-| **Elasticity & skew** | Rigid fixed partition count; vulnerable to hot-key stragglers. | Dynamic work-stealing adapts automatically to skew and core contention. |
+**Exchanges keep operators simple.** Nothing above or below an exchange needs to know about threads. That made
+exchanges easy to add to existing engines, and it is why they spread to distributed systems.
+
+**They pay for it in flexibility and data movement.** Shares are fixed in advance, skew lands on one partition, and
+every repartition copies data. The remedies all reduce what must move or what must be fixed in advance: partial
+aggregation below the exchange, broadcasting small inputs instead of partitioning large ones, more partitions than
+cores, and adaptive replanning.
+
+<Aside type="caution" title="More partitions isn't free">
+On this machine, 8 partitions were slightly faster than 2 for both queries, but the aggregate used over three times the
+memory. Each partition holds its own operator state, and each exchange buffers batches per partition. The default,
+`target_partitions` equal to the number of cores, is a reasonable starting point.
+</Aside>
 
 ## In Rust
 
-A hash-partitioning `Exchange` router splits an incoming batch into `P` partition vectors using a fast multiplicative hash:
+Two helpers from `exchange.rs`: one lists the exchange operators in a plan, the other reads an operator's metrics per
+partition, which is how the lab saw the 2 million to 6 million split:
 
-```rust
-pub fn hash_partition_batch(keys: &[u64], num_parts: usize) -> Vec<Vec<u64>> {
-    let mut parts: Vec<Vec<u64>> = (0..num_parts)
-        .map(|_| Vec::with_capacity(keys.len() / num_parts.max(1)))
-        .collect();
-    for &k in keys {
-        let h = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-        parts[(h as usize) % num_parts].push(k);
+```rust title="exchange.rs (excerpt)"
+/// Names the exchange operators in a plan: where partitions are split, merged or re-sorted.
+fn exchanges(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<String>) {
+    let name = plan.name();
+    if matches!(name, "RepartitionExec" | "CoalescePartitionsExec" | "SortPreservingMergeExec") {
+        out.push(displayable(plan.as_ref()).one_line().to_string().trim().to_string());
     }
-    parts
+    for c in plan.children() {
+        exchanges(c, out);
+    }
 }
+
+/// Per-partition output rows and compute time (ms) of the first operator called `name`.
+fn per_partition(plan: &Arc<dyn ExecutionPlan>, name: &str, time_metric: &str) -> Option<Vec<(usize, f64)>> {
+    if plan.name() == name {
+        let m = plan.metrics()?;
+        let n = plan.properties().output_partitioning().partition_count();
+        let mut parts = vec![(0usize, 0f64); n];
+        for metric in m.iter() {
+            let Some(p) = metric.partition() else { continue };
+            let v = metric.value();
+            if v.name() == "output_rows" {
+                parts[p].0 += v.as_usize();
+            } else if v.name() == time_metric {
+                parts[p].1 += v.as_usize() as f64 / 1e6;
+            }
+        }
+        return Some(parts);
+    }
+    plan.children().into_iter().find_map(|c| per_partition(c, name, time_metric))
+}
+```
+
+```sh
+cargo run --release -p m05-execution --example exchange
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. What was the primary software-engineering advantage of Graefe's Volcano <code>Exchange</code> operator?</summary>
-It encapsulated all threading, partitioning, and inter-thread communication inside a single operator, allowing existing single-threaded operators (<code>Filter</code>, <code>HashJoin</code>, <code>Aggregate</code>) to run in parallel without changing their code.
+<summary>Why does a grouped aggregate become two aggregates and an exchange?</summary>
+
+Each partition can only aggregate the rows it has, and rows of one group are spread over all partitions. So each
+partition first aggregates what it has (partial), then a hash exchange on the group key brings all partial results for a
+group to one partition, where a final aggregate combines them.
 </details>
 
 <details>
-<summary>2. Why does an intra-node hash <code>Exchange</code> handle data skew poorly compared to morsel-driven parallelism?</summary>
-Because hash <code>Exchange</code> statically routes all rows for a hot key to one fixed consumer queue/thread; idle consumer threads cannot steal work from that overloaded queue.
+<summary>Two partitions made the aggregate only 8% faster. What was going through its exchange, and why?</summary>
+
+Almost all 8 million rows. DataFusion's adaptive partial aggregate saw one group per row in its first 100,000 rows and
+switched itself off, so rows went through the exchange unaggregated. With partial aggregation forced on, only 200,000
+partial sums crossed it, and the query took 31% less time.
 </details>
 
 <details>
-<summary>3. Why can chaining multiple <code>Exchange</code> operators inside a single machine hurt L1/L2 cache performance?</summary>
-Each <code>Exchange</code> hands data from a producer thread on one core to a consumer thread on another core through synchronized queues, invalidating local L1/L2 cache lines and increasing context-switch overhead.
+<summary>Why can't a hash exchange balance a window function partitioned by a hot key?</summary>
+
+The window function needs all rows of a key in one partition, so all of customer 0's rows must go to the same place.
+That partition got 6 million rows against 2 million and sorted for 0.8 seconds while the other core waited.
 </details>
 
 <details>
-<summary>4. What are the three standard routing policies an <code>Exchange</code> operator uses?</summary>
-<strong>Round-robin</strong> (balance batches evenly), <strong>hash partitioning</strong> (co-locate equal join/group keys on the same consumer), and <strong>broadcast</strong> (replicate a small build table to every consumer).
+<summary>How did the shared-table join avoid the hot key?</summary>
+
+It didn't partition the orders by key at all. Every partition probes one shared hash table built from the small side, so
+the orders stay split by file, evenly, whatever their keys. It also skipped the exchange of 8 million rows, which made it
+the fastest plan for both keys.
 </details>
 
 <details>
-<summary>5. Why do distributed engines like Spark and Trino still rely on <code>Exchange</code> even when single-node engines prefer morsels?</summary>
-Across separate machines that do not share RAM, data must be explicitly partitioned and transferred over the network—which maps directly to a distributed <code>Exchange</code> stage.
+<summary>Name two limits of exchanges that morsels avoid.</summary>
+
+The shares of work are fixed when the plan is made, so skew or a slow core leaves others idle, and the parallelism of a
+running query can't change. Morsels hand out small pieces at run time. (Also: exchanges copy data between partitions, and
+classic implementations needed a thread per operator copy.)
 </details>
 
 ## Further reading
 
-- Goetz Graefe, *Encapsulation of Parallelism in the Volcano Query Processing System* (SIGMOD 1990) — the original `Exchange` paper.
-- Viktor Leis et al., *Morsel-Driven Parallelism* (SIGMOD 2014) — Section 2 directly benchmarks intra-node Volcano `Exchange` against morsel scheduling.
+- Goetz Graefe, "Encapsulation of Parallelism in the Volcano Query Processing System", SIGMOD 1990.
+- Viktor Leis, Peter Boncz, Alfons Kemper, Thomas Neumann, "Morsel-Driven Parallelism: A NUMA-Aware Query Evaluation
+  Framework for the Many-Core Age", SIGMOD 2014, section 2 on the limits of exchanges.
+- Apache Spark documentation, "Adaptive Query Execution".
+- PostgreSQL documentation, "Parallel Query".
