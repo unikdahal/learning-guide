@@ -1,10 +1,4 @@
-// Pure simulation models for Module 06 (8 remaining expression-evaluation articles).
-
-export function vectorizedKernelTrace(a = [10, 20, 30, 40], b = [2, 3, 4, 5], c = [5, 1, 2, 0]) {
-  const mul = a.map((v, i) => v * b[i]);
-  const out = mul.map((v, i) => v + c[i]);
-  return { a, b, c, mul, out, kernelCalls: 2, scalarCalls: a.length * 5 };
-}
+// Pure simulation models for Module 06 (7 remaining expression-evaluation articles).
 
 export function conditionalCaseEval({ rows = [0, 5, 0, 10], safeBranching = true } = {}) {
   // CASE WHEN x != 0 THEN 100 / x ELSE 0 END

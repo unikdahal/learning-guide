@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  vectorizedKernelTrace,
   conditionalCaseEval,
   cseSavings,
   castKernelSim,
@@ -28,8 +27,7 @@ import {
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
 
-test('M06 models: vectorized kernels, safe CASE, CSE, casts, strings, timestamps, JIT, UDF', () => {
-  assert.deepEqual(vectorizedKernelTrace().out, [25, 61, 122, 200]);
+test('M06 models: safe CASE, CSE, casts, strings, timestamps, JIT, UDF', () => {
   assert.equal(conditionalCaseEval({ safeBranching: false }).ok, false);
   assert.deepEqual(conditionalCaseEval({ safeBranching: true }).results, [0, 20, 0, 10]);
   assert.equal(cseSavings({ rows: 100_000, repeatedOps: 4 }).reductionPct, 75);

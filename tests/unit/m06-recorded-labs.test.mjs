@@ -32,3 +32,22 @@ test('Row interpreter visits depend on the order of nullable operands', () => {
   assert.match(zero.result, /\| 2 +\| +\|/);
   assert.match(zero.result, /\| 3 +\| 0 +\|/);
 });
+
+import { cases as kernels } from '../../src/components/visuals/expressions/kernels-data.mjs';
+
+test('Slicing preserves alignment, and a scalar supplies every position', () => {
+  complete(kernels, 6);
+  const [batch, pairs, singles, scalar, reverse, empty] = kernels;
+  for (const c of [pairs, singles]) {
+    assert.equal(c.sql, batch.sql);
+    assert.equal(c.result, batch.result);
+  }
+  assert.match(batch.full, /product +\[14, _, 14, _, 14\]/);
+  assert.match(pairs.full, /amount +\[_, _\]\noffset 4, length 1/);
+  assert.equal(singles.full.match(/length 1/g).length, 5);
+  assert.match(scalar.full, /scalar +3\n +amount +\[17, _, 17, _, 17\]/);
+  assert.doesNotMatch(scalar.after, /shipping/);
+  assert.match(reverse.full, /\[-11, _, _, _, -11\]/);
+  assert.match(empty.full, /amount +\[\]/);
+  assert.equal(empty.physical, 'EmptyExec');
+});

@@ -8,76 +8,239 @@ pagefind: true
 sidebar:
   order: 2
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import VectorKernelLab from '@components/visuals/expressions/VectorKernelLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import ArrayKernelsLab from '@components/visuals/expressions/ArrayKernelsLab.astro';
 
-<ArticleMeta module="06" slug="vectorized-expression-kernels" minutes={12} lab="m06-expressions/src/lib.rs" />
+<ArticleMeta module="06" slug="vectorized-expression-kernels" minutes={10} lab="m06-expressions/examples/kernels.rs" />
 
-Recursive per-row expression evaluation calls `eval()` millions of times per query. **Vectorized expression evaluation** flips the loop inside out: instead of walking the expression tree inside a `for row in rows` loop, we walk the expression tree **once per batch** (`RecordBatch` / `DataChunk`) and run a tight array **kernel** at each node.
+Adding a shipping charge of 3 to five orders sounds straightforward. Give Arrow a five-element array and an array containing just 3, though, and the addition fails. Give it the same 3 as a scalar and it succeeds.
+
+The arithmetic is only part of a vectorized expression. The engine also has to know which inputs vary by row, which inputs are shared and where each intermediate result belongs.
 
 ## The question
 
-How do vectorized expression kernels compose to evaluate arbitrary expression trees, and how do they stay fast when mixing arrays, scalar constants, and validity bitmaps?
+How do we evaluate a formula over a whole batch while keeping the answer for every row identical to its individual evaluation?
 
-## Composing kernels bottom-up
+We'll use the same orders as [Interpreting expression trees](../interpreting-expression-trees/). In that example the evaluator completed one order before starting the next. Here the multiplication can finish for every order before the first shipping charge enters the calculation.
 
-Every node in a physical expression tree implements one method:
-```rust
-fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue>;
+## Give each operation a column
+
+Consider the following query.
+
+```sql
+SELECT id, qty * price + shipping AS amount FROM orders ORDER BY id
 ```
-where `ColumnarValue` is either an `ArrayRef` (length `N`) or a `ScalarValue` (a single constant).
 
-For `(a * b) + c` on a 2,048-row batch:
-1. `Col(a)` returns a zero-copy `Arc` reference to column `a`'s buffer.
-2. `Col(b)` returns a zero-copy `Arc` reference to column `b`.
-3. `Mul` runs **`mul_i64_kernel(a, b) -> tmp`** in one tight SIMD loop (`for i in 0..2048 { tmp[i] = a[i] * b[i]; }`) and combines validity bitmaps with a single bitwise `AND` (`valid_out[w] = valid_a[w] & valid_b[w]`).
-4. `Add` runs **`add_i64_kernel(tmp, c) -> out`** in a second SIMD loop.
+A **kernel** is a routine that implements an operation for a particular input representation. Our multiplication kernel consumes two integer arrays and returns another integer array. The addition kernel takes that result and the shipping charges.
 
-Total tree walks for 2,048 rows: **1** (instead of 2,048).
+A **batch** is a group of rows processed together. In an Arrow record batch, a separate array holds each column. The arrays have the same length. Position zero in quantity, price and shipping refers to the same order.
 
-## Interactive lab: Vectorized expression kernel composer
+Here are the arrays from the Rust program using Arrow 60.2.0. The program prints an underscore for NULL. The offset counts rows from the beginning of the ordered input.
 
-Scale `b` to trace whole-array kernel composition on `a * b + c` and compare kernel call count against recursive per-row evaluation.
+```text
+offset 0, length 5
+     qty  [2, _, 2, 2, 2]
+   price  [7, 7, 7, _, 7]
+ product  [14, _, 14, _, 14]
+shipping  [3, 3, _, 3, 3]
+  amount  [17, _, _, _, 17]
+```
 
-<VectorKernelLab />
+Read down the first position. Quantity 2 times price 7 gives 14. Shipping adds 3. The amount is 17. Now read across the product line. Each position answers a multiplication for one order. The kernel never needs to know the meaning of an order ID.
 
-## Avoiding wasted allocations with `ColumnarValue::Scalar`
+Position two, counting from zero, has a known product and a missing shipping charge. The multiplication did useful arithmetic even though the final answer there is missing. This is one consequence of evaluating the children of an expression independently over a batch.
 
-If a user writes `amount * 2 + 10`, materializing an array of 2,048 copies of `2` wastes memory bandwidth. Returning `ColumnarValue::Scalar(2)` lets the `Mul` kernel dispatch to `mul_scalar_i64(amount, 2)`—loading `2` into a single SIMD register once and multiplying every lane of `amount` against it.
+The temporary product is a **materialized intermediate**. The program stores the answers to one operation in an array that the next operation can read. It does this even though the SQL never requests a product column in the output.
 
-<Aside type="tip" title="Bitwise NULL propagation in 1 cycle per 64 rows">
-Because Arrow stores nullability in a dense 1-bit-per-row validity bitmap (`u64` words), computing the output null mask for `a + b` or `a * b` does not even need a per-row `if` check—it is just `out_valid[w] = a_valid[w] & b_valid[w]`, resolving **64 rows in a single CPU instruction**!
-</Aside>
+## Keep positions aligned
+
+The argument for replacing a row evaluator with these two kernels is local. Pick any position in the batch. The product kernel uses exactly the quantity and price the row evaluator would read there. It gives the same integer or the same NULL. The addition kernel then receives the same two inputs as the final addition for that row.
+
+Since the choice of position was arbitrary, the argument covers the whole output. It depends on preserving the number and order of positions through both kernels. It also depends on the two implementations agreeing about types, missing values and exceptional inputs. All the integers here fit comfortably in the chosen type.
+
+An optimization that compacts the product down to its three known values would break the position argument. Those products belong to the first, third and fifth orders. Adding the first three shipping charges would pair values from different orders.
+
+One way to process a subset safely is to keep a list of original positions and apply it to every required input. To return an amount for every original row, we would also need to put the results back in their proper places. An ordinary arithmetic kernel avoids that bookkeeping by retaining missing positions.
+
+Now split the input into smaller batches. A **slice** selects a contiguous range of positions. The program calls `RecordBatch::slice` once per range so every input column receives the same offset and length.
+
+The multiplication and addition depend only on corresponding values within a row. No order needs information from a previous batch. Concatenating the answers from consecutive slices therefore recovers the result of the whole batch. A running total would require a different argument because the next slice needs the sum so far.
+
+## Distinguish a constant from a short column
+
+Replace the shipping column with a fixed fee.
+
+```sql
+SELECT id, qty * price + 3 AS amount FROM orders ORDER BY id
+```
+
+The input to the final addition now has two different shapes. The product supplies a value per position. The literal supplies a **scalar**, a single value that applies everywhere. Reusing that value at each position is often called broadcasting.
+
+It is tempting to represent the literal by constructing an ordinary array with one element. The program tries exactly that in a separate check, adding the one-element array to the quantity column. Here is the diagnostic from Arrow 60.2.0, including the label printed by the example.
+
+```text
+One-element array: Compute error: Cannot perform a binary operation on arrays of different length
+```
+
+The check catches a real ambiguity. A one-row batch is a perfectly good array input. Its length alone gives no reason to repeat that row across a longer batch. Silent repetition could hide a bug in the way we sliced the other columns.
+
+Arrow's `Datum` interface supplies both an array and a flag indicating whether the operand is scalar. The wrapper constructed by `Int64Array::new_scalar` supplies that information explicitly. The kernel can reuse the one value without the caller constructing a five-element shipping column.
+
+Changing the SQL to a fixed fee also changes the answer. Order 3 has a known product of 14 and an unknown shipping charge. It now gets the same fee as everyone else and contributes 17. Orders 2 and 4 still lack products. Broadcasting a scalar cannot recover either missing input.
+
+## Worked example: inspect the last slice
+
+<ArrayKernelsLab />
+
+Keep **Arrays** selected and switch from **Five rows** to **Pairs**. The SQL stays the same. The selection changes how our Rust driver partitions the ordered input before invoking the kernels. It leaves the DataFusion session configuration alone.
+
+The middle slice contains two orders that both produce NULL. Follow the two paths in this excerpt from Pairs (abridged).
+
+```text
+offset 2, length 2
+     qty  [2, 2]
+   price  [7, _]
+ product  [14, _]
+shipping  [_, 3]
+  amount  [_, _]
+```
+
+The first position loses its answer during addition. The second already lacks a product. The output alone cannot distinguish these causes. Keeping the intermediate available in the lab makes that distinction visible.
+
+The last slice starts at offset 4. Only one order remains. Its arrays all have length one. The same calls work without a special arithmetic path in the driver. A loop that handled only complete pairs would silently lose the last 17.
+
+**Singletons** uses those array operations on every order separately. Compare the sequence of amounts across all three choices. The intermediate arrays have different boundaries and the ordered SQL result stays fixed.
+
+Try **Subtract** to check the wiring between kernels. We still need the product first, but the formula now subtracts it from shipping. The product becomes the right argument of the second operation. On order 1 the answer is negative 11. Addition alone could conceal a bug that exchanged the operands.
+
+Finally select **Empty**. The driver deliberately passes a zero-length slice to both Arrow kernels. Each output is empty. Switch to **Physical** and DataFusion shows `EmptyExec`. In this case the SQL engine has found a way to avoid requesting the arithmetic altogether.
+
+## In real engines
+
+The companion script runs the queries over the same five orders. DataFusion 56.0.0, PostgreSQL 16.2, DuckDB 2.0.1 and Spark 4.3.0 agree on the ordered amounts. Their plans expose different boundaries between planning and evaluation.
+
+### DataFusion and Arrow
+
+Look at the optimized logical plan for Scalar.
+
+```text
+Sort: orders.id ASC NULLS LAST
+  Projection: orders.id, orders.qty * orders.price + Int64(3) AS amount
+    TableScan: orders projection=[id, qty, price]
+```
+
+The fixed charge has another benefit here. The scan no longer needs shipping. [Projection pruning](../../logical-optimization/projection-pruning/) follows the requirements of the expression down to its inputs.
+
+In the physical expression implementation, `ColumnarValue` distinguishes an array from a scalar. DataFusion's binary evaluator dispatches arithmetic to Arrow routines. Its multiplication code selects between checked and wrapping variants according to the overflow setting. The manual example uses checked multiplication. The small input makes no attempt to distinguish overflow policies.
+
+The physical plan prints a single projection containing the whole formula. That line counts neither function calls nor temporary allocations. The lab's array trace comes from explicit Rust calls that we can inspect independently.
+
+### DuckDB, PostgreSQL and Spark
+
+DuckDB's `ExpressionExecutor::Execute` for bound functions prepares arguments in a data chunk. Its child loop checks for constant vectors. A constant can therefore remain distinguishable from an ordinary vector when the parent receives it.
+
+PostgreSQL's executor prepares a sequence of expression steps. An intermediate value and its null flag can feed another step. This gives the same dependency between product and amount without requiring the full product array built in our Rust driver.
+
+Spark's optimized logical projection for the fixed fee still contains a literal (abridged).
+
+```text
++- Project [id#0L, ((qty#1L * price#2L) + 3) AS amount#7L]
+```
+
+Spark's expression code includes a path that generates code for the two children of a binary operation. A child can contribute code to the parent calculation. Seeing a multiplication inside a projection is insufficient evidence for a separately stored product vector.
+
+The empty query offers a second way to read these distinctions.
+
+| Engine | Recorded evidence for the empty case |
+| --- | --- |
+| DataFusion 56.0.0 | Physical EmptyExec |
+| DuckDB 2.0.1 | Optimized Empty Result |
+| PostgreSQL 16.2 | Result with a one-time false filter under Sort |
+| Spark 4.3.0 | Optimized empty LocalRelation |
+
+An empty SQL answer alone cannot test how an arithmetic library handles empty arrays. That is why the Rust program makes the separate zero-length call.
+
+## Costs and trade-offs
+
+The manual driver invokes multiplication and addition once per slice. Five rows in one slice need one pair of calls. Splitting into pairs gives three slices, including the tail. Singletons give five slices. Each strategy still produces one output position per input row.
+
+Larger batches spread the work of selecting an operation and inspecting operand types across more values. They can also increase the space occupied by live intermediates. The product must remain available until the addition has read it. A longer formula can have several such arrays alive at once.
+
+An alternative is to combine multiplication and addition inside one loop. That can keep an individual product in a local variable. [Operator fusion](../../execution-models/operator-fusion-and-specialization/) explores the cost of making more operations share a loop.
+
+Vectorized evaluation describes the interface between operations here. It makes no promise about how many values a CPU instruction processes. The recordings show array contents and call boundaries. They contain no timings or instruction measurements.
+
+## In Rust
+
+Run from `lab/`. The comparison script uses DuckDB, pgserver with psycopg, and PySpark.
+
+```bash
+cargo run -p m06-expressions --example kernels
+python3 crates/m06-expressions/python/kernels.py
+```
+
+The driver builds one ordered batch. It compares the concatenated output of the following loop with the amount column from DataFusion SQL.
+
+```rust
+        for start in (0..count.max(1)).step_by(width) {
+            let size = width.min(count - start);
+            println!("offset {start}, length {size}");
+            let slice = batch.slice(start, size);
+            let result = apply(&slice, expr)?;
+            assert_eq!(result.len(), size);
+            actual.extend(integers(&result).iter());
+        }
+```
+
+The upper bound of the loop deserves attention. For zero rows, `count.max(1)` permits one iteration starting at zero. The size calculation still gives zero. Without that iteration the final comparison could succeed without ever testing the empty kernels.
+
+The driver checks both the number of positions per slice and the ordered optional integers. A length check alone would miss a shift in the shipping column. Comparing only known results would miss a misplaced NULL.
 
 ## Check yourself
 
 <details>
-<summary>1. How does vectorized expression evaluation reduce tree-dispatch overhead by 2,048×?</summary>
-It walks the expression tree once per 2,048-row batch instead of once per row, delegating each operator node to a tight array kernel loop over contiguous slices.
+<summary>Which intermediate explains the missing amount on order 3?</summary>
+
+The product is 14. The shipping position is missing, so addition produces NULL.
+
 </details>
 
 <details>
-<summary>2. How does a vectorized <code>add</code> kernel propagate SQL <code>NULL</code>s across 64 rows in a single CPU instruction?</summary>
-By computing the bitwise <code>AND</code> of the two 64-bit validity-bitmap words (<code>a_valid[w] &amp; b_valid[w]</code>) separately from the value-array SIMD addition loop.
+<summary>Why does Pairs need a third call to multiplication?</summary>
+
+The first two slices cover four orders. The last order still needs a product and occupies a slice of length one.
+
 </details>
 
 <details>
-<summary>3. Why do engines return <code>ColumnarValue::Scalar</code> for literals like <code>10</code> instead of allocating a full-length array?</summary>
-A scalar can be broadcast directly into a SIMD register once, avoiding heap allocation and memory-bandwidth traffic for a constant array.
+<summary>What tells Arrow to reuse the fixed fee?</summary>
+
+The scalar wrapper marks the operand as shared. An ordinary one-element array carries no such instruction.
+
 </details>
 
 <details>
-<summary>4. What is the main cost that pure vectorized kernels still pay on deep expressions like <code>((a + b) &#42; c) - (d / e)</code>?</summary>
-Each intermediate kernel allocates and writes a temporary vector (staying in L1/L2 cache when batch sizes are ~2,048), whereas a fused/compiled loop keeps intermediate values purely in CPU registers.
+<summary>Why include subtraction when addition already passes?</summary>
+
+Addition hides reversed operands on these inputs. Subtracting the product from shipping makes their order visible.
+
 </details>
 
 <details>
-<summary>5. Why must a vectorized integer division kernel sanitize <code>NULL</code> lanes before running a branchless SIMD divide loop?</summary>
-In Arrow, the value slot of a <code>NULL</code> element can contain arbitrary bytes—including <code>0</code>! Dividing blindly over all lanes without replacing null divisors with <code>1</code> would trigger a CPU divide-by-zero trap (<code>SIGFPE</code>) on a row that is supposed to be <code>NULL</code>.
+<summary>Does EmptyExec prove that the multiplication kernel accepts empty arrays?</summary>
+
+No. That plan can return no rows without running multiplication. The explicit zero-length slice tests the kernel directly.
+
 </details>
 
 ## Further reading
 
-- Apache Arrow `arrow-rs` (`arrow-arith` & `arrow-ord`) — production Rust vectorized kernels.
-- Apache DataFusion `datafusion-physical-expr` — `PhysicalExpr::evaluate(&RecordBatch) -> ColumnarValue`.
+- [Arrow Rust 60.2.0, arithmetic kernels](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-arith/src/numeric.rs)
+- [Arrow Rust 60.2.0, Datum and scalar operands](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-array/src/scalar.rs)
+- [Arrow Rust 60.2.0, slicing record batches](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-array/src/record_batch.rs)
+- [DataFusion 56.0.0, ColumnarValue](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr-common/src/columnar_value.rs)
+- [DataFusion 56.0.0, binary evaluator](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/expressions/binary.rs)
+- [DuckDB 2.0.1, function arguments](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/expression_executor/execute_function.cpp)
+- [PostgreSQL 16.2, executor expression steps](https://github.com/postgres/postgres/blob/REL_16_2/src/backend/executor/README)
+- [Spark 4.3.0, expression code generation](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala)
