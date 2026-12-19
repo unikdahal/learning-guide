@@ -8,66 +8,333 @@ pagefind: true
 sidebar:
   order: 5
 ---
-
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ExprSimplifyLab from '@components/visuals/optimizer/ExprSimplifyLab.astro';
+import FoldingLab from '@components/visuals/optimizer/FoldingLab.astro';
 
-<ArticleMeta module="12" slug="simplifying-expressions-in-plans" minutes={12} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="simplifying-expressions-in-plans" minutes={11} lab="m12-logical-opt/examples/folding.rs" />
 
-BI tools, ORMs, and SQL views generate astonishingly noisy expressions: `WHERE 1 = 1 AND (region = 'APAC' OR FALSE) AND created_at >= DATE '2026-01-01' + INTERVAL '30' DAY`. Evaluating those redundant operations 100 million times per query wastes CPU—and worse, hides clean literal bounds from Parquet zone-map pruning and index lookups!
+A bid compared with itself ought to be equal. Yet DataFusion turns `amount = amount`
+into a longer expression when we display it, a shorter one when we filter on it,
+and an empty table when we filter on its negation.
 
-**Plan-time expression simplification** evaluates constant subtrees once during optimization and applies algebraic identities to shrink predicates before execution ever begins.
+All three rewrites are correct for the integer bids below. A similar shortcut with two calls
+to `random()` produces a much more surprising result.
 
-## Four core simplification transforms
+## The question
 
-1. **Constant Folding**: Any deterministic, pure expression with only literal inputs is evaluated once at compile time (`100 * 1.15 → 115.0`, `UPPER('open') → 'OPEN'`, `DATE '2026-01-01' + INTERVAL '30' DAY → DATE '2026-01-31'`). Never fold volatile functions like `RANDOM()`, `NOW()` (unless transaction-scoped), or `UUID()`.
-2. **Boolean Identities & Tautology Removal**:
-   - `x AND TRUE → x`, `x OR FALSE → x`
-   - `x AND FALSE → FALSE` (only if `x` has no side effects/errors like division by zero!)
-   - `Filter(input, TRUE) → input` (eliminates the `Filter` operator entirely!)
-3. **Contradiction & Empty-Relation Elimination**:
-   - `qty > 10 AND qty < 5` or `Filter(input, FALSE)` proves zero rows can ever satisfy the predicate, replacing the entire subtree with a zero-cost `EmptyRelation`—even skipping a 10 TB table scan!
-4. **Canonicalization for Downstream Rules**:
-   - Rewriting `5 < price` to `price > 5`, or `a + 10 > 50` to `a > 40`, exposes bare column comparisons that Parquet min/max pruning and B-tree index range scans can actually match.
+What can an optimizer evaluate before it sees a row? When is it safe to replace an expression
+with a simpler one, and how does the answer depend on where the expression appears?
 
-<ExprSimplifyLab />
+## A tree inside a tree
 
-## The three-valued SQL NULL minefield
+The lab stores four bids with IDs 1 through 4. Their integer amounts are 0, 8, NULL and 8.
+Consider a report that adds a fixed charge.
 
-Boolean algebra over `{TRUE, FALSE}` does **not** hold unchanged over SQL's Kleene three-valued logic `{TRUE, FALSE, NULL}`:
-- `x = x` is **NOT** `TRUE` when `x` is nullable—it evaluates to `NULL` when `x IS NULL`!
-- `x AND NULL` cannot be folded to `FALSE` inside `NOT(x AND NULL)` because `NOT(NULL)` is `NULL` (filtered out by `WHERE`), whereas `NOT(FALSE)` is `TRUE` (kept by `WHERE`)!
-- `x = 1 AND (1 / x) > 0`: short-circuiting or reordering expressions that can **throw runtime errors** (division by zero, invalid cast, integer overflow) can turn a valid query into a crash if the optimizer isn't careful about evaluation order.
+```sql
+SELECT id, amount + (2 * 3) AS price FROM bids ORDER BY id
+```
 
-## Check your understanding
+A projection in the logical plan holds an expression for each output column.
+The expression for `price` is itself a tree. The addition has two children.
+One reads a column, and the other multiplies two constants.
+
+**Constant folding** evaluates a constant part of that tree during planning and replaces it
+with the value. The multiplication gives the same answer for every bid.
+There is no need to know the amount. The addition still has to wait for a row.
+
+Here is the projection before simplification in DataFusion 56.0.0 (abridged).
+
+```text
+  Projection: bids.id, CAST(bids.amount AS Int64) + Int64(2) * Int64(3) AS price
+```
+
+Here is the projection after one pass of `SimplifyExpressions` (abridged).
+
+```text
+  Projection: bids.id, CAST(bids.amount AS Int64) + Int64(6) AS price
+```
+
+The replacement carries a type. The analyzer has already arranged for the addition to
+operate on 64-bit integers. A replacement must fit that operation and preserve the output
+type promised to the client. The column name `price` survives too.
+
+Working from the leaves toward the root lets folding continue through a larger expression.
+In `2 * 3 = 6`, folding the multiplication leaves a comparison of two constants.
+Evaluating the comparison leaves true. If that expression is the whole condition of a
+filter, another rule can remove the filter. In a projection the engine still owes the
+client a column containing true on every row.
+
+## The difference between false and unknown
+
+A comparison involving a missing integer gives unknown, represented by a Boolean NULL.
+That includes comparing a missing amount with itself. Here is the lab query.
+
+```sql
+SELECT id, amount = amount AS same FROM bids ORDER BY id
+```
+
+DataFusion 56.0.0 returned the following rows. The blank on bid 3 is NULL.
+
+```text
++----+------+
+| id | same |
++----+------+
+| 1  | true |
+| 2  | true |
+| 3  |      |
+| 4  | true |
++----+------+
+```
+
+Replacing the comparison with true fails on bid 3.
+Replacing it with `amount IS NOT NULL` fails too. That test gives false on bid 3,
+and the client can tell false from unknown. DataFusion used this expression instead (abridged).
+
+```text
+  Projection: bids.id, bids.amount IS NOT NULL OR Boolean(NULL) AS same
+```
+
+Work through the two cases. For a known amount, the left side is true.
+True OR anything is true. For a missing amount, the left side is false.
+False OR unknown is unknown. The extra operand restores exactly the distinction the simpler test lost.
+
+Now put the same comparison in a filter.
+
+```sql
+SELECT id FROM bids WHERE amount = amount ORDER BY id
+```
+
+A filter has a narrower obligation. For each row it must preserve whether the condition
+is true. Both false and unknown cause rejection. The final filter can therefore test just
+`amount IS NOT NULL`. Bids 1, 2 and 4 survive.
+
+How far inside an expression does that permission extend? Try a negation.
+
+```sql
+SELECT id FROM bids WHERE NOT (amount = amount) ORDER BY id
+```
+
+For a known integer the inner comparison is true and its negation is false.
+For a missing integer the comparison is unknown and its negation is still unknown.
+No bid qualifies. Substituting `amount IS NOT NULL` **inside** the negation would make
+bid 3 pass. The whole condition is in a filter, but the intermediate value has a consumer
+that distinguishes false from unknown.
+
+## A proof needs both a type and a value
+
+Multiplication by zero looks like a good opportunity to remove a column dependency.
+
+```sql
+SELECT id, amount * 0 AS price FROM bids ORDER BY id
+```
+
+For any known integer the product is zero. For the missing amount the product is NULL.
+The report still needs the distinction between a supplied bid of zero and no bid amount.
+
+Suppose the business rule assigns a missing bid the value zero.
+The SQL can express that decision with `coalesce`, which returns the first non-NULL argument.
+
+```sql
+SELECT id, coalesce(amount, 0) * 0 AS price FROM bids ORDER BY id
+```
+
+Now the multiplication always receives a known integer. The product is always zero.
+DataFusion's full optimized plan is short enough to show the consequence at the scan.
+
+```text
+Sort: bids.id ASC NULLS LAST
+  Projection: bids.id, Int64(0) AS price
+    TableScan: bids projection=[id]
+```
+
+Once the projection stops referring to `amount`, [projection pruning](../projection-pruning/)
+can remove the column. The two SQL queries deliberately give different answers on bid 3.
+An optimizer could never justify adding the fallback just to get the cheaper plan.
+
+There is one more assumption behind these examples. Two occurrences of a column on the same
+row read the same value. Two occurrences of an expression with identical text need not.
+That distinction becomes important when simplifying Boolean expressions.
+
+## Worked example: keep the NULL in view
+
+<FoldingLab />
+
+Start with **Always true**. Switch to **SimplifyExpressions only**.
+The filter still exists and its argument is now `Boolean(true)`.
+Switch to **Full optimizer**. The filter has disappeared.
+This separates a change inside an expression from a change to the surrounding plan.
+
+Next compare **Self comparison**, **Filter** and **Negated**.
+The isolated rule rewrites the negated case to this condition (abridged).
+
+```text
+    Filter: bids.amount IS NULL AND Boolean(NULL)
+```
+
+When the amount is present, false AND unknown is false.
+When the amount is missing, true AND unknown is unknown.
+The full optimizer can replace the entire branch because neither case passes.
+
+Finally choose **Or not**. Let `p` stand for `amount > 5`.
+The expression `p OR NOT p` is true for both known truth values.
+It stays unknown for bid 3. Even this familiar Boolean identity needs a guard.
+
+## In real engines
+
+**DataFusion 56.0.0** separates expression simplification from filter elimination.
+The self-equality branch in `expr_simplifier.rs` checks whether the two sides agree,
+whether the expression is volatile and whether it can be NULL.
+The filter rule in `eliminate_filter.rs` can reason about which values pass
+through positive combinations of AND and OR. It treats a negation as a boundary.
+
+**Spark 4.3.0** took a different route to the same projected values.
+Here are the projection lines for **Self comparison** and **Or not** from the optimized
+sections of `explain("extended")` (separate plans, abridged).
+
+```text
++- Project [id#0, (amount#1 = amount#1) AS same#3]
+```
+
+```text
++- Project [id#0, (isnotnull(amount#1) OR null) AS ok#4]
+```
+
+Spark retained the self-comparison. For the disjunction it arrived at the same shape
+DataFusion used for self-equality. Spark's `BooleanSimplification` explicitly handles
+a condition paired with its negation, including the unknown case.
+
+**PostgreSQL 16.2** and **DuckDB 2.0.1** kept a comparison for the negated filter.
+DuckDB's optimized scan showed `amount != amount`.
+PostgreSQL reported the following under `EXPLAIN ANALYZE` (abridged).
+
+```text
+  ->  Seq Scan on bids (actual rows=0 loops=1)
+        Filter: (amount <> amount)
+        Rows Removed by Filter: 4
+```
+
+DataFusion and Spark already had an empty relation in their optimized logical plans.
+All four engines returned no rows.
+
+### When two copies can disagree
+
+A **volatile** function can give different answers on successive evaluations.
+DataFusion declares `random()` volatile. Here is a minimal query from the Rust program.
+
+```sql
+SELECT coalesce(random() > 0.5, false) OR NOT coalesce(random() > 0.5, false) AS ok
+```
+
+The fallback makes each Boolean non-NULL. It does nothing to connect the two draws.
+If the first draw is below the threshold and the second above it, the result is false.
+The optimized logical plan in DataFusion 56.0.0 was
+
+```text
+Projection: Boolean(true) AS ok
+  EmptyRelation: rows=1
+```
+
+There is no random call left. A single true answer would be unsurprising.
+A plan that cannot produce false is a different matter.
+
+The program repeated this expression over 10,000 rows from `generate_series(1, 10000)`
+and grouped the results by `ok`. It ran the same SQL in a second session with just
+`simplify_expressions` removed from the logical optimizer list.
+
+| DataFusion 56.0.0 session | True rows | False rows |
+| --- | ---: | ---: |
+| Default | 10,000 | 0 |
+| Without simplify_expressions | 7,434 | 2,566 |
+
+The control counts are from one run and will vary. Its plan still contained both calls.
+The default plan replaced them with true in the grouped query as well.
+
+This looks like a simplification bug in this release. The `A OR !A` branch checks
+that the expression cannot be NULL. Its helper `is_not_of` compares the expression trees.
+Neither check establishes that separate evaluations return the same value.
+The comparison with self-equality is instructive. That branch explicitly checks volatility.
+
+## Costs and trade-offs
+
+Folding spends planning work to avoid repeated evaluation. How much work it saves
+depends on where the simplified value goes. Folding the charge leaves an addition
+for every bid. Folding a whole filter can remove an operation. Folding the fallback
+product also removes an input column.
+
+The length of the printed expression is a poor cost measure. The longer self-comparison
+replacement exposes a test for missing values that the filter rule can use directly.
+A shorter expression can be expensive if it still needs a column from storage.
+
+For correctness tests, vary the context as well as the inputs.
+A test that checks only the IDs passing a filter would miss the difference between false
+and unknown in a projection. For volatile functions, comparing two individual executions
+for equality is equally misleading. Inspect whether the plan still permits the possible outcomes.
+
+## In Rust
+
+The regular cases use the [isolated rule setup](../rule-based-rewriting/).
+The volatile probe needs a different control. It takes the session's own rules and removes
+one by name.
+
+```rust title="folding.rs (excerpt)"
+    let rules = state
+        .optimizers()
+        .iter()
+        .filter(|rule| rule.name() != "simplify_expressions")
+        .cloned()
+        .collect();
+```
+
+The probe prints both plans and both frequency tables. Only the deterministic queries
+have assertions comparing the original and rewritten answers.
+Run from `lab/`. The Python program replays the deterministic cases in the other engines.
+
+```sh
+cargo run -p m12-logical-opt --example folding
+python3 crates/m12-logical-opt/python/folding.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why does constant folding matter for Parquet row-group pruning, not just CPU savings?</summary>
-Because Parquet zone-map pruning matches simple `col op literal` bounds. Until `created_at >= DATE '2026-01-01' + INTERVAL '30' DAY` is folded to `created_at >= DATE '2026-01-31'`, the scanner cannot compare it directly against column min/max statistics.
+<summary>Why can the optimizer fold the product but leave the addition in the first query?</summary>
+
+Both factors are constants. The addition depends on the amount of the current bid.
 </details>
 
 <details>
-<summary>2. Why is rewriting `x = x` to `TRUE` illegal when `x` is a nullable column?</summary>
-In SQL three-valued logic, `NULL = NULL` evaluates to `NULL` (UNKNOWN), which a `WHERE` clause filters out. Replacing `x = x` with `TRUE` would wrongly keep rows where `x IS NULL`.
+<summary>Why append OR NULL to the presence test in a projection?</summary>
+
+It converts false to unknown while leaving true alone. That restores the result of comparing a missing integer with itself.
 </details>
 
 <details>
-<summary>3. Why can't `x AND NULL` always be simplified to `FALSE`?</summary>
-At the top level of a `WHERE` clause both `NULL` and `FALSE` reject the row, but inside `NOT(...)` or a `SELECT` projection, `NOT(NULL)` is `NULL` whereas `NOT(FALSE)` is `TRUE`—producing different results.
+<summary>Which bid would pass incorrectly if the presence test replaced self-equality underneath NOT?</summary>
+
+Bid 3. Its amount is missing. Negating false produces true while negating unknown leaves unknown.
 </details>
 
 <details>
-<summary>4. Which functions must NEVER be constant-folded during logical optimization?</summary>
-Volatile or non-deterministic functions like `RANDOM()`, `GEN_RANDOM_UUID()`, or side-effecting UDFs, because folding them would return the exact same value for every row instead of evaluating per row.
+<summary>Why does the scan lose amount only in the fallback product?</summary>
+
+The fallback guarantees a known integer. Without it the product must still distinguish a missing amount from zero.
 </details>
 
 <details>
-<summary>5. What happens when expression simplification proves a `WHERE` predicate is a contradiction like `qty > 10 AND qty < 5`?</summary>
-The predicate simplifies to `FALSE`, and the optimizer replaces the `Filter` and its entire input subtree with an `EmptyRelation`, returning 0 rows immediately without scanning any data.
+<summary>What is stronger evidence of a problem than one true result from the random query?</summary>
+
+The optimized projection contains a literal true and no draws. It rules out false entirely.
+The control retained both draws and produced both outcomes.
 </details>
 
 ## Further reading
 
-- Apache DataFusion, `SimplifyExpressions` (`datafusion-optimizer/src/simplify_expressions/`).
-- Apache Calcite, `RexSimplify` (Three-valued logic and range simplification).
-- Jan Kleene, *Introduction to Metamathematics* (Three-valued truth tables used by ANSI SQL).
+- DataFusion 56.0.0 [expression simplifier](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs),
+  [is_not_of](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/simplify_expressions/utils.rs)
+  and [filter elimination](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/eliminate_filter.rs).
+- DataFusion [volatility contract](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr-common/src/signature.rs)
+  and [random function](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions/src/math/random.rs).
+- Spark 4.3.0 [ConstantFolding and BooleanSimplification](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/expressions.scala).
+- PostgreSQL 16 [logical operators](https://www.postgresql.org/docs/16/functions-logical.html)
+  and [EXPLAIN](https://www.postgresql.org/docs/16/using-explain.html).
+- DuckDB 2.0.1 [filter optimization](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/filter_combiner.cpp).

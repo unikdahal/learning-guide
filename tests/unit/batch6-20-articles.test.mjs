@@ -15,7 +15,6 @@ import {
 } from '../../src/components/visuals/memory/m11-memory-models-ext.mjs';
 
 import {
-  expressionSimplifier,
   outerJoinSimplifier,
   joinEliminationCheck,
   subqueryUnnestingSim,
@@ -69,10 +68,7 @@ test('Module 11 extended models (10 articles)', () => {
   assert.ok(hj.spilledPartitions > 0);
 });
 
-test('Module 12 logical optimization models (6 articles)', () => {
-  const es = expressionSimplifier({ exprCase: 'null-and-trap' });
-  assert.equal(es.safe, false);
-
+test('Module 12 logical optimization models (5 articles)', () => {
   const oj1 = outerJoinSimplifier({ joinType: 'LEFT', wherePred: 'r.amount > 100' });
   assert.equal(oj1.resultJoin, 'INNER');
   const oj2 = outerJoinSimplifier({ joinType: 'LEFT', wherePred: 'r.id IS NULL' });

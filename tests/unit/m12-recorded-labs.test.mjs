@@ -129,3 +129,32 @@ test('Pruning keeps private keys without changing multiplicity', () => {
   assert.match(columns[5].after, /Distinct:/);
   assert.match(columns[5].full, /groupBy=\[\[visits.shop, visits.visitor\]\]/);
 });
+
+import { cases as folds } from '../../src/components/visuals/optimizer/folding-data.mjs';
+import { readFileSync } from 'node:fs';
+
+test('Expression simplification preserves unknown in projections and under NOT', () => {
+  assert.equal(folds.length, 8);
+  for (const c of folds) {
+    for (const key of ['name', 'sql', 'before', 'after', 'full', 'result']) assert.ok(c[key].trim());
+  }
+  const [product, always, same, filter, negated, either, zero, fallback] = folds;
+  assert.match(product.after, /\+ Int64\(6\)/);
+  assert.match(always.after, /Filter: Boolean\(true\)/);
+  assert.doesNotMatch(always.full, /Filter:/);
+  assert.match(same.full, /IS NOT NULL OR Boolean\(NULL\)/);
+  assert.match(filter.full, /Filter: bids.amount IS NOT NULL\n/);
+  assert.equal(negated.full, 'EmptyRelation: rows=0');
+  for (const c of [same, either, zero]) assert.match(c.result, /\| 3  \| +\|/);
+  assert.match(fallback.full, /projection=\[id\]/);
+  assert.match(fallback.result, /\| 3  \| 0 +\|/);
+});
+
+test('Volatile comparison recording has a constant default plan and two draws in the control', () => {
+  const file = new URL('../../lab/crates/m12-logical-opt/recordings/folding-56.txt', import.meta.url);
+  const [normal, control] = readFileSync(file, 'utf8').split('=== Constant')[0].split('Without simplify_expressions\nSELECT coalesce');
+  assert.match(normal, /Projection: Boolean\(true\) AS ok/);
+  assert.match(normal, /\| true \| 10000 \|/);
+  assert.match(control, /Projection: .*random\(\).*random\(\)/);
+  assert.match(control, /\| false +\| [1-9]/);
+});

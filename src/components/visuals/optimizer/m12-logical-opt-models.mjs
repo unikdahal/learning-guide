@@ -1,38 +1,4 @@
-// Pure deterministic simulation models for Module 12 (Logical optimization, articles 5–10).
-
-export function expressionSimplifier({ exprCase = 'const-fold' } = {}) {
-  const cases = {
-    'const-fold': {
-      input: 'price > (100 * 1.15) AND status = UPPER(\'open\')',
-      output: 'price > 115.0 AND status = \'OPEN\'',
-      rule: 'Constant folding',
-      safe: true,
-      note: 'Evaluates pure constant subexpressions once at plan time instead of per row.',
-    },
-    'bool-tautology': {
-      input: '(region = \'APAC\' OR TRUE) AND active = TRUE',
-      output: 'active = TRUE',
-      rule: 'Boolean identity / tautology elimination',
-      safe: true,
-      note: 'Collapses `x OR TRUE → TRUE` and `TRUE AND y → y`, removing dead branches.',
-    },
-    'null-and-trap': {
-      input: 'discount > 0 AND NULL',
-      output: 'NULL (falsy in WHERE, NOT FALSE in NOT(...))',
-      rule: 'Three-valued logic (Kleene)',
-      safe: false,
-      note: 'Cannot blindly rewrite `x AND NULL` to `FALSE` inside `NOT(...)` because `NOT(NULL)` is `NULL`, not `TRUE`!',
-    },
-    'contradiction': {
-      input: 'qty > 10 AND qty < 5',
-      output: 'FALSE → EmptyRelation',
-      rule: 'Range contradiction elimination',
-      safe: true,
-      note: 'Proves the predicate is unsatisfiable and replaces the entire subtree with a zero-row EmptyRelation.',
-    },
-  };
-  return cases[exprCase] || cases['const-fold'];
-}
+// Pure deterministic simulation models for Module 12 (Logical optimization, articles 6–10).
 
 export function outerJoinSimplifier({
   joinType = 'LEFT',
