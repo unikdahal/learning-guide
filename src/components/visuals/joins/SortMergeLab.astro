@@ -1,0 +1,288 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import {
+  mergeTrace, mergeRust, mergeDataFusion, mergeDataFusionChoices, mergePostgres, mergeDuckdb,
+} from './sort-merge-data.mjs';
+
+type Rust = { rows: number; mergeSortedMs: number; sortCustomersMs: number; sortOrdersMs: number; mergeAfterSortMs: number; hashUnsortedMs: number; hashSortedMs: number };
+type Df = { files: string; op: string; ms: number; sorts: number };
+type Choice = { partitions: number; preferHash: boolean; join: string; sorts: number; repartitions: number };
+type Pg = { state: string; label: string; ms: number; join: string; sort: { method: string; where: string; kb: number } | null; materialize: boolean; indexScans: number; plan: string };
+type Dk = { order: string; ms: number; join: string; rows: number };
+
+const uid = uniqueId(Astro.locals, 'qe-sm');
+const tr = mergeTrace as unknown as { left: [string, number | null][]; right: [string, number | null][] };
+const rs = mergeRust as Rust;
+const df = mergeDataFusion as Df[];
+const choices = mergeDataFusionChoices as Choice[];
+const pg = mergePostgres as Pg[];
+const duck = mergeDuckdb as Dk[];
+const show = (v: number | null) => (v === null ? 'NULL' : String(v));
+const fmt = (n: number) => n.toLocaleString('en-US');
+const ms = (x: number) => (x >= 100 ? fmt(Math.round(x)) : x.toFixed(1));
+const rustMax = Math.max(rs.sortCustomersMs + rs.sortOrdersMs + rs.mergeAfterSortMs, rs.hashUnsortedMs, rs.hashSortedMs);
+const pct = (x: number, max: number) => `${((100 * x) / max).toFixed(2)}%`;
+const dfMax = Math.max(...df.map((d) => d.ms));
+const pgMax = Math.max(...pg.map((p) => p.ms));
+const rustRows = [
+  { label: 'Merge, inputs already sorted', parts: [{ cls: 'sm-seg-merge', v: rs.mergeSortedMs, name: 'merge' }] },
+  { label: 'Sort both, then merge', parts: [
+    { cls: 'sm-seg-sort', v: rs.sortCustomersMs, name: 'sort customers' },
+    { cls: 'sm-seg-sort2', v: rs.sortOrdersMs, name: 'sort orders' },
+    { cls: 'sm-seg-merge', v: rs.mergeAfterSortMs, name: 'merge' },
+  ] },
+  { label: 'Hash join, inputs in random order', parts: [{ cls: 'sm-seg-hash', v: rs.hashUnsortedMs, name: 'build and probe' }] },
+  { label: 'Hash join, inputs sorted', parts: [{ cls: 'sm-seg-hash', v: rs.hashSortedMs, name: 'build and probe' }] },
+];
+const views = [
+  { key: 'rust', label: 'Plain Rust' },
+  { key: 'df', label: 'DataFusion 56' },
+  { key: 'pg', label: 'PostgreSQL 16' },
+  { key: 'duck', label: 'DuckDB 2.0.1' },
+];
+const pgPlan = (p: Pg) => {
+  if (!p.join.startsWith('Merge')) return 'Hash Join over two Seq Scans';
+  const parts = [`Merge Join over ${p.indexScans} Index Scan${p.indexScans === 1 ? '' : 's'}`];
+  if (p.sort) parts.push(`Sort of orders (${p.sort.method}, ${fmt(Math.round(p.sort.kb / 1024))} MiB ${p.sort.where === 'Disk' ? 'on disk' : 'in memory'})`);
+  if (p.materialize) parts.push('Materialize');
+  return parts.join(' + ');
+};
+---
+<qe-sort-merge class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="A merge join of two sorted inputs, step by step">
+    <p class="qe-lab-h">Merge two sorted inputs</p>
+    <p class="qe-lab-cap">sort_merge.rs, traced: <code>L JOIN R ON L.k = R.k</code>, both sides sorted by k with NULLs last. L is streamed one row at a time; R's rows with the current key are buffered as a group. DataFusion 56's SortMergeJoinExec returned the same six rows.</p>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back</button>
+      <button type="button" class="qe-lab-btn" data-next>Next step</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
+    </div>
+    <div class="sm-walk">
+      <div>
+        <p class="sm-sub">L (streamed)</p>
+        <ol class="sm-row" data-left>
+          {tr.left.map((r) => <li data-l={r[0]}><b>{r[0]}</b><code>{show(r[1])}</code></li>)}
+        </ol>
+      </div>
+      <div>
+        <p class="sm-sub">R (buffered)</p>
+        <ol class="sm-row" data-right>
+          {tr.right.map((r) => <li data-r={r[0]}><b>{r[0]}</b><code>{show(r[1])}</code></li>)}
+        </ol>
+      </div>
+      <div class="sm-state">
+        <p class="sm-sub">Buffered group</p>
+        <p class="sm-group" data-group>empty</p>
+        <p class="sm-sub">Output</p>
+        <ol class="sm-out" data-out></ol>
+      </div>
+    </div>
+    <p class="sm-legend"><span class="sm-key sm-key-l"></span> L cursor <span class="sm-key sm-key-r"></span> R cursor <span class="sm-key sm-key-g"></span> buffered group</p>
+    <p class="sm-note" data-note aria-live="polite">Press Next step to compare the first rows.</p>
+  </section>
+
+  <section class="qe-lab-part" aria-label="Sort-merge join against hash join, measured">
+    <p class="qe-lab-h">Sorting is the cost</p>
+    <p class="qe-lab-cap">{fmt(rs.rows)} orders joined with their 1,048,576 customers, single-threaded on a 2-core VM. Medians across six runs of each program.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Engine">
+      {views.map((v, i) => <button type="button" data-view={v.key} aria-pressed={i === 0 ? 'true' : 'false'}>{v.label}</button>)}
+    </div>
+
+    <div data-panel="rust">
+      <p class="sm-sub">sort_merge.rs: (key, payload) rows in memory</p>
+      <ul class="sm-bars">
+        {rustRows.map((r) => {
+          const total = r.parts.reduce((a, p) => a + p.v, 0);
+          return (
+            <li>
+              <span class="sm-label">{r.label}</span>
+              <span class="sm-track">
+                {r.parts.map((p) => <span class={`sm-seg ${p.cls}`} style={`width:${pct(p.v, rustMax)}`} title={`${p.name}: ${ms(p.v)} ms`}></span>)}
+              </span>
+              <span class="sm-val">{ms(total)} ms{r.parts.length > 1 ? ` (${r.parts.map((p) => `${p.name} ${ms(p.v)}`).join(', ')})` : ''}</span>
+            </li>
+          );
+        })}
+      </ul>
+      <p class="sm-legend"><span class="sm-key sm-seg-merge"></span> merge <span class="sm-key sm-seg-sort"></span> sort customers <span class="sm-key sm-seg-sort2"></span> sort orders <span class="sm-key sm-seg-hash"></span> hash join</p>
+    </div>
+
+    <div data-panel="df" hidden>
+      <p class="sm-sub">DataFusion 56 over Parquet, one partition; the two join operators built directly on the same scans</p>
+      <ul class="sm-bars">
+        {df.map((d) => (
+          <li>
+            <span class="sm-label">{d.op}, files {d.files === 'sorted' ? 'sorted (order declared)' : 'in random order'}{d.sorts ? `, ${d.sorts} SortExec` : ''}</span>
+            <span class="sm-track"><span class={`sm-seg ${d.op.startsWith('Sort') ? 'sm-seg-merge' : 'sm-seg-hash'}`} style={`width:${pct(d.ms, dfMax)}`}></span></span>
+            <span class="sm-val">{ms(d.ms)} ms</span>
+          </li>
+        ))}
+      </ul>
+      <p class="sm-sub">What DataFusion's planner picks for this join on the random-order files</p>
+      <div class="sm-scroll" tabindex="0" role="region" aria-label="DataFusion planner choices">
+        <table class="sm-t">
+          <thead><tr><th scope="col">target_partitions</th><th scope="col">prefer_hash_join</th><th scope="col">Join</th><th scope="col">SortExec</th><th scope="col">RepartitionExec</th></tr></thead>
+          <tbody>
+            {choices.map((c) => (
+              <tr><td>{c.partitions}</td><td>{String(c.preferHash)}</td><td><code>{c.join}</code></td><td>{c.sorts}</td><td>{c.repartitions}</td></tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div data-panel="pg" hidden>
+      <p class="sm-sub">PostgreSQL 16: customers has a primary key; the planner's choice, and each join forced</p>
+      <ul class="sm-bars">
+        {pg.map((p) => (
+          <li>
+            <span class="sm-label"><b>{p.state}</b>, {p.label}: {pgPlan(p)}</span>
+            <span class="sm-track"><span class={`sm-seg ${p.join.startsWith('Merge') ? 'sm-seg-merge' : 'sm-seg-hash'}`} style={`width:${pct(p.ms, pgMax)}`}></span></span>
+            <span class="sm-val">{ms(p.ms)} ms</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+
+    <div data-panel="duck" hidden>
+      <p class="sm-sub">DuckDB 2.0.1 has no merge join for equality conditions</p>
+      <ul class="sm-bars">
+        {duck.map((d) => (
+          <li>
+            <span class="sm-label">{d.join}, tables stored {d.order === 'sorted' ? 'sorted by the key' : 'in random order'}</span>
+            <span class="sm-track"><span class="sm-seg sm-seg-hash" style={`width:${pct(d.ms, Math.max(...duck.map((x) => x.ms)))}`}></span></span>
+            <span class="sm-val">{ms(d.ms)} ms</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  </section>
+</qe-sort-merge>
+
+<script>
+  import { mergeTrace } from './sort-merge-data.mjs';
+  import { enhanceLab } from '../../../lib/lab-enhance';
+
+  type Ev = {
+    kind: string; l?: string; r?: string; rel?: string; action?: string; group: string[]; rNext: string | null;
+    pair?: string[]; key?: number; reason?: string;
+  };
+  const tr = mergeTrace as unknown as { left: [string, number | null][]; right: [string, number | null][]; events: Ev[] };
+  const keyOf = (rows: [string, number | null][], id: string) => {
+    const v = rows.find((r) => r[0] === id)![1];
+    return v === null ? 'NULL' : String(v);
+  };
+
+  function note(e: Ev): string {
+    switch (e.kind) {
+      case 'compare': {
+        const lk = keyOf(tr.left, e.l!);
+        const rk = keyOf(tr.right, e.r!);
+        if (e.rel === '<') return `${e.l} (${lk}) < ${e.r} (${rk}): nothing in R can still equal ${lk}, so advance L.`;
+        if (e.rel === '>') return `${e.l} (${lk}) > ${e.r} (${rk}): nothing in L can still equal ${rk}, so advance R.`;
+        return `${e.l} (${lk}) = ${e.r} (${rk}): read every R row with key ${rk} into the buffered group (${e.group.join(', ')}).`;
+      }
+      case 'reuse':
+        return `${e.l} has the group's key, ${keyOf(tr.left, e.l!)}: join it with every buffered row, without moving R back.`;
+      case 'emit':
+        return `Emit (${e.pair![0]}, ${e.pair![1]}).`;
+      case 'release':
+        return `${e.l} has key ${keyOf(tr.left, e.l!)}, past the group's key ${e.key}. No later L row can match the group, so release it.`;
+      case 'stop':
+        return `Stop: ${e.reason}.`;
+      default:
+        return '';
+    }
+  }
+
+  class QeSortMerge extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const evs = tr.events;
+      let k = 0;
+      const q = <T extends Element = HTMLElement>(s: string) => this.querySelector<T>(s)!;
+      const render = () => {
+        const cur = k > 0 ? evs[k - 1] : null;
+        const done = evs.slice(0, k);
+        const lCur = cur ? cur.l ?? null : 'A';
+        const rCur = cur ? (cur.kind === 'compare' ? cur.r! : cur.rNext) : 'V';
+        const group = cur ? cur.group : [];
+        const lDone = new Set(done.filter((e) => e.l && e.l !== lCur).map((e) => e.l!));
+        this.querySelectorAll<HTMLElement>('[data-l]').forEach((li) => {
+          li.classList.toggle('sm-cur-l', li.dataset.l === lCur);
+          li.classList.toggle('sm-past', lDone.has(li.dataset.l!) && li.dataset.l !== lCur);
+        });
+        this.querySelectorAll<HTMLElement>('[data-r]').forEach((li) => {
+          li.classList.toggle('sm-cur-r', li.dataset.r === rCur && !(cur && cur.kind !== 'compare' && group.length));
+          li.classList.toggle('sm-in-group', group.includes(li.dataset.r!));
+        });
+        q('[data-group]').textContent = group.length ? `${group.join(', ')} (key ${keyOf(tr.right, group[0])})` : 'empty';
+        q('[data-out]').replaceChildren(...done.filter((e) => e.kind === 'emit').map((e) => {
+          const li = document.createElement('li');
+          li.textContent = `${e.pair![0]}, ${e.pair![1]}`;
+          if (e === cur) li.className = 'sm-new';
+          return li;
+        }));
+        let text = cur ? note(cur) : 'Press Next step to compare the first rows.';
+        if (k === evs.length) text += ` Done: ${done.filter((e) => e.kind === 'emit').length} rows, and each input was read once, front to back.`;
+        q('[data-note]').textContent = text;
+        q<HTMLButtonElement>('[data-next]').disabled = k >= evs.length;
+        q<HTMLButtonElement>('[data-prev]').disabled = k <= 0;
+      };
+      const on = (sel: string, f: () => void) => q(sel).addEventListener('click', () => { f(); render(); });
+      on('[data-next]', () => { k = Math.min(evs.length, k + 1); });
+      on('[data-prev]', () => { k = Math.max(0, k - 1); });
+      on('[data-finish]', () => { k = evs.length; });
+      on('[data-reset]', () => { k = 0; });
+      this.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => b.addEventListener('click', () => {
+        this.querySelectorAll('[data-view]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        this.querySelectorAll<HTMLElement>('[data-panel]').forEach((p) => (p.hidden = p.dataset.panel !== b.dataset.view));
+      }));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
+      render();
+      enhanceLab(this);
+    }
+  }
+  if (!customElements.get('qe-sort-merge')) customElements.define('qe-sort-merge', QeSortMerge);
+</script>
+
+<style is:global>
+  .sm-walk { display: grid; gap: 0.8rem; grid-template-columns: minmax(0, 1fr); margin-top: 0.6rem; }
+  @media (min-width: 50rem) { .sm-walk { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.9fr); } }
+  .sm-sub { font-size: 0.74rem; font-weight: 700; margin: 0.5rem 0 0.3rem; }
+  .sm-row { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.3rem; }
+  .sm-row li {
+    display: flex; flex-direction: column; align-items: center; min-width: 2.6rem; padding: 0.25rem 0.3rem;
+    border: 1px solid var(--sl-color-gray-5); border-radius: 4px; font-size: 0.76rem;
+  }
+  .sm-row li code { font-size: 0.7rem; }
+  .sm-row li.sm-past { color: var(--sl-color-gray-3); }
+  .sm-row li.sm-cur-l { outline: 3px solid var(--qe-pipe-probe); outline-offset: -3px; }
+  .sm-row li.sm-cur-r { outline: 3px solid var(--qe-pipe-build); outline-offset: -3px; }
+  .sm-row li.sm-in-group { background: color-mix(in srgb, var(--qe-pipe-build) 22%, transparent); }
+  .sm-group { font-family: var(--sl-font-mono); font-size: 0.74rem; margin: 0; }
+  .sm-out { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.25rem; }
+  .sm-out li { font-family: var(--sl-font-mono); font-size: 0.72rem; border: 1px solid var(--sl-color-gray-5); border-radius: 3px; padding: 0 0.3rem; }
+  .sm-out li.sm-new { border: 2px solid var(--qe-pipe-emit); }
+  .sm-legend { font-size: 0.7rem; margin: 0.5rem 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
+  .sm-key { display: inline-block; width: 0.8rem; height: 0.8rem; margin-left: 0.4rem; border-radius: 2px; }
+  .sm-key-l { border: 3px solid var(--qe-pipe-probe); }
+  .sm-key-r { border: 3px solid var(--qe-pipe-build); }
+  .sm-key-g { background: color-mix(in srgb, var(--qe-pipe-build) 22%, transparent); border: 1px solid var(--sl-color-gray-4); }
+  .sm-note { font-size: 0.8rem; margin: 0.5rem 0 0; min-height: 2.4rem; }
+  .sm-bars { list-style: none; margin: 0.3rem 0 0; padding: 0; }
+  .sm-bars li { margin-bottom: 0.55rem; }
+  .sm-label { display: block; font-size: 0.74rem; margin-bottom: 0.15rem; }
+  .sm-track { display: flex; height: 0.8rem; background: var(--sl-color-gray-6); border-radius: 2px; overflow: hidden; }
+  .sm-seg { display: block; height: 100%; }
+  .sm-seg-merge { background: var(--qe-pipe-probe); }
+  .sm-seg-sort { background: var(--qe-warn); }
+  .sm-seg-sort2 { background: color-mix(in srgb, var(--qe-warn) 60%, var(--sl-color-gray-3)); }
+  .sm-seg-hash { background: var(--qe-pipe-build); }
+  .sm-val { display: block; font-size: 0.7rem; margin-top: 0.1rem; }
+  .sm-scroll { overflow-x: auto; }
+  .sm-t { border-collapse: collapse; font-size: 0.74rem; width: 100%; }
+  .sm-t th, .sm-t td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.25rem 0.45rem; text-align: left; }
+</style>

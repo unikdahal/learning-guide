@@ -6,6 +6,9 @@ import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
 import {
+  mergeTrace, mergeRust, mergeDataFusion, mergeDataFusionChoices, mergePostgres, mergeDuckdb,
+} from '../../src/components/visuals/joins/sort-merge-data.mjs';
+import {
   indexTrace, indexCrossover, indexParquet, indexPostgres, indexPostgresDup, indexPostgresClustered, indexDuckdb,
 } from '../../src/components/visuals/joins/index-join-data.mjs';
 
@@ -139,4 +142,51 @@ test('index join: PostgreSQL, DuckDB and DataFusion behave as the article says',
   assert.ok(pq(10, 'sorted', 'dynamic filter (default)').ms * 5 < pq(10, 'sorted', 'no dynamic').ms);
   assert.ok(pq(100, 'sorted', 'dynamic filter (default)').rowGroups >= 60);
   assert.equal(pq(10, 'sorted', 'dynamic filter + pushdown').rows, indexCrossover.find((c) => c.m === 10).matches);
+});
+
+test('sort-merge: the traced merge buffers groups, reuses them and stops at NULLs', () => {
+  const ev = mergeTrace.events;
+  const emits = ev.filter((e) => e.kind === 'emit').map((e) => e.pair.join(''));
+  assert.deepEqual(emits, ['BV', 'BW', 'CV', 'CW', 'EY', 'EZ']);
+  const compares = ev.filter((e) => e.kind === 'compare');
+  // At most |L| + |R| comparisons, and each one moves a cursor or opens a group.
+  assert.ok(compares.length <= mergeTrace.left.length + mergeTrace.right.length);
+  assert.deepEqual(compares.map((e) => e.rel), ['<', '=', '>', '<', '=']);
+  // C reuses B's group without a new comparison against R.
+  assert.ok(ev.some((e) => e.kind === 'reuse' && e.l === 'C' && e.group.join('') === 'VW'));
+  assert.ok(ev.some((e) => e.kind === 'release' && e.key === 2));
+  assert.match(ev.at(-1).reason, /NULL/);
+});
+
+test('sort-merge: recorded costs', () => {
+  const r = mergeRust;
+  assert.equal(r.rows, 4_194_304);
+  assert.ok(r.mergeSortedMs * 2 < r.hashUnsortedMs, 'merging sorted inputs beats the hash join');
+  assert.ok(r.sortCustomersMs + r.sortOrdersMs + r.mergeAfterSortMs > r.hashUnsortedMs, 'sorting first loses');
+  assert.ok(r.sortOrdersMs > r.mergeAfterSortMs * 3, 'the sort, not the merge, is the cost');
+  const df = (files, op) => mergeDataFusion.find((d) => d.files === files && d.op === op);
+  assert.equal(df('random', 'SortMergeJoinExec').sorts, 2);
+  assert.equal(df('sorted', 'SortMergeJoinExec').sorts, 0);
+  assert.ok(df('random', 'SortMergeJoinExec').ms > 2 * df('sorted', 'SortMergeJoinExec').ms);
+  const smjChoice = mergeDataFusionChoices.filter((c) => c.join === 'SortMergeJoinExec');
+  assert.deepEqual(smjChoice.map((c) => [c.partitions, c.preferHash]), [[2, false]]);
+});
+
+test('sort-merge: PostgreSQL and DuckDB plans', () => {
+  const pg = (state, label) => mergePostgres.find((p) => p.state === state && p.label === label);
+  const forced = pg('no index on orders', 'merge join');
+  assert.match(forced.join, /Merge Join/);
+  assert.equal(forced.sort.where, 'Disk');
+  assert.ok(forced.materialize, 'a spilling inner sort gets a Materialize node');
+  const big = pg('no index on orders', 'merge join, work_mem 1GB');
+  assert.equal(big.sort.where, 'Memory');
+  assert.ok(!big.materialize);
+  assert.match(pg('no index on orders', 'planner').join, /Hash Join/);
+  const idx = pg('index on orders', 'merge join');
+  const clustered = pg('index on orders, both tables clustered', 'merge join');
+  assert.equal(idx.sort, null);
+  assert.ok(clustered.ms * 3 < idx.ms, 'CLUSTER makes the index-ordered merge sequential');
+  assert.ok(clustered.ms < pg('index on orders, both tables clustered', 'hash join').ms);
+  for (const d of mergeDuckdb) assert.equal(d.join, 'Hash Join');
+  assert.ok(mergeDuckdb[1].ms < mergeDuckdb[0].ms);
 });

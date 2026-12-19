@@ -10,113 +10,281 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import SortMergeJoinLab from '@components/visuals/joins/SortMergeJoinLab.astro';
+import SortMergeLab from '@components/visuals/joins/SortMergeLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="08" slug="sort-merge-join" minutes={12} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="sort-merge-join" minutes={24} lab="m08-joins/examples/sort_merge.rs" />
 
-Hash join dominates analytical workloads, but **sort-merge join** remains indispensable in every serious query engine. When both inputs are already ordered on the join key (from a B-tree index, a partitioned/clustered Parquet layout, or an upstream `ORDER BY` / window operator), sort-merge join runs in a single linear streaming pass with **O(1) working memory** — zero hash-table allocation, zero random cache misses, and trivial spilling when inputs exceed RAM.
+If both inputs of an equi-join are sorted by the join key, joining them is like merging two sorted lists: walk down
+both at once, and every match turns up exactly where the two cursors meet. Each input is read once, front to back, and
+the join needs almost no memory. That is the **sort-merge join**: sort the inputs (unless they already are), then
+merge.
 
-## The two-pointer merge algorithm
+The merge is the cheapest join there is. The sort is not. This article runs the merge step by step, shows how it copes
+with duplicate keys on both sides, and measures where the time goes in plain Rust, DataFusion 56, PostgreSQL 16 and
+DuckDB: when inputs arrive sorted, sort-merge wins; when they don't, a hash join usually does.
 
-Given two relations $L$ and $R$ sorted in ascending order of join key $k$, maintain two cursors $i$ (into $L$) and $j$ (into $R$):
+## The question
 
-1. If $L[i].k < R[j].k$: advance $i$. (In a `LEFT` or `FULL` outer join, emit $(L[i], \text{NULL})$ first.)
-2. If $L[i].k > R[j].k$: advance $j$. (In a `RIGHT` or `FULL` outer join, emit $(\text{NULL}, R[j])$ first.)
-3. If $L[i].k = R[j].k$: both cursors have landed on a matching key group.
+How do you join two inputs sorted on the join key in one pass, what do duplicate keys and NULLs do to that pass, and
+when is it worth sorting inputs that aren't sorted?
 
-Step 3 is where naive implementations break. If $L$ has $m$ consecutive rows with key $k$ and $R$ has $n$ consecutive rows with key $k$, the join must emit the full $m \times n$ Cartesian product of that key group before moving past $k$.
+**Prerequisites:** [join types](../join-types-inner-outer-semi-anti-mark/) and
+[nested loop join](../nested-loop-join/). The [index nested loop join](../index-nested-loop-join/) article ended with a
+hint of this one: probing a sorted index with sorted keys is almost a merge.
 
-### Handling duplicates with a mark-and-rewind cursor
+## The idea: two cursors that only move forward
 
-To emit all $m \times n$ pairs without allocating a hash table, the merge loop saves the start of the right run (`mark = j`):
+Put a cursor at the start of each sorted input, L and R. Compare the keys under the cursors:
 
-```rust
-while i < left.len() && j < right.len() {
-    match left[i].0.cmp(&right[j].0) {
-        Ordering::Less => i += 1,
-        Ordering::Greater => j += 1,
-        Ordering::Equal => {
-            let key = left[i].0;
-            let mut r_end = j;
-            while r_end < right.len() && right[r_end].0 == key {
-                r_end += 1;
+```text
+while neither input is exhausted:
+    if L.key < R.key:   advance L        -- no row of R from here on can equal L.key
+    elif L.key > R.key: advance R        -- no row of L from here on can equal R.key
+    else:               join the rows with this key on both sides, then move both cursors past them
+```
+
+The comments are the correctness argument. Because R is sorted, once R's cursor holds a key bigger than L's, every
+later R row is bigger too, so L's row can never match anything ahead and is safe to skip. The same holds with the sides
+swapped. No pair is skipped that could match, and every advance moves one cursor forward, so the loop does at most
+|L| + |R| comparisons before it ends.
+
+### Duplicate keys: the group
+
+The third branch is where the work is. If L has m rows with key k and R has n rows with key k, all m × n pairs belong
+in the output, but the cursors can't just move forward in lockstep. Two common ways to handle it:
+
+- **Buffer the group.** When the keys are equal, read all n R rows with key k into a buffer. Then join each L row with
+  key k against the whole buffer, and release the buffer when L moves past k. This is what DataFusion's
+  `SortMergeJoinExec` does: one side is *streamed*, the other *buffered*, and only the current key's rows are held.
+- **Mark and restore.** Remember R's position at the start of the group (the *mark*). After joining the first L row
+  with the group, move R back to the mark for the next L row with the same key. PostgreSQL's merge join works this
+  way, which is why its inner input must support going back to a marked position.
+
+Either way, memory is set by the largest group of equal keys on the buffered side, not by the size of the inputs. For a
+join on a unique key, such as a primary key, every group on that side has one row.
+
+## Worked example: two sorted inputs with duplicates on both sides
+
+| L | k |   | R | k |
+| --- | --- | --- | --- | --- |
+| A | 1 |   | V | 2 |
+| B | 2 |   | W | 2 |
+| C | 2 |   | X | 3 |
+| D | 4 |   | Y | 5 |
+| E | 5 |   | Z | 5 |
+| F | NULL |   | N | NULL |
+
+Key 2 appears twice on each side, so it contributes four pairs; key 5 appears once in L and twice in R, two pairs. The
+answer has six rows. Step through the lab: `sort_merge.rs` printed every step of this merge, and DataFusion's
+`SortMergeJoinExec`, run on the same two inputs, returned the same six rows.
+
+<SortMergeLab />
+
+A (1) is less than V (2): advance L. B (2) equals V (2), so R's rows with key 2, V and W, become the buffered group,
+and R's cursor moves past them to X. B joins with V and W; so does C, from the same buffer, without moving R back. D (4)
+is past the group's key, so the group is released. D (4) is greater than X (3): advance R. D is less than Y (5):
+advance L. E (5) equals Y (5): buffer Y and Z, emit (E, Y) and (E, Z). The next L row, F, has a NULL key.
+
+**NULLs.** Sorting puts NULLs together, at the end here (`NULLS LAST`). With ordinary `=`, NULL matches nothing, not
+even another NULL, so an inner merge join can stop as soon as one cursor reaches the NULLs. A join with
+`IS NOT DISTINCT FROM` would treat the two NULL groups as equal keys and join them.
+
+**Outer joins** fit the same loop. When L's cursor advances past a row that never matched, a left join emits that row
+with NULLs before moving on; when R's cursor does, a right join does the same for R; a full join does both. After one
+input runs out, the rest of the other input is unmatched and, for the matching outer join type, emitted padded.
+
+## Sorting is the cost
+
+The merge reads each input once, in order, with almost no state. Sorting is where sort-merge join pays. Pick
+**Plain Rust** in the lab's second panel: `sort_merge.rs` joins 4,194,304 orders with their 1,048,576 customers on
+`customer_id = id` (every order has a customer, so the result has 4,194,304 rows) and sums `region × amount`.
+
+| Plan | Time |
+| --- | --- |
+| Merge, both inputs already sorted | 25 ms |
+| Sort customers (33 ms) and orders (147 ms), then merge (26 ms) | 205 ms |
+| Hash join, inputs in random order | 121 ms |
+| Hash join, inputs sorted | 94 ms |
+
+With sorted inputs, the merge is almost five times as fast as the hash join on the same data, because it touches
+memory only sequentially and never computes a hash. With unsorted inputs, sorting the four million orders alone takes
+longer than the whole hash join, and sort-then-merge loses by a factor of about 1.7. Sorting n rows takes
+O(n log n) work and several passes over the data; a hash join's build and probe take O(n). So the question "sort-merge
+or hash?" is mostly the question "are the inputs already sorted?"
+
+The last row has a twist: the hash join is faster on sorted inputs too. Probing a hash table with keys in order hits
+the table's buckets in a repeating pattern that keeps more of it in cache. Order helps every join; only the merge join
+requires it.
+
+Inputs are sorted for free more often than you might think:
+
+- **Clustered storage.** A table stored in key order, a B-tree index scan, or Parquet files written sorted by the key.
+- **An earlier operator.** The output of a previous merge join on the same key, an `ORDER BY` in a subquery, or a
+  sort-based aggregation.
+- **A later operator wants the order anyway.** If the query ends with `ORDER BY` on the join key, or a window function
+  partitions by it, sorting before the join makes the output come out in that order, and the sort after the join
+  disappears. Optimizers call these *interesting orders*.
+
+## In real engines
+
+### DataFusion 56: SortMergeJoinExec
+
+Pick **DataFusion 56**. DataFusion's planner uses a hash join for equi-joins by default. It plans a
+`SortMergeJoinExec` only when `datafusion.optimizer.prefer_hash_join` is false *and* the join is repartitioned across
+more than one partition (the lab's table shows the four combinations), in which case it adds a `SortExec` on each side.
+To compare the two operators on one core, `sort_merge.rs` builds both plans directly over the same Parquet scans.
+
+| Files | HashJoinExec | SortMergeJoinExec |
+| --- | --- | --- |
+| In random order | 150 ms | 657 ms (with 2 SortExec) |
+| Sorted by the key, order declared with `file_sort_order` | 62 ms | 110 ms (no SortExec) |
+
+On random files, the two `SortExec`s dominate: the sort-merge plan is more than four times slower. On sorted files whose
+order is declared to DataFusion, the sorts vanish and the gap shrinks to 1.8×, but the hash join still wins here.
+DataFusion's merge join is general (any join type, any key types, a residual filter, spilling of the buffered side to
+disk) and works batch by batch through Arrow arrays, while its hash join is the path the project has optimized most.
+Being able to read pre-sorted input without a sort is what makes `SortMergeJoinExec` useful: it needs memory only for
+the current key group, where a hash join must hold its whole build side.
+
+The [`SortMergeJoinExec` source](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/sort_merge_join/exec.rs)
+documents the design described above: a *streamed* side read batch by batch and a *buffered* side whose batches with
+the current key are held in memory, or spilled when the memory limit is reached. Semi, anti and mark joins use a
+specialized stream that records only whether each outer row matched, instead of building pairs.
+
+### PostgreSQL 16: Merge Join with mark and restore
+
+Pick **PostgreSQL 16**. With `customers` having a primary key and `orders` no index, the planner chose a hash join
+(1.2 s). Forcing a merge join gave this plan:
+
+```text
+Merge Join
+  ->  Index Scan using customers_pkey on customers c
+  ->  Materialize
+        ->  Sort  (Sort Key: o.customer_id; Sort Method: external merge  Disk: 73912kB)
+              ->  Seq Scan on orders o
+```
+
+Customers come out of the primary key index already sorted. Orders have to be sorted, and with the default
+`work_mem` of 4 MB the sort spills 72 MiB to disk as an external merge sort. The `Materialize` node is there because
+PostgreSQL's merge join uses mark and restore on its inner input: when a sort will spill, the planner puts a
+Materialize node on top so that the sort's last merge pass can stream instead of supporting random repositioning. That
+plan took 2.4 s. With `work_mem = 1GB` the sort ran in memory as a quicksort, the Materialize node disappeared, and the
+plan took 2.9 s: an in-memory sort is not automatically faster than an external one.
+
+Two more results show the interesting-order case. With an index on `orders(customer_id)` too, the forced merge join
+reads both tables through their indexes and needs no sort, but each index entry points to a row somewhere else in the
+randomly ordered table, and the plan took 9.1 s. After `CLUSTER` rewrote both tables in key order, the same plan took
+0.74 s, faster than the hash join on the same tables (1.0 s), though the planner still picked the hash join.
+
+### DuckDB 2.0.1: no merge join for equality
+
+Pick **DuckDB 2.0.1**. DuckDB uses a hash join for every equality join; its sort-based join operators (the piecewise
+merge join and the IEJoin) are for inequality conditions, which article 18 covers. Stored sorted by the key, the same
+join ran faster (51 ms against 83 ms), for the cache reason above: the hash table is probed in key order.
+
+### Spark
+
+Spark SQL takes the opposite default: for an equi-join too big to broadcast, it uses a sort-merge join
+(`spark.sql.join.preferSortMergeJoin` is true by default), because sorting each shuffled partition can spill to disk
+gracefully, which matters for partitions that don't fit in an executor's memory.
+[Shuffle sort-merge join](../../distributed-joins-and-aggregation/shuffle-sort-merge-join/) covers the distributed
+version.
+
+## Costs and trade-offs
+
+Let L and R be the input sizes, and g the size of the largest group of equal keys on the buffered side.
+
+- **Merge:** at most |L| + |R| key comparisons plus the output. Sequential reads only.
+- **Sort:** O(n log n) comparisons for each unsorted input, and several passes over the data. Zero for inputs that are
+  already sorted.
+- **Memory:** g rows for the merge, plus whatever the sorts need. A sort can spill to disk in sequential runs, which is
+  why sort-merge join degrades gracefully when memory is short.
+- **Output order:** sorted by the join key, for free.
+- **Skew:** a key that appears m times on one side and n times on the other produces m × n pairs whatever the join
+  algorithm, and the buffered group for it must hold n rows.
+
+| Situation | Better choice |
+| --- | --- |
+| Both inputs already sorted on the key (clustered table, index, sorted files, earlier merge join) | Sort-merge join |
+| The query needs the output sorted by the join key anyway | Sort-merge join, if sorting before the join replaces a sort after it |
+| Inputs unsorted, smaller side fits in memory | Hash join |
+| Inputs unsorted and much larger than memory | Either; both spill. Sort-merge's spilling is simpler and more predictable; a hash join that partitions (articles 13 to 16) reads less |
+| Inequality or range condition | A sort-based algorithm (article 18); a hash join can't |
+
+## In Rust
+
+The lab's merge for in-memory inputs handles groups by finding the run of equal keys on each side and joining the two
+runs:
+
+```rust title="lab/crates/m08-joins/examples/sort_merge.rs (excerpt)"
+/// Merge join of two inputs sorted by key. Customers' keys are unique here, but the loop handles runs of
+/// equal keys on both sides.
+fn merge_join(c: &[(i64, i64)], o: &[(i64, i64)]) -> (u64, i64) {
+    let (mut i, mut j) = (0, 0);
+    let (mut n, mut sum) = (0u64, 0i64);
+    while i < c.len() && j < o.len() {
+        let (ck, ok) = (c[i].0, o[j].0);
+        if ck < ok {
+            i += 1;
+        } else if ck > ok {
+            j += 1;
+        } else {
+            let mut i2 = i;
+            while i2 < c.len() && c[i2].0 == ck {
+                i2 += 1;
             }
-            while i < left.len() && left[i].0 == key {
-                for r in j..r_end {
-                    out.push((left[i].1, right[r].1));
+            let mut j2 = j;
+            while j2 < o.len() && o[j2].0 == ck {
+                j2 += 1;
+            }
+            for cr in &c[i..i2] {
+                for or in &o[j..j2] {
+                    n += 1;
+                    sum += cr.1 * or.1;
                 }
-                i += 1;
             }
-            j = r_end;
+            i = i2;
+            j = j2;
         }
     }
+    (n, sum)
 }
 ```
 
-In a streaming (pull-based or vectorized) engine where $R$ arrives in batches, you only need to buffer the **single current duplicate group** of $R$ (rows sharing `key`). As soon as the key advances, that buffer is discarded. Only extreme key skew (millions of rows with the exact same key on both sides) forces that group buffer to spill to disk.
+Because both inputs are slices in memory, "buffering the group" is just remembering where the run starts and ends.
+A streaming operator, which sees the buffered side one batch at a time, has to copy the group out of the batches it
+arrives in, possibly across several of them. The example also has the traced merge, the sort-then-merge and hash join
+it is compared with, and the DataFusion plans built from `SortMergeJoinExec` and `HashJoinExec`, with assertions that
+all of them return the same count and sum. From `lab/`:
 
-## Interactive lab: step through the merge & duplicate rewind
+```bash
+cargo run --release -p m08-joins --example sort_merge
+python3 crates/m08-joins/python/sort_merge_engines.py    # PostgreSQL and DuckDB
+```
 
-Adjust the key sequences and duplicate counts below to watch the left cursor, right cursor, mark-and-rewind window, and total comparisons vs. a hash join.
+## Check yourself
 
-<SortMergeJoinLab />
+<details><summary>1. Why can the merge skip L's row when L.key < R.key, without checking the rest of R?</summary>R is sorted, so every R row after the cursor has a key at least R.key, which is already bigger than L.key. None of them can equal L.key.</details>
 
-## Cost model: when sort-merge beats hash join
+<details><summary>2. L has 3 rows with key 7 and R has 4. How many output rows, and how many R rows must be buffered?</summary>12 output rows (3 × 4). The buffered side must hold its 4 rows with key 7 while the 3 L rows are joined against them. With the sides swapped, 3.</details>
 
-Let $|L|$ and $|R|$ be the input cardinalities:
+<details><summary>3. In the plain Rust measurement, why did sort-then-merge lose to the hash join although the merge itself was fastest?</summary>Sorting the 4,194,304 orders alone took longer than the whole hash join. Sorting is O(n log n) with several passes over the data; building and probing a hash table is O(n).</details>
 
-- **Unsorted inputs**: Sorting costs $O(|L| \log |L| + |R| \log |R|)$, plus $O(|L| + |R|)$ for the merge. An in-memory hash join costs $O(|L| + |R|)$ and usually wins by 2–5× when the smaller side fits in memory.
-- **Pre-sorted inputs ("interesting orders")**: If both inputs are already sorted on the join key, sort-merge skips both sorts and runs in pure sequential $O(|L| + |R|)$ memory bandwidth — often faster than hash join because it eliminates hash-table random access entirely.
-- **Ordered output needed downstream**: If the query ends with `ORDER BY join_key` or feeds a window function `OVER (PARTITION BY join_key ORDER BY ...)`, sort-merge preserves the sort order for free, saving an entire post-join sort.
-- **Band / range joins**: Sort-merge naturally extends to inequality predicates like `R.ts BETWEEN L.ts - INTERVAL '5 min' AND L.ts + INTERVAL '5 min'` using a sliding window on $R$, whereas a standard hash join only supports exact equality (`=`).
-- **Predictable memory under pressure**: External merge sort spills gracefully in sequential runs; hash join spilling requires multi-pass Grace partitioning and suffers sharply under heavy key skew.
+<details><summary>4. Why did PostgreSQL put a Materialize node above the Sort in the forced merge join?</summary>Its merge join must be able to go back to a marked position in the inner input when the next outer row has the same key. The sort was going to spill to disk, so the planner added a Materialize node to provide that, letting the sort stream its final merge pass.</details>
 
-## Vectorizing sort-merge join
+<details><summary>5. Both PostgreSQL tables had indexes on the join key, so the merge join needed no sort. Why did it take 9.1 s before CLUSTER and 0.74 s after?</summary>An index scan returns rows in key order, but each row lives wherever it was inserted. Before CLUSTER, the four million rows were fetched from random heap pages; after it, the table itself was in key order and the fetches were sequential.</details>
 
-Modern columnar engines (Velox, DuckDB, DataFusion) avoid per-row branch misprediction during the merge by:
-- Operating on contiguous key arrays (often 8-byte normalized keys) rather than tuple pointers.
-- Using **galloping (exponential) search** when one side is much sparser than the other (`|L| << |R|`): instead of incrementing $j$ one row at a time, probe $j + 1, j + 2, j + 4, \dots$ and binary-search the bracket, dropping comparisons from $O(|R|)$ to $O(|L| \log(|R|/|L|))$.
-- Emitting pairs of `(left_row_id, right_row_id)` index vectors first, then gathering payload columns in a single vectorized batch pass.
-
-## Check your understanding
-
-<details>
-<summary>1. Why must a sort-merge join rewind the right cursor when duplicate keys appear?</summary>
-
-Suppose $L$ has two rows with key `5` and $R$ has three rows with key `5`. After matching the first `L=5` against all three `R=5` rows, the right cursor has moved past the `5` group. Without rewinding to the start of the `R=5` group, the second `L=5` row would miss all three matches, emitting 3 rows instead of the required $2 \times 3 = 6$ rows.
-
-</details>
-
-<details>
-<summary>2. How much memory does a streaming sort-merge join need if both inputs are already sorted and keys are unique?</summary>
-
-$O(1)$ working memory (just the current batch from $L$ and the current batch from $R$). No build-side hash table is allocated, and output rows can stream immediately downstream.
-
-</details>
-
-<details>
-<summary>3. What is an "interesting order" in a query optimizer, and how does it affect join choice?</summary>
-
-An interesting order (introduced in System R) is a physical sort order that benefits an upstream or downstream operator — such as a `GROUP BY`, `ORDER BY`, `MERGE JOIN`, or `WINDOW` clause. Even if a hash join is cheaper in isolation, a sort-merge join can win globally because its output satisfies a downstream `ORDER BY` for free.
-
-</details>
-
-<details>
-<summary>4. When does galloping (exponential) search accelerate the merge phase?</summary>
-
-When one sorted input is much smaller than the other (e.g., 1,000 rows joining 10,000,000 rows). Linear stepping touches every row of the large side, whereas galloping jumps exponentially over non-matching runs and binary-searches the enclosing range, touching only $O(|L| \log(|R|/|L|))$ keys.
-
-</details>
-
-<details>
-<summary>5. Why does sort-merge join handle inequality / band joins (`a.ts BETWEEN b.ts AND b.ts + 10`) that hash joins cannot?</summary>
-
-Hashing destroys key ordering, so a hash table can only look up exact equality keys. Sorting preserves order, allowing the merge cursor to maintain a sliding window of all right-side rows whose timestamps fall inside `[a.ts, a.ts + 10]` and advance the window's left edge monotonically as `a.ts` increases.
-
-</details>
+<details><summary>6. When does a sort-merge join make a sort elsewhere in the plan disappear?</summary>When a later operator needs the output in join-key order, such as ORDER BY on the key, a window function partitioned by it, or a second merge join on the same key. The merge join's output is already in that order.</details>
 
 ## Further reading
 
-- [Goetz Graefe, *Query Evaluation Techniques for Large Databases* (ACM Computing Surveys, 1993)](https://dl.acm.org/doi/10.1145/152610.152611)
-- [Balkesen et al., *Multi-Core, Main-Memory Joins: Sort vs. Hash Revisited* (VLDB 2013)](https://www.vldb.org/pvldb/vol7/p85-balkesen.pdf)
-- [Apache DataFusion `SortMergeJoinExec` Source](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/joins/struct.SortMergeJoinExec.html)
+- Goetz Graefe, "Sort-Merge-Join: An Idea Whose Time Has(h) Passed?", ICDE 1994: the classic comparison with hash
+  joins.
+- DataFusion: [`sort_merge_join/exec.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/sort_merge_join/exec.rs)
+  and the `prefer_hash_join` option in the [configuration reference](https://datafusion.apache.org/user-guide/configs.html).
+- PostgreSQL: [`nodeMergejoin.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeMergejoin.c),
+  whose header comment describes the mark and restore states, and
+  [`EXPLAIN`](https://www.postgresql.org/docs/16/using-explain.html).
+- Spark: join strategies and join hints in the
+  [SQL performance tuning guide](https://spark.apache.org/docs/latest/sql-performance-tuning.html).
