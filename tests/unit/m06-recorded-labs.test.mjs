@@ -87,3 +87,19 @@ test('First match partitions CASE while AND preselection depends on the batch', 
   assert.equal(one.full, 'hit_a: [1]');
   assert.match(more.physical, /hit_a/);
 });
+
+import { cases as constants } from '../../src/components/visuals/expressions/constants-data.mjs';
+
+test('Folding a child and removing its parent need different proofs', () => {
+  complete(constants, 6);
+  const [literal, part, identity, zero, fallback, arm] = constants;
+  assert.match(literal.after, /Int64\(6\) AS answer/);
+  assert.match(part.physical, /qty@1 \+ 6/);
+  assert.match(identity.after, /orders.qty AS answer/);
+  assert.match(zero.after, /qty \* Int64\(0\)/);
+  assert.match(zero.result, /\| 2 +\| +\|/);
+  assert.match(fallback.after, /Int64\(0\) AS answer.*\n.*projection=\[id\]/);
+  assert.match(fallback.full, /NULLs: 0/);
+  assert.match(arm.physical, /ELSE 1 \/ 0 END/);
+  assert.equal(identity.result, arm.result);
+});

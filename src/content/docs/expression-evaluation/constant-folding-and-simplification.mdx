@@ -8,265 +8,238 @@ pagefind: true
 sidebar:
   order: 5
 ---
-import Figure from '@components/Figure.astro';
-import ConstantFoldLab from '@components/visuals/ConstantFoldLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ConstantInputsLab from '@components/visuals/expressions/ConstantInputsLab.astro';
+
+<ArticleMeta module="06" slug="constant-folding-and-simplification" minutes={10} lab="m06-expressions/examples/constants.rs" />
+
+An order with an unknown quantity has a packing rate of zero cents per item. What should appear on the invoice? Multiplying the quantity by zero gives NULL. Replacing the entire calculation with zero would silently settle a question the data left open.
+
+Change the formula to supply a default quantity first. In our DataFusion run that small change removed the multiplication and the need to read the quantity column at all.
 
 ## The question
 
-Why should a query engine calculate the same expression millions of times when its value is already known before the first row arrives? Consider a projection that adds a fixed adjustment to a nullable integer column: `(x + (2 * 3)) * (1 + 0)`. The result depends on each row's `x`, but two branches do not. Computing those branches once and removing a redundant multiplication leaves just one addition per row.
+Which parts of an expression can an engine evaluate before it reads a row? What evidence lets it remove even a calculation that mentions a column?
 
-**Prerequisites:** the distinction between logical and physical plans, bound expression trees, type coercion, SQL NULL semantics and scalar expression evaluation. This lesson works with exact, bounded integers first, then explains why the same rules cannot blindly be applied to every SQL type.
+## Find the part with no inputs
 
-## The idea: replace a subtree, not a row
-
-A parsed expression initially contains operators, names and literals. Binding resolves names to columns, chooses the overload of each operator, inserts casts and determines types and nullability. Only then does the optimizer know what a multiplication actually means. It can inspect a bound tree without scanning data.
-
-**Constant folding** evaluates a subtree whose value is known in the relevant evaluation scope, replacing it by a literal of the same type. **Algebraic simplification** removes or changes a subtree using a proven identity even if its value depends on a row. **Constant propagation** is a related but distinct operation: a proven constraint, such as a column equalling a literal in a suitable filter, permits that literal to replace a column reference in another expression.
-
-<Figure caption="The optimizer works on a typed expression tree, not on the input rows. Fold the constant multiplication and addition first, then remove multiplication by one.">
-  <svg class="qe-diagram" width="350" viewBox="0 0 350 237" role="img" aria-label="Input tree: multiplication has left addition of x and 2 times 3, and right addition of 1 and 0. After folding, the constant branches are 6 and 1. Final tree is x plus 6.">
-    <text x="8" y="16" class="qe-muted">Bound tree</text>
-    <path class="qe-edge" d="M89 48 L48 73 M89 48 L140 73 M48 96 L22 122 M48 96 L74 122 M74 145 L54 169 M74 145 L96 169 M140 96 L124 122 M140 96 L159 122" />
-    <g class="qe-node">
-      <rect x="70" y="26" width="38" height="23" rx="4"/><rect x="29" y="73" width="38" height="23" rx="4"/>
-      <rect x="121" y="73" width="38" height="23" rx="4"/><rect x="7" y="122" width="30" height="23" rx="4"/>
-      <rect x="55" y="122" width="38" height="23" rx="4"/><rect x="109" y="122" width="30" height="23" rx="4"/><rect x="144" y="122" width="30" height="23" rx="4"/>
-      <rect x="39" y="169" width="30" height="23" rx="4"/><rect x="81" y="169" width="30" height="23" rx="4"/>
-    </g>
-    <text x="89" y="42" text-anchor="middle">×</text><text x="48" y="89" text-anchor="middle">+</text><text x="140" y="89" text-anchor="middle">+</text>
-    <text x="22" y="138" text-anchor="middle">x</text><text x="74" y="138" text-anchor="middle">×</text><text x="124" y="138" text-anchor="middle">1</text><text x="159" y="138" text-anchor="middle">0</text><text x="54" y="185" text-anchor="middle">2</text><text x="96" y="185" text-anchor="middle">3</text>
-    <path class="qe-edge probe" d="M181 110 H204 L198 104 M204 110 L198 116"/>
-    <text x="217" y="16" class="qe-muted">After folding</text>
-    <path class="qe-edge" d="M278 48 L249 73 M278 48 L321 73 M249 96 L226 122 M249 96 L272 122"/>
-    <rect class="qe-node" x="259" y="26" width="38" height="23" rx="4"/><rect class="qe-node" x="230" y="73" width="38" height="23" rx="4"/>
-    <rect class="qe-node qe-highlight" x="306" y="73" width="30" height="23" rx="4"/><rect class="qe-node" x="211" y="122" width="30" height="23" rx="4"/><rect class="qe-node qe-highlight" x="257" y="122" width="30" height="23" rx="4"/>
-    <text x="278" y="42" text-anchor="middle">×</text><text x="249" y="89" text-anchor="middle">+</text><text x="321" y="89" text-anchor="middle">1</text><text x="226" y="138" text-anchor="middle">x</text><text x="272" y="138" text-anchor="middle">6</text>
-    <path class="qe-edge emit" d="M278 151 V171 L272 165 M278 171 L284 165"/>
-    <rect class="qe-node qe-highlight" x="222" y="181" width="112" height="30" rx="5"/><text x="278" y="200" text-anchor="middle">x + 6</text>
-    <text x="278" y="227" text-anchor="middle" class="qe-muted">Final expression</text>
-  </svg>
-</Figure>
-
-### A conservative rewrite algorithm
-
-A bound expression node stores an operator or function identity, child references and information about its result type. The optimizer visits children first in this educational algorithm. Once both children of an integer multiplication are known literals, it can evaluate them using the engine's scalar arithmetic semantics, then replace the entire node with a typed literal. A column is not a literal even if all rows happen to have the same value.
-
-1. Visit a node's children and rewrite them.
-2. Check whether the rebuilt node can be evaluated without a row and whether evaluation is permitted in this scope.
-3. If eligible, evaluate it with the correct type, session configuration and error behavior. Otherwise consider applicable algebraic identities.
-4. Preserve the expression's type and the enclosing projection's output name or alias.
-5. Revisit affected ancestors; stop at a fixed point or a bounded rewrite budget.
-
-Production optimizers may evaluate a whole foldable subtree at once, alternate several passes, or propagate known constraints rather than visit every possible rewrite in this exact order. A rule that reduces the number of arithmetic nodes terminates in this toy language; more general rule sets can oscillate, so engines limit iterations.
-
-## Worked example: four arithmetic nodes become one
-
-Use three rows, in this display order, with a nullable integer column. The row IDs are for tracking, not part of the optimization.
+Consider a packing fee expressed in whole cents. Each order costs one cent per item plus two lots of three cents. The example stores the item count as a signed 64-bit integer.
 
 ```sql
-WITH t(id, x) AS (
-  VALUES ('r1', 4), ('r2', CAST(NULL AS INTEGER)), ('r3', -2)
-)
-SELECT id, x, (x + (2 * 3)) * (1 + 0) AS adjusted
-FROM t
-ORDER BY id;
+SELECT id, qty + 2 * 3 AS answer FROM orders ORDER BY id
 ```
 
-| Step | Expression | Arithmetic nodes | Reason |
-| --- | --- | ---: | --- |
-| 1 | `(x + (2 * 3)) * (1 + 0)` | 4 | Bound tree |
-| 2 | `(x + 6) * (1 + 0)` | 3 | Fold multiplication |
-| 3 | `(x + 6) * 1` | 2 | Fold addition |
-| 4 | `x + 6` | 1 | Integer identity |
+Follow the [expression tree](../interpreting-expression-trees/) from its leaves. Both inputs to the multiplication are **literals**, values written directly into the query. The product has a value and a type before the first order arrives. The addition has only one such input. Its other child reads the current quantity.
 
-For r1 the intermediate values are 6, 10, 1 and 10; for r2 they are 6, NULL, 1 and NULL; for r3 they are 6, 4, 1 and 4. In every row the folded constants are identical. Multiplication by one preserves the nullable value.
+**Constant folding** evaluates a part of the tree early and substitutes the resulting literal. That part, a node together with all its descendants, is a **subtree**. Folding the product gives the addition exactly the value it would have received on each row. It also leaves the same addition to handle a missing quantity.
 
-| ID | Input x | Original result | Simplified result |
-| --- | ---: | ---: | ---: |
-| r1 | 4 | 10 | 10 |
-| r2 | NULL | NULL | NULL |
-| r3 | -2 | 4 | 4 |
+Preserve the type when making this argument. Suppose a caller uses the result to choose among implementations of a function. A floating-point six and an integer six can select different implementations. Even a folded NULL needs a type so the parent knows which operation to perform.
 
-Use the laboratory to advance one actual subtree rewrite at a time. Switch to the zero-product example to see a valid fold followed by an intentionally retained operator, or the constant NULL example to watch the entire expression become a typed NULL. Every displayed value is evaluated from the current tree, and each generated frame checks equality with the original for all three rows.
+There is a useful way to test your reasoning. Cover the table with a sheet of paper. Can you evaluate the expression using only the query and its type information? Now ask whether you have permission to reuse that answer.
 
-<ConstantFoldLab />
+A random draw needs no column. Reusing one draw for an entire column could change its meaning. A **volatile** function can give different results on successive calls with identical arguments. A function that depends on a session setting raises a different question. How long will the plan live, and could the setting change before reuse?
 
-The initial tree has four arithmetic operations if an interpreter executes every node for every row. The simplified tree has one. For N rows, that is a theoretical reduction from 4N to N row-level arithmetic operations, plus planning work. Real vector kernels or compilers can already hoist constants, so this is not a measured speedup.
+## Remove a calculation by proving an identity
 
-## Correctness: the identities have preconditions
+**Simplification** includes replacing an expression by a cheaper equivalent even when its value remains unknown. Try this variation on the fee.
 
-SQL evaluation is not unrestricted symbolic mathematics. A rewrite must preserve result values and result types under the engine's contract, including NULL behavior and the relevant guarantees about errors and volatility.
+```sql
+SELECT id, qty * (3 - 2) AS answer FROM orders ORDER BY id
+```
 
-| Candidate | When safe or why unsafe |
+The subtraction folds to one. To remove the multiplication, consider the whole domain. Every representable integer multiplied by one fits in the same type and equals the input. With a NULL input, both the original expression and the bare column give NULL. The output alias `answer` must survive too.
+
+Now change the subtraction to `3 - 3`. For each known integer the product is zero, including at the limits of the type. But the [validity bit](../null-handling-in-kernels/) of the result still depends on the input. You could construct an array of zeros carrying the original validity bits. A single non-null literal would lose that information.
+
+Here is a different business rule. Treat an unknown quantity as zero before applying the rate.
+
+```sql
+SELECT id, COALESCE(qty, 0) * (3 - 3) AS answer FROM orders ORDER BY id
+```
+
+`COALESCE` takes the first non-null argument. Either it finds a quantity or it reaches the known zero. The product therefore has a known value and a known validity bit on every row. The input is a simple column read. Removing it cannot suppress a failing computation.
+
+That last condition matters. Replace the column mentally with an expression that parses arbitrary customer input. Even if every successful parse yields a non-null integer, the parse could fail. A proof about its successful values alone says nothing about whether removing the parse is safe.
+
+## An early evaluation can fail
+
+The [conditional expression](../conditional-expressions-case-and-or/) below gives the recorded quantity for every order with a positive ID. The example deliberately puts a failing integer division in the other arm.
+
+```sql
+SELECT id, CASE WHEN id > 0 THEN qty ELSE 1 / 0 END AS answer FROM orders ORDER BY id
+```
+
+All the IDs in this run are positive. A row evaluator that visits only the chosen arm never attempts the division. A folder visiting children before their parents encounters the two literal operands before it considers the surrounding conditional.
+
+What should it do when evaluation fails? It can keep the original expression and leave the decision to execution. It can also report the error immediately if the engine permits that diagnostic during planning. This distinction makes it worth separating three observations when debugging.
+
+- Did the engine accept the expression and resolve its types?
+- Could it produce an optimized plan?
+- Did executing that plan return rows?
+
+A single call that submits SQL and fetches results blurs those boundaries. The Rust example requests an optimized plan separately for a second probe, an invalid cast. The Python example asks PostgreSQL for plain `EXPLAIN` on both probes.
+
+## Worked example: follow the quantity column
+
+The programs load the same four orders. Two share a quantity, one has an unknown count and one is explicitly empty.
+
+| Order ID | Quantity in items |
 | --- | --- |
-| `x + 0 → x` | For the same exact integer type and ordinary strict arithmetic. A widening cast cannot simply disappear. |
-| `x * 1 → x` | Same exact integer model; NULL stays NULL. |
-| `x * 0 → 0` | Invalid for nullable x: NULL times zero is NULL. Also unsafe if x can fail or is volatile. |
-| `x - x → 0` | Requires additional guarantees: NULL, NaN, infinity, effects and evaluation semantics matter. |
-| `p AND TRUE → p` | Preserves three-valued Boolean results. |
-| `p OR NOT p → TRUE` | Not for nullable p: UNKNOWN OR UNKNOWN is UNKNOWN. |
-| `random() → literal` | Invalid for a volatile function whose result may vary per call. |
+| 1 | 5 |
+| 2 | NULL |
+| 3 | 0 |
+| 4 | 5 |
 
-### Three-valued logic and filter context
+Choose **Subtree** and compare **Logical** with **Optimized**. Then switch between **Zero** and **Fallback** while staying on **Optimized**. Follow order 2 through the results. The output panel reports the actual Arrow type and NULL count.
 
-A nullable Boolean p is TRUE, FALSE or UNKNOWN. Both TRUE AND p and FALSE OR p return p, including UNKNOWN. In contrast, p OR NOT p returns TRUE, TRUE, UNKNOWN for those three cases. A projection must preserve the UNKNOWN value. A WHERE filter retains only TRUE; it can sometimes use a stronger context-specific rewrite that would be invalid in a projection. Never apply a filter-only equivalence globally.
+<ConstantInputsLab />
 
-### Types, overflow and rounding
+Here is the complete optimized logical plan for **Subtree** in DataFusion 56.0.0.
 
-The literal `0` is not interchangeable with every typed zero. Replacing an addition with a child can remove a cast that changes the output type. Decimal operations carry precision and scale rules; a cast or rounding step can be observable. For floating point, reassociation changes rounding, and NaN, infinity and signed zero can invalidate ordinary algebraic identities. Integer overflow is equally important: changing operation order can change whether an intermediate overflows even when the mathematical final value fits.
+```text
+Sort: orders.id ASC NULLS LAST
+  Projection: orders.id, orders.qty + Int64(6) AS answer
+    TableScan: orders projection=[id, qty]
+```
 
-A constant evaluation such as division by zero or an invalid cast must use the engine's configured semantics. Some engines or modes raise an error; others return NULL. Moving an error out of a conditional branch can introduce an error on rows where that branch would never execute.
+Read up from the scan. Both columns travel into the projection, which computes an output for each row. Orders 1 and 4 each get 11 cents. They remain separate orders. Order 3 gets the fixed six cents. Order 2 gets NULL because the addition still needs a quantity.
 
-<Aside type="caution" title="An unreachable branch is not permission to evaluate everything">
-For a CASE expression with a constant false condition and a potentially failing expression in its THEN branch, eager evaluation of that branch during planning may change behavior. Some systems also document planning-time evaluation exceptions. Use the engine's actual conditional and error rules, not an assumption that all SQL engines behave identically.
-</Aside>
+Compare **Fallback** at the same stage.
 
-### Volatility and scope
+```text
+Sort: orders.id ASC NULLS LAST
+  Projection: orders.id, Int64(0) AS answer
+    TableScan: orders projection=[id]
+```
 
-An immutable function is a candidate for folding with constant inputs, but it still needs appropriate error handling. A statement-stable function may be evaluated once per statement when the engine provides the proper execution context; it is not necessarily a constant across executions of a cached plan. A volatile function must retain the appropriate evaluation behavior. A parameter is not known until it has been bound, and a session-dependent conversion may require the timezone or collation used by the query.
-
-### Propagation and empty inputs
-
-For a filter `a = 5 AND b = a + 3`, propagation may establish `a = 5` on rows satisfying the conjunct, then folding reduces `b = 5 + 3` to `b = 8`. That conclusion does not automatically hold across an OR, an outer join's null-extended side or a different query scope.
-
-A folded literal projection still produces one value for each input row, including zero values if the input is empty. Folding is not permission to change row count. Similarly, duplicate input rows remain duplicate output rows unless a separate relational operator removes them.
+The remaining scan has a job even though the fee is constant. It supplies the IDs and determines how many copies of zero to return. Replacing the entire query with a single row would lose orders. Removing an unused input column is a separate optimization called [projection pruning](../../logical-optimization/projection-pruning/).
 
 ## In real engines
 
-### Apache Spark 3.5.8
+The same SQL produced the following expressions. The table describes the displayed projections, omitting aliases and internal column identifiers.
 
-Catalyst's [ConstantFolding and BooleanSimplification rules](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/expressions.scala) operate on logical plan expressions. ConstantFolding skips existing literals, evaluates foldable expressions using an empty row and creates a literal with the original expression data type. When a non-foldable conditional expression contains a branch that fails during folding, the rule can mark that expression and leave it unevaluated instead of repeatedly attempting the failure.
+| Input after parsing | DataFusion 56.0.0 | PostgreSQL 16.2 | Spark 4.3.0 |
+| --- | --- | --- | --- |
+| Quantity plus constant product | Add six | Add six | Add six |
+| Multiply by the difference of three and two | Quantity | Multiply by one | Quantity |
+| Multiply by the difference of three and three | Multiply by zero | Multiply by zero | Multiply by zero |
+| Supply a default first, then multiply by zero | Zero | Multiply the coalesced value by zero | Zero |
 
-BooleanSimplification separately matches Boolean operators. In particular, its rewrite of a complementary pair such as p OR NOT p preserves a NULL result by constructing a conditional. ConstantPropagation in the same file substitutes known values from eligible conjuncts. These are separate rules rather than one generic evaluation function. The exact optimized plan depends on the surrounding rules and session settings.
+PostgreSQL's verbose output for **Identity** shows exactly where folding stopped in the displayed plan (abridged).
 
-### Apache DataFusion
+```text
+  Output: id, ((qty * 1))
+```
 
-In [ExprSimplifier at commit b494e97](https://apache.googlesource.com/datafusion/+/b494e975e0fb4ba2c004a95dced4f9291db89d71/datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs), simplification alternates constant evaluation, algebraic rewriting and known-value guarantee rewriting with a maximum cycle count. The constant evaluator excludes column references, aggregates and subqueries from ordinary scalar constant evaluation and checks scalar function volatility. A type-coercion operation is available separately. Tests in that source demonstrate Boolean rewrites guarded by operand type and nullability.
+The subtraction vanished. That line alone cannot tell us how many machine instructions ran. DuckDB 2.0.1 returned the same values on these integer cases. Its projection display uses the name `answer`, so the alias alone gives no evidence about the multiplication.
 
-DataFusion's [optimizer documentation](https://datafusion.apache.org/library-user-guide/query-optimizer.html) demonstrates `EXPLAIN VERBOSE` on a cast of a constant addition: coercion first aligns operand types and then simplify_expressions replaces the typed computation with a string literal. Try the worked SQL example with EXPLAIN in your engine and inspect the optimized logical plan. Do not require an identical textual plan across engines; assert the output rows and alias as well.
+### How a planner runs an expression
+
+DataFusion's `ConstEvaluator` marks ancestors of a column reference as unsuitable for constant evaluation. That still leaves the column's independent siblings available. Its volatility check allows immutable and stable functions and excludes volatile ones. An immutable function promises the same result for the same inputs. A stable function makes a narrower promise within a query.
+
+`evaluate_to_scalar` builds a physical expression and calls `evaluate` on `DUMMY_BATCH`. This batch contains a single row with a NULL of Arrow's Null type. It gives a kernel a row count without reading any orders. A scalar result can be used directly. For an ordinary array result the evaluator checks for exactly one element and extracts it.
+
+DuckDB's `ConstantFoldingRule::Apply` also calls into execution. It asks `ExpressionExecutor::TryEvaluateScalar` for a value. If that attempt fails, this rule returns without a replacement. Spark's `ConstantFolding` evaluates foldable expressions against `EmptyRow`. Its `tryFold` catches nonfatal failures inside conditional branches and marks the expression to avoid retrying the failed fold.
+
+### Two ways to fail in the unused arm
+
+Replace the division with a literal cast.
+
+```sql
+SELECT CASE WHEN id > 0 THEN qty ELSE CAST('bad' AS BIGINT) END FROM orders
+```
+
+| Engine | Unused division | Unused cast |
+| --- | --- | --- |
+| DataFusion 56.0.0 | Four rows, division retained | Optimization failed |
+| PostgreSQL 16.2 | Plain `EXPLAIN` failed | Plain `EXPLAIN` failed |
+| DuckDB 2.0.1 | Four rows | Four rows |
+| Spark 4.3.0 | Four rows | Four rows |
+
+Compare the division column cautiously. Spark's optimized plan converts the operands to double precision. DuckDB returned floating-point values too. Successful execution there cannot establish how an engine handles an invalid integer division. The cast probe avoids this difference.
+
+DataFusion produced a logical projection for the cast. Asking for the optimized plan then returned this diagnostic.
+
+```text
+Optimization failed: Optimizer rule 'simplify_expressions' failed
+caused by
+Failed to cast field 'lit' from Utf8 to Int64
+caused by
+Arrow error: Cast error: Cannot cast string 'bad' to value of Int64 type
+```
+
+The distinction is explicit in `ConstEvaluator`. It propagates a failed evaluation of a cast with a literal input. For the division it can retain the expression for later evaluation. PostgreSQL documents early evaluation of constant expressions inside `CASE`. Its two failures under plain `EXPLAIN` establish that neither required fetching a row. They do not establish that both failed in the same phase.
 
 ## Costs and trade-offs
 
-Let E be the number of expression nodes, N the row count, and K a bound on simplification passes. A traversal is O(E) ignoring evaluation cost; K passes cost O(KE) if tree size remains bounded by E. Constant evaluation itself can be expensive for functions that construct large values. Traversal stack space is O(tree depth) and rebuilt trees can allocate up to O(E) nodes per pass, depending on sharing and ownership.
+Folding transfers work to planning. Building a physical expression and a temporary result costs something even when a later filter rejects every row. A reusable literal can repay that cost over many batches. Counting rows alone would overstate the savings if the original kernel already handled scalar inputs once per batch.
 
-Removing operators can reduce runtime kernel calls, allocations for intermediate arrays, null-mask work, interpreter dispatch and generated code size. In the example, an unfused vector implementation could otherwise materialize intermediate arrays for addition and multiplication, while a scalar-literal-aware kernel might already avoid materializing constant columns. A smaller tree can also reveal a literal comparison suitable for predicate pushdown or pruning; whether this happens depends on later rules and storage capabilities.
+The bigger opportunity here is the scan. When the last reference to a wide column disappears, a reader capable of skipping columns can avoid retrieving it. These tables were already in memory. The plan establishes which columns were requested. It gives no measurement of disk traffic or elapsed time.
 
-For short queries, planning cost can dominate. For large scans, avoiding even one per-row operator may matter. A rule that folds a huge constant string or array may increase plan memory, serialization and planning latency. Distributed engines can send simpler plans to workers, but folding a large literal can instead increase network payload. Bound constant size and rewrite cycles; avoid replacing expensive row-independent work by an unbounded planning-time computation.
+## In Rust
 
-## In Rust: a small executable model
+Run both programs from `lab/`. The Python script reads the SQL from the Rust recording and uses DuckDB, psycopg with pgserver, and PySpark.
 
-This standalone example supports only strict nullable i64 addition and multiplication, with checked arithmetic. It rejects overflow during evaluation and leaves overflowing constant subtrees unchanged. There are no casts, volatile functions or conditionals in this subset. The simplifier is bottom-up, so each parent sees its already-rewritten children. The assertions check exact output and tree shape, including a NULL zero-product and overflow.
-
-```rust title="constant_fold.rs"
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Op { Add, Mul }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Expr {
-    Lit(Option<i64>),
-    X,
-    Bin(Op, Box<Expr>, Box<Expr>),
-}
-
-fn bin(op: Op, a: Expr, b: Expr) -> Expr {
-    Expr::Bin(op, Box::new(a), Box::new(b))
-}
-
-fn eval(e: &Expr, x: Option<i64>) -> Result<Option<i64>, &'static str> {
-    match e {
-        Expr::Lit(v) => Ok(*v),
-        Expr::X => Ok(x),
-        Expr::Bin(op, a, b) => {
-            let a = eval(a, x)?;
-            let b = eval(b, x)?;
-            match (a, b) {
-                (Some(a), Some(b)) => {
-                    let result = match op {
-                        Op::Add => a.checked_add(b),
-                        Op::Mul => a.checked_mul(b),
-                    };
-                    result.map(Some).ok_or("overflow")
-                }
-                _ => Ok(None),
-            }
-        }
-    }
-}
-
-fn simplify(e: Expr) -> Expr {
-    let Expr::Bin(op, a, b) = e else { return e };
-    let a = simplify(*a);
-    let b = simplify(*b);
-    if matches!(&a, Expr::Lit(_)) && matches!(&b, Expr::Lit(_)) {
-        let candidate = bin(op, a.clone(), b.clone());
-        if let Ok(value) = eval(&candidate, None) {
-            return Expr::Lit(value);
-        }
-    }
-    match (op, &b) {
-        (Op::Add, Expr::Lit(Some(0))) |
-        (Op::Mul, Expr::Lit(Some(1))) => a,
-        _ => bin(op, a, b),
-    }
-}
-
-fn main() {
-    use Expr::{Lit, X};
-    use Op::{Add, Mul};
-    let n = |v| Lit(Some(v));
-    let original = bin(Mul,
-        bin(Add, X, bin(Mul, n(2), n(3))),
-        bin(Add, n(1), n(0)));
-    let folded = simplify(original.clone());
-    assert_eq!(folded, bin(Add, X, n(6)));
-    for (input, expected) in [(Some(4), Some(10)),
-                              (None, None),
-                              (Some(-2), Some(4))] {
-        assert_eq!(eval(&original, input), Ok(expected));
-        assert_eq!(eval(&folded, input), Ok(expected));
-    }
-    let zero = simplify(bin(Mul, X, n(0)));
-    assert_eq!(zero, bin(Mul, X, n(0)));
-    assert_eq!(eval(&zero, None), Ok(None));
-    assert_eq!(eval(&zero, Some(4)), Ok(Some(0)));
-    assert_eq!(simplify(bin(Add, n(6), Lit(None))), Lit(None));
-    let overflow = bin(Add, n(i64::MAX), n(1));
-    assert_eq!(simplify(overflow.clone()), overflow);
-    assert_eq!(eval(&overflow, None), Err("overflow"));
-    assert_eq!(simplify(folded.clone()), folded);
-}
+```bash
+cargo run -p m06-expressions --example constants
+python3 crates/m06-expressions/python/constants.py
 ```
 
-Run with `rustc constant_fold.rs && ./constant_fold`. Expected result: successful exit, no output; the assertions fail if a rewrite changes one of these cases. This is a reproducible correctness example, not a performance benchmark. The laboratory uses only small integers and does not model overflow; the Rust example explicitly does.
+The failing query has its own path through the program.
+
+```rust
+    let df = ctx.sql(probe).await?;
+    println!("{}", df.logical_plan().display_indent());
+    match df.into_optimized_plan() {
+        Ok(plan) => println!("{}", plan.display_indent()),
+        Err(err) => println!("Optimization failed: {err}"),
+    }
+```
+
+There is no collection call in that path. For the successful cases, `common::record` prints the plans and collects the rows. The program gets the NULL count from the second output array. That independent observation catches a mistake that comparing only the known numeric values would miss.
 
 ## Check yourself
 
 <details>
-  <summary>1. Why does the optimizer need type coercion before folding?</summary>
-  The operator's type determines its value, error behavior and result representation. Integer, decimal and floating-point arithmetic are not interchangeable.
-</details>
-<details>
-  <summary>2. What happens if x is NULL in x times zero?</summary>
-  The result is NULL in strict integer arithmetic. Replacing the expression with literal zero is incorrect unless additional conditions are proven.
-</details>
-<details>
-  <summary>3. Why can two simplifier passes be better than one?</summary>
-  One rewrite may expose literals or a new identity to a different rule. For example, folding 1 + 0 exposes multiplication by one.
-</details>
-<details>
-  <summary>4. Can a folded literal projection remove all input rows?</summary>
-  No. A projection produces a value per input row; a filter or another relational operator controls cardinality. An empty input still yields no projection rows.
-</details>
-<details>
-  <summary>5. Why not evaluate every scalar function with literal arguments during planning?</summary>
-  Volatility, statement scope, configuration, failure behavior and resource limits may prohibit or constrain early evaluation.
+<summary>Why does the quantity reference allow the product in Subtree to fold?</summary>
+
+Only the addition depends on both children. The product's descendants are typed literals. Its value is independent of the current quantity.
+
 </details>
 
-**Takeaway:** fold values you can prove, simplify identities whose preconditions hold, and preserve the bound expression's observable behavior. Fewer expression nodes are useful only when the rewritten expression still means the same thing.
+<details>
+<summary>Which order distinguishes Zero from Fallback?</summary>
+
+Order 2 has a missing quantity. Zero preserves its NULL. Fallback supplies a known quantity and returns zero. Order 3 already had a known zero.
+
+</details>
+
+<details>
+<summary>Does PostgreSQL's multiplication by one mean constant folding failed?</summary>
+
+The subtraction became one. Removing the remaining multiplication requires a separate identity rewrite.
+
+</details>
+
+<details>
+<summary>How can the invalid cast fail before any batch of orders exists?</summary>
+
+The engine can evaluate a column-free expression against a temporary input. DataFusion propagates the literal cast error while constructing the optimized plan.
+
+</details>
+
+<details>
+<summary>Why does Fallback still need the scan?</summary>
+
+Each order contributes an ID and an output row. Knowing the fee supplies neither the IDs nor their multiplicities.
+
+</details>
 
 ## Further reading
 
-- [Spark 3.5.8 Catalyst expression optimizer source](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/expressions.scala).
-- [DataFusion ExprSimplifier, pinned source and tests](https://apache.googlesource.com/datafusion/+/b494e975e0fb4ba2c004a95dced4f9291db89d71/datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs).
-- [DataFusion optimizer guide and EXPLAIN VERBOSE example](https://datafusion.apache.org/library-user-guide/query-optimizer.html).
+- [DataFusion 56.0.0, ConstEvaluator and its error handling](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs)
+- [DataFusion 56.0.0, function volatility](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr-common/src/signature.rs)
+- [PostgreSQL 16, expression evaluation rules](https://www.postgresql.org/docs/16/sql-expressions.html#SYNTAX-EXPRESS-EVAL)
+- [DuckDB 2.0.1, ConstantFoldingRule](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/rule/constant_folding.cpp)
+- [Spark 4.3.0, ConstantFolding and tryFold](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/expressions.scala)

@@ -1,5 +1,5 @@
 """Generate the DataFusion 56 replays, starting with Interpreting expression trees.
-Run from lab/: python3 crates/m12-logical-opt/python/generate_plans.py tree
+Run from lab/: python3 crates/m06-expressions/python/generate_plans.py tree
 """
 import json
 import re
