@@ -8,62 +8,336 @@ pagefind: true
 sidebar:
   order: 3
 ---
-
 import ArticleMeta from '@components/ArticleMeta.astro';
-import PredPushdownJoinLab from '@components/visuals/optimizer/PredPushdownJoinLab.astro';
+import JoinFiltersLab from '@components/visuals/optimizer/JoinFiltersLab.astro';
 
-<ArticleMeta module="12" slug="pushing-predicates-through-joins" minutes={13} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="pushing-predicates-through-joins" minutes={11} lab="m12-logical-opt/examples/join_filters.rs" />
 
-Predicate pushdown is the highest-leverage rule in any query optimizer, yet pushing predicates past **outer joins** is also one of the most notorious sources of subtle wrong-result bugs in SQL engines.
+A report asks which buyers have a missing sales fee. A left join followed by `WHERE fee IS NULL`
+finds two buyers. Someone adds the same test to the join condition, hoping to process fewer sales.
+They keep the original test as a precaution. Now the report finds four buyers.
 
-Before pushing a conjunct $P$ past a join $L \bowtie R$, the optimizer splits $P$ into three buckets based on referenced columns:
-- $P_L$: references only columns of $L$.
-- $P_R$: references only columns of $R$.
-- $P_{LR}$: references columns of both $L$ and $R$ (stays as a join filter).
+Adding a condition can increase the number of rows that pass a filter. To see why,
+follow what the join does when it loses its last match.
 
-## The exact pushdown truth table
+## The question
 
-1. **INNER JOIN (`L ⋈ R`)**:
-   - Both `WHERE` and `ON` predicates on $L$ push to $L$; both `WHERE` and `ON` predicates on $R$ push to $R$. Inner joins are completely symmetric.
-2. **LEFT OUTER JOIN (`L ⟕ R`)**:
-   - **`WHERE` predicate on $L$ (`P_L`)**: **SAFE** to push to $L$. Filtering out a left row before the join removes it from the output either way.
-   - **`ON` predicate on $R$ (`P_R`)**: **SAFE** to push to $R$. Removing non-matching right rows before the join still lets unmatched left rows appear with NULLs on the right.
-   - **`WHERE` predicate on $R$ (`P_R`)**: **UNSAFE** to push directly under `LEFT JOIN`! Suppose `l1` matched `r1` with `r1.status = 'CLOSED'`, and the query has `WHERE r.status = 'OPEN'`. If you wrongly pushed `r.status = 'OPEN'` to $R$ while keeping `LEFT JOIN`, `r1` disappears before the join, so `l1` now fails to match and **wrongly reappears as `(l1, NULL)`**! (Instead, if `P_R` is null-rejecting, the optimizer must first simplify `LEFT JOIN → INNER JOIN`, and *then* push `P_R` down!)
-   - **`ON` predicate on $L$ (`P_L`)**: **UNSAFE** to push to $L$! In `LEFT JOIN ... ON l.id = r.id AND l.tier = 'VIP'`, non-VIP left rows must *still* appear in the output with NULLs for $R$. Pushing `l.tier = 'VIP'` to $L$ would delete non-VIP rows completely!
-3. **FULL OUTER JOIN (`L ⟗ R`)**:
-   - Neither `ON` nor `WHERE` predicates can push directly without first simplifying the join type (if a `WHERE` predicate rejects NULLs on one or both sides).
+When can an optimizer move a condition from above a join to one of its inputs?
+Why does the answer depend on whether the condition came from `WHERE` or `ON`?
 
-<PredPushdownJoinLab />
+## Start with the pairs
 
-## Check your understanding
+A **predicate** is a condition. **Pushdown** means moving its evaluation closer to the source
+of the rows. In a tree printed with the result at the top, this moves a filter downward.
+In execution it can discard rows earlier.
+
+The lab uses four buyers. Buyers 1, 3 and 4 are active. Buyer 2 is inactive.
+The second table contains these five sales. The column `buyer` refers to the buyer's `id`.
+
+| Sale ID (sid) | buyer | fee |
+| ---: | ---: | ---: |
+| 10 | 1 | 7 |
+| 11 | 1 | 7 |
+| 12 | 2 | 2 |
+| 13 | 3 | NULL |
+| 14 | NULL | 9 |
+
+Start with an inner join.
+
+```sql
+SELECT id, sid, fee FROM buyers JOIN sales ON id = buyer WHERE fee > 5 ORDER BY id, sid
+```
+
+An inner join emits one row for each pair that satisfies its condition.
+Picture a particular pair, buyer 1 and sale 10. The join checks the IDs.
+The filter checks the fee. Both tests must be true. If either fails or gives unknown,
+the pair contributes nothing.
+
+The fee test gives the same answer for sale 10 whoever the buyer is.
+We can perform that test once on the sale before looking for a buyer.
+Every pair involving a discarded sale would have failed the original filter.
+Every pair involving a retained sale still has to pass the ID test.
+
+This argument works one pair at a time. That is important for duplicates.
+Sales 10 and 11 both qualify for buyer 1. If we projected away the sale ID,
+the matching fee would still have to appear twice. A rewrite that finds qualifying buyers
+and returns each just once answers a different question.
+
+Sale 14 is the useful control. Its fee passes, but its buyer ID is NULL.
+An equality comparison with that ID cannot be true. Moving the fee test
+leaves the join responsible for discarding the sale.
+
+## A left join has two decisions to make
+
+A left join first decides which pairs match. For each left row with no matches,
+it emits one row containing the left values and NULLs in every right column.
+Call that a **padded row**. The `ON` condition decides which pairs match.
+The `WHERE` condition decides which rows survive **after** padding.
+
+Consider a report that must list every buyer, showing only sales with a fee above 5.
+
+```sql
+SELECT id, sid, fee FROM buyers LEFT JOIN sales ON id = buyer AND fee > 5 ORDER BY id, sid
+```
+
+A sale with a small or missing fee cannot match any buyer under this condition.
+Removing it from the right input preserves the entire list of matches for every left row.
+It therefore preserves exactly which buyers need padding.
+Here is the DataFusion 56.0.0 result. Blanks represent NULL.
+
+```text
++----+-----+-----+
+| id | sid | fee |
++----+-----+-----+
+| 1  | 10  | 7   |
+| 1  | 11  | 7   |
+| 2  |     |     |
+| 3  |     |     |
+| 4  |     |     |
++----+-----+-----+
+```
+
+Buyer 2 has a sale, but its fee is too small. Buyer 3 has a sale with a missing fee.
+Buyer 4 has no sale. The report treats all three alike.
+
+Move the fee test to `WHERE`.
+
+```sql
+SELECT id, sid, fee FROM buyers LEFT JOIN sales ON id = buyer WHERE fee > 5 ORDER BY id, sid
+```
+
+Buyer 2 now matches sale 12. The fee test rejects the row. There is no second chance
+for buyer 2 to get a padded row. Buyer 3 matches sale 13 and fails the filter because
+the comparison is unknown. Buyer 4 gets a padded row and fails for the same reason.
+Only the two sales for buyer 1 remain.
+
+On the left side the safe direction reverses. A `WHERE active = 1` test removes every
+output for buyer 2, so we can discard that buyer before joining.
+Putting `active = 1` in `ON` prevents buyer 2 from matching. The left join must still
+emit the buyer with NULLs. Filtering buyers first would lose that row.
+
+Here is the direct movement rule for a single condition that reads only one side.
+Assume it always gives the same answer for the same values and cannot raise an error.
+The join type stays fixed, and the original condition is removed from its old position.
+
+| Join | WHERE on left | WHERE on right | ON on left | ON on right |
+| --- | --- | --- | --- | --- |
+| Inner | Yes | Yes | Yes | Yes |
+| Left | Yes | No in general | No in general | Yes |
+| Right | No in general | Yes | Yes | No in general |
+| Full | No in general | No in general | No in general | No in general |
+
+Swapping the inputs gives the right join row. A full join can pad either side.
+Discarding an input can lose a row owed to that side or create an unmatched row on the other.
+Special proofs can still enable a different rewrite.
+
+## Why keeping a copy can fail
+
+Return to the missing-fee report.
+
+```sql
+SELECT id, sid, fee FROM buyers LEFT JOIN sales ON id = buyer WHERE fee IS NULL ORDER BY id, sid
+```
+
+Here are the DataFusion rows.
+
+```text
++----+-----+-----+
+| id | sid | fee |
++----+-----+-----+
+| 3  | 13  |     |
+| 4  |     |     |
++----+-----+-----+
+```
+
+Look at `sid`. Sale 13 exists and has a NULL fee. The other row has no sale at all.
+The filter accepts both kinds of NULL. If the business question requires an actual sale,
+the report already needs a different condition or an inner join.
+
+Now try the proposed shortcut. Adding the right-side test to `ON` is equivalent here to
+prefiltering the sales. The final `WHERE` test is still present.
+
+```sql
+SELECT id, sid, fee FROM buyers LEFT JOIN sales ON id = buyer AND fee IS NULL WHERE fee IS NULL ORDER BY id, sid
+```
+
+```text
++----+-----+-----+
+| id | sid | fee |
++----+-----+-----+
+| 1  |     |     |
+| 2  |     |     |
+| 3  | 13  |     |
+| 4  |     |     |
++----+-----+-----+
+```
+
+Buyer 1 lost both matches. The join supplied a padded row in their place.
+Buyer 2 lost its only match and got the same treatment.
+The final test cannot tell that these new rows came from discarding sales.
+It accepts both. This is a counterexample to the rewrite, even with the extra check.
+
+## Worked example: follow the filter across the join
+
+<JoinFiltersLab />
+
+Choose **Inner** and step from **Analyzed** to **PushDownFilter only**.
+Here is the changed part of the DataFusion 56.0.0 plan (abridged).
+
+```text
+    Inner Join:  Filter: buyers.id = sales.buyer
+      TableScan: buyers
+      Filter: CAST(sales.fee AS Int64) > Int64(5)
+        TableScan: sales
+```
+
+Two lines contain the word `Filter`. The first is part of the join line and tests a pair.
+The second is a separate operation with only the sales scan beneath it.
+Indentation tells you which inputs are available.
+
+Compare **Left ON** with **Left WHERE** and follow buyer 2.
+Then compare **Right ON** with **Right WHERE**. In the latter case, the isolated rule
+leaves the filter above the left join. Switch to the full optimizer and inspect the join type
+before deciding whether the rule broke the table above.
+
+## In real engines
+
+**DataFusion 56.0.0** has separate checks for the two locations.
+In `push_down_filter.rs`, `ColumnChecker` identifies which side supplies the referenced columns.
+The functions `lr_is_preserved` and `on_lr_is_preserved` determine which sides can receive
+output filters and join conditions respectively.
+
+For **Right WHERE** the full plan contains these lines (abridged).
+
+```text
+    Inner Join: buyers.id = sales.buyer
+      TableScan: buyers projection=[id]
+      Filter: sales.fee > Int32(5)
+        TableScan: sales projection=[sid, buyer, fee]
+```
+
+The test `fee > 5` is **null-rejecting** on the right. When all right columns are NULL,
+the test cannot be true. No padded row can reach the result, so an inner join gives the same
+answer. Now the inner-join proof permits moving the filter. DataFusion has a separate
+`eliminate_outer_join` rule for this reasoning. The missing-fee test fails that proof.
+
+**Spark 4.3.0** has the same split in `PushPredicateThroughJoin`.
+The optimized section of `explain("extended")` for **Missing fee** shows where the test stays
+(abridged).
+
+```text
+   +- Filter isnull(fee#4)
+      +- Join LeftOuter, (id#0 = buyer#3)
+         :- Project [id#0]
+         :  +- LogicalRDD [id#0, active#1], false
+         +- Filter isnotnull(buyer#3)
+            +- LogicalRDD [sid#2, buyer#3, fee#4], false
+```
+
+Spark did find a safe right-side filter. A missing buyer ID can never satisfy the equality,
+so deleting that sale cannot change any buyer's matches. The missing **fee** test stays above.
+Checking only whether a filter moved would miss which one it was.
+
+**DuckDB 2.0.1** shows another consequence. Both fee comparisons reached the sales scan.
+The optimized logical plan for **Right ON** kept a left join. For **Right WHERE** the join
+became inner and the buyers scan gained `id <= 3`. No known buyer key in sales exceeds 3.
+That bound is safe for the inner join. Applying it to the left join would lose buyer 4.
+DuckDB's `pushdown_left_join.cpp` tests the effect of replacing right-side references
+with NULL when considering conversion to an inner join.
+
+**PostgreSQL 16.2** makes the distinction visible in its execution counters.
+For **Left ON**, `EXPLAIN ANALYZE` shows the following (abridged).
+
+```text
+  ->  Merge Left Join (actual rows=5 loops=1)
+        Merge Cond: (buyers.id = sales.buyer)
+        Join Filter: (buyers.active = 1)
+        Rows Removed by Join Filter: 1
+```
+
+The rejected pair was buyer 2 and sale 12. Buyer 2 still appears.
+For **Left WHERE** the buyers scan itself removed one row and the join produced four rows.
+
+## Costs and trade-offs
+
+For **Inner**, PostgreSQL's sales scan discarded two rows and passed three to the sort.
+The join produced two rows. The difference is sale 14.
+An input filter can save sorting or hashing rows that could never contribute.
+It can still spend time testing sales that would never have found a buyer.
+
+The number of evaluations matters for correctness too. A fresh random draw per joined pair
+can give buyer 1 different decisions for sales 10 and 11. A single draw on the buyer before
+the join would keep both or neither. Spark's rule excludes non-deterministic conditions
+from its ordinary split into input filters.
+
+Finally, consider **Either side**. With `active = 1 OR fee = 2`, buyer 2 needs the second
+alternative and buyer 1 needs the first. Filtering either input by its own alternative would
+lose valid pairs. DataFusion's full plan keeps the disjunction together on the inner join.
+For an `AND`, every passing pair must satisfy both parts, so the optimizer can consider them separately.
+
+## In Rust
+
+The lab uses the [single-rule setup](../rule-based-rewriting/) with the filter rule.
+
+```rust title="join_filters.rs (excerpt)"
+    let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+    let config = OptimizerContext::new().with_max_passes(1);
+```
+
+Each query orders by buyer and sale ID so that the program can compare result rows directly.
+It checks the schema after the isolated pass and runs both versions through the session.
+The **Copied test** case is a deliberately different SQL query. The program checks the
+optimizer against that query's own result, leaving the difference between queries visible.
+
+Run from `lab/`. The recordings use the [DataFusion 56 build](../what-an-optimizer-is-for/#in-rust).
+The Python program reads the same eight queries from the Rust recording.
+
+```sh
+cargo run -p m12-logical-opt --example join_filters
+python3 crates/m12-logical-opt/python/join_filters.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why is pushing a `WHERE` filter on the right table directly below a `LEFT OUTER JOIN` a wrong-result bug?</summary>
-If you filter out a right-side row before a `LEFT JOIN`, a left row that originally matched that right row (and would have been discarded by `WHERE`) instead becomes unmatched and wrongly reappears with `NULL`s on the right side.
+<summary>Why does the sales scan pass three rows for the inner join while the join emits two?</summary>
+
+Sale 14 has a fee of 9 but a NULL buyer ID. It passes the fee test and cannot match the equality.
 </details>
 
 <details>
-<summary>2. Why IS it safe to push a right-table predicate written in the `ON` clause of a `LEFT OUTER JOIN`?</summary>
-Because the `ON` clause only decides which right rows are eligible to match a left row; unmatched left rows are supposed to be emitted with `NULL`s either way, so filtering ineligible right rows early preserves exact semantics.
+<summary>Can an inactive buyer be deleted when active = 1 appears in the ON clause of a left join?</summary>
+
+No. The condition rules out matches. The buyer still gets a padded row.
 </details>
 
 <details>
-<summary>3. Why can't a left-table predicate in the `ON` clause of a `LEFT OUTER JOIN` be pushed to the left table scan?</summary>
-Because left rows that fail the `ON` condition are still preserved by `LEFT OUTER JOIN` (padded with `NULL`s for the right side). Pushing that predicate to the left scan would drop those rows entirely.
+<summary>Why does copying the missing-fee test into ON create a row for buyer 1?</summary>
+
+Both real sales have known fees. Removing both matches makes the join supply a NULL fee,
+which passes the original filter.
 </details>
 
 <details>
-<summary>4. How does the optimizer eventually push a null-rejecting `WHERE r.amount > 100` past a `LEFT OUTER JOIN`?</summary>
-In two steps: first, outer-join simplification proves `r.amount > 100` rejects NULL-padded rows and converts `LEFT OUTER JOIN` into `INNER JOIN`; second, standard inner-join pushdown safely pushes `r.amount > 100` down to the right scan.
+<summary>How can Spark filter out NULL buyer IDs but keep NULL fees on the right?</summary>
+
+A NULL buyer ID prevents the equality from matching. A NULL fee says nothing about the equality.
+Sale 13 has a matching buyer and a NULL fee.
 </details>
 
 <details>
-<summary>5. What happens to a predicate like `l.price + r.tax > 100` that references both sides of a join?</summary>
-It cannot push below either individual scan because it needs columns from both sides; it remains attached to the join (or as a post-join filter) until both inputs meet.
+<summary>Why can the full optimizer push the fee comparison that the isolated rule leaves alone?</summary>
+
+The comparison rejects every padded row. Replacing the left join with an inner join first
+makes direct pushdown safe.
 </details>
 
 ## Further reading
 
-- César Galindo-Legaria and Arnon Rosenthal, *Outerjoin Simplification and Reordering for Query Optimization* (ACM TODS, 1997).
-- Apache DataFusion, `PushDownFilter` rule (`datafusion-optimizer/src/push_down_filter.rs`).
-- PostgreSQL Planner, `distribute_qual_to_rels` (`src/backend/optimizer/plan/initsplan.c`).
+- PostgreSQL on [joined tables and WHERE](https://www.postgresql.org/docs/16/queries-table-expressions.html)
+  and [join filters in EXPLAIN](https://www.postgresql.org/docs/16/using-explain.html).
+- DataFusion 56.0.0 [PushDownFilter](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/push_down_filter.rs),
+  [join types](https://github.com/apache/datafusion/blob/56.0.0/datafusion/common/src/join_type.rs)
+  and [outer join elimination](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/eliminate_outer_join.rs).
+- Spark 4.3.0 [PushPredicateThroughJoin](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/Optimizer.scala).
+- DuckDB 2.0.1 [left join pushdown](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/pushdown/pushdown_left_join.cpp).

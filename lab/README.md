@@ -14,8 +14,8 @@ cargo run --release -p m01-relational --example nulls        # run any example b
 cargo test --locked --workspace --lib --tests                 # law and SQL regression tests
 ```
 
-`rust-toolchain.toml` pins the compiler, and rustup installs it on first use. The workspace pins one
-version of DataFusion (55.2) for every crate, so plans and outputs match the articles.
+`rust-toolchain.toml` pins the compiler, and rustup installs it on first use. The workspace default is
+DataFusion 55.2. Module 12 selects DataFusion 56 in its own manifest. Use `--locked` to run the recorded version.
 
 ## Layout
 
@@ -28,7 +28,7 @@ version of DataFusion (55.2) for every crate, so plans and outputs match the art
 | `m03-representation` | Module 03: row and column layouts of the same table, Arrow buffers and IPC, nested types, dictionary and run-end encoding, string views, selection vectors, lightweight encodings (`src/encodings.rs`), codecs, Parquet internals, and a pyarrow reader in `python/` |
 | `m04-frontend` | Module 04: parsing, binding, coercion, the catalog, logical plans, subqueries and DataFrames compared across engines; `examples/mini_frontend.rs`, a complete SQL-to-logical-plan front end with tests; Substrait and EXPLAIN scripts in `python/` |
 | `m05-execution` | Module 05: physical plans, iterator and vectorized execution, pipelines, parallelism and materialization, measured with DataFusion 56 (newer than the rest of the lab) and small engines written from scratch; scripts for PostgreSQL, DuckDB and Spark in `python/` |
-| `m12-logical-opt` | Module 12: logical optimization, recorded plans and cross-engine comparisons |
+| `m12-logical-opt` | Module 12: logical optimization, DataFusion 56 plans and cross-engine comparisons |
 
 Each article's code is an example in its module crate's `examples/` folder. Shared code lives in the crate's
 `src/`. Benchmarks use Criterion and live in `benches/`.
@@ -100,6 +100,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | The iterator (Volcano) model | `cargo run -p m05-execution --example volcano` and `cargo test -p m05-execution --example volcano`, then `python3 crates/m05-execution/python/volcano_postgres.py /tmp/volcano` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
+| Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |
 
 The Module 02 examples measure the hardware, so run them one at a time on an otherwise idle machine; `storage` writes a 1 GiB file under `data/`. Timings depend on your machine. The articles say what hardware produced theirs; compare shapes and
 ratios, not absolute numbers.

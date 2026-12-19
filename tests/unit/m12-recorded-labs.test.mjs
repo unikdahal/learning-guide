@@ -82,3 +82,29 @@ test('EliminateLimit distinguishes a missing bound, a zero and a computed expres
   assert.match(computed.after, /Int64\(2\) - Int64\(2\)/);
   assert.equal(computed.full, none.after);
 });
+
+import { cases as joins } from '../../src/components/visuals/optimizer/join-filters-data.mjs';
+
+test('PushDownFilter respects which side creates unmatched rows', () => {
+  assert.equal(joins.length, 8);
+  for (const c of joins) {
+    for (const key of ['before', 'after', 'full']) assert.match(c[key], /Join:/);
+    assert.match(c.result, /row\(s\)/);
+    assert.ok(c.name && c.sql);
+  }
+  const [inner, leftWhere, leftOn, rightOn, rightWhere, missing, copied, either] = joins;
+  assert.match(inner.before, /Filter: CAST\(sales.fee.*\n +Inner Join:/);
+  assert.match(inner.after, /Inner Join:.*\n +TableScan: buyers\n +Filter: CAST\(sales.fee.*\n +TableScan: sales/);
+  assert.match(leftWhere.after, /Left Join:.*\n +Filter: CAST\(buyers.active/);
+  assert.equal(leftOn.before, leftOn.after);
+  assert.match(rightOn.after, /Left Join:.*\n +TableScan: buyers\n +Filter: CAST\(sales.fee/);
+  assert.equal(rightWhere.before, rightWhere.after);
+  assert.match(rightWhere.full, /Inner Join:[\s\S]*Filter: sales.fee >/);
+  assert.equal(rightWhere.result, inner.result);
+  assert.match(missing.full, /Filter: sales.fee IS NULL[\s\S]*Left Join:/);
+  assert.match(missing.result, /^2 row[\s\S]*\| 3  \| 13 [\s\S]*\| 4  \|/);
+  assert.match(copied.result, /^4 row/);
+  assert.equal(copied.after.match(/Filter: sales.fee IS NULL/g).length, 2);
+  assert.match(either.full, /Inner Join:.*active.* OR .*fee/);
+  assert.match(either.result, /^4 row/);
+});
