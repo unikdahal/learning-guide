@@ -1,6 +1,6 @@
 ---
 title: "Reading EXPLAIN output"
-description: "EXPLAIN and EXPLAIN ANALYZE in DuckDB, DataFusion, Spark and Trino, and what each tells you."
+description: "EXPLAIN and EXPLAIN ANALYZE in DuckDB, DataFusion, PostgreSQL, Spark and Trino: what each number means and how to read a plan."
 level: B
 status: published
 module: "04"
@@ -9,128 +9,318 @@ sidebar:
   order: 13
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ExplainTreeSvgLab from '@components/visuals/frontend/ExplainTreeSvgLab.astro';
-import ExplainReaderLab from '@components/visuals/frontend/ExplainReaderLab.astro';
+import ExplainLab from '@components/visuals/frontend/ExplainLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="04" slug="reading-explain-output" minutes={12} lab="m04-frontend/src/lib.rs" />
+<ArticleMeta module="04" slug="reading-explain-output" minutes={18} lab="m04-frontend/python/explain_compare.py" />
 
-When a query takes 45 seconds instead of 400 milliseconds, guessing at SQL rewrites wastes hours. Every serious query engine exposes its internal plan through **`EXPLAIN`** (what the optimizer *plans* to run) and **`EXPLAIN ANALYZE`** (what the engine *actually* ran, annotated with real row counts, timings, memory, and I/O).
-
-Learning to read `EXPLAIN` output fluently is the single highest-leverage debugging skill in query engineering.
+Everything in this module so far happens out of sight: the parser builds a tree, the binder resolves names, the
+optimizer rewrites the plan, and the engine runs something you never wrote. `EXPLAIN` is the one window onto all of
+it. It prints the plan the engine chose, and with `ANALYZE` it also runs the query and reports what each operator
+actually did. Every engine has it, and every engine prints something different. This article runs one query through
+four engines and reads their output line by line, until the differences stop mattering and the common shape is
+visible.
 
 ## The question
 
-How do you read `EXPLAIN` and `EXPLAIN ANALYZE` across DuckDB, DataFusion, Spark, and Trino—and which 4 numbers immediately expose almost every performance bug?
+What do `EXPLAIN` and `EXPLAIN ANALYZE` show, how do you read the output of DuckDB, DataFusion, PostgreSQL and Spark,
+and which numbers can you trust?
 
-## `EXPLAIN` vs. `EXPLAIN ANALYZE`
+## Two commands: the plan, and what happened
 
-- **`EXPLAIN`**: runs parser → binder → optimizer → physical planner, then prints the tree **without executing the query**. Shows logical vs. physical operators, join algorithms, pushdowns, and *estimated* row counts.
-- **`EXPLAIN ANALYZE`**: actually executes the query (careful with `INSERT`/`DELETE`!) and instruments every physical operator with **actual rows emitted, elapsed wall/CPU time, bytes spilled, and files/row-groups pruned**.
+`EXPLAIN query` runs the front end and the optimizer, then stops. It prints the chosen plan without reading any data,
+so it is cheap and safe, even for an `UPDATE`. Whatever numbers it shows are **estimates**: the optimizer's guesses
+about row counts and costs, which it used to choose the plan.
 
-## How the 4 major engines format `EXPLAIN`
+`EXPLAIN ANALYZE query` runs the query for real, counting rows and measuring time in every operator, then prints the
+plan with those **actuals** attached. The results are thrown away, but everything else happens: the data is read, and
+an `INSERT` or `DELETE` really changes the table.
 
-| Engine | Command for full breakdown | Key things to check first |
-| --- | --- | --- |
-| **DuckDB** | `EXPLAIN ANALYZE SELECT ...` | Top-down box tree; compare `EC` (estimated cardinality) vs actual row count and per-operator `Timing`. |
-| **DataFusion** | `EXPLAIN ANALYZE VERBOSE SELECT ...` | Shows `logical_plan` → `optimized_logical_plan` → `physical_plan`; metrics show `output_rows`, `elapsed_compute`, `row_groups_pruned`. |
-| **Apache Spark** | `df.explain("formatted")` / Spark UI SQL tab | Shows `AdaptiveSparkPlan` (`BroadcastHashJoin` vs `SortMergeJoin`), `Exchange` shuffles, and `WholeStageCodegen` blocks. |
-| **Trino** | `EXPLAIN (TYPE DISTRIBUTED)` / `EXPLAIN ANALYZE` | Shows `Fragment` stages, `RemoteExchange` (`REPARTITION` vs `REPLICATE`), and per-stage CPU/skew histograms. |
-
-## The 4-point diagnostic checklist
-
-Whenever you open an `EXPLAIN ANALYZE` plan, read **bottom-up from the leaves (scans)** and check these four signals:
-
-1. **Estimated vs. Actual cardinality (`est` vs `act`)**: an order-of-magnitude gap (e.g., `est=500`, `act=520,000`) almost always means stale statistics or correlated predicates—causing the optimizer to put the huge table on the hash-join build side or pick a Broadcast join that OOMs.
-2. **Predicate & projection pushdown at the scan**: is `Filter` pushed *inside* `ParquetExec` (with `row_groups_pruned > 0`), or sitting above the scan because a `CAST()` or UDF blocked pruning?
-3. **Join algorithm & build side**: is the smaller side on the hash build side? Did an inequality or missing join condition accidentally fall back to a `NestedLoopJoin` / `CrossJoin`?
-4. **Exchange shuffles & skew**: how many `Exchange` / `RepartitionExec` boundaries exist, and is `max_task_time >> median_task_time` (indicating hot-key skew)?
-
-## Interactive lab: `EXPLAIN ANALYZE` bottleneck diagnostic lab
-
-Inspect three classic production query profiles—a 1,000× cardinality misestimate, a `CAST()` blocking Parquet row-group pruning, and a skewed hash exchange—to practice spotting root causes in seconds.
-
-<ExplainReaderLab />
-
-<Aside type="tip" title="Read EXPLAIN trees bottom-up, left-to-right">
-Data flows from the leaf `TableScan` / `ParquetExec` nodes upward to the root `Limit` / `Projection`. A slow operator at the top of the tree is often innocent—the true culprit is frequently a leaf scan that failed to prune 99% of files or a join below it that multiplied row count by 100×.
+<Aside type="caution" title="ANALYZE executes the statement">
+In PostgreSQL, `EXPLAIN ANALYZE DELETE FROM orders` deletes the rows. To inspect a write without keeping its
+effects, run it inside `BEGIN; ... ROLLBACK;`.
 </Aside>
 
-## Interactive visual lab: `EXPLAIN ANALYZE` bottleneck profiler
+The plan itself is a tree of physical operators, the [logical plan](../logical-plan-operators/) after the optimizer
+has chosen algorithms for it. All four engines print it with the root at the top and children indented or drawn
+below. Data flows *upward*: scans at the leaves produce rows, each operator consumes its children's output, and the
+root produces the result. So a plan is read from the bottom up, the opposite of the order it is printed.
 
-<ExplainTreeSvgLab />
+## Worked example: one query, four engines
 
-## Worked example: spotting a 10x bug in 15 seconds
+The lab program writes two Parquet files, 10,000 customers spread evenly over 5 regions and 1,000,000 orders with
+amounts from 1 to 100, loads the same data into PostgreSQL, and runs one query everywhere:
 
-Compare these two `EXPLAIN ANALYZE` snippets from a DataFusion / DuckDB-style physical plan:
-
-```text
--- BEFORE (8.1 seconds — slow!)
-HashJoinExec: mode=Partitioned, join_type=Inner,
-  metrics=[output_rows=420_000, elapsed_compute=6.82s, spilled_bytes=9.4 GB]
-  ParquetExec: table=orders,   est_rows=10_000, actual_rows=48_000_000  <-- BUILD SIDE!!
-  ParquetExec: table=customer, est_rows=50_000, actual_rows=50_000      <-- PROBE SIDE
-
--- AFTER refreshing stats (0.24 seconds — 34x faster!)
-HashJoinExec: mode=CollectLeft, join_type=Inner,
-  metrics=[output_rows=420_000, elapsed_compute=0.09s, spilled_bytes=0 B]
-  ParquetExec: table=customer, est_rows=50_000, actual_rows=50_000      <-- BUILD SIDE (tiny!)
-  ParquetExec: table=orders,   est_rows=48_000_000, actual_rows=48_000_000
+```sql
+SELECT c.region, count(*) AS n, sum(o.amount) AS total
+FROM orders o JOIN customers c ON o.customer_id = c.id
+WHERE o.amount > 50
+GROUP BY c.region ORDER BY total DESC LIMIT 3
 ```
 
-Two numbers immediately jump off the page: (1) **`est_rows=10,000` vs `actual_rows=48,000,000`** (a 4,800x cardinality misestimate), and (2) **`spilled_bytes=9.4 GB`** because the optimizer mistakenly built the hash table on the 48M-row fact table! Refreshing statistics (or enabling AQE) flips the build side to the 50K-row dimension table, eliminates all 9.4 GB of spilling, and delivers a **34x speedup**.
+Half the orders have an amount above 50, so the true numbers are known in advance: 500,000 orders pass the filter,
+every one of them finds its customer, and they fall into 5 groups. Choose an engine, then switch between the plan
+before running and the plan after.
+
+<ExplainLab />
+
+Under four very different formats, all four engines built the same plan:
+
+1. scan `orders`, reading only `customer_id` and `amount`, with the filter pushed into the scan;
+2. scan `customers`, reading only `id` and `region`;
+3. hash join them, building the hash table from the small `customers` side;
+4. aggregate by region in two phases, a partial aggregate per worker and a final one after the rows meet;
+5. keep the top 3 (a *TopK*, not a full sort).
+
+That is the plan you would have written by hand. Most of reading `EXPLAIN` is recognizing these few shapes in each
+engine's vocabulary.
+
+## A method: five questions to ask of any plan
+
+**1. What is read?** Start at the leaves. Which tables, which columns, which filters reached the scan? DuckDB lists
+`Projections` and `Filters` in the scan box; DataFusion's `DataSourceExec` has `projection=` and `predicate=`; Spark
+prints `PushedFilters` and `ReadSchema`; PostgreSQL shows `Filter:` under the scan. A filter that should be in the
+scan but appears only higher up is the first thing to look for. Note one subtlety: a filter can be in the scan *and*
+above it. DataFusion keeps a `FilterExec` on top of a scan that already has the predicate, because the Parquet reader
+uses it only to skip row groups (whole blocks of rows), and the remaining rows still have to be checked one by one.
+
+**2. How do the inputs meet?** For each join: which algorithm (hash join, merge join, nested loop), and which side is
+the build side, the one loaded into memory? Each engine says it differently. PostgreSQL puts the build side under a
+`Hash` node; Spark says `BuildRight` or `BuildLeft`; DataFusion's `CollectLeft` means the first child is collected;
+DuckDB builds from the right child. The build side should be the smaller input.
+
+**3. Where does data move?** Any operator that redistributes rows: `Gather Merge` in PostgreSQL, `RepartitionExec` in
+DataFusion, `Exchange` and `BroadcastExchange` in Spark. These are the expensive steps in a distributed engine, and
+the places where an engine splits the plan into stages. DuckDB has none: it parallelizes inside each pipeline instead
+of moving rows between operators, so its plan shows no exchange at all.
+
+**4. How good were the estimates?** Compare estimated and actual row counts, operator by operator. A wrong estimate
+deep in the tree can lead to a bad join order or the wrong build side higher up. Section below.
+
+**5. What changed while it ran?** Modern engines adjust the plan during execution. Any difference between the
+`EXPLAIN` and `EXPLAIN ANALYZE` output is information that only existed at run time. Section after next.
+
+## Estimates against actuals
+
+The optimizer's estimates are the most useful numbers in a plain `EXPLAIN`, because they explain *why* the plan looks
+the way it does. Here is what each engine expected for this query:
+
+| Engine | Orders after the filter | Groups | Where to see it |
+| --- | --- | --- | --- |
+| Actual | 500,000 | 5 | `EXPLAIN ANALYZE` |
+| DuckDB 2.0 | ~200,000 | ~10,000 | always printed |
+| PostgreSQL 16 | 500,100 | 5 | always printed (`rows=`) |
+| DataFusion 55 | 500,000 | 5 | only with `datafusion.explain.show_statistics` |
+| Spark 4.3 | no row count; 6.0 MiB in, 6.0 MiB out | not estimated | `EXPLAIN COST` |
+
+Each line tells a story about where the estimate came from.
+
+**PostgreSQL** keeps a histogram of each column, built by `ANALYZE`, so it knows that about half the amounts exceed
+50. Its plan says `rows=208375` on the parallel scan, which looks wrong until you know that the figure is *per
+process*. PostgreSQL counts each of the 2 workers as 1 and the leader as 0.4, and 208,375 × 2.4 = 500,100.
+
+**DuckDB** guessed 200,000, exactly 20% of the table. That round fraction is a default selectivity, used when it has
+no better information about a comparison. It also expected 10,000 groups, while the Parquet file it had written
+itself recorded that `region` has 5 distinct values.
+
+**DataFusion** estimated perfectly, and hides it. With `datafusion.explain.show_statistics` set, every operator
+carries its estimate:
+
+```text
+HashJoinExec: mode=CollectLeft ... statistics=[Rows=Inexact(500000), ...  amount: Min=Inexact(51) Max=Inexact(100)]
+  DataSourceExec: customers.parquet ... statistics=[Rows=Exact(10000), ...  region: Distinct=Exact(5)]
+  FilterExec: amount@1 > 50, statistics=[Rows=Inexact(500000), ...]
+    DataSourceExec: orders.parquet ... statistics=[Rows=Inexact(1000000), ...]
+```
+
+(abridged) It read the minimum and maximum amount, 1 and 100, from the Parquet footer, narrowed the range to 51..100
+and assumed values are spread evenly across it: half the rows. `Exact` and `Inexact` say whether a number is known or
+derived. The 5 groups come from the distinct count in the customers file.
+
+**Spark** estimates sizes in bytes, and without collected table statistics (`ANALYZE TABLE ... COMPUTE STATISTICS`)
+it has no row counts at all. Its `EXPLAIN COST` output, abridged:
+
+```text
+Join Inner, (customer_id#4L = id#0L), Statistics(sizeInBytes=251.2 GiB)
+:- Project [customer_id#4L, amount#5L], Statistics(sizeInBytes=4.5 MiB)
+:  +- Filter (... (amount#5L > 50) ...), Statistics(sizeInBytes=6.0 MiB)
+:     +- Relation [id#3L,customer_id#4L,amount#5L] parquet, Statistics(sizeInBytes=6.0 MiB)
++- Project [id#0L, region#2], Statistics(sizeInBytes=55.7 KiB)
+```
+
+The filter doesn't shrink the estimate, and the join is estimated at 251 GiB, the worst case of a join with no known
+keys, for a result of 500,000 short rows. The plan was still good, because the only decision that mattered was the
+broadcast: the customers side was estimated at 55.7 KiB, well under Spark's 10 MB broadcast threshold.
+
+This is the general lesson. An estimate only matters where it changes a decision. DuckDB's 2.5× underestimate was
+harmless here; the same error under a join between two large tables could put the wrong one on the build side.
+A common rule of thumb: look for estimates that are off by 10× or more, find the lowest operator where
+the error starts, and ask what the optimizer didn't know there.
+
+## What only ANALYZE can show
+
+Compare the before and after in the lab, and three kinds of run-time information appear.
+
+**Real counts.** The obvious one. But the counts need care. PostgreSQL reports rows and times *per loop*: the scan
+says `rows=166667 loops=3`, which means 500,001 rows in total. Spark's text plan has no counts at all; they are in
+the SQL tab of the Spark UI. DataFusion and DuckDB give totals.
+
+**Filters invented during execution.** DataFusion's plain `EXPLAIN` showed `DynamicFilter [ empty ]` on the orders
+scan. After running, the same place reads
+`DynamicFilter [ customer_id@1 >= 0 AND customer_id@1 <= 9999 AND hash_lookup ]`: once the hash join had built its
+table from the customers, it handed the scan the range of keys that could possibly match. Its TopK did the same
+thing for the sort, `sum(o.amount)@2 > 7350000`: after collecting three groups, anything smaller can't be in the top
+3. DuckDB's `customer_id IN PRF(id)` is the same idea. None of these filters helped on this data, because every order
+has a customer, but on a selective join they let the scan skip whole row groups.
+
+**A different plan.** Spark's adaptive execution treats the `EXPLAIN` plan as a starting point
+(`isFinalPlan=false`). It cuts the plan into *query stages* at each exchange, runs them in order, and re-plans with
+the real sizes. In the final plan the shuffle's 4 partitions had been merged (`AQEShuffleRead coalesced`) because
+they were tiny. With different data, adaptive execution can also switch a sort-merge join to a broadcast join or split
+skewed partitions. For Spark, the plan that ran is only visible after running.
+
+## What the timings mean
+
+Times are the least portable numbers in a plan, because every engine measures something different:
+
+| Engine | Time per operator means | Includes children? |
+| --- | --- | --- |
+| PostgreSQL | `actual time=first..last`: ms to the first row and to the last row, averaged per loop | yes |
+| DataFusion | `elapsed_compute`: time spent in the operator's own code, summed over partitions | no |
+| DuckDB | operator time; the recorded scan shows 10.0 ms in a query that took 8.3 ms in total, the others 0µs | not reliable here |
+
+PostgreSQL's times are inclusive: the join's last row arrives at 70 ms partly because its scan took 33 ms. To find
+where time went, subtract each child's time from its parent's. DataFusion's are exclusive and summed over
+partitions, so on 8 cores they can add up to more than the wall-clock time. DuckDB's recorded numbers show that a
+per-operator time is not always a wall-clock measurement. The safe habit is to trust row counts first, then
+exclusive times, then inclusive times, and to read each engine's definition before comparing two of them.
 
 ## In real engines
 
-- **PostgreSQL (`EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)`)**: Always add `BUFFERS`! It prints `shared hit` vs `shared read` (8 KB pages from cache vs disk) and `temp read/written` (disk spill), exposing I/O bottlenecks that pure timing hides.
-- **DuckDB (`EXPLAIN ANALYZE` / `PRAGMA enable_profiling = 'json'`)**: Renders clean Unicode box trees showing exact operator cardinality, CPU time per operator, and pipeline boundaries.
-- **Apache DataFusion (`EXPLAIN ANALYZE` / `EXPLAIN VERBOSE`)**: `EXPLAIN VERBOSE` prints **every individual optimizer pass** before and after (`after_push_down_filter`, `after_eliminate_nested_union`, `physical_plan_with_stats`)—invaluable when debugging why a filter failed to push down!
-- **Apache Spark (`df.explain("formatted")` + Spark UI SQL tab)**: Look for `*(N)` WholeStageCodegen brackets, `Exchange hashpartitioning` (shuffles), and `ColumnarToRow` transitions (Comet/Photon/Gluten fallback boundaries!).
+**PostgreSQL** has the richest options. `EXPLAIN (ANALYZE, BUFFERS)` adds pages read from cache (`hit`) and from the
+operating system (`read`), which separates a cold run from a warm one. `FORMAT JSON` gives the same plan for tools to
+parse, `TIMING OFF` removes the per-row clock reads that slow down `ANALYZE`, and the `auto_explain` module logs plans
+of slow queries automatically.
+
+**DuckDB** prints its physical plan in boxes. `SET explain_output = 'all'` also prints the logical plan before and
+after optimization, and `PRAGMA enable_profiling = 'json'` writes the profile of every query, not only those run with
+`EXPLAIN ANALYZE`.
+
+**DataFusion** prints the logical and physical plans together. `EXPLAIN VERBOSE` prints the plan after each
+optimizer rule, more than 100 entries for this query, which is how you find the rule that changed something.
+`EXPLAIN FORMAT TREE` draws boxes like DuckDB's:
+
+```text
+┌─────────────┴─────────────┐
+│        HashJoinExec       │
+│    --------------------   │
+│            on:            ├──────────────┐
+│     (id = customer_id)    │              │
+└─────────────┬─────────────┘              │
+```
+
+**Spark** has `EXPLAIN` modes `SIMPLE`, `EXTENDED` (parsed, analyzed, optimized and physical plans), `CODEGEN`,
+`COST` and `FORMATTED`. In `FORMATTED`, the tree lists operators by number and the details follow, one block per
+number. The `*(2)` prefix in the physical plan marks whole-stage code generation: every operator with the same number
+was compiled into one function.
+
+**Trino** is distributed from the start, and its plans are split into *fragments*, the units that run on different
+workers, each labeled with how its data is distributed, such as `Fragment 1 [HASH]`. `EXPLAIN ANALYZE` executes the
+query and reports for each fragment its CPU, scheduled and blocked time and its input rows and bytes, and for each
+operator its estimates next to its actual output. It also reports the spread of input rows across tasks
+(`Input std.dev.`), the quickest way to spot skew. Its documentation warns that the numbers may be inexact for
+queries that finish quickly.
 
 ## Costs and trade-offs
 
-- **Measurement overhead of `EXPLAIN ANALYZE`**: Timing every single operator call in a tuple-at-a-time engine (like PostgreSQL) can add 5–15% overhead due to `clock_gettime` calls; vectorized engines (DuckDB, DataFusion) time once per 2,048–8,192-row batch, keeping `EXPLAIN ANALYZE` overhead under 1%.
+**ANALYZE has overhead.** Counting rows is cheap; reading the clock for every row is not. PostgreSQL's `TIMING OFF`
+exists because detailed timing can slow a query down noticeably. Take the absolute
+times with a grain of salt and the ratios more seriously.
 
-## In Rust: detecting cardinality misestimates automatically
+**One run is one sample.** Caches, other queries and the operating system all change timings. `BUFFERS` in
+PostgreSQL and `bytes_scanned` in DataFusion tell you whether the data came from memory or from storage, which often
+explains more than the times do.
 
-```rust
-/// Flag any operator whose actual row count differs from optimizer estimate by >= 10x.
-pub fn is_severe_misestimate(est_rows: u64, actual_rows: u64) -> bool {
-    let hi = est_rows.max(actual_rows).max(1) as f64;
-    let lo = est_rows.min(actual_rows).max(1) as f64;
-    (hi / lo) >= 10.0
-}
+**Costs are not comparable across engines, or even across plans.** PostgreSQL's `cost=17358.83` is in units of one
+sequential page read. It is useful for seeing why the planner preferred one plan over another; it says nothing about
+milliseconds and nothing about another engine.
+
+**Plan text is not an API.** Operator names, layouts and metrics change between versions. This article's recordings
+are from specific versions. For tools, use the machine-readable formats (PostgreSQL's JSON, DuckDB's JSON profile,
+Spark's plan objects) rather than parsing the text.
+
+## In Python
+
+`explain_compare.py` produces every recording in this article. The DataFusion part:
+
+```python title="explain_compare.py (excerpt)"
+from datafusion import SessionContext, SessionConfig
+
+ctx = SessionContext()
+ctx.register_parquet("customers", f"{data}/customers.parquet")
+ctx.register_parquet("orders", f"{data}/orders.parquet")
+
+def df_text(sql):
+    t = ctx.sql(sql).to_arrow_table()          # EXPLAIN returns a table: plan_type, plan
+    return "\n".join(f"{r['plan_type']}:\n{r['plan']}" for r in t.to_pylist())
+
+print(df_text("EXPLAIN " + QUERY))             # logical and physical plan, nothing runs
+print(df_text("EXPLAIN ANALYZE " + QUERY))     # runs the query, plan with metrics
+
+# Estimates are there, just not printed by default.
+ctx = SessionContext(SessionConfig().set("datafusion.explain.show_statistics", "true"))
 ```
+
+Run it with `--pg` to add PostgreSQL (it expects a server on `/tmp/pg`, port 5433) and `--spark` for Spark.
 
 ## Check yourself
 
 <details>
-<summary>1. What is the critical difference between <code>EXPLAIN</code> and <code>EXPLAIN ANALYZE</code>?</summary>
-<code>EXPLAIN</code> only plans the query and prints estimated costs/cardinalities without running it. <code>EXPLAIN ANALYZE</code> actually executes the query and reports measured row counts, timings, pruning counts, and spill metrics at every operator.
+<summary>PostgreSQL's scan says <code>rows=208375</code> but the query found 500,000 orders. Was the estimate
+wrong?</summary>
+
+No. In a parallel plan the estimate is per process, and PostgreSQL counts 2 workers plus 0.4 for the leader:
+208,375 × 2.4 = 500,100. The actuals follow the same rule: `rows=166667 loops=3` is 500,001 rows in total.
 </details>
 
 <details>
-<summary>2. You see <code>HashJoin (est=400, act=800,000)</code> in an <code>EXPLAIN ANALYZE</code> plan. What is the most likely root cause?</summary>
-Stale table statistics or correlated filter predicates (where the optimizer assumes independence and multiplies selectivities), leading to a massive cardinality underestimate and potentially putting the wrong table on the build side.
+<summary>DataFusion's plan has the predicate <code>amount &gt; 50</code> in the scan and also a
+<code>FilterExec</code> above it. Isn't that doing the work twice?</summary>
+
+No. The scan uses the predicate to skip whole row groups whose statistics rule them out, which is not exact. The
+rows that remain still need to be tested one by one, which is the `FilterExec`'s job.
 </details>
 
 <details>
-<summary>3. In DataFusion's <code>EXPLAIN ANALYZE</code>, you see <code>ParquetExec</code> scanning <code>128/128</code> row groups with a <code>Filter(CAST(ts AS DATE) &gt;= ...)</code> sitting directly above it. Why were zero row groups pruned?</summary>
-Wrapping the column in <code>CAST()</code> prevents the engine from comparing the predicate directly against Parquet's native min/max column statistics, defeating row-group pruning.
+<summary>Why does <code>DynamicFilter [ empty ]</code> only get its contents in <code>EXPLAIN ANALYZE</code>?</summary>
+
+Its contents come from the data: the range of keys on the build side of the hash join, known only after the build
+has run. Plain `EXPLAIN` never reads data, so the filter exists in the plan but has nothing in it yet.
 </details>
 
 <details>
-<summary>4. What does <code>max_task_time = 8.4s, median_task_time = 95ms</code> right above a hash <code>Exchange</code> indicate?</summary>
-Severe partition/key skew: a tiny number of hot keys (often <code>NULL</code> or a sentinel ID) hashed to one partition, leaving 63 other worker tasks idle while one task processes most of the data.
+<summary>Spark estimated the join at 251 GiB and still chose a good plan. Why didn't the bad estimate
+hurt?</summary>
+
+The decision that mattered was whether to broadcast the customers side, and that depended only on its own estimate,
+55.7 KiB, which was accurate enough to be under the threshold. An estimate only hurts where it changes a decision.
 </details>
 
 <details>
-<summary>5. Why is DataFusion's <code>EXPLAIN VERBOSE</code> useful when debugging an optimizer rule?</summary>
-<code>EXPLAIN VERBOSE</code> prints the plan after every individual logical and physical optimizer pass, letting you pinpoint the exact rule that failed to push down a predicate or rewrote a join unexpectedly.
+<summary>In PostgreSQL, the Hash Join's <code>actual time</code> ends at 70 ms and the scan below it at 33 ms. How
+long did the join itself take?</summary>
+
+Roughly the difference, plus the time of the hash build. PostgreSQL's times are inclusive of children, so the scan's
+33 ms is part of the join's 70 ms. Subtract the children to find an operator's own time.
 </details>
 
 ## Further reading
 
-- DuckDB Documentation, *Profiling & EXPLAIN ANALYZE* — detailed reference for DuckDB's operator timing tree and JSON profiler.
-- Apache DataFusion User Guide, *Reading Explain Plans* — guide to `EXPLAIN`, `EXPLAIN VERBOSE`, and `EXPLAIN ANALYZE` metrics.
-- Apache Spark SQL Performance Tuning Guide — reading `AdaptiveSparkPlan` and `WholeStageCodegen` plans.
+- PostgreSQL, [Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html): the clearest explanation
+  of costs, loops and inclusive times.
+- DuckDB, [Profiling](https://duckdb.org/docs/stable/dev/profiling) and the `EXPLAIN ANALYZE` output.
+- DataFusion, [Reading Explain Plans](https://datafusion.apache.org/user-guide/explain-usage.html), including the
+  metric names.
+- Spark, [EXPLAIN](https://spark.apache.org/docs/latest/sql-ref-syntax-qry-explain.html) and the SQL tab of the
+  Spark UI.
+- Trino, [EXPLAIN ANALYZE](https://trino.io/docs/current/sql/explain-analyze.html).

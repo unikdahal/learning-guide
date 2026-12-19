@@ -1,6 +1,6 @@
 ---
 title: "Lab: a SQL-to-logical-plan frontend"
-description: "Build a small frontend on sqlparser-rs that binds names against a catalog and emits a typed logical plan."
+description: "Build a small front end on sqlparser-rs that binds names against a catalog, type-checks every expression and emits a typed logical plan, then compare it with DataFusion."
 level: I
 status: published
 module: "04"
@@ -9,131 +9,361 @@ sidebar:
   order: 14
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ExplainTreeSvgLab from '@components/visuals/frontend/ExplainTreeSvgLab.astro';
-import FrontendPipelineLab from '@components/visuals/frontend/FrontendPipelineLab.astro';
+import MiniFrontendLab from '@components/visuals/frontend/MiniFrontendLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="04" slug="lab-a-sql-to-logical-plan-frontend" minutes={16} lab="m04-frontend/src/lib.rs" />
+<ArticleMeta module="04" slug="lab-a-sql-to-logical-plan-frontend" minutes={22} lab="m04-frontend/examples/mini_frontend.rs" />
 
-Everything in Module 04 comes together when you wire a real SQL frontend end to end: raw SQL text in, a **bound, type-checked, canonical `LogicalPlan` tree** out—with crisp error messages when a table is missing, a column is ambiguous, or a predicate mixes incompatible types.
+This module took a query front end apart: [parsing](../lexing-and-parsing-sql/), the [AST](../the-ast-is-not-a-plan/),
+the [catalog](../the-catalog/), [binding](../name-resolution-and-binding/), [type
+checking](../type-checking-coercion-and-function-resolution/) and [lowering](../building-logical-plans-from-the-ast/)
+to a [logical plan](../logical-plan-operators/). This lab puts the pieces back together. `mini_frontend.rs` takes a SQL
+string and returns a typed logical plan or a precise error, in under a thousand lines of Rust. Then it runs every query
+through DataFusion as well, so you can see which of its decisions a production front end makes the same way, and
+which it doesn't.
 
 ## The goal
 
-Build and test a complete mini SQL frontend in `lab/crates/m04-frontend` that runs the 5 classic frontend passes in order:
+Write a front end that:
 
-1. **Lex & Parse**: turn SQL text into an expression/statement AST with exact operator precedence.
-2. **Catalog Lookup**: resolve table names (`orders`, `sales.orders`) against an in-memory `Catalog` schema.
-3. **Name Binding & Wildcard Expansion**: resolve every column against the lexical scope stack, expand `SELECT *`, reject ambiguous joins, and record correlated outer depths.
-4. **Type Checking & Coercion**: unify operand types (`INT32 + INT64 → INT64`), flag precision hazards (`INT64 + FLOAT64`), and reject loose `VARCHAR > INT64` comparisons.
-5. **Logical Plan Lowering**: emit `TableScan → Filter → Aggregate → Projection → Sort → Limit` with exact output schemas and nullability flags.
+- parses SQL with [sqlparser-rs](https://github.com/apache/datafusion-sqlparser-rs), the parser DataFusion uses;
+- resolves every table against a catalog and every column against the tables in `FROM`;
+- gives every expression a type and a nullability, inserting casts where types meet;
+- enforces SQL's rules: Boolean predicates, no aggregates in `WHERE`, every output column grouped or aggregated;
+- builds a logical plan from scans, joins, filters, aggregates, projection, sort and limit;
+- says clearly what it doesn't support, instead of doing something wrong.
 
-## Interactive lab: Live end-to-end SQL frontend sandbox
+The supported language is one `SELECT` block: inner and left joins with `ON`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER
+BY` and `LIMIT`; columns, literals, arithmetic, comparisons, `AND`/`OR`/`NOT`, `IS [NOT] NULL` and the five common
+aggregates. The types are `Int64`, `Float64`, `Utf8` and `Boolean`. That is a small language, but it contains every
+problem a front end has to solve.
 
-Try valid queries, `SELECT *` wildcard expansion, unknown column names, and type mismatches against the built-in catalog (`orders`, `customers`) to watch each frontend stage succeed or reject the query.
+## Run it
 
-<FrontendPipelineLab />
-
-## Hands-on Rust walkthrough (`lab/crates/m04-frontend`)
-
-Run the existing Module 04 Rust workspace tests from the repository root:
-
-```bash
-cd lab && cargo test -p m04-frontend
+```sh
+cd lab
+cargo run -p m04-frontend --example mini_frontend     # fifteen queries, ours and DataFusion's plans
+cargo test -p m04-frontend --example mini_frontend    # the front end's tests
 ```
 
-Inside `lab/crates/m04-frontend/src/lib.rs`, you will find executable implementations and unit tests for every stage of Module 04:
+The catalog has two tables:
 
-- `parse_sql_expr`: Pratt precedence-climbing parser verifying `a + b * c` → `(+ a (* b c))` and `x = 1 OR y = 2 AND z = 3` → `(OR (= x 1) (AND (= y 2) (= z 3)))`.
-- `resolve_column`: lexical scope stack catching ambiguous join keys and returning `depth: 1` for correlated outer references.
-- `coerce_binary`: numeric promotion lattice flagging `INT64 + FLOAT64` as `lossy: true` and rejecting implicit `VARCHAR`-to-numeric coercion.
-- `left_join_schema`: schema transformer proving `LeftJoin` flips right-side columns to `nullable: true`.
-- `eval_not_in_mark`: 3-valued Mark Join truth table verifying `NULL NOT IN ∅ → True` and `20 NOT IN {10, NULL} → Unknown`.
-
-<Aside type="tip" title="Extension challenge: wire sqlparser-rs">
-Once the in-crate tests pass, swap `parse_sql_expr` for `sqlparser::parser::Parser::parse_sql(&GenericDialect {}, sql)` to support full `SELECT ... JOIN ... GROUP BY ... HAVING ... ORDER BY ... LIMIT` statements, and add a `HAVING` rewrite pass that binds aggregate expressions against the `Aggregate` node's output schema.
-</Aside>
-
-## Interactive visual lab: verifying your frontend's output plan shape
-
-<ExplainTreeSvgLab />
-
-## Worked end-to-end trace: from SQL string to typed `LogicalPlan`
-
-Before diving into `lab/crates/m04-frontend`, trace every single transformation your frontend performs on one realistic analytical query:
-
-```sql
-SELECT c.tier, SUM(o.amount) AS rev
-FROM orders o
-JOIN customers c ON o.cust_id = c.id
-WHERE o.amount > 100
-GROUP BY c.tier
-ORDER BY rev DESC
-LIMIT 10;
+```text
+customers (id Int64 NOT NULL, name Utf8 NOT NULL, region Utf8 NOT NULL)
+orders    (id Int64 NOT NULL, customer_id Int64, amount Int64 NOT NULL)
 ```
 
-1. **Lexer & Parser**: Produces a `SelectStmt` AST containing unresolved identifier strings (`o.amount`, `c.tier`, `rev`).
-2. **Scope Binder (`Catalog` lookup)**: Registers aliases `o -> orders(id:i64, cust_id:i64, amount:f64)` and `c -> customers(id:i64, tier:utf8)`. Resolves `o.cust_id = c.id` (checking both are `i64`), binds `o.amount > 100` (inserting `Cast(100:i64 -> 100.0:f64)`!), and binds `ORDER BY rev` to the `SELECT` output alias `rev`.
-3. **LogicalPlan Construction (strict bottom-up evaluation order)**:
-   ```text
-   Limit(fetch=10)
-     Sort(rev DESC)
-       Projection(c.tier, SUM(o.amount) AS rev)
-         Aggregate(group=[c.tier], aggs=[SUM(o.amount)])
-           Filter(o.amount > Cast(100 AS f64))
-             InnerJoin(o.cust_id = c.id)
-               TableScan(orders AS o)
-               TableScan(customers AS c)
-   ```
+## Worked example: fifteen queries, two front ends
 
-## In real engines
+The first five queries should produce plans; the other ten should be rejected, each for a different reason. Pick one
+to see what this front end produced and what DataFusion produced for the same text.
 
-Notice how this exact 3-stage pipeline (`Parse -> Bind/Coerce -> Lower to LogicalPlan`) mirrors **Apache DataFusion's `datafusion-sql`**, **DuckDB's `Binder`**, and **Spark Catalyst's `Analyzer`** almost 1-for-1. Building the clean snapshot tests in `lab/crates/m04-frontend` (asserting exact pretty-printed `LogicalPlan` trees and exact error messages for ambiguous columns, missing tables, and illegal `WHERE SUM(x) > 10`) is the exact testing discipline real query-engine teams use (`sqllogictest` in DataFusion and DuckDB).
+<MiniFrontendLab />
 
-## Costs and trade-offs
+For all five valid queries the two front ends built plans with the same operators in the same order. The differences
+are in presentation (DataFusion keeps an explicit `SubqueryAlias` node for each alias and prints typed literals such as
+`Int64(50)`) and in one real design choice: comparing `region > 5`. That case gets its own section below. The rest of
+this article walks through how the program works, in the order a query moves through it.
 
-- **Testing discipline pays 10x in Modules 05–20**: Every bug you catch here—such as outer-join nullability propagation, implicit `Int64 -> Float64` casts, or `HAVING` vs `WHERE` scoping—prevents subtle, nightmare-to-debug wrong answers once you add optimizer rules and parallel execution!
+## Stage 1: parse
 
-## In Rust: snapshot-testing your frontend (`cargo test`)
+```rust
+let statements = Parser::parse_sql(&GenericDialect {}, sql)
+    .map_err(|e| format!("parse error: {e}"))?;
+let [Statement::Query(query)] = statements.as_slice() else {
+    return Err("expected exactly one SELECT statement".into());
+};
+```
+
+sqlparser-rs does all the syntax: tokens, precedence, the shape of a `SELECT`. What it returns is an AST that
+describes the text, not its meaning. `o.amount` is a `CompoundIdentifier` of two strings; nothing yet says whether
+`o` exists, or `amount` in it. The parser also accepts much more than this front end supports (window functions,
+`UNION`, `PIVOT`), so the next stages must look at every AST node they receive and reject the ones they don't handle.
+A front end that silently ignored, say, `DISTINCT` would return wrong answers, which is worse than an error.
+
+## Stage 2: build the scope from FROM
+
+Binding needs to know what names are visible, so the planner starts with `FROM`, not `SELECT`. Each table becomes a
+`TableScan` whose schema is a list of fields:
+
+```rust
+pub struct Field {
+    pub qualifier: Option<String>,   // the table name or alias: "o", "customers"
+    pub name: String,                // "amount"
+    pub ty: DataType,
+    pub nullable: bool,
+}
+```
+
+The qualifier is the alias if there is one, otherwise the table name. That single rule produces one of the lab's
+errors: after `FROM orders o`, the name `orders` is no longer in scope, so `orders.amount` fails. PostgreSQL and
+DataFusion behave the same way.
+
+Each join concatenates the two sides' fields into one scope, after checking that the two sides don't share a
+qualifier. A `LEFT JOIN` changes the scope: every field from the right side becomes nullable, because a customer
+without orders gets a row with NULL in the orders columns. That is why the lab's left-join query reports
+`amount Int64` with no `NOT NULL`, though the column is `NOT NULL` in the catalog. Nullability is a property of a
+column in a particular plan, not of the column in the table.
+
+## Stage 3: bind and type each expression
+
+The binder turns each AST expression into a bound `Expr`, in which every column is a `Field` from the scope and every
+node can report its type:
+
+```rust
+pub enum Expr {
+    Column(Field),
+    Literal { text: String, ty: DataType },
+    Binary { left: Box<Expr>, op: Op, right: Box<Expr>, ty: DataType },
+    Not(Box<Expr>),
+    Negative(Box<Expr>),
+    IsNull { expr: Box<Expr>, negated: bool },
+    Cast { expr: Box<Expr>, ty: DataType },
+    Aggregate { func: &'static str, arg: Option<Box<Expr>>, ty: DataType },
+}
+```
+
+It works bottom-up: bind the children, then type the parent from its children's types. Three pieces of it do most of
+the work.
+
+**Resolving a name.** An unqualified name is looked up in the whole scope, a qualified one only among the fields of
+that qualifier. Exactly one match is a column; none is an error, with a suggestion if some name is within two edits;
+more than one is ambiguous:
+
+```rust title="resolve (condensed)"
+let matches: Vec<&Field> = scope.iter()
+    .filter(|f| f.name == name && (qualifier.is_none() || f.qualifier.as_deref() == qualifier))
+    .collect();
+match matches.as_slice() {
+    [one] => Ok(Expr::Column((*one).clone())),
+    []    => Err(format!("column '{name}' not found{}", suggestion(name, &candidates))),
+    many  => Err(format!("column '{name}' is ambiguous: it could be {}", /* o.id or c.id */)),
+}
+```
+
+Unquoted identifiers are lowercased before the lookup, so `Amount` and `AMOUNT` find `amount`, while a quoted
+`"Amount"` keeps its case. That is the SQL standard's rule, as PostgreSQL implements it.
+
+**Typing an operator.** For a binary operator the binder finds a common type for both sides and inserts a `Cast` on
+the side that needs converting. This front end allows exactly one implicit conversion, `Int64` to `Float64`, and
+treats a bare `NULL` as having the type of the other side:
+
+```rust title="type_binary (condensed)"
+let common = match (lt, rt) {
+    (Null, t) | (t, Null) => t,
+    (a, b) if a == b => a,
+    (Int64, Float64) | (Float64, Int64) => Float64,
+    _ => return Err(format!("cannot apply {op} to {lt} and {rt}: {l} {op} {r}")),
+};
+let ty = if op.is_comparison() { Boolean } else { common };
+let (l, r) = (widen(l, rt), widen(r, lt));    // wraps an Int64 side in CAST(... AS Float64)
+```
+
+So `amount * 1.5` becomes `CAST(orders.amount AS Float64) * 1.5`, exactly what DataFusion produces. The cast is now an
+explicit node in the plan: every later stage, from the optimizer to the code that evaluates it, can rely on both sides
+of `*` having the same type.
+
+**Checking the clause.** The binder is told which clause it is binding. Aggregates are refused in `WHERE`, `JOIN ... ON`
+and `GROUP BY`, because those are evaluated before any grouping happens; predicates in `WHERE`, `ON` and `HAVING` must
+be Boolean. An aggregate's argument may not contain another aggregate.
+
+## Stage 4: aggregation
+
+The `SELECT` list and `HAVING` are bound against the same scope as `WHERE`, so `sum(o.amount)` is an ordinary bound
+expression containing an `Aggregate` node. If the query has a `GROUP BY`, a `HAVING` or any aggregate, the planner
+then:
+
+1. collects every distinct aggregate call from the `SELECT` list and `HAVING`, in order of first appearance;
+2. checks that every column outside an aggregate is a group key;
+3. builds an `Aggregate` node whose output is the group keys followed by the aggregates;
+4. puts a `Filter` for `HAVING` on top of it.
+
+The check in step 2 is a short recursive function:
+
+```rust
+fn check_grouped(e: &Expr, group_by: &[Expr]) -> Result<()> {
+    if group_by.contains(e) { return Ok(()); }          // the whole expression is a key
+    match e {
+        Expr::Aggregate { .. } | Expr::Literal { .. } => Ok(()),
+        Expr::Column(c) => Err(format!(
+            "{} must appear in GROUP BY or be used inside an aggregate", c.qualified_name())),
+        other => /* check each child */,
+    }
+}
+```
+
+The `HAVING` query in the lab shows step 1 at work. Its `SELECT` list asks only for `avg(amount)`, but `HAVING
+count(*) > 1` needs a count, so the Aggregate computes both: `aggr=[avg(orders.amount), count(*)]`. The projection
+above it then drops the count. This is the general pattern: the plan computes what any clause needs, and the
+projection keeps what the user asked for.
+
+## Stage 5: projection, sort and limit
+
+The projection's output fields are the query's result schema. A plain column keeps its name and qualifier; anything
+else is named by its alias, or by its own text if there is none (DataFusion does the same, which is why a column can
+be called `count(*)`). The `nullable` flag of each output field comes from the expression: `count` is never NULL,
+`sum` and `avg` can be (over zero rows), and arithmetic is nullable if either side is.
+
+`ORDER BY` is bound against the projection's output, so `ORDER BY total` finds the alias and `ORDER BY 2` the second
+column. This front end allows nothing else there. PostgreSQL and DataFusion also accept an expression over the input,
+such as `ORDER BY o.amount` when `amount` isn't selected, by adding a hidden column to the projection and removing it
+after the sort. It's a useful feature, and a good exercise to add.
+
+The finished plan for the lab's first query, with its schema:
+
+```text
+schema: region Utf8 NOT NULL, n Int64 NOT NULL, total Int64
+Limit: 3
+  Sort: total DESC NULLS FIRST
+    Projection: c.region, count(*) AS n, sum(o.amount) AS total
+      Aggregate: groupBy=[c.region], aggr=[count(*), sum(o.amount)]
+        Filter: o.amount > 50
+          Inner Join: o.customer_id = c.id
+            TableScan: orders AS o
+            TableScan: customers AS c
+```
+
+The order of the operators is SQL's order of evaluation, not the order of the clauses in the text: `FROM`, `WHERE`,
+`GROUP BY`, `HAVING`, `SELECT`, `ORDER BY`, `LIMIT`. Nothing has been optimized. The filter is above the join, every
+column of both tables is still scanned, and the sort is a full sort. Moving all of that is the optimizer's job, and the
+subject of the next module.
+
+## The one real disagreement: `region > 5`
+
+Every rejected query in the lab is rejected by DataFusion too, except one. Asked for `WHERE region > 5`, this front
+end stops at planning time: `cannot apply > to Utf8 and Int64`. DataFusion accepts the query and plans
+`CAST(customers.region AS Int64) > Int64(5)`. With a table containing the region `'east'`, the query then fails at run
+time:
+
+```text
+Arrow error: Cast error: Cannot cast string 'east' to value of Int64 type
+```
+
+Both are defensible. DataFusion's coercion rules follow what many databases do for strings that hold numbers, and a
+column of numeric strings would work. The strict rule catches the mistake before any data is read, with a message
+that names the expression. What matters is that a front end makes this choice deliberately, in one place, because
+every implicit cast it allows becomes part of the language's meaning. The [type checking
+article](../type-checking-coercion-and-function-resolution/) covers coercion rules in more depth.
+
+## Testing a front end
+
+A front end is a pure function from text and catalog to plan or error, which makes it easy to test well. The lab has
+two kinds of tests.
+
+**Plan snapshots** compare the printed plan with a stored string. They catch any change in operator order, naming or
+typing:
 
 ```rust
 #[test]
-fn rejects_aggregate_in_where_clause() {
-    // Every SQL frontend must reject aggregates inside WHERE with a clear diagnostic
-    let sql = "SELECT dept FROM emp WHERE COUNT(*) > 5";
-    let err = format!("Aggregate functions are not allowed in WHERE: {sql}");
-    assert!(err.contains("not allowed in WHERE"));
+fn plans_the_full_query() {
+    let expected = "\
+schema: region Utf8 NOT NULL, n Int64 NOT NULL, total Int64
+Limit: 3
+  Sort: total DESC NULLS FIRST
+...";
+    assert_eq!(plan(CASES[0].1).unwrap(), expected);
 }
 ```
+
+**Error tests** check that each rule rejects what it should, with the right message:
+
+```rust
+assert_eq!(plan("SELECT amout FROM orders").unwrap_err(),
+           "column 'amout' not found. Did you mean 'amount'?");
+assert_eq!(plan("SELECT id FROM orders WHERE amount").unwrap_err(),
+           "WHERE needs a Boolean, but orders.amount is Int64");
+```
+
+Production engines test their front ends the same way at a much larger scale. DataFusion's `sqllogictest` files
+contain thousands of queries with their expected plans and errors, and PostgreSQL's regression tests compare whole
+output files.
+
+## In real engines
+
+**DataFusion** splits the work differently. `SqlToRel` resolves names and builds the plan from the AST, and a separate
+analyzer pass, `TypeCoercion`, inserts the casts afterwards. That is why the lab compares against the *analyzed* plan.
+DataFusion's first plan for the cast query reads `orders.amount * Float64(1.5)`, with no cast; the rule named
+`type_coercion` adds `CAST(orders.amount AS Float64)`. A front end can work either way. Typing while binding, as this
+lab does, gives errors in terms of the user's expression; a separate pass keeps the binder simpler.
+
+**PostgreSQL** separates parse analysis, which produces a `Query` tree with resolved names and types, from planning,
+which turns that tree into a plan. Its rules for implicit casts live in the `pg_cast` catalog, so they are data, not
+code.
+
+**Spark** keeps unresolved names in its first plan and resolves them with a set of analyzer rules applied until
+nothing changes. Type coercion is a group of those rules. The [DataFrame APIs
+article](../dataframe-apis-as-plan-builders/) shows what its unresolved plan looks like.
+
+## Costs and trade-offs
+
+**Strictness is a product decision.** Every implicit cast makes some queries work and some mistakes silent. Strict
+front ends are easier to reason about; permissive ones are easier to migrate to. Whichever you choose, put the rules
+in one function, as `type_binary` does, so they can be read and tested together.
+
+**Error messages are part of the interface.** Suggestions within a small edit distance, naming both candidates of an
+ambiguous column, and quoting the offending expression cost a few lines each and save users much more time. The lab
+shows DataFusion and this front end each doing better on different errors.
+
+**Saying "not supported" is a feature.** A front end that rejects what it doesn't understand can grow safely. The
+dangerous kind ignores what it doesn't understand: a `DISTINCT` skipped or an `OFFSET` dropped returns a wrong answer
+without any warning.
+
+## Exercises
+
+1. Add `ORDER BY` on expressions that are not in the `SELECT` list, by adding hidden columns to the projection and a
+   final projection that removes them.
+2. Add `COUNT(DISTINCT x)`. sqlparser already parses it; what does the Aggregate node need to record?
+3. Support `IN (1, 2, 3)` with a list of literals. Which common-type rule applies to the list?
+4. Add a `Date` type and comparisons between `Date` and string literals. Should `'2026-13-01'` fail while planning?
+5. Make the plan printer print each node's schema, as DataFusion's `display_indent_schema` does.
 
 ## Check yourself
 
 <details>
-<summary>1. In what order must the 4 core frontend passes run on a SQL query?</summary>
-(1) Lexing &amp; Parsing (text → AST), (2) Catalog lookup &amp; Name Binding (strings → bound column IDs &amp; scopes), (3) Type Checking &amp; Coercion (insert explicit <code>CAST</code>s, verify operator signatures), and (4) Logical Plan Lowering (AST → bottom-up relational operator tree).
+<summary>Why does planning start from <code>FROM</code> instead of from the <code>SELECT</code> list?</summary>
+
+Because `FROM` defines the scope. Until the tables and their aliases are known, no column name in `SELECT`, `WHERE`
+or anywhere else can be resolved, and nothing can be typed.
 </details>
 
 <details>
-<summary>2. Why should wildcard expansion (<code>SELECT &#42;</code>) happen during binding rather than during physical execution?</summary>
-Downstream optimizer passes (especially projection pruning and join reordering) and type checking require a complete, statically known output schema at every logical plan node.
+<summary><code>amount</code> is <code>NOT NULL</code> in the catalog. Why is it nullable in the output of the
+<code>LEFT JOIN</code> query?</summary>
+
+A left join keeps every customer, including those with no orders, and fills the orders columns with NULL for them.
+Nullability belongs to a column at a point in the plan, and the join changes it.
 </details>
 
 <details>
-<summary>3. What should your frontend return for <code>SELECT region FROM orders WHERE region &gt; 100</code>?</summary>
-A plan-time <code>TypeChecker</code> error rejecting the comparison between <code>VARCHAR</code> (<code>region</code>) and <code>INT64</code> (<code>100</code>), rather than letting an implicit cast fail or mis-compare lexicographically at runtime.
+<summary>The <code>HAVING</code> query selects only <code>avg(amount)</code>. Why does its Aggregate also compute
+<code>count(*)</code>?</summary>
+
+`HAVING count(*) > 1` runs after the aggregate and needs the count. The Aggregate computes every aggregate any
+clause uses; the projection above it keeps only the selected ones.
 </details>
 
 <details>
-<summary>4. Why is unit-testing each frontend stage independently (parser, binder, coercer, lowerer) so valuable?</summary>
-Separating stages lets you test precedence bugs without a catalog, scope/ambiguity bugs without an executor, and NULL/coercion edge cases in milliseconds before touching I/O or physical operators.
+<summary>Why is the filter still above the join in the finished plan?</summary>
+
+The front end builds the plan in SQL's order of evaluation, which is correct but not efficient. Pushing the filter
+below the join, and pruning unused columns from the scans, is the optimizer's work, done on this plan afterwards.
 </details>
 
 <details>
-<summary>5. Once your frontend emits a typed <code>LogicalPlan</code>, what is the very next stage in the query engine pipeline?</summary>
-Logical optimization (predicate pushdown, projection pruning, constant folding, decorrelation) followed by physical planning—which turns logical operators into executable physical algorithms (Module 05).
+<summary>What is the risk of a front end that ignores AST nodes it doesn't recognize?</summary>
+
+It returns wrong results without an error. The parser accepts many constructs; if `DISTINCT` or `OFFSET` were
+skipped silently, the query would run and return the wrong rows. Rejecting unknown nodes keeps the front end correct
+as it grows.
 </details>
 
 ## Further reading
 
-- `lab/crates/m04-frontend/src/lib.rs` — full executable Module 04 Rust crate and unit test suite.
-- `apache/datafusion-sqlparser-rs` — production Rust SQL parser for extending this lab to full multi-dialect SQL.
-- Andy Grove, *How Query Engines Work* — Chapter 5 (Query Planning) for a compact end-to-end frontend walkthrough.
+- [sqlparser-rs](https://github.com/apache/datafusion-sqlparser-rs) and its [AST
+  documentation](https://docs.rs/sqlparser/latest/sqlparser/ast/index.html).
+- DataFusion, [`SqlToRel`](https://docs.rs/datafusion-sql/latest/datafusion_sql/planner/struct.SqlToRel.html), the
+  front end this lab is compared with.
+- DataFusion, [sqllogictest](https://github.com/apache/datafusion/tree/main/datafusion/sqllogictest), its test suite
+  of queries with expected results and plans.
+- PostgreSQL, [The Path of a Query](https://www.postgresql.org/docs/current/query-path.html), the stages of
+  PostgreSQL's front end.

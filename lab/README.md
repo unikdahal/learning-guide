@@ -26,6 +26,7 @@ version of DataFusion (55.2) for every crate, so plans and outputs match the art
 | `m01-relational` | Module 01: a tiny relational algebra engine (`Relation`), a bag engine (`Bag`), three-valued logic (`Truth`), and DataFusion comparisons |
 | `m02-hardware` | Module 02: kernels that expose the machine: pointer chasing, scans, strides, gathers, branchy and branch-free filters, huge pages, direct disk reads, loopback TCP, perf_event_open, a roofline sweep |
 | `m03-representation` | Module 03: row and column layouts of the same table, Arrow buffers and IPC, nested types, dictionary and run-end encoding, string views, selection vectors, lightweight encodings (`src/encodings.rs`), codecs, Parquet internals, and a pyarrow reader in `python/` |
+| `m04-frontend` | Module 04: parsing, binding, coercion, the catalog, logical plans, subqueries and DataFrames compared across engines; `examples/mini_frontend.rs`, a complete SQL-to-logical-plan front end with tests; Substrait and EXPLAIN scripts in `python/` |
 
 Each article's code is an example in its module crate's `examples/` folder. Shared code lives in the crate's
 `src/`. Benchmarks use Criterion and live in `benches/`.
@@ -79,6 +80,20 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | General-purpose compression | `cargo run --release -p m03-representation --example compression` |
 | Anatomy of an Apache Parquet file | `cargo run --release -p m03-representation --example parquet_anatomy` |
 | Parquet row groups, pages and statistics | `cargo run --release -p m03-representation --example parquet_stats` |
+| Lexing and parsing SQL | `cargo run --release -p m04-frontend --example precedence` |
+| The AST is not a plan | `cargo run --release -p m04-frontend --example ast_vs_plan` |
+| Name resolution and binding | `cargo run --release -p m04-frontend --example binding` |
+| Type checking, coercion and function resolution | `cargo run --release -p m04-frontend --example coercion` |
+| The catalog | `cargo run --release -p m04-frontend --example catalog` |
+| Logical plan operators | `cargo run --release -p m04-frontend --example operators` |
+| Building logical plans from the AST | `cargo run --release -p m04-frontend --example lowering` |
+| Expression trees and canonical form | `cargo run --release -p m04-frontend --example canonical` |
+| Representing subqueries | `cargo run --release -p m04-frontend --example subqueries` |
+| Decorrelating subqueries | `cargo run --release -p m04-frontend --example subqueries` and `--example subquery_timing` |
+| DataFrame APIs as plan builders | `cargo run --release -p m04-frontend --example dataframes`, then `python3 crates/m04-frontend/python/spark_dataframes.py` and `polars_dataframes.py` |
+| Plan serialization with Substrait | `pip install datafusion pyarrow substrait`, then `python3 crates/m04-frontend/python/substrait_roundtrip.py` |
+| Reading EXPLAIN output | `pip install duckdb datafusion`, then `python3 crates/m04-frontend/python/explain_compare.py /tmp/explain` (add `--spark`, `--pg`) |
+| Lab: a SQL-to-logical-plan frontend | `cargo run -p m04-frontend --example mini_frontend` and `cargo test -p m04-frontend --example mini_frontend` |
 
 The Module 02 examples measure the hardware, so run them one at a time on an otherwise idle machine; `storage` writes a 1 GiB file under `data/`. Timings depend on your machine. The articles say what hardware produced theirs; compare shapes and
 ratios, not absolute numbers.

@@ -8,6 +8,11 @@ import { planStageCases } from '../../src/components/visuals/frontend/plan-stage
 import { scopeCases, engines } from '../../src/components/visuals/frontend/scope-data.mjs';
 import { coercionCases, coercionEngines } from '../../src/components/visuals/frontend/coercion-data.mjs';
 import { traceCases, timingCases } from '../../src/components/visuals/frontend/catalog-trace-data.mjs';
+import { subqueryCases } from '../../src/components/visuals/frontend/subquery-data.mjs';
+import { frontendEngines } from '../../src/components/visuals/frontend/frontend-plans-data.mjs';
+import { substraitCases } from '../../src/components/visuals/frontend/substrait-data.mjs';
+import { explainEngines, explainQuery } from '../../src/components/visuals/frontend/explain-data.mjs';
+import { miniFrontendCases } from '../../src/components/visuals/frontend/mini-frontend-data.mjs';
 
 test('parseSexpr builds nested trees and rejects malformed input', () => {
   const t = parseSexpr('(+ 2 (* 3 4))');
@@ -136,4 +141,78 @@ test('simplifier cases record both engines', () => {
   const a0 = simplifierCases.find((c) => c.expr === 'a * 0');
   assert.equal(n0.datafusion, 'Int64(0)');
   assert.notEqual(a0.datafusion, 'Int64(0)');
+});
+
+test('subquery cases record plans and answers from all three engines', () => {
+  assert.equal(subqueryCases.length, 11);
+  for (const c of subqueryCases) {
+    assert.ok(c.bound.length && c.optimized.length, c.title);
+    for (const k of ['datafusion', 'postgres', 'postgresResult', 'duckdb']) assert.ok(c[k], `${c.title}: ${k}`);
+  }
+  const byTitle = Object.fromEntries(subqueryCases.map((c) => [c.title, c]));
+  assert.ok(byTitle['Correlated EXISTS'].bound.some((l) => l.includes('outer_ref(')));
+  assert.ok(byTitle['Correlated EXISTS'].optimized.some((l) => l.includes('LeftSemi Join')));
+  assert.ok(byTitle['NOT EXISTS'].optimized.some((l) => l.includes('LeftAnti Join')));
+  // NOT IN must be null-aware: one NULL in the subquery removes every row.
+  assert.ok(byTitle['NOT IN, a NULL in the subquery'].optimized.some((l) => l.includes('null_aware')));
+  assert.equal(byTitle['NOT IN, a NULL in the subquery'].datafusion, '(no rows)');
+  // The COUNT bug: customers without orders get 0, not NULL.
+  assert.ok(byTitle['Correlated scalar aggregate (count)'].datafusion.includes('Cy, 0'));
+  assert.ok(byTitle['EXISTS inside OR'].optimized.some((l) => l.includes('LeftMark Join')));
+});
+
+test('frontend plan cases have both front ends at both stages for every engine', () => {
+  assert.deepEqual(frontendEngines.map((e) => e.engine.split(' ')[0]), ['DataFusion', 'Spark', 'Polars']);
+  for (const e of frontendEngines) {
+    for (const k of ['sqlFirst', 'apiFirst', 'sqlOpt', 'apiOpt']) assert.ok(e[k].length > 0, `${e.engine}: ${k}`);
+    assert.ok(e.first && e.verdict, e.engine);
+  }
+});
+
+test('substrait cases record a size, a round trip and an Acero outcome', () => {
+  assert.equal(substraitCases.length, 9);
+  for (const c of substraitCases) {
+    assert.ok(c.bytes > 100 && c.bytes < 300, c.title);
+    assert.ok(c.sql && c.rels.length && c.roundtrip && c.acero, c.title);
+  }
+  const limit = substraitCases.find((c) => c.title === 'Sort and limit');
+  assert.ok(limit.acero.startsWith('DIFFERENT'), 'the silent LIMIT 0 result is the point of this case');
+});
+
+test('explain recordings: every engine has a before and after mode, and every note points at a real line', () => {
+  assert.ok(explainQuery.includes('LIMIT 3'));
+  assert.equal(explainEngines.length, 4);
+  for (const e of explainEngines) {
+    assert.equal(e.modes.length, 2, e.engine);
+    assert.deepEqual(e.modes.map((m) => m.ran), [false, true], e.engine);
+    for (const m of e.modes) {
+      const lines = m.text.split('\n');
+      assert.ok(m.notes.length >= 4, `${e.engine} ${m.label}`);
+      const at = m.notes.map((n) => n.line);
+      assert.deepEqual(at, [...at].sort((a, b) => a - b), 'notes are numbered top to bottom');
+      assert.equal(new Set(at).size, at.length, 'one note per line');
+      for (const n of m.notes) assert.ok(n.line >= 0 && n.line < lines.length && lines[n.line].trim(), n.text);
+    }
+  }
+  const df = explainEngines.find((e) => e.engine.startsWith('DataFusion'));
+  assert.ok(df.modes[0].text.includes('DynamicFilter [ empty ]'));
+  assert.ok(!df.modes[1].text.includes('DynamicFilter [ empty ]'), 'ANALYZE shows the filter filled in');
+  const pg = explainEngines.find((e) => e.engine.startsWith('PostgreSQL'));
+  assert.ok(pg.modes[1].text.includes('rows=166667 loops=3'));
+});
+
+test('mini front end cases: five plans, ten errors, every one compared with DataFusion', () => {
+  assert.equal(miniFrontendCases.length, 15);
+  assert.equal(miniFrontendCases.filter((c) => c.plan).length, 5);
+  for (const c of miniFrontendCases) {
+    assert.ok(c.note, c.title);
+    assert.ok((c.plan && c.schema) || c.error, c.title);
+    assert.ok(c.dfPlan || c.dfError, c.title);
+    if (c.plan) assert.ok(c.dfPlan, `${c.title}: DataFusion should plan what this front end plans`);
+  }
+  const first = miniFrontendCases[0];
+  assert.deepEqual(first.plan.map((l) => l.trim().split(':')[0]),
+    ['Limit', 'Sort', 'Projection', 'Aggregate', 'Filter', 'Inner Join', 'TableScan', 'TableScan']);
+  const strict = miniFrontendCases.find((c) => c.title === 'Comparing text with a number');
+  assert.ok(strict.error && strict.dfPlan.some((l) => l.includes('CAST(customers.region AS Int64)')));
 });

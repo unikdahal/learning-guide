@@ -9,137 +9,267 @@ sidebar:
   order: 9
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import SubqueryRepLab from '@components/visuals/frontend/SubqueryRepLab.astro';
+import SubqueryLab from '@components/visuals/frontend/SubqueryLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="04" slug="representing-subqueries" minutes={15} lab="m04-frontend/src/lib.rs" />
+<ArticleMeta module="04" slug="representing-subqueries" minutes={17} lab="m04-frontend/examples/subqueries.rs" />
 
-Up to this point, every logical plan operator took **relations** as children and **scalar expressions** as predicates. Subqueries break that clean separation: a whole nested `LogicalPlan` can appear *inside* a scalar expression—in `WHERE x IN (SELECT ...)`, `WHERE EXISTS (SELECT ...)`, `SELECT (SELECT MAX(y) FROM ...)`, or `WHERE x NOT IN (SELECT ...) OR flag`.
-
-Executing a correlated subquery naively means running an entire inner query plan once per outer row (`O(|R| × |S|)`). To let the optimizer **decorrelate** subqueries into fast hash joins without breaking SQL's 3-valued `NULL` logic, the logical plan needs two specialized representations: **Dependent Join (`Apply`)** and **Mark Join**.
+SQL lets you put a whole query where a value belongs: in a `WHERE` clause, in the `SELECT` list, inside a
+comparison. That makes queries easy to write and plans hard to build, because the [operators of a logical
+plan](../logical-plan-operators/) take relations as input, and a subquery is a relation hiding inside an expression.
+An engine has to represent that nesting somehow before it can optimize it. This article covers the three
+representations engines use: the subquery as an expression, the **dependent join** that states its meaning, and the
+special joins (semi, anti, mark and single) that make it efficient. The [next article](../decorrelating-subqueries/)
+covers the rewriting that gets from the first to the last.
 
 ## The question
 
-How should a logical plan represent scalar, `EXISTS`, `IN`, and `NOT IN` subqueries—and why does `NOT IN` break if you lower it to an ordinary Anti Join?
+How does a logical plan represent a query nested inside an expression, especially one that refers to the outer
+query's columns, and what special operators does that require?
 
-## Step 1: Subquery expressions vs. `Apply` (Dependent Join)
+## Three kinds of subquery expression
 
-Immediately after AST lowering, a planner has two options for representing a subquery:
-
-1. **Nested `SubqueryExpr` inside `Filter` / `Projection`**: `Filter(ScalarSubquery(plan) > 10)` or `Filter(InSubquery(c.dept, plan))`. Easy to emit from the AST, but opaque to join reordering and predicate pushdown until rewritten.
-2. **Dependent Join (`Apply`, written `R ⋈_dep S(r)`)**: pioneered by Galindo-Legaria & Joshi (SQL Server) and generalized by Neumann & Kemper (HyPer / Umbra). `Apply` explicitly represents *"for each tuple `r ∈ R`, bind `r`'s correlated parameters and evaluate inner plan `S(r)`"*.
-
-The power of `Apply` is algebraic: once subqueries are lifted out of expressions into `Apply` operators, **decorrelation becomes a set of local tree rewrites** that push `Apply` down through `Filter`, `Projection`, `Join`, and `Aggregate` until the inner plan no longer references any outer columns—at which point `Apply` collapses into a regular `Inner`, `LeftOuter`, `LeftSemi`, or `LeftMark` Join!
-
-## Step 2: The four subquery forms and their exact join equivalents
-
-| SQL form | Cardinality contract | Naive join lowering | Edge case that breaks naive lowering |
+| Kind | Example | Returns | Edge cases |
 | --- | --- | --- | --- |
-| **`EXISTS (SELECT ...)`** | Boolean (`TRUE` / `FALSE`, never `NULL`) | `LeftSemiJoin` | None in top-level `WHERE`! In `SELECT` or `OR`, needs `LeftMarkJoin`. |
-| **`NOT EXISTS (SELECT ...)`** | Boolean (`TRUE` / `FALSE`, never `NULL`) | `LeftAntiJoin` | None in top-level `WHERE`! Inner `NULL`s cannot poison `NOT EXISTS`. |
-| **`x IN (SELECT y ...)`** | 3-valued (`TRUE` / `FALSE` / `UNKNOWN`) | `LeftSemiJoin` (top-level `WHERE` only) | In `OR` (`x IN (...) OR flag`) or `SELECT`, needs `LeftMarkJoin` to preserve `UNKNOWN`. |
-| **`x NOT IN (SELECT y ...)`** | 3-valued (`TRUE` / `FALSE` / `UNKNOWN`) | **WRONG as ordinary `LeftAntiJoin`!** | **NULL trap**: if inner returns `{10, NULL}`, `20 NOT IN (10, NULL)` is `UNKNOWN` (not `TRUE`), so `WHERE` must emit **0 rows**! |
-| **Scalar `(SELECT y ...)`** | At most 1 row (0 rows → `NULL`; `≥2` rows → runtime error) | `LeftOuterJoin` + `SingleJoin` cardinality check | Must enforce `Max1Row` error if inner produces 2+ rows for one outer key! |
+| **Scalar** | `(SELECT max(amount) FROM orders)` | one value | 0 rows gives NULL; more than 1 row is an error |
+| **EXISTS** | `EXISTS (SELECT 1 FROM orders WHERE ...)` | true or false | never NULL |
+| **Quantified** | `id IN (SELECT customer_id FROM orders)`, `x > ALL (...)` | true, false or NULL | NULLs in the subquery make "no match" unknown |
 
-## Why `NOT IN` requires a NULL-aware Mark Join
+Each kind can be **uncorrelated**, independent of the outer query, or **correlated**, referring to the outer query's
+columns, as in `WHERE o.customer_id = c.id` inside a subquery over `orders`. An uncorrelated subquery can be computed
+once. A correlated one is, by definition, a different query for every outer row.
 
-By the SQL standard, `x NOT IN (y_1, y_2, ...)` is defined as:
+The scalar rule about more than one row is enforced everywhere. Selecting a non-aggregated `amount` per customer
+when Asha has two orders fails in PostgreSQL with `more than one row returned by a subquery used as an
+expression`, and DuckDB 2.0.1 reports the same. DataFusion is stricter still: it rejects a correlated scalar subquery
+at planning time unless it is aggregated (`Correlated scalar subquery must be aggregated to return at most one row`),
+because an aggregate without `GROUP BY` provably returns exactly one row.
 
+## Representation 1: a plan inside an expression
+
+The simplest representation keeps the subquery where the user wrote it: an expression node that holds a complete
+logical plan. DataFusion's binder produces exactly that. For
+
+```sql
+SELECT name FROM customers c
+WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)
 ```
-x != y_1  AND  x != y_2  AND  ...
+
+the bound plan, from the lab program `subqueries`, is:
+
+```text
+Projection: c.name
+  Filter: EXISTS (<subquery>)
+    Subquery:
+      Projection: Int64(1)
+        Filter: o.customer_id = outer_ref(c.id)
+          SubqueryAlias: o
+            TableScan: orders
+    SubqueryAlias: c
+      TableScan: customers
 ```
 
-Walk through the truth table for `x = 20` against inner set `{10, NULL}`:
-- `20 != 10` → `TRUE`
-- `20 != NULL` → `UNKNOWN`
-- `TRUE AND UNKNOWN` → **`UNKNOWN`** → rejected by `WHERE`!
+The `Filter`'s predicate is an `Exists` expression; the `Subquery:` beneath it is the nested plan; and
+`outer_ref(c.id)` is the **correlation**, a column that the inner plan doesn't produce and must receive from outside.
+DataFusion's `Expr` has a variant for each kind, `ScalarSubquery`, `Exists` and `InSubquery`, plus
+`OuterReferenceColumn` for references like `outer_ref(c.id)`. PostgreSQL's analyzed tree has the same idea under the
+name `SubLink`, with a type field (`EXISTS_SUBLINK`, `ANY_SUBLINK`, `EXPR_SUBLINK` and others) and correlated
+columns represented as `Var` nodes with `varlevelsup = 1`, as the
+[binding article](../name-resolution-and-binding/) showed.
 
-An ordinary `LeftAntiJoin` only asks *"did `20` match any inner key?"*, sees no match, and **wrongly emits `20`**. A **NULL-aware `LeftMarkJoin`** tracks two bits on the build side: whether `x` matched *and* whether the build side contained any `NULL` (or whether the build side was completely empty).
+This representation is easy to build and easy to execute naively: for each outer row, plug in `c.id`, run the inner
+plan, look at the result. That is exactly what PostgreSQL does when it keeps a subquery as a `SubPlan`. But the plan is
+opaque to the optimizer. A `Filter` holding a whole query can't be reordered against joins, its cost can't be
+estimated as a join's would be, and the inner plan is executed once per outer row.
 
-| Inner set | `x = 10` | `x = 20` | `x = NULL` |
+## Representation 2: the dependent join
+
+To reason about a correlated subquery algebraically, engines give its meaning a name. The **dependent join** (Neumann
+and Kemper's term; SQL Server calls it **Apply**, and SQL exposes it as a `LATERAL` join) takes a left relation *R* and
+a right relation *S* that may refer to *R*'s columns. For each row *r* of *R*, it evaluates *S* with *r*'s values
+plugged in and pairs *r* with every row that comes out:
+
+```text
+R ⟕dep S  =  for each r in R:  emit (r, s) for every s in S(r)
+```
+
+Every correlated subquery can be written as a dependent join followed by ordinary operators. `EXISTS` becomes "keep
+*r* if *S(r)* is non-empty"; a scalar subquery becomes "attach *S(r)*'s single value to *r*, or NULL if there is none".
+The dependent join is a precise statement of the per-row semantics, and it's an operator the optimizer can
+transform. The goal of decorrelation is to push it down until the right side no longer depends on the left. At that
+point it is an ordinary join.
+
+## Representation 3: joins that SQL doesn't have
+
+A decorrelated subquery rarely becomes a plain inner join, because an inner join can duplicate or drop outer rows
+and a subquery predicate does neither. Engines add join types with exactly the semantics of each subquery kind:
+
+| Join | Keeps from the left | Output | Used for |
 | --- | --- | --- | --- |
-| `∅` (empty) | `TRUE` | `TRUE` | **`TRUE`** (vacuously true!) |
-| `{10}` (no NULLs) | `FALSE` | `TRUE` | `UNKNOWN` |
-| `{10, NULL}` (has NULL) | `FALSE` | **`UNKNOWN` (NULL trap!)** | `UNKNOWN` |
+| **Semi** | rows with at least one match | left columns only, each row at most once | `EXISTS`, `IN` |
+| **Anti** | rows with no match | left columns only | `NOT EXISTS` |
+| **Null-aware anti** | rows with no match, and none at all if the right side has a NULL key | left columns only | `NOT IN` |
+| **Mark** | every row | left columns plus a true/false/NULL "marker" column | a subquery inside `OR`, `CASE` or the `SELECT` list |
+| **Single** | every row | left columns plus the single match, or NULL; error if more than one match | scalar subqueries |
 
-<Aside type="tip" title="When an optimizer CAN safely turn NOT IN into a fast Anti Join">
-Because our logical plan tracks column nullability, if the binder proves that **both** `x` and `y` are `NOT NULL` (or the user wrote `WHERE y IS NOT NULL` inside the subquery), the `UNKNOWN` branch becomes unreachable—and the optimizer can safely lower `NOT IN` to a plain `LeftAntiJoin`.
-</Aside>
+**Semi and anti joins** are the familiar ones. **Mark and single joins** were named and specified by Neumann, Leis and
+Kemper for HyPer, who argue that the textbook joins are not enough to support full SQL efficiently. A mark join is
+needed whenever the subquery's truth value isn't a top-level filter: in `WHERE region = 'west' OR EXISTS (...)` the
+`EXISTS` can't remove rows by itself, because the other side of the `OR` might keep them. So the join *marks* each
+row instead, and a filter above combines the mark with the rest of the predicate. DataFusion does exactly this:
 
-## Interactive lab: Subquery lowering & NULL Mark-Join trap simulator
-
-Toggle between `EXISTS`, `IN`, and `NOT IN`, and flip whether the inner table contains `NULL` or is empty (`∅`), to verify the exact 3-valued Mark column and `WHERE` output rows.
-
-<SubqueryRepLab />
-
-## Executable Mark-Join logic in Rust
-
-`lab/crates/m04-frontend/src/lib.rs` encodes the exact 3-valued `NOT IN` Mark Join truth table so every edge case (`∅`, outer `NULL`, inner `NULL`) is unit-tested:
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriBool { True, False, Unknown }
-
-pub fn eval_not_in_mark(outer: Option<i64>, inner: &[Option<i64>]) -> TriBool {
-    if inner.is_empty() {
-        return TriBool::True; // vacuously true, even when outer is NULL!
-    }
-    let Some(x) = outer else {
-        return TriBool::Unknown;
-    };
-    let mut saw_null = false;
-    for y in inner {
-        match y {
-            Some(v) if *v == x => return TriBool::False,
-            None => saw_null = true,
-            _ => {}
-        }
-    }
-    if saw_null { TriBool::Unknown } else { TriBool::True }
-}
+```text
+Filter: c.region = Utf8View("west") OR __correlated_sq_1.mark
+  Projection: c.name, c.region, __correlated_sq_1.mark
+    LeftMark Join: c.id = __correlated_sq_1.customer_id
 ```
+
+## The NOT IN trap
+
+`NOT IN` deserves its own section, because its semantics surprise nearly everyone. `x NOT IN (1, NULL)` means
+`x <> 1 AND x <> NULL`, and `x <> NULL` is NULL, so the whole condition is never true. If the subquery returns a
+single NULL, `NOT IN` returns no rows at all.
+
+The lab program runs `SELECT name FROM customers WHERE id NOT IN (SELECT customer_id FROM orders_n)`, where
+`orders_n` holds customer ids `1` and `NULL`. Customers 2 and 3 have no orders, yet:
+
+| Engine | Plan for `NOT IN` | Result |
+| --- | --- | --- |
+| PostgreSQL 16 | `SubPlan` checked per row: not turned into a join | no rows |
+| DuckDB 2.0.1 | mark join, then `NOT` on the marker | no rows |
+| DataFusion 55.2 | `LeftAnti Join ... null_aware` | no rows |
+
+All three agree, and all three needed something more than a plain anti join, which would have returned Bo and Cy.
+`NOT EXISTS` has no such trap, which is why PostgreSQL turns it straight into a `Hash Anti Join`, and why
+`NOT EXISTS` is usually the better way to write "has no matching row".
+
+## Worked example: eleven subqueries, three engines
+
+The lab shows each subquery's bound plan (correlation highlighted) and, with the second button, DataFusion's plan
+after decorrelation, alongside what PostgreSQL and DuckDB did with the same SQL.
+
+<SubqueryLab initial={0} stage="bound" />
+
+Three patterns stand out.
+
+**Every engine agrees on the answers**, including the NULL-sensitive ones. The representations differ; the semantics
+don't.
+
+**PostgreSQL keeps many subqueries as subqueries.** It converts `EXISTS` and `IN` in `WHERE` into joins, but scalar
+subqueries, `NOT IN`, and anything inside an `OR` stay as a `SubPlan` (run per outer row, or once and hashed if
+uncorrelated) or an `InitPlan` (an uncorrelated scalar computed once before the query starts).
+
+**DuckDB and DataFusion turn nearly everything into joins.** DuckDB uses semi, anti, mark, single, left and inner joins
+across the eleven cases; DataFusion uses semi, anti, null-aware anti, mark and left joins, and keeps only the
+uncorrelated scalar subquery as a subquery, computed once. DataFusion's one failure is
+instructive: a correlated subquery with `ORDER BY ... LIMIT 1` binds, but no rule decorrelates it, and DataFusion has
+no executor for the nested form, so it fails at run time (`Physical plan does not support logical expression
+ScalarSubquery`). DuckDB handled the same query by rewriting "top 1 by amount" per customer into a `max(amount)`
+grouped by customer.
 
 ## In real engines
 
-How an engine represents subqueries in its LogicalPlan determines whether TPC-H Q2, Q4, Q17, Q20, Q21, and Q22 run in milliseconds or time out:
+**DataFusion** binds subqueries into `Expr::Exists`, `Expr::InSubquery` and `Expr::ScalarSubquery`, and has
+`LeftSemi`, `LeftAnti`, `LeftMark` (and right-side variants) in its `JoinType`, plus a `null_aware` flag on anti joins.
+It has no dependent-join operator in its executor, so a subquery the optimizer can't decorrelate can't run.
 
-- **DuckDB & HyPer (`LEFT MARK JOIN` + `LEFT SINGLE JOIN`)**: DuckDB lowers `x IN (SELECT ...)` inside an `OR` or `CASE` into a **`LEFT MARK JOIN`** that appends a 3-valued boolean marker column (`TRUE`, `FALSE`, `NULL`)—preserving exact SQL `NOT IN` NULL semantics even when the subquery lives inside `WHERE a > 5 OR x NOT IN (...)`! For scalar subqueries (`SELECT (SELECT MAX(p) FROM ...)`), DuckDB uses a **`LEFT SINGLE JOIN`** that raises a runtime error if the inner query returns `> 1` row for any outer row.
-- **Apache DataFusion (`Expr::ScalarSubquery`, `Expr::InSubquery`, `Expr::Exists`)**: Keeps subqueries as explicit `Expr` variants right out of `SqlToRel`, then runs dedicated optimizer rules (`DecorrelatePredicateSubquery`, `ScalarSubqueryToJoin`) to rewrite them into `LeftSemi`, `LeftAnti`, or `Left` joins before physical planning.
-- **PostgreSQL (`SubPlan` vs `InitPlan`)**: Uncorrelated subqueries become an `InitPlan` (executed once, cached in memory); correlated subqueries that cannot be pulled up into a Semi/Anti join remain a nested-loop `SubPlan` evaluated per outer tuple.
+**PostgreSQL** represents subqueries as `SubLink` nodes. During planning, `pull_up_sublinks` turns `EXISTS` and
+`ANY` sublinks in `WHERE` into semi and anti joins; the rest become `SubPlan` nodes, executed per outer row (with
+*hashed* SubPlans for uncorrelated `IN` lists) or `InitPlan`s computed once.
+
+**DuckDB** represents every subquery as a dependent join during planning and decorrelates all of them before
+execution; it has no way to run a subquery that isn't decorrelated. Its operator set includes the mark and single
+joins.
+
+**Spark** has `ScalarSubquery`, `Exists`, `InSubquery` and `ListQuery` expressions. Its optimizer rewrites predicate
+subqueries into semi and anti joins (with a null-aware variant for `NOT IN`) and correlated scalar subqueries into
+outer joins with aggregation, and its analyzer rejects correlated shapes that it cannot rewrite.
 
 ## Costs and trade-offs
 
-- **The `NOT IN` NULL trap**: A single `NULL` row inside `SELECT b FROM t2` makes `a NOT IN (SELECT b FROM t2)` evaluate to `UNKNOWN` for *every* outer row—returning **0 rows**! Standard `LEFT ANTI JOIN` drops only matching rows and would return wrong results unless converted into a **NULL-aware Anti Join** (or `NOT EXISTS`, which handles NULLs safely and allows fast hash anti-joins).
+**Keeping the subquery is flexible but can be quadratic.** A `SubPlan` can execute any subquery, including shapes no
+rule understands, which is why PostgreSQL never fails on one. The price is one inner execution per outer row. The
+[decorrelation article](../decorrelating-subqueries/) measures what that costs.
+
+**Joins are fast but need precise semantics.** Every special join exists because the obvious rewrite into an inner
+join would be wrong: it would duplicate outer rows (semi), lose them (left and single), or mishandle NULL (null-aware
+anti). Each new join type also has to be supported by every optimizer rule and every physical join algorithm.
+
+**Strictness moves errors earlier.** DataFusion refuses an unaggregated correlated scalar subquery at planning time;
+PostgreSQL and DuckDB accept it and fail only when a second row shows up. The strict version is safer, but it rejects
+queries that would have run correctly on today's data.
+
+<Aside type="tip" title="Write the subquery the engine handles best">
+`NOT EXISTS` instead of `NOT IN` avoids the NULL trap and lets every engine use an anti join. A subquery in the
+`SELECT` list that's really a join plus `GROUP BY` can be written that way, which helps engines that keep scalar
+subqueries as per-row SubPlans.
+</Aside>
+
+## In Rust
+
+`subqueries.rs` prints three things for each query: the bound plan (subqueries nested inside expressions), the
+optimized plan (subqueries turned into joins), and the result.
+
+```rust title="subqueries.rs (excerpt)"
+async fn show(ctx: &SessionContext, title: &str, sql: &str) -> Result<()> {
+    println!("=== {title}\n{sql}");
+    let df = ctx.sql(sql).await?;
+    println!("-- bound\n{}", df.logical_plan().display_indent());
+    match df.clone().into_optimized_plan() {
+        Ok(p) => println!("-- optimized\n{}", p.display_indent()),
+        Err(e) => println!("-- optimized\nERROR: {}", e.strip_backtrace()),
+    }
+    match df.collect().await {
+        Ok(b) => println!("-- result\n{}\n", pretty_format_batches(&b)?),
+        // A subquery that wasn't decorrelated fails here, not during planning.
+        Err(e) => println!("-- result\nERROR: {}\n", e.strip_backtrace()),
+    }
+    Ok(())
+}
+```
+
+```sh
+cargo run -p m04-frontend --example subqueries
+```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does <code>WHERE c.dept NOT IN (SELECT d.id FROM d)</code> return zero rows whenever <code>d.id</code> contains even a single <code>NULL</code>?</summary>
-Because <code>x NOT IN (y1, NULL)</code> expands to <code>x != y1 AND x != NULL</code>. If <code>x = y1</code>, the conjunction is <code>FALSE</code>; if <code>x != y1</code>, <code>TRUE AND UNKNOWN</code> is <code>UNKNOWN</code>. Since <code>WHERE</code> only keeps <code>TRUE</code> rows, no row can ever pass.
+<summary>A scalar subquery returns no rows for some outer row. What value does it produce, and what if it returns two rows?</summary>
+
+No rows gives NULL. Two rows is an error, at run time in PostgreSQL and DuckDB, and for correlated subqueries
+already at planning time in DataFusion unless the subquery is aggregated.
 </details>
 
 <details>
-<summary>2. What does <code>NULL NOT IN (SELECT id FROM empty_table)</code> evaluate to in SQL?</summary>
-<code>TRUE</code>! When the inner subquery returns zero rows, the universal quantification over the empty set is vacuously true—even if the outer value itself is <code>NULL</code>.
+<summary>Why can't <code>WHERE region = 'west' OR EXISTS (...)</code> use a semi join?</summary>
+
+A semi join removes rows without a match, but here a row without a match must still be kept if its region is west.
+A mark join keeps every row and adds a column saying whether it matched, which the filter combines with the other
+side of the `OR`.
 </details>
 
 <details>
-<summary>3. Why can't <code>WHERE x IN (SELECT y FROM s) OR flag</code> be lowered directly to a <code>LeftSemiJoin</code>?</summary>
-A <code>LeftSemiJoin</code> discards non-matching outer rows immediately, which would throw away rows where <code>x IN (...)</code> is <code>FALSE</code> or <code>UNKNOWN</code> but <code>flag</code> is <code>TRUE</code>. A <code>LeftMarkJoin</code> preserves all outer rows and attaches a boolean/nullable mark column so the outer <code>Filter(mark OR flag)</code> can evaluate the disjunction accurately.
+<summary>Why does <code>id NOT IN (SELECT customer_id FROM orders_n)</code> return no rows when <code>orders_n</code> contains a NULL?</summary>
+
+`NOT IN` means "not equal to every value". Comparing with NULL gives NULL, so the condition is never true for any
+`id`. A plain anti join would ignore that and return the unmatched rows, which is why engines use a null-aware anti
+join or a mark join.
 </details>
 
 <details>
-<summary>4. What extra semantic invariant must a scalar subquery enforce that a regular <code>LeftOuterJoin</code> does not?</summary>
-A scalar subquery must return at most one row per outer tuple. If the inner query produces 0 rows, it yields <code>NULL</code> (matching <code>LeftOuterJoin</code>); if it produces 2 or more rows, SQL requires a runtime cardinality error—which engines enforce with a <code>SingleJoin</code> or <code>Max1Row</code> operator.
-</details>
+<summary>What is a dependent join, and why is it useful even though engines try to remove it?</summary>
 
-<details>
-<summary>5. What is the main advantage of representing correlated subqueries with a Dependent Join (<code>Apply</code>) operator?</summary>
-<code>Apply</code> turns ad-hoc subquery expressions into a relational operator that obeys algebraic pushdown identities, letting the optimizer systematically decorrelate arbitrarily nested subqueries into standard set-oriented joins.
+It evaluates its right side once per left row, with that row's values available to the right side. It states the
+meaning of any correlated subquery as an operator, which gives the optimizer something algebraic to transform until
+the dependency disappears.
 </details>
 
 ## Further reading
 
-- Thomas Neumann & Alfons Kemper, *Unnesting Arbitrary Queries* (BTW 2015) — the modern gold standard for general subquery decorrelation using Dependent Join (`Apply`) and Mark Joins (used in HyPer, Umbra, and DuckDB).
-- César Galindo-Legaria & Milind Joshi, *Orthogonal Optimization of Subqueries and Aggregation* (SIGMOD 2001) — original SQL Server `Apply` algebra.
-- Mark Raasveldt & Hannes Mühleisen, *DuckDB Unnesting* (`src/optimizer/unnest_rewriter.cpp`) — production implementation of Neumann & Kemper's algorithm with Mark Joins.
+- Thomas Neumann, Viktor Leis and Alfons Kemper, [The Complete Story of Joins (in HyPer)](https://www.cs.cmu.edu/~15721-f24/papers/Story_of_Joins.pdf),
+  BTW 2017, on mark and single joins.
+- Mark Raasveldt, [Correlated Subqueries in SQL](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql.html), DuckDB blog.
+- PostgreSQL documentation, [Subquery Expressions](https://www.postgresql.org/docs/current/functions-subquery.html).
+- DataFusion, [`Expr`](https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.Expr.html) (the `Exists`,
+  `InSubquery`, `ScalarSubquery` and `OuterReferenceColumn` variants).

@@ -9,117 +9,201 @@ sidebar:
   order: 12
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import SubstraitBridgeSvgLab from '@components/visuals/frontend/SubstraitBridgeSvgLab.astro';
-import SubstraitBoundaryLab from '@components/visuals/frontend/SubstraitBoundaryLab.astro';
+import SubstraitLab from '@components/visuals/frontend/SubstraitLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="04" slug="plan-serialization-with-substrait" minutes={12} lab="m04-frontend/src/lib.rs" />
+<ArticleMeta module="04" slug="plan-serialization-with-substrait" minutes={15} lab="m04-frontend/python/substrait_roundtrip.py" />
 
-Apache Arrow standardized **data in memory** across engines, and Parquet standardized **data on disk**. Yet query plans remained locked inside each engine's private structs: an Ibis or Spark frontend could not hand a relational plan to DuckDB, DataFusion, or Velox without re-serializing back to dialect-specific SQL strings and re-parsing them.
-
-**Substrait** aims to be the "Arrow for query plans": a language-independent, Protobuf-encoded binary representation of relational algebra plans that any frontend can emit and any execution engine can consume.
+Every engine in this module has its own logical plan: DataFusion's `LogicalPlan`, Spark's Catalyst tree, DuckDB's
+logical operators. Inside one engine that's fine. But systems increasingly split the work: one component parses
+and optimizes, another executes; a Python library builds a query and a C++ engine runs it; Spark plans a query and
+hands the heavy lifting to a native library. They need a common format for plans, the way Arrow is a common format
+for [data](../../data-representation/apache-arrow-the-columnar-in-memory-standard/). **Substrait** is that format. This
+article tries it for real: DataFusion writes plans, and both DataFusion and Apache Arrow's Acero engine read them.
+Most cases work. One returns a wrong answer without any error.
 
 ## The question
 
-What does Substrait standardize cleanly across query engines, and where do engine-specific semantics still leak through the abstraction?
+What does a Substrait plan contain, how well does a plan survive moving between engines, and where do the engines'
+differences still leak through?
 
-## Anatomy of a Substrait `Plan`
+## What a Substrait plan is
 
-A Substrait plan is a Protobuf message containing four main sections:
+A Substrait plan is a protocol-buffers message describing a tree of **relations** (Substrait's word for operators)
+over **expressions**, with enough type information for a consumer to execute it without a catalog lookup.
 
-1. **Extension URIs & Declarations**: explicit references to YAML function libraries (e.g., `functions_arithmetic.yaml` defining `add:i64_i64` with explicit overflow behavior).
-2. **Relations (`PlanRel`)**: the relational operator tree (`ReadRel`, `FilterRel`, `ProjectRel`, `JoinRel`, `AggregateRel`, `SortRel`, `FetchRel`, `SetRel`).
-3. **Expressions & Types**: strongly typed scalar expressions (`ScalarFunction`, `Cast`, `IfThen`, `FieldReference` by **ordinal column index**, not string name!) and a rich type system (`i32`, `i64`, `fp64`, `decimal`, `struct`, `list`, `map`).
-4. **Advanced Extensions**: opaque `google.protobuf.Any` escape hatches for engine-specific metadata or custom operators.
+- **Relations** cover the logical operators: `ReadRel` (a named table, files or inline values), `FilterRel`,
+  `ProjectRel`, `JoinRel`, `AggregateRel`, `SortRel`, `FetchRel` (limit and offset), `SetRel`, and more, plus physical
+  variants such as hash and merge joins.
+- **Expressions** reference input columns by *position* (`field 2`), not by name. Names appear only at the plan's
+  root, so a consumer never has to resolve a name; [binding](../name-resolution-and-binding/) has already happened.
+- **Types** are Substrait's own (`i32`, `i64`, `fp64`, `string`, `decimal<P,S>`, `timestamp`, nullable or not),
+  mapped to and from each engine's types.
+- **Functions** are not built in. Each plan declares the functions it uses as *extensions*, each with a name and a
+  reference to a YAML file that defines its signatures and semantics (for example `add` from the arithmetic extension).
+  Every call in the plan points at one of those declarations.
 
-Notice the design choice on column references: Substrait references columns by **0-based positional index** (`DirectReference(struct_field=2)`), not by string name. That eliminates ambiguity and alias-shadowing bugs across engine boundaries, because name binding has already happened in the producer.
+That last point is the design's center. Substrait standardizes the *structure* of a plan and leaves the *vocabulary*
+of functions to extension files that producers and consumers must agree on.
 
-## Interactive lab: Substrait portability & leakage auditor
+## Worked example: one plan, two readers
 
-Filter by cleanly portable layers vs. engine-leaking boundaries to inspect what travels seamlessly between frontends and backends—and where interoperability still requires glue code.
+The lab program `substrait_roundtrip.py` uses DataFusion's Python package (version 55) to turn nine queries into
+Substrait plans. Each plan then goes two ways: back into DataFusion (a round trip), and into Acero, the execution
+engine inside pyarrow 26, which accepts Substrait as input. The results:
 
-<SubstraitBoundaryLab />
+| Query | Plan size | DataFusion round trip | Acero |
+| --- | ---: | --- | --- |
+| Filter and project | 183 bytes | same rows | same rows |
+| Arithmetic | 207 bytes | same rows | same rows |
+| `CASE` | 191 bytes | same rows | same rows |
+| `IS NULL` | 155 bytes | same rows | same rows |
+| Aggregate | 262 bytes | same rows | error: `Unsupported aggregation phase 'AGGREGATION_PHASE_UNSPECIFIED'` |
+| Join | 257 bytes | same rows | error: `No match or multiple matches for key field reference ... on left side of the join` |
+| String function `upper` | 134 bytes | same rows | error: `No conversion function exists to convert the Substrait function upper` |
+| Window function | 224 bytes | same rows | error: conversion of the window expression failed |
+| `ORDER BY ... LIMIT 2` | 161 bytes | same rows | **0 rows, no error** |
 
-## Where engine differences leak through
+Select a query in the lab to see its decoded relation tree and what each engine made of it.
 
-Even with a clean Protobuf schema, three real-world mismatches make "write once, run identically everywhere" harder than it looks:
+<SubstraitLab />
 
-| Leakage point | Concrete example | Why it breaks naive cross-engine execution |
-| --- | --- | --- |
-| **Overflow & NaN semantics** | `INT64_MAX + 1` or `1.0 / 0.0` | Spark legacy wraps/returns `NULL`, ANSI SQL throws an error, and DuckDB widens or errors depending on config. Substrait encodes `overflow: SILENT | SATURATE | ERROR`, but consumers may not implement every mode. |
-| **Dialect-specific functions** | `DATE_TRUNC`, regex flags, `JSON_EXTRACT` | Two engines may register subtly different null-handling or timezone rules under similar names; Substrait forces explicit YAML extension URIs, which consumers must map individually. |
-| **Catalog & storage resolution** | Iceberg snapshots, Delta logs, S3 credentials | Substrait's `NamedTable` only carries a table path (`["sales", "orders"]`); authentication, Iceberg manifest pruning, and split generation stay outside the plan format. |
+The plans are small (134 to 262 bytes) and the round trip back into DataFusion is perfect every time: a producer and
+consumer from the same project agree on everything. Between projects, four plans ran correctly, four failed loudly,
+and one ran and returned the wrong answer.
 
-<Aside type="note" title="Real-world Substrait adoption">
-Projects like **Ibis** (Python dataframe frontend), **Apache DataFusion** (`datafusion-substrait`), **DuckDB**, **Velox / Gluten** (Spark native acceleration), and **Acero** use Substrait to decouple frontends from native C++/Rust execution engines—often pairing Substrait for the *plan* with Arrow Flight / C Data Interface for the *result batches*.
+## Where the differences leak through
+
+**Function vocabularies.** Acero has no mapping for `upper`. The plan is valid Substrait, but a consumer can only run
+the functions it knows, and "knows" means a match on extension, name and signature. Function coverage, not plan
+structure, is the usual limit of Substrait interoperability.
+
+**Optional fields that aren't optional to everyone.** DataFusion leaves an aggregate's *phase* unspecified, which it
+reads as "the whole aggregation". Acero requires the phase to be stated as `INITIAL_TO_RESULT` and refuses anything
+else. Each choice is defensible; together they don't work.
+
+**Unwritten assumptions about shape.** The query said `ON o.customer_id = c.id`, and DataFusion wrote the condition
+in that order: right-side column first. Acero assumes the first operand of each key comparison comes from the left
+input, looks for field 4 among the left table's three columns, and gives up. Writing the same join as
+`ON c.id = o.customer_id` makes Acero return the correct four rows. Nothing in the format requires either order.
+
+**Version skew, the dangerous one.** The `LIMIT 2` plan returned no rows from Acero, and no error. Decoding the plan
+shows why:
+
+```text
+fetchRel {"countExpr":{"literal":{"i64":"2"}}}
+  sortRel
+    projectRel
+      readRel orders
+```
+
+Substrait originally stored a limit as an integer field, `count`. Later versions added `count_expr`, which allows an
+expression, and deprecated the integer; Substrait 0.98.0 (July 2026) removed the old fields entirely. DataFusion
+writes only the new field. Acero still reads the old one, finds it unset, which protocol buffers report as 0, and
+applies "fetch 0 rows". Both engines implement Substrait; they implement different versions of it. Plain `LIMIT 2`
+without `ORDER BY` fails the same way, and the sort alone works (all 4 rows).
+
+<Aside type="caution" title="Test the pair, not the format">
+"Supports Substrait" describes one side of a conversation. A producer and consumer can each be correct and still
+disagree on a field, a function or a version. Before relying on a pair, run real queries through both and compare
+results, not just whether the plan was accepted.
 </Aside>
 
-## Interactive visual lab: Substrait cross-engine bridge & semantic leakage
+## Who uses Substrait, and how
 
-<SubstraitBridgeSvgLab />
+**DataFusion** has a producer and a consumer in the `datafusion-substrait` crate (exposed in Python as
+`datafusion.substrait`), and uses round trips in its own test suite. Its version 55 writes plans stamped with the
+Substrait version and `producer: datafusion`.
 
-## Worked example: why SQL text fails as an inter-engine IR
+**Apache Arrow's Acero** consumes Substrait as an input format, which lets other tools run queries over Arrow data
+without linking against any particular planner. The lab shows both how far that goes and where it stops.
 
-Suppose you want **Apache Spark** (JVM) to plan a query, optimize it with Catalyst, and hand the execution off to **Meta Velox** (C++). Why not just print SQL from Spark and re-parse it in Velox?
-1. **Lost optimizations**: Re-emitting SQL throws away Catalyst's physical join order, broadcast decisions, partition pruning, and bound column ordinals—forcing the backend to re-parse and re-optimize from scratch.
-2. **Dialect mismatch**: Spark SQL's `RLIKE`, `MAP_FROM_ARRAYS`, and `DIV` do not parse identically in DuckDB, DataFusion, or Trino.
-3. **Substrait solves this** by serializing the *already-bound, typed relational algebra tree* into a compact **Protocol Buffers (`Plan`)** message with explicit **Function Extension URIs** (`functions_arithmetic.yaml#add:i64_i64`), explicit column field indices, and explicit nullability/overflow flags!
+**Apache Gluten** is the largest production user. It converts Spark's *physical* plans into Substrait and hands them
+to a native engine, Velox or ClickHouse, falling back to Spark's own execution for anything the backend can't run.
+Spark keeps planning and scheduling; the native engine only executes.
 
-## In real engines
-
-- **Apache Gluten (Spark -> Substrait -> Velox / ClickHouse)**: Gluten compiles Spark's physical plan subtrees into Substrait Protobuf plans, sends them over JNI to Meta Velox's C++ `SubstraitToVeloxPlanConverter`, and executes them natively off-heap—falling back to the JVM only on operators Substrait/Velox cannot represent.
-- **Ibis -> Substrait -> DataFusion / DuckDB**: Ibis can compile Python DataFrame expressions into a Substrait binary plan and ship it straight to DataFusion (`datafusion-substrait`) or DuckDB's `substrait` extension without emitting a single character of SQL!
-- **Why DataFusion Comet chose its own Protobuf instead of Substrait**: Because Comet only targets **Spark -> DataFusion** and requires exact Spark-specific semantics (`spark_murmur3_hash`, Spark `ANSI`/`LEGACY` cast modes, `CometScanExec`), a dedicated Spark-tailored Protobuf schema moved faster with zero semantic impedance mismatch.
+**Producers from SQL** include Isthmus, built on Apache Calcite, which turns SQL text into Substrait. DuckDB has a
+community Substrait extension.
 
 ## Costs and trade-offs
 
-- **Semantic leakage at the edges**: Two engines can both parse `add:i64_i64` in Substrait yet disagree on whether `i64::MAX + 1` wraps, returns `NULL`, or throws an overflow error—unless both honor Substrait's `overflow: ERROR | SATURATE | SILENT` enum faithfully.
-- **Versioning churn**: Producer and consumer must agree on Substrait schema versions and custom extension YAML URIs; an unrecognized extension URI forces a fallback or error.
+**Small and fast, but only a plan.** A few hundred bytes per plan is negligible next to the data, and protobuf parses
+in microseconds. What Substrait doesn't carry is everything around the plan: statistics, the catalog, session settings
+such as time zones, and which version of each function's semantics is meant. Those still have to agree out of band.
 
-## In Rust: inspecting Substrait plan structure conceptually
+**Lowest common denominator, or extensions.** A plan restricted to standard relations and functions travels well but
+can't express engine-specific features. Engine-specific extensions express anything but travel nowhere. Real systems
+use both, and the mix decides how portable a plan actually is.
 
-```rust
-#[derive(Debug)]
-pub struct SubstraitHeader {
-    pub version_minor: u32,
-    pub extension_uris: Vec<String>,
-    pub root_rel: String,
-}
+**Logical or physical?** Substrait can describe both. A logical plan gives the consumer freedom to optimize but
+requires it to have an optimizer. A physical plan, as Gluten sends, fixes the join algorithms and lets a simple
+executor run it, but ties the plan to what the producer knew about the data.
 
-pub fn has_custom_extensions(hdr: &SubstraitHeader) -> bool {
-    hdr.extension_uris.iter().any(|u| !u.starts_with("https://github.com/substrait-io/"))
-}
+**A moving specification.** Substrait is still before 1.0 and removes deprecated fields, as the `FetchRel` change
+shows. Pairing a producer and consumer means pairing their Substrait versions, and upgrading one side can break the
+pair silently.
+
+## In Python
+
+The heart of the experiment is four calls, two per engine:
+
+```python title="substrait_roundtrip.py (excerpt)"
+import pyarrow as pa, pyarrow.substrait as pas
+from datafusion import SessionContext
+from datafusion.substrait import Producer, Consumer
+
+df = ctx.sql("SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2")
+plan = Producer.to_substrait_plan(df.logical_plan(), ctx)   # DataFusion LogicalPlan -> Substrait
+data = plan.encode()                                         # protobuf bytes: 161 here
+
+back = Consumer.from_substrait_plan(ctx, plan)               # Substrait -> DataFusion LogicalPlan
+rows = ctx.create_dataframe_from_logical_plan(back).to_arrow_table()
+
+# Acero looks up each ReadRel's table name through this function.
+reader = pas.run_query(pa.py_buffer(data), table_provider=lambda names, schema: tables[names[-1]])
+print(reader.read_all().num_rows)                            # 0: the limit was lost
+```
+
+Run it from the `lab` directory after `pip install datafusion pyarrow`:
+
+```sh
+python3 crates/m04-frontend/python/substrait_roundtrip.py
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does Substrait reference columns by 0-based positional index instead of column names?</summary>
-Because name resolution and alias scoping are dialect-specific frontend jobs. Positional field indices guarantee unambiguous, compact column references independent of SQL quoting or case-folding rules.
+<summary>Why do Substrait expressions refer to columns by position instead of by name?</summary>
+
+A Substrait plan is already bound. Positions are unambiguous and need no name resolution or catalog on the consumer's
+side; names appear only at the root, for the final output.
 </details>
 
 <details>
-<summary>2. How does Substrait prevent two engines from disagreeing on what <code>add(a, b)</code> means?</summary>
-Every function call references a versioned YAML extension URI and exact type signature (such as <code>add:i64_i64</code>) along with explicit option flags like overflow behavior (<code>ERROR</code> vs <code>SILENT</code>), rather than relying on bare function names.
+<summary>The <code>upper</code> query is valid Substrait, yet Acero refuses it. What is missing?</summary>
+
+A mapping for the function. Functions are declared as extensions, and a consumer can only execute those it knows by
+extension, name and signature; Acero has no conversion for `upper`.
 </details>
 
 <details>
-<summary>3. Why can't Substrait alone make a Spark query run identically on DuckDB without consumer adaptation?</summary>
-Engines differ in edge-case semantics (legacy vs ANSI overflow, IEEE-754 <code>NaN</code> sorting, implicit casting, dialect UDFs, and catalog/table-format metadata). Consumers must either implement those exact extension modes or reject unsupported ones.
+<summary>Explain exactly why Acero returned 0 rows for <code>LIMIT 2</code>.</summary>
+
+DataFusion wrote the limit in `count_expr`, the newer field. Acero reads the older integer `count`, which was unset, and
+protocol buffers return 0 for an unset integer, so Acero applied a limit of 0 rows.
 </details>
 
 <details>
-<summary>4. How do Substrait and Apache Arrow complement each other in a decoupled query architecture?</summary>
-Substrait standardizes the <strong>compute plan</strong> sent from frontend to backend, while Apache Arrow (IPC, Flight, C Data Interface) standardizes the <strong>columnar data batches</strong> returned from backend to frontend.
-</details>
+<summary>Gluten sends Spark's physical plans, not logical ones, to Velox. What does that choice buy and cost?</summary>
 
-<details>
-<summary>5. What is the role of <code>AdvancedExtension</code> in Substrait, and what risk does overusing it introduce?</summary>
-<code>AdvancedExtension</code> lets producers attach arbitrary custom Protobuf payloads for engine-specific operators or hints. Overusing it erodes portability, turning a cross-engine Substrait plan back into a private single-engine format.
+It lets a native executor without an optimizer run the plan as is, with Spark's join and exchange decisions already
+made. The cost is that all optimization happens in Spark, with Spark's knowledge, and the native engine can't
+re-plan.
 </details>
 
 ## Further reading
 
-- Substrait Specification (`substrait.io`) — official Protobuf schemas (`plan.proto`, `algebra.proto`, `type.proto`) and function YAML extensions.
-- Apache DataFusion `datafusion-substrait` crate — bidirectional converter between DataFusion `LogicalPlan` and Substrait `Plan`.
-- Apache Gluten & Meta Velox — production use of Substrait to offload Spark physical plans to native C++ execution.
+- [Substrait](https://substrait.io/), the specification: relations, expressions, types and function extensions.
+- DataFusion, [`datafusion-substrait`](https://docs.rs/datafusion-substrait/latest/datafusion_substrait/).
+- Apache Arrow, [Substrait support in Acero](https://arrow.apache.org/docs/python/api/substrait.html).
+- [Apache Gluten](https://gluten.apache.org/), Spark acceleration through Substrait.

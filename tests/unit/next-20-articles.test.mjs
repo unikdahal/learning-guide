@@ -2,13 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  decorrelationSteps,
-  dataframeMappings,
-  substraitFeatures,
-  analyzeExplainScenario,
-  runMiniFrontend,
-} from '../../src/components/visuals/frontend/m04-advanced-models.mjs';
-import {
   choosePhysicalPlan,
   tupleVsVectorOverhead,
   materializationMemory,
@@ -25,19 +18,6 @@ import {
   runTinyVectorEngine,
 } from '../../src/components/visuals/execution/m05-execution-models.mjs';
 import { evalExprTreePerRow } from '../../src/components/visuals/expressions/expr-tree-interp-model.mjs';
-
-test('M04 models: decorrelation, DataFrame, Substrait, EXPLAIN, and mini-frontend', () => {
-  assert.equal(decorrelationSteps.length, 4);
-  assert.ok(dataframeMappings.sql.plan[0].includes('Limit'));
-  assert.equal(substraitFeatures.filter((f) => !f.portable).length, 2);
-  assert.ok(analyzeExplainScenario('bad_est').diagnosis.includes('1,040'));
-  const ok = runMiniFrontend('SELECT region, amount FROM orders WHERE amount > 100');
-  assert.equal(ok.ok, true);
-  assert.equal(ok.plan.length, 3);
-  const bad = runMiniFrontend('SELECT region FROM orders WHERE region > 100');
-  assert.equal(bad.ok, false);
-  assert.equal(bad.stage, 'TypeChecker');
-});
 
 test('M05 models: physical planning, Volcano vs Vectorized vs Materialization, and cache sweep', () => {
   assert.equal(choosePhysicalPlan({ preSorted: true }).algorithm, 'SortMergeJoinExec');
