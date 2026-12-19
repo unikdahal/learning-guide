@@ -9,146 +9,275 @@ sidebar:
   order: 10
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import PushVsPullLab from '@components/visuals/execution/PushVsPullLab.astro';
+import PushPullTraceLab from '@components/visuals/execution/PushPullTraceLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import PipelinePushPullSvgLab from '@components/visuals/execution/PipelinePushPullSvgLab.astro';
 
-<ArticleMeta module="05" slug="push-vs-pull-execution" minutes={12} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="push-vs-pull-execution" minutes={16} lab="m05-execution/examples/push_pull.rs" />
 
-In a classic Volcano engine, the **root operator drives execution**: it calls `child.next()`, which calls `grandchild.next()`, pulling data upward from the leaf scans. In **push-based execution** (used by HyPer, Umbra, and DuckDB since v0.3), control flow reverses: a **pipeline scheduler drives execution from the leaf `Source`**, pushing chunks forward through each `Operator` into a `Sink`.
+Data in a query plan always flows the same way: from the scans at the bottom to the result at the top. Control can flow
+either way. In a **pull** engine, each operator asks its child for the next batch, so control starts at the top and
+data answers from below. In a **push** engine, a loop takes batches from the source at the bottom and hands them up
+through the operators, so control and data move together. The arithmetic per row is the same either way. What changes
+is who decides what runs next, and that turns out to matter for scheduling, parallelism, pausing and code structure.
+DuckDB started as a pull engine and switched to push in version 0.3.0, in 2021, for exactly those reasons.
 
 ## The question
 
-How does reversing control flow from pull to push simplify parallelism, DAG plans, and pipeline scheduling—and what becomes harder (like `LIMIT`)?
+What does the direction of control flow change, if not the work per row, and why have engines such as DuckDB moved
+from pull to push?
 
-## Pull (`next()`) vs. Push (`Source → Operator → Sink`)
+## Two directions of control
 
-| Dimension | Pull-based (Volcano, PostgreSQL, DataFusion streams) | Push-based (DuckDB, HyPer, Umbra) |
-| --- | --- | --- |
-| **Control flow** | Parent calls `child.next()` | Scheduler pulls from `Source`, pushes through `Operator`s into `Sink` |
-| **Parallelism** | Requires explicit `Exchange` / partition streams | Scheduler simply hands morsels of the same `Pipeline` to `T` worker threads |
-| **Multi-consumer DAGs (CTEs)** | Hard — two parents pulling at different speeds need buffering/replay | Natural — a tee/fork operator pushes the same chunk to both downstream sinks |
-| **`LIMIT` early termination** | **Trivial** — root stops calling `next()` | Requires explicit `SinkResult::Finished` / `OperatorResult::Finished` backpressure return code |
-| **Operator state machines** | Every operator must save/resume iterator state across `next()` | Operators often stay pure stateless transforms (`Execute(input, output)`) |
-
-## How DuckDB's push-based `Pipeline` works
-
-DuckDB decomposes every query into explicit `Pipeline` objects (`Source`, `Vec<PhysicalOperator>`, `Sink`) and runs a simple outer loop on each worker thread:
+**Pull** is the iterator model of the [Volcano article](../the-iterator-volcano-model/), applied to batches. Every
+operator has a `next()` that calls `next()` on its child:
 
 ```rust
-// Conceptual DuckDB push-based pipeline executor loop
-loop {
-    let mut chunk = match source.get_data(&mut local_source_state) {
-        SourceResult::HaveMoreOutput(c) => c,
-        SourceResult::Finished => break,
-    };
-    let mut finished = false;
-    for op in &operators {
-        match op.execute(&chunk, &mut next_chunk) {
-            OpResult::NeedMoreInput => { chunk = next_chunk; }
-            OpResult::Finished => { finished = true; break; }
+impl PullOp for PullFilter {
+    fn next(&mut self) -> Option<Chunk> {
+        loop {                                  // the operator owns the control flow
+            let c = self.child.next()?;         // call down; data comes back up
+            let out = filter_kernel(&c, self.threshold);
+            if out.len() > 0 { return Some(out) }
         }
     }
-    if sink.sink(&chunk, &mut local_sink_state) == SinkResult::Finished || finished {
-        break;
-    }
 }
-sink.combine(&mut global_sink_state, local_sink_state);
 ```
 
-Notice how clean that loop is: **there is no deep recursion between operators**, every thread holds its own lock-free `local_sink_state` (merged via `combine()` at the end of the pipeline), and `SinkResult::Finished` handles `LIMIT` cleanly.
+The state of the query lives on the call stack: which operator is running, and where each one is, is encoded in the
+nested calls. A breaker such as a hash aggregate drains its child inside its first `next()` and returns only when its
+whole input is consumed.
 
-## Interactive lab: Push-based vs. pull-based control flow comparator
+**Push** splits a plan into [pipelines](../pipelines-and-pipeline-breakers/), and gives each operator a role: a
+*source* produces chunks, *operators* transform one chunk into another, and a *sink* absorbs chunks (a hash table build,
+an aggregate, the query result). No operator calls another. A pipeline loop owns the control flow:
 
-Switch between Push (DuckDB/HyPer) and Pull (Volcano/PostgreSQL) to compare control direction, scheduling advantages, and early-exit trade-offs.
+```rust
+impl Pipeline {
+    /// Pushes one source chunk through the pipeline, then returns to the caller.
+    fn step(&mut self) -> bool {
+        let Some(mut c) = self.source.get() else {
+            self.sink.finalize();
+            return false;                       // pipeline done
+        };
+        for op in &mut self.ops {
+            c = op.execute(&c);
+            if c.len() == 0 { return true }     // nothing left of this chunk
+        }
+        self.sink.sink(c) == SinkResult::NeedMore
+    }
+}
+```
 
-<PushVsPullLab />
+The state lives in objects: the source's position, each operator's state, the sink's hash table. Between two calls to
+`step`, the stack is empty and the query is just data, which a scheduler can resume, move or put aside.
 
-<Aside type="note" title="Wait—isn't source.get_data() still a pull?">
-Yes! In vectorized push-based engines like DuckDB, the **pipeline executor loop** pulls one chunk from the `Source` and then *pushes* it through all intermediate operators into the `Sink`. The key distinction from Volcano is that **operators never call `child.next()`**—a centralized pipeline scheduler owns the loop and controls thread scheduling and backpressure.
-</Aside>
+## Worked example: the same plan both ways
 
-## Worked example
+`push_pull.rs` implements one plan, scan → filter → project → hash aggregate, twice: as pull operators and as two push
+pipelines. Both use the same kernels for filtering, projecting and aggregating, so the only difference is control flow.
+A scheduler drives each: for pull, one *step* is one call to the root's `next()`; for push, one step advances the
+current pipeline by one chunk.
 
-Compare **Pull** vs **Push** on two concrete query shapes over 10M rows:
+First, a trace on 12 rows in chunks of 4. Step through it and watch the call stack: in the pull run it grows five deep
+as each `next()` calls the next one down, and the scheduler doesn't get control back until the aggregate has eaten the
+whole input. In the push run, the stack never gets deeper than the pipeline loop and one operator, and control returns
+to the scheduler after every chunk.
 
-1. **Early termination (`SELECT * FROM logs WHERE level = 'ERROR' LIMIT 5`)**:
-   - In a **Pull** engine, `Limit::next_batch()` calls `Filter::next_batch()` -> `Scan::next_batch()`. As soon as 5 matching rows accumulate (say, after scanning 1 batch of 2,048 rows), `Limit` simply stops calling `next_batch()`. Zero wasted work.
-   - In a naive **Push** engine, `Scan` drives the loop and must check a `PipelineResult::Finished` return status from `Sink` after every batch so it can break out cleanly.
-2. **DAG / Multi-consumer CTE (`WITH base AS (SELECT ... FROM events) SELECT ... FROM base JOIN base`)**:
-   - In a **Pull** tree, each consumer pulls independently, forcing either two full scans of `events` or a complex buffered `Tee` operator with backpressure queues.
-   - In a **Push** engine, `Scan(events)` pushes each `DataChunk` once to Consumer A and once to Consumer B inside the same cache-hot loop—**halving** scan I/O with zero extra buffering.
+<PushPullTraceLab />
 
-<PipelinePushPullSvgLab />
+Then the same plan on 4,000,000 rows in chunks of 2,048, with 50,000 groups. The two styles alternate within each
+round, so that changes in the machine's speed affect both alike; the figures are medians across 6 runs of 9 rounds:
+
+| | Pull | Push |
+| --- | --- | --- |
+| Time, run alone | 25.55 ms (6.38 ns per row) | 25.98 ms (6.50 ns per row) |
+| Scheduler steps | 26 | 1,981 |
+| Typical step | 1.1 µs | 11.6 µs |
+| Longest step | 25.52 ms | 1.33 ms |
+| Short query alone | 0.057 ms | 0.054 ms |
+| Short query sharing the thread with the long one | **25.59 ms** | **0.22 ms** |
+| `LIMIT 10`: rows scanned | 2,048 | 2,048 |
+
+**The work costs the same.** Compared round by round, push took 1.006 times as long as pull (the six runs ranged from
+0.997 to 1.011): no difference this machine can resolve. With 2,048 rows per chunk, the cost of control flow is spread so thin that its direction doesn't show. (For tuple-at-a-time
+code it does matter, as the [produce/consume](../query-compilation-with-produce-consume/) article showed.)
+
+**Control does not.** In the pull run, the scheduler's first call to the root's `next()` took 25.52 ms, nearly the
+whole query: the aggregate's first `next()` pulled all 4 million rows before returning. The other 25 steps only handed out the
+finished result, one chunk at a time, and then the end of it. In the push run, the scheduler had control back after each chunk, typically every 11.6 µs.
+Its longest step, 1.33 ms, was step 1,955, the one in which the aggregate's `finalize` turned 50,000 groups into output chunks.
+
+**That decides what a short query waits for.** The program starts a long query (the aggregate) and a short one (a filter
+over 20,000 rows, 0.05 ms alone) on one thread, and gives each one step in turn. With pull, the short query waited for
+the long query's first step, all 25 ms of it. With push, the two interleaved chunk by chunk, and the short query
+finished after 0.22 ms.
+
+**LIMIT stops both, by different mechanisms.** In pull, the scheduler simply stops calling `next()` after ten rows,
+and nothing below runs again. In push, the source would keep producing, so the sink has to say so: it returns
+`Finished`, and the loop stops asking the source. Both scanned one chunk, 2,048 of 4 million rows.
+
+## What the direction changes
+
+**Scheduling.** With push, the scheduler, not the operators, owns the loop, and a query returns control after every
+chunk. It can decide at each step which query, and which pipeline, runs next: interleave short and long queries, stop
+a cancelled one, or give priority to the one a user is waiting for. A pull engine can get the same result only if its
+operators can stop in the middle of a `next()` and resume later, which is what async Rust streams provide (see
+[async streams](../async-streams-as-an-execution-model/)).
+
+**Parallelism.** In a push engine, sources and sinks are written to be shared by many threads: each thread takes its
+own chunks from the source and adds them to its own part of the sink's state, and the sink combines those parts when
+the pipeline finishes. Parallelism then belongs to the scheduler, which hands chunks of one pipeline to as many threads
+as it likes ([morsel-driven parallelism](../morsel-driven-parallelism/)). A pull engine instead needs operators that
+split and merge streams ([exchange-based parallelism](../exchange-based-parallelism/)). DuckDB's issue proposing the
+switch, #1583, starts from exactly this: the pull model began to show cracks once parallelism was added. Its example
+was a hash build over a `UNION`: pulled, each union node must decide on every call which child to read next, while
+pushed, both inputs are simply pipelines feeding the same sink.
+
+**Pausing.** A pull query paused mid-way has its state spread over a call stack, which can't be put aside without
+blocking the thread. A push pipeline between steps is just objects. The DuckDB team gives this as one of the reasons for
+the switch: a pipeline can pause while an HTTP request for remote data is in flight, or while the buffer it writes into
+is full, and resume later.
+
+**Sharing and DAGs.** One source can push the same chunk into two sinks, for example when a common table expression is
+used twice. In pull, two parents reading one child at different speeds need a buffer between them.
+
+**Code.** In pull, each operator contains control flow: the filter's loop above, which must keep pulling until it finds
+a non-empty chunk; the aggregate's drain loop; end-of-input handling everywhere. DuckDB's issue calls this logic
+error-prone and messy, and argues it doesn't belong in operators at all. In push, the filter is one call to a kernel,
+and the loop that handles empty chunks and the end of input is written once.
+
+**What push makes harder.** Early termination needs a signal back (`Finished`), as does an operator that produces more
+output than fits in one chunk (a join that matches each row many times must be able to say "call me again with the same
+input"). Merge joins and other operators that read two inputs in step fit the pull model naturally and the push model
+awkwardly, because no single source drives them.
 
 ## In real engines
 
-- **DuckDB** migrated from a pull-based Volcano-batch engine to a **push-based pipeline model** in v0.3 (2021) specifically to unify morsel-driven parallelism, eliminate recursive pull stacks, and simplify sink-side thread-local state (`GlobalSinkState` + `LocalSinkState`).
-- **HyPer / Umbra** are classic **push-based** engines: `produce()`/`consume()` naturally compiles into a push loop where the leaf scan pushes tuples upward into consumer code.
-- **Apache DataFusion** is **pull-based** (`SendableRecordBatchStream` implementing `futures::Stream::poll_next`), which integrates seamlessly with Rust `async`/`await` backpressure, streaming I/O from S3/Parquet, and `LIMIT` short-circuiting.
-- **PostgreSQL** and **Presto/Trino** use **pull-based** drivers (Trino's `Driver` loops `getOutput()` / `addInput()` across a pipeline of `Operator`s, blending pull-like scheduling with explicit push-like `addInput` handoffs).
+**DuckDB** is push-based since 0.3.0. Physical operators implement source, operator and sink interfaces, an executor
+builds pipelines from the plan, and a task scheduler runs pipeline tasks on worker threads. One detail: the client still
+*pulls* the final result, one chunk at a time, from the last pipeline.
+
+**HyPer and Umbra** push within each pipeline, compiled: produce/consume generates code in which each operator hands
+rows to its parent, as the [compilation article](../query-compilation-with-produce-consume/) showed.
+
+**Velox and Presto** use a driver loop. Operators have `addInput` (push a batch in) and `getOutput` (pull a batch out),
+and a `Driver` moves batches between neighbouring operators, preferring to advance the operator nearest the end that
+can produce output. When an operator reports through `isBlocked` that it is waiting, for a join build or for data, the
+driver leaves the thread and is rescheduled when the wait is over.
+
+**PostgreSQL** is pull-based: every executor node has an `ExecProcNode` that returns one tuple.
+
+**DataFusion** is pull-based, but its `next()` is `poll_next` on an async stream, which can return `Pending` and give
+the thread back without finishing. Its sources and exchanges consume Tokio's task budget and yield periodically, so even an aggregate draining its input returns control to the runtime from time to time; that is what
+makes a long query cancellable.
 
 ## Costs and trade-offs
 
-| Property | Pull-Based (`next()` / `poll_next()`) | Push-Based (`Source -> Op -> Sink`) |
-| :--- | :--- | :--- |
-| **`LIMIT` & early stop** | Trivial—parent stops calling child. | Requires explicit `FINISHED` status propagation back to source. |
-| **Multi-consumer DAGs / CTEs** | Awkward—needs buffering queues or re-scanning. | Natural—source pushes one batch to multiple sinks. |
-| **CPU cache & codegen** | Harder to fuse across operator boundaries without coroutines. | Maps 1-to-1 to tight compiled loops and morsel task queues. |
-| **Async I/O & backpressure** | Native fit with `Stream` / `Future` polling. | Requires explicit yield/blocked task states (e.g., DuckDB `Task::Blocked`). |
+**Neither is faster per row** once execution is vectorized, as the lab showed. For tuple-at-a-time and compiled code,
+push keeps a row in registers across operators, which is why compiled engines generate push-style code.
+
+**Push centralizes control.** That buys scheduling, pausing, parallelism and sharing, at the cost of more
+infrastructure: pipelines, sources and sinks that are safe to share, and signals for when an operator needs to stop or
+be called again.
+
+**Pull is simpler to start with.** Operators compose like functions, `LIMIT` is free, and a single-threaded engine needs
+nothing more. It's still the right model for engines that run one query at a time on one thread, and the natural one for
+reading a result incrementally.
+
+<Aside type="note" title="Push and pull are often mixed">
+DuckDB pushes inside pipelines but lets the client pull results. Velox's driver pulls from one operator and pushes into
+the next. DataFusion pulls, but async lets any operator pause like a push pipeline between chunks. The useful question
+is not which label an engine has but who owns the loop, and where control can return to a scheduler.
+</Aside>
 
 ## In Rust
 
-A push-based operator returns `PushStatus::Finished` to support `LIMIT` early-termination cleanly without losing push-loop ergonomics:
+The pull aggregate and the push aggregate from `push_pull.rs`, without the tracing. The pull version holds its
+caller for the whole drain; the push version is two objects that a pipeline loop calls, one chunk at a time:
 
-```rust
-#[derive(PartialEq, Eq)]
-pub enum PushStatus { Continue, Finished }
-
-pub struct LimitSink {
-    pub limit: usize,
-    pub rows: Vec<i64>,
-}
-
-impl LimitSink {
-    pub fn push(&mut self, batch: &[i64]) -> PushStatus {
-        let rem = self.limit.saturating_sub(self.rows.len());
-        if rem == 0 { return PushStatus::Finished; }
-        let take = rem.min(batch.len());
-        self.rows.extend_from_slice(&batch[..take]);
-        if self.rows.len() >= self.limit { PushStatus::Finished } else { PushStatus::Continue }
+```rust title="push_pull.rs (simplified)"
+// Pull: the first next() consumes the entire input before returning.
+impl PullOp for PullAggregate {
+    fn next(&mut self) -> Option<Chunk> {
+        if self.out.is_none() {
+            let mut groups = Groups::default();
+            while let Some(c) = self.child.next() {
+                agg_kernel(&mut groups, &c);
+            }
+            self.out = Some(groups_to_chunks(&groups).into_iter());
+        }
+        self.out.as_mut().and_then(Iterator::next)
     }
 }
+
+// Push: pipeline 1 ends in the sink, pipeline 2 starts at the source; they share the table.
+impl Sink for AggSink {
+    fn sink(&mut self, input: Chunk) -> SinkResult {
+        agg_kernel(&mut self.0.borrow_mut().groups, &input);
+        SinkResult::NeedMore
+    }
+    fn finalize(&mut self) {
+        let mut s = self.0.borrow_mut();
+        s.out = groups_to_chunks(&s.groups);
+        s.out.reverse();
+    }
+}
+impl Source for AggSource {
+    fn get(&mut self) -> Option<Chunk> {
+        self.0.borrow_mut().out.pop()
+    }
+}
+```
+
+```sh
+cargo run --release -p m05-execution --example push_pull
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why is <code>LIMIT 10</code> trivial in a pull-based engine but requires an explicit signal in a push-based engine?</summary>
-In a pull engine, <code>Limit</code> simply stops calling <code>child.next()</code> once 10 rows arrive. In a push engine, the source/scheduler keeps pushing chunks unless the <code>Limit</code> sink returns a <code>Finished</code> signal telling the executor loop to abort the pipeline.
+<summary>The lab's pull and push runs took the same time. So what did the push model buy?</summary>
+
+Control. The push scheduler got control back after every chunk (typically every 11.6 µs), so it could interleave
+another query, cancel, pause or move work to another thread. The pull scheduler waited 25 ms for the aggregate's first
+`next()`. A short query sharing the thread finished after 0.22 ms with push and 25.6 ms with pull.
 </details>
 
 <details>
-<summary>2. How does DuckDB's push-based pipeline model avoid lock contention during parallel hash aggregation?</summary>
-Each worker thread maintains its own thread-local <code>local_sink_state</code> (a private hash table or partitioned buffer) while processing chunks in the push loop, and merges into <code>global_sink_state</code> via <code>combine()</code> only when its thread finishes.
+<summary>How does a push pipeline implement `LIMIT 10`?</summary>
+
+The sink counts rows and returns `Finished` once it has ten. The pipeline loop then stops asking the source for chunks
+and finalizes. In pull, the consumer just stops calling `next()`.
 </details>
 
 <details>
-<summary>3. Why are shared CTEs (DAG plans with two consumers) easier in push-based execution than in pull-based execution?</summary>
-In pull execution, two parents call <code>next()</code> at unpredictable, unsynchronized rates. In push execution, the producer can push each chunk directly to both consumers in lockstep (or into bounded queues) under scheduler control.
+<summary>Why is the pull filter's `next()` a loop, while the push filter is a single kernel call?</summary>
+
+A pull filter must return a non-empty chunk or the end of input, so it keeps pulling until something passes. In push,
+the filter transforms whatever chunk it's given, and the pipeline loop, written once, handles empty chunks and the end
+of input.
 </details>
 
 <details>
-<summary>4. What happens to operator recursion depth in a push-based vectorized loop compared to Volcano?</summary>
-Volcano nests stack frames <code>O(plan_depth)</code> deep on every <code>next()</code> call. A push-based pipeline executor runs a flat <code>for op in &amp;operators</code> loop with <code>O(1)</code> call-stack depth.
+<summary>Why does a push engine find parallelism easier?</summary>
+
+Sources and sinks are written to be shared by threads: each thread takes its own chunks from the source and adds them
+to its own part of the sink's state, which is combined at the end. The scheduler can then run any number of copies of a
+pipeline, without exchange operators inside the plan.
 </details>
 
 <details>
-<summary>5. Why did Shaikhha et al. and DuckDB note that push-based execution pairs naturally with morsel-driven parallelism?</summary>
-Because the pipeline scheduler owns the outer loop, it can dynamically hand out small morsels of source data to whichever worker thread is free and cleanly synchronize all threads at the pipeline's `finalize()` barrier.
+<summary>DataFusion is pull-based, yet a long DataFusion query can be cancelled in the middle of an aggregate. How?</summary>
+
+Its `next()` is an async `poll_next`, which can return `Pending`. Sources consume Tokio's task budget and yield
+periodically, so the aggregate's drain returns control to the runtime from time to time, where the task can be dropped.
 </details>
 
 ## Further reading
 
-- Amir Shaikhha, Ioannis Klonatos, Christoph Koch, *Building Efficient Query Engines in a High-Level Language* (ACM TODS 2018) — formal comparison of pull vs. push.
-- DuckDB Engineering Blog, *Push-Based Execution Model in DuckDB* — why DuckDB migrated from pull to push in v0.3.
+- DuckDB issue #1583, "Push-based execution model" (2021), and Mark Raasveldt, "Push-Based Execution in DuckDB", talk at
+  the Dutch Seminar on Data Systems Design, November 2021.
+- Thomas Neumann, "Efficiently Compiling Efficient Query Plans for Modern Hardware", PVLDB 4(9), 2011: push-based
+  code generation.
+- Velox documentation, "What's in the Task?": drivers, operators and splits.
+- "Using Rust async for Query Execution and Cancelling Long-Running Queries", Apache DataFusion blog, June 2025.

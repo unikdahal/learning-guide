@@ -253,3 +253,27 @@ test('pipelines: breakers delay the first batch, streaming pipelines do not', ()
     for (const n of x.nodes) assert.ok(x.pipelines.some((p) => p.id === n.pipeline), x.title);
   }
 });
+
+import { pushPullTrace, pushPullStats } from '../../src/components/visuals/execution/push-pull-data.mjs';
+
+test('push vs pull: same work, different control', () => {
+  const { pull, push, pushOverPull } = pushPullStats;
+  assert.equal(pull.groups, push.groups);
+  // Same cost per row: within 5% round by round.
+  assert.ok(Math.abs(pushOverPull.median - 1) < 0.05);
+  // Pull's first step drains the whole input; push returns after every chunk.
+  assert.ok(pull.longestStepMs > 0.9 * pull.longMs);
+  assert.ok(push.longestStepMs < 0.1 * push.longMs);
+  assert.equal(push.steps, Math.ceil(4000000 / 2048) + 1 + Math.ceil(50000 / 2048) + 1);
+  // A short query sharing the thread waits for the long query's first step only under pull.
+  assert.ok(pull.shortSharedMs > 0.9 * pull.longMs);
+  assert.ok(push.shortSharedMs < 10 * push.shortAloneMs);
+  assert.equal(pull.limitScanned, 2048);
+  assert.equal(push.limitScanned, 2048);
+  // Traces: pull nests five frames deep; push never more than three.
+  assert.equal(Math.max(...pushPullTrace.pull.map((e) => e.stack.length)), 5);
+  assert.equal(Math.max(...pushPullTrace.push.map((e) => e.stack.length)), 3);
+  for (const s of ['pull', 'push']) {
+    for (const e of pushPullTrace[s]) assert.equal(e.stack.length, e.depth + 1);
+  }
+});
