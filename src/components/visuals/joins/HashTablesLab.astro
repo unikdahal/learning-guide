@@ -1,0 +1,204 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import { tableTrace, tableLoad, tableHashbrown } from './hash-tables-data.mjs';
+
+type Load = { pct: number; layout: string; n: number; buildMs: number; hitNs: number; hitInspected: number; firstNs: number; firstInspected: number; missNs: number; missInspected: number; bytes: number };
+
+const uid = uniqueId(Astro.locals, 'qe-ht');
+const tr = tableTrace as unknown as {
+  rows: [string, number][]; slots: number; tables: Record<string, string[][]>;
+};
+const load = tableLoad as Load[];
+const hb = tableHashbrown as { n: number; capacity: number; buildMs: number; hitNs: number; missNs: number };
+const keyOf = (id: string) => tr.rows.find((r) => r[0] === id)![1];
+const layouts = [
+  { key: 'chained', title: 'Chaining', note: 'slot = bucket; rows chained, newest first' },
+  { key: 'linear', title: 'Linear probing', note: 'one row per slot; next free slot on collision' },
+  { key: 'linchain', title: 'Linear-chained', note: 'one key per slot; equal keys chained' },
+];
+const pcts = [...new Set(load.map((l) => l.pct))];
+const maxNs = Math.max(...load.map((l) => Math.max(l.hitNs, l.missNs, l.firstNs)));
+const fmt = (n: number) => n.toLocaleString('en-US');
+// Log-scale widths for nanoseconds, 1 ns to maxNs.
+const w = (x: number) => `${Math.max(2, (100 * Math.log10(Math.max(1, x))) / Math.log10(maxNs)).toFixed(1)}%`;
+// Knuth's averages for uniform hashing. A chaining lookup that walks the whole chain of a key that is present sees
+// the key plus, on average, α other entries; linear probing to the empty slot after a hit has no classic closed form.
+const theory = (layout: string, a: number) =>
+  layout === 'chained'
+    ? { hit: 1 + a, first: 1 + a / 2, miss: a }
+    : { hit: null, first: 0.5 * (1 + 1 / (1 - a)), miss: 0.5 * (1 + 1 / ((1 - a) * (1 - a))) - 1 };
+const cols = [
+  { layout: 'chained', field: 'hit', head: 'Chaining, hit' },
+  { layout: 'chained', field: 'first', head: 'Chaining, hit (stop at first)' },
+  { layout: 'chained', field: 'miss', head: 'Chaining, miss' },
+  { layout: 'linear', field: 'hit', head: 'Linear probing, hit' },
+  { layout: 'linear', field: 'first', head: 'Linear probing, hit (stop at first)' },
+  { layout: 'linear', field: 'miss', head: 'Linear probing, miss' },
+] as const;
+const cls = (c: { layout: string; field: string }) => `${c.layout === 'chained' ? 'ht-c' : 'ht-l'}${c.field === 'miss' ? '2' : c.field === 'first' ? '3' : ''}`;
+const lookupKeys = [...new Set((tableTrace as unknown as { lookups: { key: number }[] }).lookups.map((l) => l.key))];
+---
+<qe-hash-tables class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="Three hash table layouts, the same six rows">
+    <p class="qe-lab-h">Same rows, three layouts</p>
+    <p class="qe-lab-cap">hash_tables.rs, traced: six build rows (two of them share key 10) in 8-slot tables, with the toy hash <code>key mod 8</code>. Keys 10, 18 and 26 all hash to slot 2; 3 and 11 to slot 3. Pick a lookup to see what each layout inspects.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Lookup">
+      <button type="button" data-look="" aria-pressed="true">Just the tables</button>
+      {lookupKeys.map((k) => <button type="button" data-look={String(k)} aria-pressed="false">Look up {k}</button>)}
+    </div>
+    <div class="ht-tables">
+      {layouts.map((l) => (
+        <div class="ht-table" data-layout={l.key}>
+          <p class="ht-sub">{l.title}</p>
+          <p class="ht-small">{l.note}</p>
+          <ol class="ht-slots" start="0">
+            {tr.tables[l.key].map((rows, s) => (
+              <li data-slot={s}>
+                <span class="ht-sn">{s}</span>
+                <span class="ht-entries">
+                  {rows.length ? rows.map((id) => <span class="ht-e" data-row={id}>{id}:{keyOf(id)}</span>) : <span class="ht-empty">empty</span>}
+                </span>
+              </li>
+            ))}
+          </ol>
+          <p class="ht-result" data-result aria-live="polite"></p>
+        </div>
+      ))}
+    </div>
+  </section>
+
+  <section class="qe-lab-part" aria-label="Load factor against lookup cost, measured">
+    <p class="qe-lab-h">Load factor</p>
+    <p class="qe-lab-cap">hash_tables.rs: 2,097,152 slots filled with unique random keys to each load factor, then 4,194,304 lookups that all hit and 4,194,304 that all miss. Medians across six runs; bars use a log scale.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Measure">
+      <button type="button" data-measure="time" aria-pressed="true">Time per lookup</button>
+      <button type="button" data-measure="count" aria-pressed="false">Entries inspected</button>
+    </div>
+    <div data-panel="time">
+      <div class="ht-scroll" tabindex="0" role="region" aria-label="Lookup time by load factor">
+        <table class="ht-t">
+          <thead><tr><th scope="col">Load</th>{cols.map((c) => <th scope="col">{c.head}</th>)}</tr></thead>
+          <tbody>
+            {pcts.map((p) => (
+              <tr>
+                <th scope="row">{p}%</th>
+                {cols.map((c) => {
+                  const r = load.find((l) => l.pct === p && l.layout === c.layout)!;
+                  const v = c.field === 'hit' ? r.hitNs : c.field === 'first' ? r.firstNs : r.missNs;
+                  return <td><span class={`ht-bar ${cls(c)}`} style={`width:${w(v)}`}></span>{v.toFixed(1)} ns</td>;
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p class="ht-foot">"Hit" finds every match, as a join must when the build side may hold a key more than once; "stop at first" is only correct when build keys are known to be unique. For reference, hashbrown (Rust's standard HashMap, the SwissTable design under DataFusion's join hash map) with the same {fmt(hb.n)} keys grew to {fmt(hb.capacity)} slots, a {Math.round((100 * hb.n) / hb.capacity)}% load: {hb.hitNs.toFixed(1)} ns per hit and {hb.missNs.toFixed(1)} ns per miss.</p>
+    </div>
+    <div data-panel="count" hidden>
+      <div class="ht-scroll" tabindex="0" role="region" aria-label="Entries inspected by load factor">
+        <table class="ht-t">
+          <thead><tr><th scope="col">Load</th>{cols.map((c) => <th scope="col">{c.head}</th>)}</tr></thead>
+          <tbody>
+            {pcts.map((p) => (
+              <tr>
+                <th scope="row">{p}%</th>
+                {cols.map((c) => {
+                  const r = load.find((l) => l.pct === p && l.layout === c.layout)!;
+                  const v = c.field === 'hit' ? r.hitInspected : c.field === 'first' ? r.firstInspected : r.missInspected;
+                  const t = theory(c.layout, p / 100)[c.field];
+                  return <td>{v.toFixed(2)}{t !== null ? <span class="ht-th">theory {t.toFixed(2)}</span> : null}</td>;
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p class="ht-foot">Counts are chain entries (chaining) or occupied slots (linear probing) whose key was compared. Theory, with α the load factor: chaining 1 + α for a whole-chain hit, 1 + α/2 for a hit that stops at its key, α for a miss; linear probing ½(1 + 1/(1−α)) for a hit that stops at its key and ½(1 + 1/(1−α)²) − 1 occupied slots for a miss (Knuth).</p>
+    </div>
+  </section>
+</qe-hash-tables>
+
+<script>
+  import { tableTrace } from './hash-tables-data.mjs';
+  import { enhanceLab } from '../../../lib/lab-enhance';
+
+  type Look = { layout: string; key: number; slots: number[]; emptyAt?: number | null; inspects?: string[]; finds: string[] };
+  const tr = tableTrace as unknown as { lookups: Look[] };
+
+  class QeHashTables extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const show = (key: string) => {
+        this.querySelectorAll('[data-look]').forEach((b) => b.setAttribute('aria-pressed', String((b as HTMLElement).dataset.look === key)));
+        this.querySelectorAll<HTMLElement>('[data-layout]').forEach((t) => {
+          const lk = key === '' ? null : tr.lookups.find((l) => l.layout === t.dataset.layout && String(l.key) === key)!;
+          t.querySelectorAll<HTMLElement>('[data-slot]').forEach((li) => {
+            const s = Number(li.dataset.slot);
+            li.classList.toggle('ht-visited', !!lk && lk.slots.includes(s) && lk.emptyAt !== s);
+            li.classList.toggle('ht-stop', !!lk && lk.emptyAt === s);
+            li.classList.toggle('ht-home', !!lk && lk.slots[0] === s);
+          });
+          t.querySelectorAll<HTMLElement>('[data-row]').forEach((e) => {
+            const id = e.dataset.row!;
+            const inspected = !!lk && (lk.inspects ? lk.inspects.includes(id) : false);
+            e.classList.toggle('ht-found', !!lk && lk.finds.includes(id));
+            e.classList.toggle('ht-checked', inspected && !lk!.finds.includes(id));
+          });
+          const r = t.querySelector('[data-result]')!;
+          if (!lk) {
+            r.textContent = '';
+            return;
+          }
+          const found = lk.finds.length ? `finds ${lk.finds.join(', ')}` : 'finds nothing';
+          let how = '';
+          if (t.dataset.layout === 'chained') how = `walks bucket ${lk.slots[0]}'s chain: ${lk.inspects!.length} key comparison${lk.inspects!.length === 1 ? '' : 's'}`;
+          else if (t.dataset.layout === 'linear') how = `probes ${lk.slots.length - (lk.emptyAt !== null && lk.emptyAt !== undefined ? 1 : 0)} occupied slot${lk.slots.length === 2 ? '' : 's'} until an empty one: ${lk.inspects!.length} key comparison${lk.inspects!.length === 1 ? '' : 's'}`;
+          else how = `probes ${lk.slots.filter((s) => s !== lk.emptyAt).length} slot${lk.slots.filter((s) => s !== lk.emptyAt).length === 1 ? '' : 's'}${lk.emptyAt !== null && lk.emptyAt !== undefined ? ' until an empty one' : ', then takes the whole chain'}`;
+          r.textContent = `Look up ${lk.key}: ${how}; ${found}.`;
+        });
+      };
+      this.querySelectorAll<HTMLButtonElement>('[data-look]').forEach((b) => b.addEventListener('click', () => show(b.dataset.look!)));
+      this.querySelectorAll<HTMLButtonElement>('[data-measure]').forEach((b) => b.addEventListener('click', () => {
+        this.querySelectorAll('[data-measure]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        this.querySelectorAll<HTMLElement>('[data-panel]').forEach((p) => (p.hidden = p.dataset.panel !== b.dataset.measure));
+      }));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
+      show('');
+      enhanceLab(this);
+    }
+  }
+  if (!customElements.get('qe-hash-tables')) customElements.define('qe-hash-tables', QeHashTables);
+</script>
+
+<style is:global>
+  .ht-tables { display: grid; gap: 0.8rem; grid-template-columns: minmax(0, 1fr); margin-top: 0.6rem; }
+  @media (min-width: 46rem) { .ht-tables { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  .ht-sub { font-size: 0.78rem; font-weight: 700; margin: 0; }
+  .ht-small { font-size: 0.68rem; margin: 0 0 0.3rem; }
+  .ht-slots { list-style: none; margin: 0; padding: 0; }
+  .ht-slots li { display: flex; gap: 0.4rem; align-items: center; border: 1px solid var(--sl-color-gray-5); border-radius: 3px; padding: 0.15rem 0.35rem; margin-bottom: 0.2rem; min-height: 1.6rem; }
+  .ht-slots li.ht-visited { background: color-mix(in srgb, var(--qe-pipe-build) 16%, transparent); }
+  .ht-slots li.ht-home { border: 2px solid var(--qe-pipe-build); }
+  .ht-slots li.ht-stop { border: 2px dashed var(--sl-color-gray-3); }
+  .ht-sn { font-size: 0.66rem; color: var(--sl-color-gray-3); min-width: 0.8rem; }
+  .ht-entries { display: flex; flex-wrap: wrap; gap: 0.2rem; }
+  .ht-e { font-family: var(--sl-font-mono); font-size: 0.68rem; border: 1px solid var(--sl-color-gray-4); border-radius: 3px; padding: 0 0.25rem; }
+  .ht-e.ht-found { background: color-mix(in srgb, var(--qe-pipe-emit) 32%, transparent); border-color: var(--qe-pipe-emit); }
+  .ht-e.ht-checked { background: color-mix(in srgb, var(--qe-warn) 22%, transparent); }
+  .ht-empty { font-size: 0.66rem; color: var(--sl-color-gray-3); }
+  .ht-result { font-size: 0.74rem; margin: 0.4rem 0 0; min-height: 2.2rem; }
+  .ht-scroll { overflow-x: auto; }
+  .ht-t { border-collapse: collapse; font-size: 0.74rem; width: 100%; }
+  .ht-t th, .ht-t td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.3rem 0.45rem; text-align: left; vertical-align: top; }
+  .ht-t td { min-width: 6.5rem; }
+  .ht-bar { display: block; height: 0.5rem; border-radius: 2px; margin-bottom: 2px; }
+  .ht-c { background: var(--qe-pipe-build); }
+  .ht-c2 { background: color-mix(in srgb, var(--qe-pipe-build) 55%, var(--sl-color-gray-4)); }
+  .ht-l { background: var(--qe-pipe-probe); }
+  .ht-l2 { background: color-mix(in srgb, var(--qe-pipe-probe) 55%, var(--sl-color-gray-4)); }
+  .ht-c3 { background: color-mix(in srgb, var(--qe-pipe-build) 30%, transparent); }
+  .ht-l3 { background: color-mix(in srgb, var(--qe-pipe-probe) 30%, transparent); }
+  .ht-th { display: block; font-size: 0.66rem; color: var(--sl-color-gray-3); }
+  .ht-foot { font-size: 0.76rem; margin: 0.5rem 0 0; }
+</style>

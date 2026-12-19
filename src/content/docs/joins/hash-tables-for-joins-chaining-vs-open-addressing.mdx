@@ -10,97 +10,250 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import HashTableCollisionLab from '@components/visuals/joins/HashTableCollisionLab.astro';
+import HashTablesLab from '@components/visuals/joins/HashTablesLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="08" slug="hash-tables-for-joins-chaining-vs-open-addressing" minutes={13} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="hash-tables-for-joins-chaining-vs-open-addressing" minutes={22} lab="m08-joins/examples/hash_tables.rs" />
 
-Inside every hash join sits a hash table, and almost never is it the language standard library's `std::collections::HashMap`. A general-purpose hash map is optimized for single-key updates, deletions, and arbitrary growth. A **join hash table** has a radically different workload: bulk insert once, never delete, tolerate duplicate keys cleanly, and survive millions of read-only probes per second with minimal L2/L3 cache misses.
+The [hash join](../hash-join-build-and-probe/) article used one particular hash table: an array of bucket heads and a
+chain of rows behind each. That is **chaining**. The other big family is **open addressing**: no chains, just one
+array of slots, and a rule for which slot to try next when the one a key hashes to is taken. Both find a key in
+constant time on average; they differ in how many memory accesses that takes, how they degrade as the table fills up,
+and how they cope with the thing join tables have and most hash tables don't: many rows with the same key.
 
-The choice of collision-resolution layout — **chaining** (specifically flat-array chaining) vs. **open addressing** (linear probing, Robin Hood, or SwissTable/SIMD-tag probing) — directly determines how many cache lines each probe touches and how badly performance degrades when load factor climbs or keys repeat.
+This article puts the same six rows into three layouts, then measures lookups as the table fills, and compares the
+counts with the textbook formulas.
 
-## Chaining vs. open addressing in join engines
+## The question
 
-### 1. Flat-array chaining (DataFusion, DuckDB, HyPer)
+When two keys hash to the same place, where does the second one go, and what does that choice cost a join's probes,
+both those that find a match and those that don't?
 
-Textbook linked-list chaining (`malloc` per node) is catastrophic for cache locality because every node sits at a random heap address. Production analytical engines use **array-backed (intrusive) chaining** instead:
+**Prerequisites:** [hash join: build and probe](../hash-join-build-and-probe/).
 
-- `head[bucket]`: an array of `u32` (4 bytes per bucket, 0 = empty) storing `row_id + 1` of the first build row in that bucket.
-- `next[row_id]`: a flat `u32` array of length `N` storing `next_row_id + 1` in the same collision chain.
+## Three ways to handle collisions
 
-Why analytical engines love flat-array chaining:
-- **Zero-effort duplicate keys**: Duplicate build keys simply chain together in `next[]` without inflating the bucket directory or causing primary clustering.
-- **High load factors stay healthy**: Even at load factor $\alpha = 1.0$, the expected chain length for a miss is $\alpha = 1.0$ and for a hit is $1 + \alpha/2 = 1.5$.
-- **Exact memory sizing**: Once the build rows are collected, you know `N` exactly and allocate `head` and `next` in two contiguous arrays — zero rehashing.
+A join's hash table is built once and then only read: there are no deletions. That simplifies everything below.
 
-The downside is **two dependent memory accesses** on every non-empty bucket: first `head[h & mask]`, then `next[row]` / payload fetch at a different address.
+**Chaining.** The table is an array of buckets; each bucket points to a list of the rows that hash there. In the layout
+of the previous article, the list is threaded through a `next` array with one entry per row. A lookup reads the bucket,
+then follows the chain and compares every entry's key. Rows with equal keys share a chain, and so do rows whose
+different keys happen to collide.
 
-### 2. Open addressing with linear probing (and 16-bit hash tags)
+**Open addressing with linear probing.** The table is an array of slots, each holding one row (its key and position).
+A row goes into the slot its key hashes to, its *home* slot; if that slot is taken, into the next one, and so on,
+wrapping around. A lookup starts at the home slot and walks forward, comparing keys, until it reaches an empty slot:
+only then does it know there are no more rows with that key. Probing other sequences (quadratic, double hashing) changes
+which slot comes next, not the idea.
 
-Open addressing stores entries directly inside one flat slot array (`slots[0..M)`). On collision, the probe scans `slot + 1, slot + 2, ...` linearly until it hits a match or an empty slot.
+**Linear-chained.** A hybrid used by DuckDB's join hash table: each slot holds one *distinct* key, found by linear
+probing, and that slot points to a chain of all the rows with that key. A lookup probes slots until it finds its key or
+an empty slot, and then the whole chain is matches: no key in a chain needs comparing.
 
-Why open addressing shines on modern CPUs:
-- **Single cache-line probe**: Adjacent slots sit on the **same 64-byte cache line**. Checking slots `i`, `i+1`, `i+2`, `i+3` costs **1 cache miss**, not 4.
-- **Hash-tag filtering (SwissTable / DuckDB pointer-tagging)**: Store a 7-bit or 16-bit hash fingerprint alongside the pointer (or in a separate SIMD control-byte array). On probe, compare 16 control bytes in a single SSE2/NEON instruction; you only dereference the full build key when the tag matches (~99.6% of false bucket collisions are rejected without touching the payload!).
+## Worked example: six rows, three tables
 
-The classic trap of linear probing is **primary clustering** as load factor $\alpha \to 1$: expected probe length grows as:
+Six build rows: r1 (key 10), r2 (18), r3 (3), r4 (26), r5 (10) and r6 (11). The toy hash is `key mod 8` and every table
+has 8 slots. Keys 10, 18 and 26 all hash to slot 2; keys 3 and 11 to slot 3. `hash_tables.rs` printed all three tables
+and four lookups in each.
 
-$$E[\text{unsuccessful probes}] \approx \frac{1}{2}\left(1 + \frac{1}{(1 - \alpha)^2}\right)$$
+<HashTablesLab />
 
-At $\alpha = 0.5$, that's just **2.5 probes** (easily 1 cache line). At $\alpha = 0.9$, it explodes to **50.5 probes** (multiple cache lines and severe latency spikes). That is why open-addressing join tables strictly cap load factor at $\alpha \le 0.5\text{--}0.7$.
+**Chaining** puts r1, r2, r4 and r5 in bucket 2 (newest first: r5, r4, r2, r1) and r3 and r6 in bucket 3. Every
+lookup of a key that hashes to 2, whether it's there or not, compares all four keys in that chain.
 
-## Interactive lab: load factor, duplicates, and cache-line touches
+**Linear probing** has to put six rows in the six slots from 2 to 7. r1 takes slot 2. r2 (home 2) takes 3. r3 (home 3)
+finds 3 taken and takes 4. r4 (home 2) walks 2, 3, 4 and takes 5. r5 (home 2) walks to 6, and r6 (home 3) to 7. Two
+collisions on slot 2 and one on slot 3 have produced a single run of six occupied slots, a *cluster*. Any lookup that
+starts inside it, for any key, walks to its end. Looking up 10 compares six keys and has to: r5 also has key 10, two
+slots further on, so a lookup can't stop at the first match. Looking up 5, which hashes to the empty-looking slot 5,
+still walks through slots 5, 6 and 7, because r4, r5 and r6 spilled into them.
 
-Sweep the load factor $\alpha$, toggle duplicate-key skew, and compare flat-array chaining against linear probing and tag-filtered open addressing.
+**Linear-chained** puts key 10 in slot 2 with both r1 and r5 chained there, so the second 10 takes no extra slot.
+18, 3, 26 and 11 then probe to slots 3 to 6. Looking up 10 is one slot, and both rows are matches.
 
-<HashTableCollisionLab />
+| Lookup | Chaining | Linear probing | Linear-chained |
+| --- | --- | --- | --- |
+| 10 (two rows) | 4 key comparisons | 6 | 1 slot, then the chain |
+| 26 | 4 | 6 | 4 slots |
+| 34 (absent, home 2) | 4 | 6 | 5 slots, then an empty one |
+| 5 (absent, home 5) | 0: bucket 5 is empty | 3 | 2 slots, then an empty one |
 
-## Duplicate keys: the deciding factor
+On a table this full of collisions every layout has long walks. The point of the example is where the walks come from:
+chaining only ever compares keys that hashed to the same bucket; linear probing also compares keys that merely ended
+up nearby; and duplicates cost linear probing a slot each.
 
-In a primary-key / foreign-key join (`orders.customer_id = customers.id`), build-side keys are unique and open addressing with $\alpha \approx 0.5$ plus SIMD tags is extraordinarily fast.
+## Load factor
 
-In a many-to-many join where a single hot key repeats 500 times on the build side, naive open addressing places all 500 entries into contiguous slots, creating a 500-slot "wall" that every neighboring key must walk past. Production open-addressing engines solve this in one of two ways:
-- **Hybrid directory + chain**: Keep unique keys in an open-addressed table, and attach a compact overflow list only to keys with duplicates (used by Velox's `HashTable` and DuckDB's `TupleDataCollection`).
-- **Flat-array chaining with Bloom/tag filter in `head`**: Pack a 16-bit salt/Bloom mask into the upper bits of a 64-bit `head[bucket]` entry so non-matching probes reject in **1 cache miss** without ever chasing `next[]` (HyPer's tagged pointer table).
+The **load factor** α is the number of entries divided by the number of slots (or buckets). It decides how long the
+walks are. For a good hash function, Knuth's classic averages for a lookup that stops as soon as it finds its key are:
 
-## Check your understanding
+| | Hit, stopping at the key | Miss |
+| --- | --- | --- |
+| Chaining, entries compared | 1 + α/2 | α |
+| Linear probing, slots inspected | ½ (1 + 1/(1 − α)) | ½ (1 + 1/(1 − α)²), including the final empty slot |
 
-<details>
-<summary>1. Why does textbook pointer-based chaining perform poorly compared to flat-array chaining in a join?</summary>
+Chaining grows gently: even at α = 1, a hit compares 1.5 entries on average. Linear probing is fine at α = 0.5 (1.5 per
+hit, 2.5 per miss) and falls off a cliff as α approaches 1, because clusters merge into ever longer runs. At α = 0.9 a
+miss inspects about 50 slots.
 
-Allocating each chain node separately scatters nodes across the heap, causing a DRAM cache miss on every pointer hop and wasting memory on allocator metadata and 64-bit pointers. Flat-array chaining packs `head[]` and `next[]` into contiguous 32-bit arrays with zero per-row heap allocations and predictable memory footprint.
+A join, though, usually can't stop at the key. Unless the optimizer knows the build keys are unique (a primary key, say),
+another row with the same key may follow, so a hit must keep going: to the end of the chain for chaining (1 + α entries
+on average), and to the next empty slot for linear probing, which makes every hit as long as a miss and then some.
 
-</details>
+Pick **Entries inspected** in the lab's second panel. `hash_tables.rs` fills a table of 2,097,152 slots with unique
+random keys to load factors from 25% to 95%, then counts the entries compared by 4,194,304 lookups that all hit (once
+finding every match, once stopping at the first) and 4,194,304 that all miss. The measured counts match the formulas
+to two decimal places for chaining, and closely for linear probing, whose formulas are approximations for large
+tables. Linear probing's join-correct hit has no classic formula, and it is the worst column: 3.5 slots at 50% load,
+11.5 at 75%, 226 at 95%.
 
-<details>
-<summary>2. Why does linear probing degrade dramatically above $\alpha = 0.75$ while chaining degrades linearly?</summary>
+Then pick **Time per lookup**:
 
-In linear probing, runs of occupied slots merge into longer clusters ("primary clustering"), and longer clusters are proportionally more likely to absorb new insertions. Unsuccessful probe length grows quadratically with $1/(1-\alpha)$, reaching ~50 probes at $\alpha = 0.9$, whereas chaining grows linearly as $O(\alpha)$.
+| Load | Chaining hit | Chaining miss | Linear probing hit | Linear probing hit, stopping at the key | Linear probing miss |
+| --- | --- | --- | --- | --- | --- |
+| 25% | 15.9 ns | 8.8 ns | 19.7 ns | 9.5 ns | 12.0 ns |
+| 50% | 22.6 ns | 13.5 ns | 52.7 ns | 13.8 ns | 33.3 ns |
+| 75% | 32.5 ns | 17.7 ns | 99.5 ns | 30.2 ns | 74.2 ns |
+| 95% | 48.0 ns | 23.7 ns | 394 ns | 57.0 ns | 375 ns |
 
-</details>
+Three things show up here.
 
-<details>
-<summary>3. How do 7-bit or 16-bit hash tags reduce cache misses during a probe?</summary>
+**With join semantics, chaining wins at every load.** A chain holds only rows that hashed to the same bucket, so
+walking all of it is short. Linear probing's walk to the next empty slot passes rows that merely ended up nearby, and
+its cost follows the cluster lengths: from 20 ns at 25% load to 394 ns at 95%. Chaining grows by about three times over
+the same range.
 
-Without tags, every slot in a probe sequence or chain forces a dereference into the build-side payload buffer to compare the full join key. Storing a compact hash fingerprint inside the hash directory (or SIMD control bytes) filters out ~99.6% of non-matching entries in-register before touching the payload cache line.
+**Memory accesses, not comparisons, set the cost at low load.** If linear probing may stop at the key, it is the fastest
+column at 25% and 50% load, faster than chaining stopping at the key (12.3 and 16.1 ns, in the lab) although both compare
+about the same number of keys. A linear-probing hit reads one slot, which holds the key right there; the slots it might
+walk on to are its neighbours, usually in the same cache line or the next. A chaining hit reads the bucket head, then
+the row's key from another array, then its `next` entry: two or three dependent reads at unrelated addresses, each a
+likely cache miss in a table this size (14 MiB and more). Chaining's misses are cheap at low load for the same reason in
+reverse: most buckets are empty, and an empty bucket is one read.
 
-</details>
+**Clustering, not load as such, sets the tail.** Linear probing's misses rise from 12 ns to 375 ns between 25% and 95%
+load, following the 1/(1 − α)² term.
 
-<details>
-<summary>4. What happens to a naive open-addressing table when the build side has 1,000 duplicate copies of the same key?</summary>
+The best of both is a table that open-addresses *distinct* keys, so a hit can stop at its key's slot with linear
+probing's single read, and chains the rows that share a key behind that slot. That is the linear-chained layout, and
+it is essentially what DataFusion and DuckDB do (below).
 
-All 1,000 copies hash to the same starting slot and spill into 1,000 consecutive slots, creating a massive primary cluster. Any unrelated key that hashes into that 1,000-slot span must linearly scan past all 1,000 duplicates before finding its own entry or an empty slot.
+Join tables add two more twists to the textbook picture:
 
-</details>
+- **The table's size is known in advance.** The build side is complete before the table is filled (or its row count is
+  known), so the table can be sized once for a chosen load factor and never resized. Engines typically size it so the
+  load stays at or below about one half for open addressing, or one row per bucket for chaining.
+- **Duplicate keys and misses are common.** Many probe rows find nothing (a filter on the build side, or a foreign key
+  with no match), so miss cost matters as much as hit cost. And duplicate build keys, harmless in a chain, each take a
+  slot in linear probing and lengthen every walk through their cluster. Article 12 looks at skewed keys.
 
-<details>
-<summary>5. Why do analytical engines size the hash table directory to a power of two?</summary>
+## Reducing the cost of a mismatch
 
-Mapping a 64-bit hash to a bucket with `hash & (cap - 1)` compiles to a single 1-cycle `AND` instruction, whereas modulo (`hash % cap`) requires an integer division taking 20–40 CPU cycles. With a good 64-bit hash function (whose low bits are well-mixed) or Fibonacci hashing (`(hash * 11400714819323198485) >> shift`), power-of-two masking is both fast and uniformly distributed.
+Every layout compares keys that turn out not to match. Engines cut the cost of those comparisons by storing a few bits
+of the hash next to each entry, a *tag* or *salt*, and comparing those first: if the tags differ, the keys must differ,
+and the row's key, usually in another cache line, is never read.
 
-</details>
+- **hashbrown**, the Rust implementation of Google's SwissTable and Rust's standard `HashMap`, is open addressing with
+  one control byte per slot holding 7 bits of the hash. It compares 16 control bytes at once with SIMD instructions
+  and only then looks at keys. It grows to keep its load at or below 87.5%. Measured in the same lab with the same
+  1,048,576 keys (it chose 1,835,008 slots, a 57% load), it took 14.7 ns per hit and 9.3 ns per miss: its misses are
+  cheaper than either layout above at a similar load, because most are rejected by the control bytes alone.
+- **DuckDB** stores a 16-bit salt from the hash in the unused upper bits of each slot's pointer.
+- **Umbra**, the system behind CedarDB, uses an "unchained" table whose directory entries also carry a small Bloom
+  filter of the hashes behind them (Birler et al., DaMoN 2024).
+
+## In real engines
+
+**DataFusion 56** combines the two families.
+[`join_hash_map.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/join_hash_map.rs)
+uses a hashbrown `HashTable` (open addressing, SwissTable) keyed by each build row's 64-bit hash, whose value is the
+most recent build row with that hash; earlier rows with the same hash are chained through a `next` vector. So distinct
+hashes are open-addressed, and duplicates are chained, much like the linear-chained layout. The probe compares actual
+key values afterwards, in bulk.
+
+**DuckDB** uses the linear-chained table described by Groß, ten Wolde and Boncz (CIDR 2025): linear probing over an
+array of salted pointers, one per distinct key, each pointing to a chain of the rows with that key. The paper's
+motivation is that chains containing only equal keys can be used directly as *factorized* results (a key and its list
+of matches), without comparing keys along the chain.
+
+**PostgreSQL 16** uses chaining.
+[`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c) keeps an array
+of buckets, a power of two in number, each pointing to a linked list of tuples copied into the hash table's memory,
+and sizes it for about one tuple per bucket. The 262,144 and 1,048,576 buckets reported by `EXPLAIN ANALYZE` in the
+previous article are this array.
+
+## Costs and trade-offs
+
+| | Chaining | Linear probing | Linear-chained |
+| --- | --- | --- | --- |
+| Memory accesses per hit | bucket, then each chain entry (separate arrays) | home slot and its neighbours | slots until the key, then the chain |
+| Miss cost | low: often an empty bucket | high and very sensitive to load | moderate: walks over distinct keys only |
+| Duplicate keys | free: same chain | one slot each, longer clusters | free: same chain |
+| Load factor tolerance | high (α ≈ 1 is fine) | low (keep α ≤ 0.5 to 0.7) | moderate (applies to distinct keys) |
+| Memory | 4 bytes per bucket + 4 per row (+ keys elsewhere) | one slot per row, sized for the target load | one slot per distinct key + 4 per row |
+
+The measured layouts in the lab stored the keys separately for chaining (20 MiB at 50% load) and inside the slots for
+linear probing (32 MiB for 2,097,152 slots of 16 bytes). Which is smaller depends on how wide the keys are and how
+empty open addressing is kept.
+
+## In Rust
+
+The two layouts of the measurement differ in one loop each:
+
+```rust title="lab/crates/m08-joins/examples/hash_tables.rs (excerpt)"
+// Chaining: heads[bucket] -> row + 1, next[row] -> previous row + 1 in the same bucket (0 ends a chain).
+let mut c = self.heads[home(k)];
+while c != 0 {
+    let i = c as usize - 1;
+    if self.keys[i] == k {
+        hits += 1;
+        if !all { break; }                 // only when build keys are known to be unique
+    }
+    c = self.next[i];
+}
+
+// Linear probing: slots[s] = (key, row + 1); row 0 marks an empty slot.
+let mut s = home(k);
+loop {
+    let (key, row) = self.slots[s];
+    if row == 0 { break; }                 // only an empty slot proves there are no more matches
+    if key == k {
+        hits += 1;
+        if !all { break; }
+    }
+    s = (s + 1) & (CAP - 1);               // next slot, wrapping around
+}
+```
+
+`all` is true for the join-correct measurements: the traced lookup of key 10 shows why linear probing can't stop at the
+first match when keys repeat. The full example also builds the three 8-slot tables of the trace and runs
+hashbrown for comparison. From `lab/`:
+
+```bash
+cargo run --release -p m08-joins --example hash_tables
+```
+
+## Check yourself
+
+<details><summary>1. In the linear-probing table, why does looking up 5 inspect three slots when no key 5 was ever inserted and slot 5 is 5's home?</summary>Slot 5 was taken by r4, whose home was slot 2 but which was pushed along by collisions; r5 and r6 were pushed into slots 6 and 7. A lookup can only stop at an empty slot, so it walks through all three.</details>
+
+<details><summary>2. Why must a linear-probing lookup for key 10 keep going after finding r1?</summary>Another row with key 10 may have been pushed further along the cluster, as r5 was. Only an empty slot proves there are no more. In chaining, all rows with a key are in one chain; in the linear-chained layout, they are all in the one slot's chain.</details>
+
+<details><summary>3. At 25% load, when lookups may stop at the key, chaining and linear probing compare about one key per hit. Why was linear probing faster?</summary>A linear-probing hit reads one slot that contains the key. A chaining hit reads the bucket head, then the key in a separate array, then the next pointer: several dependent reads at unrelated addresses, each likely a cache miss.</details>
+
+<details><summary>4. Why does a join's hit cost more than a dictionary lookup's in linear probing, and how much more did the lab measure at 50% load?</summary>Unless build keys are known to be unique, a join must find every row with the key, and in linear probing only an empty slot proves there are no more. So a hit walks to the end of the cluster, like a miss. At 50% load it inspected 3.49 slots against 1.50 when stopping at the key, and took 52.7 ns against 13.8 ns.</details>
+
+<details><summary>5. A join's build side has 1,000,000 rows but only 1,000 distinct keys. Which layout suffers, and why?</summary>Linear probing: each of the 1,000,000 rows takes its own slot, and each key's 1,000 rows form long clusters that every lookup in the region walks through. Chaining and linear-chained tables put each key's rows in one chain, so a lookup reaches them in one or a few steps (though it still returns 1,000 matches).</details>
+
+<details><summary>6. What does a tag or salt stored with each slot save?</summary>Reading the row's key, which usually lives in another cache line, for entries whose hash bits already differ from the probe's. Most mismatches are rejected from the slot alone.</details>
 
 ## Further reading
 
-- [Stefan Richter, Victor Alvarez, Jens Dittrich, *A Seven-Dimensional Analysis of Hashing Methods and its Implications on Query Processing* (VLDB 2015)](https://infosys.uni-saarland.de/publications/p249-richter.pdf)
-- [Viktor Leis et al., *Morsel-Driven Parallelism: A NUMA-Aware Query Evaluation Framework for the Many-Core Age* (SIGMOD 2014)](https://db.in.tum.de/~leis/papers/morsels.pdf)
-- [Abseil Swiss Tables Design Notes](https://abseil.io/about/design/swisstables)
+- Donald Knuth, *The Art of Computer Programming*, volume 3, section 6.4: the analysis of chaining and linear probing
+  behind the formulas above.
+- Altan Birler, Tobias Schmidt, Philipp Fent and Thomas Neumann, "Simple, Efficient, and Robust Hash Tables for Join
+  Processing", DaMoN 2024: the unchained hash table, and a comparison of join hash table designs.
+- Paul Groß, Daniel ten Wolde and Peter Boncz, "Adaptive Factorization Using Linear-Chained Hash Tables", CIDR 2025:
+  DuckDB's join hash table.
+- hashbrown: the [crate documentation](https://docs.rs/hashbrown) and the SwissTable design it ports.
+- DataFusion: [`join_hash_map.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/join_hash_map.rs).

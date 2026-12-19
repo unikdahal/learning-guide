@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { tableTrace, tableLoad, tableHashbrown } from '../../src/components/visuals/joins/hash-tables-data.mjs';
 import {
   hashTrace, hashRust, hashDataFusion, hashDataFusionChoices, hashPostgres, hashDuckdb,
 } from '../../src/components/visuals/joins/hash-join-data.mjs';
@@ -222,4 +223,39 @@ test('hash join: building on the smaller side wins in Rust, DataFusion, PostgreS
   assert.ok(pg('4MB').every((p) => p.batches > 1));
   assert.ok(pg('256MB').every((p) => p.batches === 1));
   assert.ok(Math.max(...pg('4MB').map((p) => p.ms)) < Math.min(...pg('256MB').map((p) => p.ms)), 'the batched join was faster here');
+});
+
+test('hash tables: the traced layouts and lookups', () => {
+  const t = tableTrace.tables;
+  assert.deepEqual(t.chained[2], ['r5', 'r4', 'r2', 'r1']);
+  assert.deepEqual(t.linear.map((s) => s.join('')), ['', '', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6']);
+  assert.deepEqual(t.linchain[2], ['r5', 'r1']);
+  const look = (layout, key) => tableTrace.lookups.find((l) => l.layout === layout && l.key === key);
+  assert.equal(look('linear', 10).inspects.length, 6, 'duplicates force a linear-probing lookup to the empty slot');
+  assert.deepEqual(look('linear', 10).finds.sort(), ['r1', 'r5']);
+  assert.equal(look('chained', 5).inspects.length, 0);
+  assert.equal(look('linear', 5).inspects.length, 3);
+  assert.deepEqual(look('linchain', 10).slots, [2]);
+});
+
+test('hash tables: measured counts follow Knuth, and linear probing misses blow up with load', () => {
+  for (const l of tableLoad) {
+    const a = l.pct / 100;
+    if (l.layout === 'chained') {
+      assert.ok(Math.abs(l.hitInspected - (1 + a)) < 0.01, 'a whole-chain hit sees 1 + α entries');
+      assert.ok(Math.abs(l.firstInspected - (1 + a / 2)) < 0.01);
+      assert.ok(Math.abs(l.missInspected - a) < 0.01);
+    } else {
+      assert.ok(Math.abs(l.firstInspected - 0.5 * (1 + 1 / (1 - a))) < 0.1);
+      assert.ok(l.hitInspected > l.missInspected, 'a join-correct hit walks at least as far as a miss');
+      const miss = 0.5 * (1 + 1 / ((1 - a) * (1 - a))) - 1;
+      assert.ok(Math.abs(l.missInspected - miss) / miss < 0.05);
+    }
+  }
+  const at = (pct, layout) => tableLoad.find((l) => l.pct === pct && l.layout === layout);
+  assert.ok(at(25, 'linear').firstNs < at(25, 'chained').firstNs, 'fewer dependent reads per hit');
+  for (const p of [25, 50, 75, 90, 95]) assert.ok(at(p, 'chained').hitNs < at(p, 'linear').hitNs, `join-correct hits favour chaining at ${p}%`);
+  assert.ok(at(95, 'linear').missNs > 10 * at(25, 'linear').missNs);
+  assert.ok(at(95, 'chained').missNs < 4 * at(25, 'chained').missNs);
+  assert.ok(tableHashbrown.n / tableHashbrown.capacity <= 0.875);
 });
