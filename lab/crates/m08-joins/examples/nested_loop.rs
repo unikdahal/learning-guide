@@ -21,11 +21,14 @@ use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::*;
 use labkit::timing::Summary;
 
+/// splitmix64 of (i, k): a well-mixed 64-bit value for row i of stream k.
 fn rand(i: u64, k: u64) -> u64 {
-    (i.wrapping_add(1).wrapping_mul(k))
-        .rotate_left(23)
+    let mut z = i
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        >> 16
+        .wrapping_add(k.wrapping_mul(0xD1B5_4A32_D192_ED03));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 // ---------------------------------------------------------------- 1. a trace

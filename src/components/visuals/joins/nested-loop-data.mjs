@@ -148,45 +148,45 @@ export const nestedLoopTrace = {
 export const nestedLoopScaling = [
   {
     "n": 1000,
-    "output": 8000,
-    "nlMs": 0.371,
-    "nsPerCmp": 0.371,
-    "hashMs": 0.043
+    "output": 1001,
+    "nlMs": 0.282,
+    "nsPerCmp": 0.282,
+    "hashMs": 0.057
   },
   {
     "n": 2000,
-    "output": 32006,
-    "nlMs": 1.376,
-    "nsPerCmp": 0.344,
-    "hashMs": 0.082
+    "output": 2026,
+    "nlMs": 1.09,
+    "nsPerCmp": 0.273,
+    "hashMs": 0.117
   },
   {
     "n": 4000,
-    "output": 127999,
-    "nlMs": 5.78,
-    "nsPerCmp": 0.361,
-    "hashMs": 0.187
+    "output": 4032,
+    "nlMs": 4.287,
+    "nsPerCmp": 0.268,
+    "hashMs": 0.245
   },
   {
     "n": 8000,
-    "output": 511985,
-    "nlMs": 23.046,
-    "nsPerCmp": 0.36,
-    "hashMs": 0.465
+    "output": 7799,
+    "nlMs": 16.99,
+    "nsPerCmp": 0.266,
+    "hashMs": 0.529
   },
   {
     "n": 16000,
-    "output": 2048004,
-    "nlMs": 92.242,
-    "nsPerCmp": 0.36,
-    "hashMs": 2.861
+    "output": 15788,
+    "nlMs": 67.433,
+    "nsPerCmp": 0.263,
+    "hashMs": 1.155
   },
   {
     "n": 32000,
-    "output": 4096008,
-    "nlMs": 318.532,
-    "nsPerCmp": 0.311,
-    "hashMs": 5.665
+    "output": 31602,
+    "nlMs": 268.533,
+    "nsPerCmp": 0.263,
+    "hashMs": 2.934
   }
 ];
 
@@ -194,58 +194,58 @@ export const nestedLoopBlocking = [
   {
     "block": 1,
     "passes": 64,
-    "ms": 1229.7,
-    "ns": 2.29,
+    "ms": 1144.5,
+    "ns": 2.131,
     "mib": 4096,
-    "matches": 67
+    "matches": 8
   },
   {
     "block": 2,
     "passes": 32,
-    "ms": 947.05,
-    "ns": 1.764,
+    "ms": 949.9,
+    "ns": 1.769,
     "mib": 2048,
-    "matches": 67
+    "matches": 8
   },
   {
     "block": 4,
     "passes": 16,
-    "ms": 715.15,
-    "ns": 1.332,
+    "ms": 703.5,
+    "ns": 1.31,
     "mib": 1024,
-    "matches": 67
+    "matches": 8
   },
   {
     "block": 8,
     "passes": 8,
-    "ms": 398.1,
-    "ns": 0.742,
+    "ms": 368.9,
+    "ns": 0.687,
     "mib": 512,
-    "matches": 67
+    "matches": 8
   },
   {
     "block": 16,
     "passes": 4,
-    "ms": 200.6,
-    "ns": 0.373,
+    "ms": 185.65,
+    "ns": 0.346,
     "mib": 256,
-    "matches": 67
+    "matches": 8
   },
   {
     "block": 32,
     "passes": 2,
-    "ms": 131.85,
-    "ns": 0.245,
+    "ms": 127.05,
+    "ns": 0.236,
     "mib": 128,
-    "matches": 67
+    "matches": 8
   },
   {
     "block": 64,
     "passes": 1,
-    "ms": 114.95,
-    "ns": 0.214,
+    "ms": 111.65,
+    "ns": 0.208,
     "mib": 64,
-    "matches": 67
+    "matches": 8
   }
 ];
 
@@ -253,27 +253,27 @@ export const nestedLoopCache = [
   {
     "block": 1,
     "passes": 4096,
-    "ms": 329.65,
-    "ns": 0.615
+    "ms": 340.25,
+    "ns": 0.634
   },
   {
     "block": 8,
     "passes": 512,
-    "ms": 161.1,
-    "ns": 0.3
+    "ms": 160.0,
+    "ns": 0.298
   },
   {
     "block": 64,
     "passes": 64,
-    "ms": 109.5,
-    "ns": 0.204
+    "ms": 108.25,
+    "ns": 0.202
   }
 ];
 
 export const nestedLoopBand = {
-  "oursMs": 57.05,
-  "oursNs": 0.57,
-  "pairsMs": 64.8,
+  "oursMs": 53.45,
+  "oursNs": 0.535,
+  "pairsMs": 54.0,
   "rows": 1000000,
   "sum": 3950000
 };
@@ -290,28 +290,28 @@ export const nestedLoopEngines = [
         "op": "HashJoinExec",
         "nl": false,
         "detail": "HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(lo@0, amount@0)], projection=[rate@1]",
-        "ms": 5.3
+        "ms": 3.8
       },
       {
         "engine": "DuckDB 2.0.1",
         "op": "Hash Join",
         "nl": false,
         "detail": "Hash Join",
-        "ms": 4.5
+        "ms": 4.05
       },
       {
         "engine": "PostgreSQL 16",
         "op": "Hash Join",
         "nl": false,
         "detail": "Hash Join / Hash Cond: (o.amount = b.lo) / Seq Scan on orders o / Seq Scan on bands b",
-        "ms": 54.6
+        "ms": 54.15
       },
       {
         "engine": "PostgreSQL 16, index on orders(amount)",
         "op": "Nested Loop (index scan inner)",
         "nl": true,
         "detail": "Nested Loop / Seq Scan on bands b / Index Only Scan using orders_amount on orders o / Index Cond: (amount = b.lo)",
-        "ms": 0.9
+        "ms": 0.8
       }
     ]
   },
@@ -326,28 +326,28 @@ export const nestedLoopEngines = [
         "op": "NestedLoopJoinExec",
         "nl": true,
         "detail": "NestedLoopJoinExec: join_type=Inner, filter=amount@0 >= lo@1 AND amount@0 < hi@2, projection=[rate@2]",
-        "ms": 207.65
+        "ms": 204.95
       },
       {
         "engine": "DuckDB 2.0.1",
         "op": "Piecewise Merge Join",
         "nl": false,
         "detail": "Piecewise Merge Join",
-        "ms": 302.8
+        "ms": 300.45
       },
       {
         "engine": "PostgreSQL 16",
         "op": "Nested Loop",
         "nl": true,
         "detail": "Nested Loop / Join Filter: ((o.amount >= b.lo) AND (o.amount < b.hi)) / Seq Scan on orders o / Materialize / Seq Scan on bands b",
-        "ms": 3437.3
+        "ms": 3406.1
       },
       {
         "engine": "PostgreSQL 16, index on orders(amount)",
         "op": "Nested Loop (index scan inner)",
         "nl": true,
         "detail": "Nested Loop / Seq Scan on bands b / Index Only Scan using orders_amount on orders o / Index Cond: ((amount >= b.lo) AND (amount < b.hi))",
-        "ms": 52.5
+        "ms": 51.65
       }
     ]
   },
@@ -362,28 +362,28 @@ export const nestedLoopEngines = [
         "op": "NestedLoopJoinExec",
         "nl": true,
         "detail": "NestedLoopJoinExec: join_type=Inner, filter=amount@0 < lo@1, projection=[rate@1]",
-        "ms": 167.2
+        "ms": 165.25
       },
       {
         "engine": "DuckDB 2.0.1",
         "op": "Piecewise Merge Join",
         "nl": false,
         "detail": "Piecewise Merge Join",
-        "ms": 265.05
+        "ms": 262.7
       },
       {
         "engine": "PostgreSQL 16",
         "op": "Nested Loop",
         "nl": true,
         "detail": "Nested Loop / Join Filter: (o.amount < b.lo) / Seq Scan on orders o / Materialize / Seq Scan on bands b",
-        "ms": 4127.05
+        "ms": 4100.75
       },
       {
         "engine": "PostgreSQL 16, index on orders(amount)",
         "op": "Nested Loop (index scan inner)",
         "nl": true,
         "detail": "Nested Loop / Seq Scan on bands b / Index Only Scan using orders_amount on orders o / Index Cond: (amount < b.lo)",
-        "ms": 2538.7
+        "ms": 2497.35
       }
     ]
   },
@@ -398,28 +398,28 @@ export const nestedLoopEngines = [
         "op": "NestedLoopJoinExec",
         "nl": true,
         "detail": "NestedLoopJoinExec: join_type=Inner, filter=amount@0 = lo@1 OR amount@0 = hi@2, projection=[rate@2]",
-        "ms": 159.05
+        "ms": 157.2
       },
       {
         "engine": "DuckDB 2.0.1",
         "op": "Blockwise Nl Join",
         "nl": true,
         "detail": "Blockwise Nl Join",
-        "ms": 181.6
+        "ms": 180.05
       },
       {
         "engine": "PostgreSQL 16",
         "op": "Nested Loop",
         "nl": true,
         "detail": "Nested Loop / Join Filter: ((o.amount = b.lo) OR (o.amount = b.hi)) / Seq Scan on orders o / Materialize / Seq Scan on bands b",
-        "ms": 3809.7
+        "ms": 3766.25
       },
       {
         "engine": "PostgreSQL 16, index on orders(amount)",
         "op": "Nested Loop (index scan inner)",
         "nl": true,
         "detail": "Nested Loop / Seq Scan on bands b / Bitmap Index Scan on orders_amount / Index Cond: (amount = b.lo) / Bitmap Index Scan on orders_amount / Index Cond: (amount = b.hi)",
-        "ms": 16.25
+        "ms": 13.15
       }
     ]
   }
