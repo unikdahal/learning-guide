@@ -4,342 +4,315 @@ description: "Probing an index per outer row, and why analytical engines rarely 
 level: I
 status: published
 module: "08"
+pagefind: true
 sidebar:
   order: 3
-  attrs: {}
-pagefind: true
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import IndexVsHashLab from '@components/visuals/joins/IndexVsHashLab.astro';
-import Figure from '@components/Figure.astro';
-import IndexJoin from '@components/visuals/joins/IndexJoin.astro';
+import IndexJoinLab from '@components/visuals/joins/IndexJoinLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="08" slug="index-nested-loop-join" minutes={18} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="index-nested-loop-join" minutes={26} lab="m08-joins/examples/index_join.rs" />
+
+The [nested loop join](../nested-loop-join/) scans the whole inner input once for every outer row. If the inner input
+has an index on the join column, it doesn't have to: the "scan" can be a lookup that goes straight to the matching rows.
+That is an **index nested loop join**, and it is the reason a transactional database can join a handful of rows against
+a billion-row table in a fraction of a millisecond.
+
+It is also a join that analytical engines mostly do without. This article runs one on a small example, measures where
+it beats a hash join and where it loses badly, and looks at what PostgreSQL, DuckDB and DataFusion do instead of, and
+in place of, an index lookup per row.
 
 ## The question
 
-A user selects five customer IDs and wants their qualifying orders from a table of a hundred million orders.
-A plain nested loop would search the entire orders table five times. A hash join could scan the orders
-once and build or probe a hash table. But what if an ordered index on customer ID already exists?
-We can turn each outer row into a parameterized lookup rather than reading every inner row.
+When the inner side of a join has an index on the join key, when is looking up each outer key faster than scanning the
+inner side once, and how do engines decide?
 
-Prerequisites: [join types](../join-types-inner-outer-semi-anti-mark/) and [nested loop join](../nested-loop-join/).
-We use equality on nullable integer keys, an optional residual predicate, and bag semantics (duplicates are not removed).
+**Prerequisites:** [nested loop join](../nested-loop-join/) and [join types](../join-types-inner-outer-semi-anti-mark/).
+It helps to know what a B-tree is: a sorted structure that finds the first entry with a given key in a few page reads.
 
-## The idea: the inner child is a lookup
+## The idea: the inner side is a lookup
 
-A nested loop is a control-flow skeleton: fetch an outer row, initialize the inner child for that row,
-consume its matches, repeat. With an index, the inner child receives the outer key as a runtime parameter.
-The index is a persistent access path, not a hash table built anew by the join.
+An index nested loop is a nested loop whose inner loop is replaced by an index lookup parameterized by the outer row:
 
-<Figure caption="The outer row supplies a key (teal). The inner index navigates to matching entries (blue); qualified pairs are emitted (violet). The inner relation is not scanned from the start for every key.">
-  <svg class="qe-diagram" width="330" viewBox="0 0 330 225" role="img" aria-label="Outer row key 20 drives an index lookup, finds row IDs I2 and I3, then emits I3 after residual filtering">
-    <g class="probe"><rect class="qe-batch" x="75" y="6" width="180" height="28" rx="4" /><text x="165" y="24" text-anchor="middle">outer O1: key 20</text></g>
-    <path class="qe-edge probe" d="M165 34 V54" /><text class="qe-muted" x="173" y="48">bind</text>
-    <g class="build"><rect class="qe-batch" x="74" y="54" width="182" height="28" rx="4" /><text x="165" y="72" text-anchor="middle">index lookup: 20</text></g>
-    <path class="qe-edge build" d="M165 82 V96 H83 V110 M165 96 H247 V110" />
-    <g class="build"><rect class="qe-batch" x="12" y="110" width="142" height="32" rx="4" /><text x="83" y="130" text-anchor="middle">I2: amount 40</text></g>
-    <g class="build"><rect class="qe-batch" x="176" y="110" width="142" height="32" rx="4" /><text x="247" y="130" text-anchor="middle">I3: amount 70</text></g>
-    <text x="83" y="159" text-anchor="middle">reject: below 50</text><text x="247" y="159" text-anchor="middle">pass: at least 50</text>
-    <path class="qe-edge emit" d="M247 164 V183" />
-    <g class="emit"><rect class="qe-batch" x="176" y="183" width="142" height="32" rx="4" /><text x="247" y="203" text-anchor="middle">emit O1 / I3</text></g>
-  </svg>
-</Figure>
-
-A B-tree organizes sorted keys into pages. Internal pages contain separator keys and child pointers.
-A lookup descends from root to leaf, locates the beginning of the equal-key range, then advances
-through entries (possibly across leaf pages) until the key changes. Leaf entries identify rows or
-contain enough payload to answer a covering query. Duplicate keys can point to multiple rows.
-A real index scan must respect the snapshot, visibility, index operator semantics and any rechecks.
-An index-only scan can avoid many heap fetches, but in PostgreSQL visibility checks can still require
-heap access. A hash index can support equality but does not generally support ordered range scans.
-
-### Operator state and contract
-
-The operator keeps the current outer row, bound key, inner cursor, and whether any candidate has
-satisfied the complete join condition. It does not need to materialize all join pairs. A pull-based
-implementation returns one pair and resumes the cursor next time; a batch implementation can gather
-several matching row IDs and fetch payloads in groups.
-
-1. Pull the next outer row. Bind its key to the inner scan.
-2. Locate the first qualifying index entry. Ordinary equality with a NULL key cannot be TRUE.
-3. Iterate candidates and fetch or reconstruct their inner rows. Apply remaining ON conditions and visibility/rechecks.
-4. Emit every qualifying pair. For a left join, emit one NULL-extended row only if no candidate passed.
-5. Reset the inner cursor and continue with the next outer row. Stop when the outer input is exhausted.
-
-The join predicate is not the same as a post-join filter. Moving an inner-side residual from ON to
-WHERE changes a left join: the synthetic NULL row can be rejected by WHERE.
-
-## Worked example: requests and orders
-
-| request ID | customer key |
-| --- | ---: |
-| O1 | 20 |
-| O2 | 10 |
-| O3 | 30 |
-| O4 | NULL |
-| O5 | 40 |
-
-| order ID | customer key | amount |
-| --- | ---: | ---: |
-| I1 | 10 | 90 |
-| I2 | 20 | 40 |
-| I3 | 20 | 70 |
-| I4 | 40 | 20 |
-| I5 | NULL | 80 |
-
-The query requests all outer rows and matches only orders worth at least 50:
-
-```sql
-CREATE TEMP TABLE requests (rid text, customer_id integer);
-CREATE TEMP TABLE orders (oid text, customer_id integer, amount integer);
-INSERT INTO requests VALUES ('O1',20), ('O2',10), ('O3',30), ('O4',NULL), ('O5',40);
-INSERT INTO orders VALUES ('I1',10,90), ('I2',20,40), ('I3',20,70), ('I4',40,20), ('I5',NULL,80);
-CREATE INDEX orders_customer_idx ON orders(customer_id);
-SELECT r.rid, o.oid
-FROM requests r LEFT JOIN orders o
-  ON r.customer_id = o.customer_id AND o.amount >= 50
-ORDER BY r.rid, o.oid;
+```text
+for l in outer:
+    if l.key is NULL: continue (or emit a NULL-padded row, for a left join)
+    for r in index_lookup(inner, l.key):     -- only rows whose key equals l.key
+        if residual(l, r) is TRUE:             -- the rest of the ON condition
+            emit(l, r)
 ```
 
-The physical teaching index is a flat sorted array (a stand-in for leaf entries), with NULL entries
-omitted because this model only supports ordinary equality. Real B-trees may store NULL keys.
-Slots 0–3 are 10→I1, 20→I2, 20→I3, 40→I4. Initially no outer row or cursor is active.
+The index stores (key, row location) entries sorted by key. A lookup has two parts. The **seek** finds the first entry
+whose key is at least the probe key: a binary search in a sorted array, or a descent from the root to a leaf in a
+B-tree. The **walk** reads entries forward while the key still equals the probe key, and for each one **fetches** the
+row it points to, to read the columns the query needs and to check the rest of the join condition.
 
-<IndexJoin />
+So the cost per outer row is roughly one seek plus one fetch per matching row, instead of one comparison per inner row.
+With N inner rows, a seek costs about log₂ N comparisons (22 for four million rows), or a few page reads in a B-tree.
 
-Advance one comparison or candidate operation at a time. The active outer row and index slot are
-marked with an arrow. The interval is half-open and refers to zero-based array slots, not B-tree page
-numbers. The comparison counter includes lower-bound comparisons and the key comparisons during
-the equal-key scan, but excludes residual comparisons. Candidate counts include rejected matches.
-Change the residual, join kind or fixture to see how the output changes; Reset restarts the selected scenario.
+Three details decide whether the result is correct:
 
-For O1, binary search starts at [0,4). Slot 2 has key 20, so the high bound becomes 2.
-Slot 1 has key 20, so high becomes 1. Slot 0 has key 10, so low becomes 1.
-Both bounds now equal 1: the first possible matching entry. Check slots 1 and 2 in sequence.
-I2 fails the residual, I3 passes. Slot 3 differs and ends the range. Crucially, the first rejection
-does not terminate the search and does not mark the outer row matched.
+- **Duplicate keys.** The seek must find the *first* equal entry, and the walk must continue to the last one. A plain
+  binary search that stops at any equal entry would miss duplicates.
+- **NULL keys.** With ordinary equality, a NULL outer key matches nothing, so there is nothing to look up. (A
+  `IS NOT DISTINCT FROM` join would have to look up the NULL entries instead.)
+- **Residual conditions.** An index entry with the right key is a *candidate*, not a match. The row still has to pass
+  the rest of the `ON` condition. For a left join, the outer row counts as matched only if some candidate passed.
 
-| Outer | Lower bound | Candidate checks | Output appended |
-| --- | ---: | --- | --- |
-| O1 / 20 | 1 | I2 reject, I3 pass | O1 / I3 |
-| O2 / 10 | 0 | I1 pass | O2 / I1 |
-| O3 / 30 | 3 | key 40 differs | O3 / NULL |
-| O4 / NULL | — | no probe | O4 / NULL |
-| O5 / 40 | 3 | I4 reject | O5 / NULL |
+## Worked example: five requests, one index
 
-Final output contains five rows in the shown ORDER BY order. There are four non-NULL probes,
-four equal-key candidates, two qualifying pairs, and three synthetic rows.
-The inner join variation returns only O1/I3 and O2/I1.
-With residual threshold zero, O1 emits both I2 and I3, O5 emits I4, and the left result contains six rows.
-The SQL fixture is intended to verify the result, not force the plan: on tiny tables PostgreSQL may
-choose a sequential scan or another join strategy.
+Five requests look for orders by customer, and only orders of at least 50 count:
 
-### Why this is correct
+```sql
+SELECT r.rid, o.oid
+FROM requests r LEFT JOIN orders o
+  ON r.customer_id = o.customer_id AND o.amount >= 50;
+```
 
-For each outer row, an exact equality lookup enumerates every visible inner row with the same key.
-Residual evaluation selects precisely the candidates where the full ON expression is TRUE. Therefore
-no qualifying pair is missed, and none is invented. Each outer row is processed separately, even if
-keys repeat. In a left join, absence of a qualifying pair implies exactly one NULL-extended row.
-The concatenation of these per-row multisets is the join result.
+| requests | customer_id |   | orders | customer_id | amount |
+| --- | --- | --- | --- | --- | --- |
+| O1 | 20 |   | I1 | 10 | 90 |
+| O2 | 10 |   | I2 | 20 | 40 |
+| O3 | 30 |   | I3 | 20 | 70 |
+| O4 | NULL |   | I4 | 40 | 20 |
+| O5 | 40 |   | I5 | NULL | 80 |
 
-<Aside type="caution" title="An index hit is not necessarily a join match">
-The presence of I4 at key 40 does not suppress the NULL-extended row for O5. Only a candidate
-that passes the full ON condition does that. For a semi join, stop after the first qualifying
-match; for an ordinary anti join, return the outer row if none qualifies. NOT IN has additional
-NULL semantics and is not equivalent to that ordinary anti join.
-</Aside>
+The index on `orders(customer_id)` has four entries in key order: 10 → I1, 20 → I2, 20 → I3, 40 → I4 (I5 has a NULL key,
+which an equality lookup never asks for, so this index leaves it out). Step through the lab: `index_join.rs` printed
+every step of this join, and DataFusion 56, running the same query as a hash join, returned the same five rows.
 
-Other boundaries: an empty outer relation emits nothing. An empty inner relation emits one
-synthetic row per outer row for a left join and none for an inner join. A NULL-safe equality
-operator requires a different lookup policy for NULL keys. Composite indexes require compatible
-leading key constraints, ordering and collation; arbitrary casts or functions can prevent
-an index condition unless the planner can rewrite them or a suitable expression index exists.
-Range joins may use a range scan instead of equality, but must stop at the correct inclusive or
-exclusive boundary. A full outer join also has to emit unmatched inner rows, which this operator
-does not track. Result ordering is unspecified absent ORDER BY.
+<IndexJoinLab />
+
+O1 searches for 20. The first comparison looks at slot 2 (key 20, not less than 20, so the answer is at slot 2 or
+before), then slot 1 (also 20), then slot 0 (10, less than 20, so the answer is after it): the first 20 is at slot 1.
+The walk fetches I2 (amount 40, rejected by the residual) and I3 (amount 70, emitted), then stops at slot 3 because its
+key is 40. O2 finds I1 at slot 0. O3 searches for 30 and lands on slot 3, whose key is 40: no entry, so O3 is padded
+with NULL. O4 has a NULL key and is padded without a lookup. O5 finds I4, but its amount fails the residual, so O5 is
+padded too: an index hit is not a join match.
+
+| Outer | Seek comparisons | Candidates fetched | Output |
+| --- | --- | --- | --- |
+| O1 (20) | 3 | I2 rejected, I3 passed | (O1, I3) |
+| O2 (10) | 3 | I1 passed | (O2, I1) |
+| O3 (30) | 2 | none | (O3, NULL) |
+| O4 (NULL) | 0 | none | (O4, NULL) |
+| O5 (40) | 2 | I4 rejected | (O5, NULL) |
+
+The join read 4 of the 5 orders. A plain nested loop would have compared all 25 pairs; at this size that makes no
+difference, but the same shape at four million orders does.
+
+## When the index wins
+
+The lab's second panel joins M random customer ids with 4,194,304 orders, about four per customer, and returns the
+count and sum of the matching orders. Start with **Plain Rust**: `index_join.rs` against a sorted index that already
+exists, compared with a hash join that builds a table of the M ids and then scans every order once.
+
+| M outer keys | Matches | Index nested loop | Index, probes sorted first | Hash join |
+| --- | --- | --- | --- | --- |
+| 1 | 2 | 0.0001 ms | 0.0001 ms | 39 ms |
+| 1,000 | 3,954 | 0.38 ms | 0.30 ms | 42 ms |
+| 100,000 | 399,443 | 65 ms | 31 ms | 81 ms |
+| 1,000,000 | 3,996,332 | 676 ms | 184 ms | 328 ms |
+
+The hash join costs 40 to 55 ms for anything up to 10,000 keys, because it always reads all four million orders; only
+at 100,000 keys and more does building its table add much. The index nested loop costs under a microsecond per outer
+key (a seek and about four fetches), so it is hundreds of thousands of times faster for one key and still faster for a
+hundred thousand. Somewhere between 100,000 and 1,000,000 keys, M seeks and 4M random
+fetches cost more than one sequential scan, and the hash join wins.
+
+The sorted column is the interesting one. Sorting the M keys before probing makes consecutive seeks land next to each
+other in the index, so the index entries and the rows they point to are often already in the CPU cache. At a million
+keys, sorted probes beat the hash join. At that point the "index nested loop" is close to a merge of two sorted lists,
+which is the [sort-merge join](../sort-merge-join/) of the next article.
+
+A rough model of the two costs makes the crossover predictable:
+
+$$
+T_{\text{index}} \approx M \cdot (t_{\text{seek}} + k \cdot t_{\text{fetch}}), \qquad
+T_{\text{hash}} \approx M \cdot t_{\text{build}} + N \cdot t_{\text{scan+probe}}
+$$
+
+where k is the number of matches per outer key. The index wins while M is small compared with N, and by how much
+depends on how expensive a seek and a fetch are compared with reading one row in a scan. In memory a random fetch costs
+many times as much as reading the next row of a scan. On a disk or an object store it can cost thousands of times as much, which moves the
+crossover to far smaller M.
 
 ## In real engines
 
-**PostgreSQL 16.** In [ExecNestLoop](https://github.com/postgres/postgres/blob/REL_16_0/src/backend/executor/nodeNestloop.c),
-the executor copies outer values and NULL flags into PARAM_EXEC slots, marks changed parameters
-and rescans the inner plan. It consumes inner tuples, evaluates join qualifications separately
-from other qualifications, and tracks whether the outer tuple matched. The
-[inner index scan](https://github.com/postgres/postgres/blob/REL_16_0/src/backend/executor/nodeIndexscan.c)
-reevaluates runtime scan keys on rescan and passes them to the index access method. It also checks
-lossy index conditions against retrieved tuples when necessary.
-The [EXPLAIN documentation](https://www.postgresql.org/docs/16/using-explain.html)
-shows a nested loop with an index condition referencing the outer relation. The shape is:
+### PostgreSQL 16: the classic index nested loop
+
+Pick **PostgreSQL 16** in the lab. `index_join_engines.py` builds the same shape of data (4,194,304 orders, ids up to
+1,048,576, a B-tree on `orders(customer_id)`), runs the join with whatever plan the planner picks, and then forces each
+algorithm with `enable_hashjoin`, `enable_nestloop` and `enable_mergejoin`.
+
+| M | Planner picked | Nested loop + Index Scan | Hash Join |
+| --- | --- | --- | --- |
+| 10 | Nested Loop | 0.16 ms | 187 ms |
+| 1,000 | Nested Loop | 7.1 ms | 244 ms |
+| 10,000 | **Hash Join** | 109 ms | 255 ms |
+| 100,000 | Hash Join | 890 ms | 637 ms |
+| 1,000,000 | Hash Join | 8.6 s | 1.5 s |
+
+The plan is the textbook shape:
 
 ```text
-Nested Loop Left Join
-  -> Scan on requests r
-  -> Index Scan using orders_customer_idx on orders o
-       Index Cond: (customer_id = r.customer_id)
-       Filter: (amount >= 50)
+Nested Loop
+  ->  Seq Scan on wanted_10 w
+  ->  Index Scan using orders_customer on orders o
+        Index Cond: (customer_id = w.id)
 ```
 
-This is a schematic plan, not captured EXPLAIN output. For an actual larger fixture, use
-EXPLAIN (ANALYZE, BUFFERS) to inspect outer actual rows, inner loops, rows removed by filters and
-buffer hits/reads. PostgreSQL can also choose Memoize above a parameterized inner scan, reducing
-repeated lookups when keys recur; eviction and cache size affect the benefit.
+[`nodeNestloop.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeNestloop.c) passes
+each outer row's `w.id` to the inner plan as a parameter and rescans it;
+[`nodeIndexscan.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeIndexscan.c) turns
+the parameter into a new B-tree search on each rescan. Each match is then fetched from the table (the heap) to read
+`amount`.
 
-**Spark SQL 3.5.8.** The standard [JoinSelection strategy](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala)
-chooses among broadcast/shuffled hash, sort-merge, Cartesian and broadcast nested-loop strategies,
-subject to keys, join kind, hints and size. It does not provide a general per-row persistent B-tree
-lookup join for file-backed tables. A broadcast hash join builds a temporary hash access structure
-once per executor context and probes it, rather than doing persistent index lookups.
+At 10,000 keys the planner chose the hash join, which took more than twice as long. The planner prices each index
+probe's page reads at `random_page_cost`, by default 4 times a sequential page read, an assumption made for data that
+may have to come from disk. Here every page was already in memory. With `random_page_cost = 1.1`, a common setting for
+SSDs and well-cached databases, the planner chooses the nested loop at 10,000 keys and the hash join at 100,000, which
+matches the measured winners. A cost model is only as good as its constants.
 
-**DuckDB.** The [indexing guide](https://duckdb.org/docs/current/guides/performance/indexing)
-describes zone maps and ART indexes, and notes that ART index scans target selective filters;
-dynamic filters from a hash join can reach a scan and enable dynamic index scans. This is not
-the same thing as one parameterized index scan for every outer tuple. Do not infer the join
-algorithm solely from the presence of an index or a scan that uses it.
+Two more PostgreSQL features change the index join's cost:
+
+- **Memoize** (PostgreSQL 14 and later). With 100,000 outer rows but only 100 distinct ids, the planner put a Memoize
+  node between the loop and the index scan: a cache of lookup results keyed by `w.id`. It recorded 99,900 hits and 100
+  misses, and the join took 33 ms. With Memoize disabled, the planner switched to a hash join, which took 500 ms.
+- **Physical order.** The orders were inserted in random order, so the four orders of a customer sit on four different
+  heap pages, and each fetch is a random page access. After `CLUSTER orders USING orders_customer`, which rewrites the
+  table in index order, the same forced nested loop at 10,000 keys dropped from 109 ms to 37 ms, and at 100,000 keys
+  from 890 ms to 468 ms. The index didn't change; the fetches became neighbours.
+
+### DuckDB 2.0.1: a hash join that can use an index underneath
+
+Pick **DuckDB 2.0.1**. With an ART index on `orders(customer_id)`, DuckDB still plans a hash join for every M. It has no
+index nested loop operator for this query. But `EXPLAIN ANALYZE` shows what happens below the join. The hash join
+builds its table from the M ids first, then pushes a **dynamic filter** into the scan of orders: always the min/max
+range of the ids, and an `IN (...)` list of them when there are at most `dynamic_or_filter_threshold` (default 50)
+distinct values. With 10 keys, the scan of orders runs as an **Index Scan**: the IN list is answered by the ART index,
+no row group is read, and the query takes about a millisecond. With 100 keys there is no IN list, and the scan reads
+all 35 row groups.
+
+DuckDB chooses an index scan only when the filter is expected to match fewer than
+max(`index_scan_max_count`, `index_scan_percentage` × rows) rows, by default max(2,048, 0.1%). That is the same
+crossover as above, written as a rule: lookups for a few rows, a scan for many.
+
+### DataFusion 56: no indexes, but statistics
+
+DataFusion has no secondary indexes. Its closest equivalent is the metadata in Parquet files: each row group and each
+page records the minimum and maximum of every column. Pick **DataFusion 56 on Parquet**. `index_join.rs` writes the
+4,194,304 orders to two Parquet files with row groups of 65,536 rows: one sorted by `customer_id` and one in random
+order.
+
+Like DuckDB, DataFusion's `HashJoinExec` builds its table first and then pushes a **dynamic filter** into the probe
+side's scan (`enable_join_dynamic_filter_pushdown`, on by default). In version 56 the filter is the min/max range of the
+build keys, plus an `IN` list when the build side has at most 150 distinct values
+(`hash_join_inlist_pushdown_max_distinct_values`), or a lookup into the hash table itself when it has more. The Parquet
+scan uses the filter to skip row groups and pages whose min/max statistics show they cannot contain any of the keys.
+
+| M | File | No dynamic filter | Dynamic filter (default) |
+| --- | --- | --- | --- |
+| 10 | sorted by customer_id | 37 ms, 64 of 64 row groups | 3.3 ms, 10 of 64 row groups, 204,800 rows decoded |
+| 10 | random order | 44 ms, 64 of 64 | 46 ms, 64 of 64 |
+| 100 | sorted by customer_id | 44 ms, 64 of 64 | 44 ms, 63 of 64 |
+| 100,000 | sorted by customer_id | 57 ms, 64 of 64 | 58 ms, 64 of 64 |
+
+On the sorted file, ten keys touched ten row groups and the query ran 11 times faster: a Parquet file sorted on the
+join key, with min/max statistics, works like a very coarse index. It needs two things a B-tree doesn't. The data must
+be **clustered** on the key, or every row group's min/max range covers almost every key, as the random-order file shows.
+And the outer side must be **tiny**: a hundred random keys already land in 63 of the 64 row groups. Setting
+`pushdown_filters = true` as well applies the filter to individual rows while decoding (45 rows survive instead of
+204,800), but it did not make these queries faster.
+
+### Spark
+
+Spark SQL has no index nested loop join for file-backed tables: equi-joins are planned as broadcast hash, shuffled hash
+or sort-merge joins. Like DataFusion and DuckDB, it narrows the scan instead, with dynamic partition pruning and runtime
+filters built from the smaller side.
 
 ## Costs and trade-offs
 
-Let M be outer rows after filtering, N inner rows, h index height, K total equal-key candidates
-(including rejected ones), and Q output pairs. With a balanced ordered index already available,
-a rough CPU model is O(M log N + K + Q), rather than O(MN) comparisons for a plain nested loop.
-For pages, the root-to-leaf work is roughly h page visits per non-NULL probe plus extra leaf pages
-and payload fetches. Page visits are not necessarily physical reads; root pages and hot leaves
-are often cached. If there is no usable index, building one has its own time, storage and maintenance costs.
+Let M be the outer rows that reach the join, N the inner rows, k the average matches per outer key, and h the height
+of the B-tree (3 or 4 for millions of rows).
 
-A rough latency model is:
+- **Work:** about M × (h page reads or log₂ N comparisons) for the seeks, plus M × k fetches, instead of reading all N
+  inner rows. Nothing is built at query time; the index already exists.
+- **First row:** immediate. Unlike a hash join, nothing has to be built before the first output row.
+- **Memory:** constant per outer row. The index is a persistent structure, kept on disk and in the buffer cache.
+- **Random access:** every seek and every fetch can be a random read. This is what makes it lose as M grows, and what
+  clustering, sorting the probes, Memoize and batching all try to reduce.
 
-$$
-T_{index} = M(C_{seek}+\bar{k}C_{fetch}) + Q C_{emit}
-$$
+| Situation | Better choice |
+| --- | --- |
+| A few outer rows, an index on the inner join key | Index nested loop |
+| The same few keys repeated many times | Index nested loop with a cache (Memoize) |
+| Outer rows are a large fraction of the inner rows' keys | Hash join or sort-merge join |
+| No index, or data in columnar files | Hash join with dynamic filters; sort the files on the key so statistics can prune |
+| Inner rows reached over a network or from object storage | Hash join unless M is tiny; each lookup is a round trip |
 
-Here the average candidates per probe are represented by k-bar, and seek/fetch costs are effective
-averages (including CPU and cache behavior). For a full scan and in-memory hash join, a comparable
-model is N times scan/build cost plus M times probe cost plus output. Either side may be chosen
-for hash build, and spilling or repartitioning changes these costs.
-
-| Hypothetical outer probes | Index at 50 microseconds/probe | Hash at 500 ms startup + 0.1 microseconds/probe |
-| ---: | ---: | ---: |
-| 100 | 5 ms | 500.01 ms |
-| 10,000 | 500 ms | 501 ms |
-| 100,000 | 5,000 ms | 510 ms |
-
-These are **assumed model inputs, not measurements**; ignore common output costs for the example.
-The crossover is 500,000 / (50 − 0.1) ≈ 10,020 probes. Changing locality, fanout, index coverage,
-parallelism or cache residency changes it drastically. No universal selectivity threshold exists.
-
-Analytical execution often reads many rows from compressed columnar files. Repeated point accesses
-can cause random I/O, decompress whole pages for a few values, defeat sequential prefetching and
-SIMD-friendly loops, or multiply remote storage requests. A hash or merge join can scan batches
-with better locality, parallelize partitions and amortize network transfer. Conversely, a tiny
-filtered outer input plus a selective covering index on a large inner relation may avoid almost
-all scanning, especially with a hot cache. An index with poor clustering and high fanout can lose
-even when the outer input is small. A hot repeated key may benefit from memoization, but output
-cardinality still grows with duplicate combinations; caching must not deduplicate outer rows.
-Batching/sorting probes improves locality at the expense of buffering and possibly latency.
-Distributed point lookups also need routing and request batching; remote round trips can dominate.
-Persistent indexes occupy storage and impose write/maintenance cost, unlike temporary join state.
-
-<IndexVsHashLab />
+An index also has costs outside the query: storage, and work on every insert, update and delete to keep it in order.
+Transactional databases pay that because their queries are mostly "these few rows"; analytical engines mostly don't,
+because their queries are mostly "all the rows".
 
 ## In Rust
 
-This dependency-free implementation models the sorted leaf array. It requires sorted non-NULL
-index entries, handles nullable outer integer keys, and materializes results for testing only.
-A production operator would stream them and fetch payloads by row ID. Use
-`rustc --test index_join.rs -o index_join_tests` and run `./index_join_tests`.
+The lab's index join is a lower-bound search followed by a walk over equal keys:
 
-```rust title="index_join.rs"
-type Outer = (&'static str, Option<i32>);
-type Entry = (i32, &'static str, i32);
-type Pair = (&'static str, Option<&'static str>);
-
-fn join(outer: &[Outer], index: &[Entry], min: i32, left: bool) -> Vec<Pair> {
-    assert!(index.windows(2).all(|w| w[0].0 <= w[1].0));
-    let mut out = Vec::new();
-    for &(rid, key) in outer {
-        let mut matched = false;
-        if let Some(key) = key {
-            let start = index.partition_point(|e| e.0 < key);
-            for &(k, oid, amount) in &index[start..] {
-                if k != key { break; }
-                if amount >= min {
-                    out.push((rid, Some(oid)));
-                    matched = true;
-                }
-            }
+```rust title="lab/crates/m08-joins/examples/index_join.rs (excerpt)"
+/// Index nested loop: for each outer key, binary-search the index, walk the equal keys, fetch each amount.
+fn index_join(o: &Orders, keys: &[i64]) -> (u64, i64) {
+    let (mut n, mut sum) = (0, 0);
+    for &k in keys {
+        let mut slot = o.index.partition_point(|e| e.0 < k);
+        while slot < o.index.len() && o.index[slot].0 == k {
+            n += 1;
+            sum += o.amount[o.index[slot].1 as usize];
+            slot += 1;
         }
-        if left && !matched { out.push((rid, None)); }
     }
-    out
-}
-
-#[test]
-fn fixture_and_boundaries() {
-    let outer = [
-        ("O1",Some(20)), ("O2",Some(10)), ("O3",Some(30)),
-        ("O4",None), ("O5",Some(40)),
-    ];
-    let index = [(10,"I1",90),(20,"I2",40),(20,"I3",70),(40,"I4",20)];
-    assert_eq!(join(&outer,&index,50,true), vec![
-        ("O1",Some("I3")),("O2",Some("I1")),("O3",None),
-        ("O4",None),("O5",None)
-    ]);
-    assert_eq!(join(&outer,&index,50,false),
-        vec![("O1",Some("I3")),("O2",Some("I1"))]);
-    assert_eq!(join(&outer,&index,0,true).len(),6);
-    assert_eq!(join(&outer,&[],50,true).len(),5);
-    assert!(join(&outer,&[],50,false).is_empty());
-    assert!(join(&[],&index,50,true).is_empty());
-    assert_eq!(join(&[("A",Some(20)),("B",Some(20))],&index,50,false),
-        vec![("A",Some("I3")),("B",Some("I3"))]);
-    assert!(join(&outer,&index,100,false).is_empty());
+    (n, sum)
 }
 ```
 
-The sortedness assertion is a one-time O(N) validation in this teaching function, not necessary
-on every production lookup. The candidate loop is deliberately separate from lower_bound; returning
-only one equal entry would fail with duplicate keys. No arithmetic on keys is used, so integer
-minimum and maximum values do not introduce overflow in comparisons.
+`partition_point(|e| e.0 < k)` returns the first slot whose key is not less than `k`: the lower bound, which is what
+makes duplicates come out. `o.index` holds (customer id, row number) pairs sorted by id, the leaf level of a B-tree
+flattened into one array, and `o.amount[row]` is the fetch. The example also contains the traced join with its
+residual and NULL handling, the hash join it is compared with, and the DataFusion Parquet experiment, with assertions
+that every implementation returns the same count and sum. From `lab/`:
+
+```bash
+cargo run --release -p m08-joins --example index_join
+python3 crates/m08-joins/python/index_join_engines.py    # PostgreSQL and DuckDB
+```
 
 ## Check yourself
 
-<details>
-<summary>Why use lower bound instead of arbitrary binary search?</summary>
+<details><summary>1. Why must the seek find the first entry with the key, not just any entry with it?</summary>Because the key can repeat. Starting from an arbitrary equal entry and walking forward would miss the equal entries before it. O1's search for 20 had to land on slot 1, not slot 2.</details>
 
-To start at the first equal entry and enumerate all duplicates.
-</details>
+<details><summary>2. O5's key 40 is in the index. Why does the left join still emit (O5, NULL)?</summary>The only candidate, I4, fails the residual `o.amount >= 50`. An outer row is matched only when a candidate passes the whole ON condition.</details>
 
-<details>
-<summary>Why does O5 emit a NULL row despite an index hit?</summary>
+<details><summary>3. In the plain Rust measurement, the hash join took about 40 ms for one key and about 50 ms for 10,000 keys. Why does it barely change?</summary>Its cost is dominated by scanning all 4,194,304 orders, which it does whatever M is. Building a table of M keys is small until M gets large.</details>
 
-Its only candidate fails the ON residual; the left join found no qualifying match.
-</details>
+<details><summary>4. PostgreSQL picked a hash join at 10,000 keys, but the nested loop was faster. What made the planner wrong, and what fixed it?</summary>Its cost model charged index page reads at random_page_cost = 4, as if they might come from disk, while all the data was in memory. With random_page_cost = 1.1 it chose the nested loop at 10,000 keys.</details>
 
-<details>
-<summary>Would caching key 20 let the operator skip O6 with the same key?</summary>
+<details><summary>5. DataFusion skipped 54 of 64 row groups for 10 keys on the sorted file, and none on the random file. Why?</summary>It skips a row group only if the row group's min/max range of customer_id contains none of the keys. In the random file, every row group contains ids from nearly the whole range, so no row group can be ruled out. Statistics prune only on clustered data.</details>
 
-No. It can reuse lookup results but must emit the appropriate pairs with O6's identity.
-</details>
-
-<details>
-<summary>If 90% of a large columnar table is needed, should an index always win?</summary>
-
-No. Sequential batch scanning plus hash/merge can be cheaper than scattered seeks and payload fetches.
-</details>
-
-<details>
-<summary>Can the same lookup handle IS NOT DISTINCT FROM without changes?</summary>
-
-No. The equality-only model skips NULL keys; null-safe equality must find matching NULL inner keys.
-</details>
-
-Remember: index nested loop is nested-loop control flow with a parameterized access path.
-Its correctness depends on enumerating all candidates and testing the full predicate; its performance
-depends on how cheap each lookup is relative to scanning and building another access structure.
+<details><summary>6. Why did sorting the probe keys make the index join at a million keys faster than the hash join?</summary>Consecutive probes then land on neighbouring index entries and rows, which are often already in cache, so most seeks and fetches stop being random memory accesses. With a million sorted keys against a sorted index, the join behaves like a merge of two sorted lists.</details>
 
 ## Further reading
 
-- [PostgreSQL 16 B-tree implementation](https://www.postgresql.org/docs/16/btree-implementation.html) and [index-only scans](https://www.postgresql.org/docs/16/indexes-index-only-scans.html).
-- [PostgreSQL 16 EXPLAIN](https://www.postgresql.org/docs/16/using-explain.html) and [nested loop executor](https://github.com/postgres/postgres/blob/REL_16_0/src/backend/executor/nodeNestloop.c).
-- [Spark 3.5.8 join planning source](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala).
-- [DuckDB index behavior](https://duckdb.org/docs/current/guides/performance/indexing).
+- PostgreSQL 16 documentation: [B-tree indexes](https://www.postgresql.org/docs/16/btree.html),
+  [`EXPLAIN`](https://www.postgresql.org/docs/16/using-explain.html) and the
+  [planner cost constants](https://www.postgresql.org/docs/16/runtime-config-query.html#RUNTIME-CONFIG-QUERY-CONSTANTS),
+  including `random_page_cost`.
+- PostgreSQL source: [`nodeNestloop.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeNestloop.c),
+  [`nodeIndexscan.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeIndexscan.c)
+  and [`nodeMemoize.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeMemoize.c).
+- DuckDB: [indexing guide](https://duckdb.org/docs/current/guides/performance/indexing) and its settings
+  `index_scan_max_count`, `index_scan_percentage` and `dynamic_or_filter_threshold`.
+- DataFusion 56: the dynamic filter options in the
+  [configuration reference](https://datafusion.apache.org/user-guide/configs.html), and the hash join's
+  [`shared_bounds.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/hash_join/shared_bounds.rs),
+  which builds the pushed-down filter.

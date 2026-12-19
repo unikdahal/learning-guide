@@ -5,6 +5,9 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import {
+  indexTrace, indexCrossover, indexParquet, indexPostgres, indexPostgresDup, indexPostgresClustered, indexDuckdb,
+} from '../../src/components/visuals/joins/index-join-data.mjs';
 
 test('join types: recorded results follow the definitions', () => {
   const c = Object.fromEntries(joinCases.map((x) => [x.name, x]));
@@ -86,4 +89,53 @@ test('nested loop: engines agree and fall back to nested loops only without an e
   const choice = Object.fromEntries(nestedLoopChoices.map((x) => [x.label, x.plan]));
   assert.match(choice['no condition'], /CrossJoinExec/);
   assert.match(choice['equality and inequality'], /HashJoinExec.*filter=/);
+});
+
+test('index join: the traced join probes, rejects and pads as a left join should', () => {
+  const ev = indexTrace.events;
+  const out = ev.filter((e) => e.kind === 'emit' || e.kind === 'pad').map((e) => e.pair.join(' '));
+  assert.deepEqual(out, ['O1 I3', 'O2 I1', 'O3 NULL', 'O4 NULL', 'O5 NULL']);
+  // O1's seek ends on the first of the two 20s, then fetches both.
+  assert.deepEqual(ev.filter((e) => e.rid === 'O1' && e.kind === 'fetch').map((e) => [e.slot, e.oid, e.pass]), [[1, 'I2', false], [2, 'I3', true]]);
+  // The NULL key never probes the index; O5's index hit fails the residual.
+  assert.equal(ev.filter((e) => e.rid === 'O4' && e.kind === 'seek').length, 0);
+  assert.deepEqual(ev.filter((e) => e.rid === 'O5' && e.kind === 'fetch').map((e) => e.pass), [false]);
+  assert.deepEqual(indexTrace.index.map((e) => e.key), [10, 20, 20, 40]);
+});
+
+test('index join: recorded crossover', () => {
+  const at = (m) => indexCrossover.find((c) => c.m === m);
+  assert.ok(at(1).indexMs * 1000 < at(1).hashMs, 'one key: the index is far faster');
+  assert.ok(at(100_000).indexMs < at(100_000).hashMs);
+  assert.ok(at(1_000_000).indexMs > at(1_000_000).hashMs, 'a million keys: the hash join wins');
+  assert.ok(at(1_000_000).sortedMs < at(1_000_000).indexMs);
+  // The hash join's cost barely depends on M up to 10,000 keys: it is the scan.
+  assert.ok(at(10_000).hashMs < 2 * at(1).hashMs);
+});
+
+test('index join: PostgreSQL, DuckDB and DataFusion behave as the article says', () => {
+  const pg = Object.fromEntries(indexPostgres.map((p) => [p.m, p]));
+  assert.match(pg[10].planner, /Nested Loop/);
+  assert.match(pg[1_000_000].planner, /Hash Join/);
+  assert.ok(pg[10].nestedLoopMs * 100 < pg[10].hashMs);
+  assert.ok(pg[1_000_000].nestedLoopMs > pg[1_000_000].hashMs);
+  assert.match(pg[10_000].planner, /Hash Join/);
+  assert.ok(pg[10_000].nestedLoopMs < pg[10_000].hashMs, 'the planner picked the slower plan at 10,000 keys');
+  assert.match(pg[10_000].plannerLowRpc, /Nested Loop/);
+  assert.match(pg[100_000].plannerLowRpc, /Hash Join/);
+  assert.equal(indexPostgresDup.hits + indexPostgresDup.misses, 100_000);
+  assert.equal(indexPostgresDup.misses, 100);
+  assert.ok(indexPostgresDup.memoizeMs * 5 < indexPostgresDup.noMemoizeMs);
+  for (const c of indexPostgresClustered) assert.ok(c.nestedLoopMs < pg[c.m].nestedLoopMs);
+  const dk = Object.fromEntries(indexDuckdb.map((d) => [d.m, d]));
+  assert.equal(dk[10].scan, 'Index Scan');
+  assert.ok(dk[10].inList);
+  assert.equal(dk[100].scan, 'Sequential Scan');
+  const pq = (m, file, cfg) => indexParquet.find((p) => p.m === m && p.file === file && p.config.startsWith(cfg));
+  assert.equal(pq(10, 'sorted', 'no dynamic').rowGroups, 64);
+  assert.ok(pq(10, 'sorted', 'dynamic filter (default)').rowGroups <= 10);
+  assert.equal(pq(10, 'random', 'dynamic filter (default)').rowGroups, 64);
+  assert.ok(pq(10, 'sorted', 'dynamic filter (default)').ms * 5 < pq(10, 'sorted', 'no dynamic').ms);
+  assert.ok(pq(100, 'sorted', 'dynamic filter (default)').rowGroups >= 60);
+  assert.equal(pq(10, 'sorted', 'dynamic filter + pushdown').rows, indexCrossover.find((c) => c.m === 10).matches);
 });

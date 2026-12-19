@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { cyclesPerRow } from '../../src/components/visuals/scans/branchless-curve-model.mjs';
 import { filterFootprint } from '../../src/components/visuals/representation/filter-memory-model.mjs';
 import { partialShuffleModel } from '../../src/components/visuals/aggregation/partial-shuffle-model.mjs';
-import { joinCostModel } from '../../src/components/visuals/joins/index-vs-hash-model.mjs';
 import { sweepAt } from '../../src/components/visuals/joins/range-sweep-model.mjs';
 
 test('branchless wins at 50% selectivity, branching wins at 2% and 98%', () => {
@@ -23,11 +22,6 @@ test('partial aggregation wins at low cardinality and recommends bypass near uni
   assert.ok(low.reductionFactor > 100);
   const high = partialShuffleModel({ inputRows: 10_000_000, distinctGroups: 10_000_000, workers: 8 });
   assert.equal(high.shouldBypass, true);
-});
-
-test('index join beats hash join for tiny outer input and loses at high outer cardinality', () => {
-  assert.equal(joinCostModel({ outerRows: 100, innerRows: 1_000_000, randomPenalty: 25 }).winner, 'index');
-  assert.equal(joinCostModel({ outerRows: 200_000, innerRows: 1_000_000, randomPenalty: 25 }).winner, 'hash');
 });
 
 test('range sweep distinguishes half-open [1,5) from closed [1,5] at t=5', () => {

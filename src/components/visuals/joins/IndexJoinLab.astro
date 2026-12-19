@@ -1,0 +1,349 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import {
+  indexTrace, indexCrossover, indexParquet, indexPostgres, indexPostgresDup, indexPostgresClustered, indexDuckdb,
+} from './index-join-data.mjs';
+
+type Ev = { rid: string; kind: string; lo?: number; hi?: number; mid?: number; slot?: number; oid?: string; pass?: boolean };
+type Cross = { m: number; matches: number; indexMs: number; sortedMs: number; hashMs: number };
+type Pq = { m: number; file: string; config: string; ms: number; rowGroups: number; rowGroupsTotal: number; pages: number; pagesTotal: number; rows: number; bytes: number };
+type Pg = { m: number; rows: number; planner: string; plannerLowRpc: string; plannerMs: number; nestedLoopMs: number; hashMs: number };
+type Dk = { m: number; ms: number; rows: number; scan: string; rowGroups: string; inList: boolean };
+
+const uid = uniqueId(Astro.locals, 'qe-ij');
+const tr = indexTrace as unknown as {
+  requests: [string, number | null][]; orders: [string, number | null, number][];
+  index: { key: number; oid: string }[]; events: Ev[]; minAmount: number;
+};
+const cross = indexCrossover as Cross[];
+const pq = indexParquet as Pq[];
+const pg = indexPostgres as Pg[];
+const dup = indexPostgresDup as { rows: number; memoizeMs: number; hits: number; misses: number; noMemoizeMs: number; hashMs: number };
+const clustered = indexPostgresClustered as { m: number; nestedLoopMs: number }[];
+const duck = indexDuckdb as Dk[];
+
+const show = (v: number | null) => (v === null ? 'NULL' : String(v));
+const fmt = (n: number) => n.toLocaleString('en-US');
+const ms = (x: number) => {
+  if (x >= 100) return fmt(Math.round(x));
+  if (x >= 10) return x.toFixed(1);
+  if (x >= 1) return x.toFixed(2);
+  if (x >= 0.01) return x.toFixed(3);
+  return x.toFixed(4);
+};
+// Log-scale bar widths: 1 µs at the left edge, 10 s at the right.
+const logPct = (x: number) => `${Math.max(1, Math.min(100, (100 * (Math.log10(Math.max(x, 0.001)) + 3)) / 7)).toFixed(1)}%`;
+const pqMs = [...new Set(pq.map((p) => p.m))];
+const pqConfigs = [...new Set(pq.map((p) => p.config))];
+const views = [
+  { key: 'rust', label: 'Plain Rust' },
+  { key: 'pg', label: 'PostgreSQL 16' },
+  { key: 'df', label: 'DataFusion 56 on Parquet' },
+  { key: 'duck', label: 'DuckDB 2.0.1' },
+];
+const kb = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MiB` : `${Math.round(b / 1024)} KiB`);
+---
+<qe-index-join class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="An index nested loop join, step by step">
+    <p class="qe-lab-h">Probe the index</p>
+    <p class="qe-lab-cap">index_join.rs, traced: <code>requests r LEFT JOIN orders o ON r.customer_id = o.customer_id AND o.amount &gt;= {tr.minAmount}</code>. The index is the sorted list of (customer_id, order) entries; each outer row binary-searches it, walks the equal keys and fetches each order to check the amount. DataFusion 56 returned the same five rows.</p>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back</button>
+      <button type="button" class="qe-lab-btn" data-next>Next step</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
+    </div>
+    <div class="ij-walk">
+      <div>
+        <p class="ij-sub">requests (outer)</p>
+        <ol class="ij-list" data-requests>
+          {tr.requests.map((r) => <li data-rid={r[0]}><b>{r[0]}</b> <code>{show(r[1])}</code></li>)}
+        </ol>
+      </div>
+      <div>
+        <p class="ij-sub">Index on orders(customer_id)</p>
+        <ol class="ij-index" start="0" data-index>
+          {tr.index.map((e, i) => (
+            <li data-slot={i}><span class="ij-slot">slot {i}</span><code>{e.key}</code> → {e.oid}<span class="ij-mark" data-mark></span></li>
+          ))}
+        </ol>
+        <p class="ij-range" data-range aria-live="polite">Search range: none</p>
+      </div>
+      <div>
+        <p class="ij-sub">orders (fetched by row)</p>
+        <ol class="ij-list" data-orders>
+          {tr.orders.map((o) => <li data-oid={o[0]}><b>{o[0]}</b> <code>{show(o[1])}</code> amount {o[2]}</li>)}
+        </ol>
+      </div>
+      <div>
+        <p class="ij-sub">Output</p>
+        <ol class="ij-list ij-out" data-out></ol>
+      </div>
+    </div>
+    <p class="ij-note" data-note aria-live="polite">Press Next step to start with O1.</p>
+  </section>
+
+  <section class="qe-lab-part" aria-label="When an index nested loop wins, measured">
+    <p class="qe-lab-h">When does the index win?</p>
+    <p class="qe-lab-cap">M random customer ids joined with 4,194,304 orders (about four per customer, 1,048,576 customers), single-threaded on a 2-core VM. Medians across six runs of each program. Bars use a log scale.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Engine">
+      {views.map((v, i) => <button type="button" data-view={v.key} aria-pressed={i === 0 ? 'true' : 'false'}>{v.label}</button>)}
+    </div>
+
+    <div data-panel="rust">
+      <p class="ij-sub">index_join.rs: a sorted index already built, against a hash join that builds on the M keys and scans all orders</p>
+      <div class="ij-scroll" tabindex="0" role="region" aria-label="Index join against hash join in Rust">
+        <table class="ij-t">
+          <thead><tr><th scope="col">M</th><th scope="col">Matches</th><th scope="col">Index, probes in random order</th><th scope="col">Index, probes sorted first</th><th scope="col">Hash join</th></tr></thead>
+          <tbody>
+            {cross.map((c) => {
+              const best = Math.min(c.indexMs, c.sortedMs, c.hashMs);
+              return (
+                <tr>
+                  <th scope="row">{fmt(c.m)}</th>
+                  <td>{fmt(c.matches)}</td>
+                  {[c.indexMs, c.sortedMs, c.hashMs].map((v, j) => (
+                    <td class={v === best ? 'ij-best' : undefined}>
+                      <span class={`ij-bar ij-bar-${j}`} style={`width:${logPct(v)}`}></span>{ms(v)} ms
+                    </td>
+                  ))}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p class="ij-foot">The fastest cell in each row is outlined. The hash join pays one full scan of the orders whatever M is; the index pays per probe, so it wins while M is small. Sorting the probes first makes neighbouring probes touch neighbouring index entries.</p>
+    </div>
+
+    <div data-panel="pg" hidden>
+      <p class="ij-sub">PostgreSQL 16 with a B-tree on orders(customer_id): what the planner picked, and each algorithm forced</p>
+      <div class="ij-scroll" tabindex="0" role="region" aria-label="PostgreSQL plans and times">
+        <table class="ij-t">
+          <thead><tr><th scope="col">M</th><th scope="col">Rows</th><th scope="col">Planner picked</th><th scope="col">… with random_page_cost = 1.1</th><th scope="col">Nested loop + index scan</th><th scope="col">Hash join</th></tr></thead>
+          <tbody>
+            {pg.map((p) => {
+              const nlWins = p.nestedLoopMs < p.hashMs;
+              const pickedNl = p.planner.startsWith('Nested');
+              return (
+                <tr>
+                  <th scope="row">{fmt(p.m)}</th>
+                  <td>{fmt(p.rows)}</td>
+                  <td class={pickedNl === nlWins ? undefined : 'ij-wrong'}>{p.planner}{pickedNl === nlWins ? '' : ' (the slower one)'}</td>
+                  <td class={p.plannerLowRpc.startsWith('Nested') === nlWins ? undefined : 'ij-wrong'}>{p.plannerLowRpc}</td>
+                  <td class={nlWins ? 'ij-best' : undefined}><span class="ij-bar ij-bar-0" style={`width:${logPct(p.nestedLoopMs)}`}></span>{ms(p.nestedLoopMs)} ms</td>
+                  <td class={nlWins ? undefined : 'ij-best'}><span class="ij-bar ij-bar-2" style={`width:${logPct(p.hashMs)}`}></span>{ms(p.hashMs)} ms</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p class="ij-sub">The same nested loops after <code>CLUSTER orders USING orders_customer</code></p>
+      <div class="ij-scroll" tabindex="0" role="region" aria-label="PostgreSQL nested loop after CLUSTER">
+        <table class="ij-t">
+          <thead><tr><th scope="col">M</th><th scope="col">Before CLUSTER</th><th scope="col">After CLUSTER</th></tr></thead>
+          <tbody>
+            {clustered.map((c) => (
+              <tr>
+                <th scope="row">{fmt(c.m)}</th>
+                <td>{ms(pg.find((p) => p.m === c.m)!.nestedLoopMs)} ms</td>
+                <td>{ms(c.nestedLoopMs)} ms</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p class="ij-foot">Repeated keys: 100,000 outer rows with only 100 distinct ids ({fmt(dup.rows)} result rows). The planner put a Memoize cache between the loop and the index scan: {fmt(dup.hits)} hits, {fmt(dup.misses)} misses, {ms(dup.memoizeMs)} ms. With Memoize disabled it chose a hash join instead: {ms(dup.noMemoizeMs)} ms.</p>
+    </div>
+
+    <div data-panel="df" hidden>
+      <p class="ij-sub">DataFusion 56 has no indexes. Its hash join can push a filter built from the M keys into the Parquet scan, which skips row groups and pages whose min/max statistics rule them out. 64 row groups of 65,536 rows.</p>
+      {pqMs.map((m) => (
+        <div class="ij-scroll" tabindex="0" role="region" aria-label={`DataFusion with ${m} keys`}>
+          <table class="ij-t ij-pq">
+            <caption class="ij-sub">M = {fmt(m)}</caption>
+            <thead><tr><th scope="col">File</th>{pqConfigs.map((c) => <th scope="col">{c}</th>)}</tr></thead>
+            <tbody>
+              {['sorted', 'random'].map((file) => (
+                <tr>
+                  <th scope="row">{file === 'sorted' ? 'sorted by customer_id' : 'random order'}</th>
+                  {pqConfigs.map((c) => {
+                    const p = pq.find((x) => x.m === m && x.file === file && x.config === c)!;
+                    return (
+                      <td>
+                        <b>{ms(p.ms)} ms</b>
+                        <span class="ij-small">row groups {p.rowGroups}/{p.rowGroupsTotal}{p.pagesTotal ? `, pages ${p.pages}/${p.pagesTotal}` : ''}</span>
+                        <span class="ij-small">{fmt(p.rows)} rows decoded, {kb(p.bytes)}</span>
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ))}
+    </div>
+
+    <div data-panel="duck" hidden>
+      <p class="ij-sub">DuckDB 2.0.1 with an ART index on orders(customer_id): always a hash join, but the scan below it can become an index scan</p>
+      <div class="ij-scroll" tabindex="0" role="region" aria-label="DuckDB plans and times">
+        <table class="ij-t">
+          <thead><tr><th scope="col">M</th><th scope="col">Rows</th><th scope="col">IN list pushed down</th><th scope="col">orders scan</th><th scope="col">Row groups</th><th scope="col">Time</th></tr></thead>
+          <tbody>
+            {duck.map((d) => (
+              <tr>
+                <th scope="row">{fmt(d.m)}</th>
+                <td>{fmt(d.rows)}</td>
+                <td>{d.inList ? 'yes' : 'no'}</td>
+                <td class={d.scan === 'Index Scan' ? 'ij-best' : undefined}>{d.scan}</td>
+                <td>{d.rowGroups}</td>
+                <td><span class="ij-bar ij-bar-2" style={`width:${logPct(d.ms)}`}></span>{ms(d.ms)} ms</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</qe-index-join>
+
+<script>
+  import { indexTrace } from './index-join-data.mjs';
+  import { enhanceLab } from '../../../lib/lab-enhance';
+
+  type Ev = {
+    rid: string; kind: string; lo?: number; hi?: number; mid?: number; midKey?: number; right?: boolean;
+    slot?: number; oid?: string; amount?: number; pass?: boolean; endKey?: number | null; pair?: string[];
+  };
+  const tr = indexTrace as unknown as {
+    requests: [string, number | null][]; index: { key: number; oid: string }[]; events: Ev[]; minAmount: number;
+  };
+
+  function note(e: Ev): string {
+    const key = tr.requests.find((r) => r[0] === e.rid)![1];
+    switch (e.kind) {
+      case 'seek': {
+        const next = e.right ? `[${e.mid! + 1}, ${e.hi})` : `[${e.lo}, ${e.mid})`;
+        return `${e.rid} looks for the first entry with key ≥ ${key}. Range [${e.lo}, ${e.hi}): slot ${e.mid} holds ${e.midKey}, which is ${e.right ? `< ${key}, so search right` : `≥ ${key}, so search left`}: ${next}.`;
+      }
+      case 'fetch':
+        return `Slot ${e.slot} has key ${key}: fetch order ${e.oid}. Its amount ${e.amount} ${e.pass ? `is ≥ ${tr.minAmount}: the ON condition is TRUE` : `is below ${tr.minAmount}: the residual rejects it`}.`;
+      case 'end':
+        return e.endKey === null || e.endKey === undefined
+          ? `Slot ${e.slot} is past the end of the index: no more entries for ${key}.`
+          : `Slot ${e.slot} holds ${e.endKey}, not ${key}: the equal-key range has ended.`;
+      case 'emit':
+        return `Emit (${e.pair![0]}, ${e.pair![1]}).`;
+      case 'pad':
+        return `No order passed the whole ON condition for ${e.rid}, so this left join emits (${e.rid}, NULL).`;
+      case 'skip':
+        return `${e.rid} has a NULL key. NULL = anything is never TRUE, so there is nothing to look up.`;
+      default:
+        return '';
+    }
+  }
+
+  class QeIndexJoin extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const evs = tr.events;
+      let k = 0;
+      const q = <T extends Element = HTMLElement>(s: string) => this.querySelector<T>(s)!;
+      const render = () => {
+        const cur = k > 0 ? evs[k - 1] : null;
+        const done = evs.slice(0, k);
+        this.querySelectorAll<HTMLElement>('[data-rid]').forEach((li) => {
+          li.classList.toggle('ij-cur', cur?.rid === li.dataset.rid);
+          li.classList.toggle('ij-done', done.some((e) => e.rid === li.dataset.rid) && cur?.rid !== li.dataset.rid);
+        });
+        // The latest seek of the current outer row decides the search range shown on the index.
+        const seeks = cur ? done.filter((e) => e.rid === cur.rid && e.kind === 'seek') : [];
+        const seek = cur?.kind === 'seek' ? cur : null;
+        const last = seeks.at(-1);
+        this.querySelectorAll<HTMLElement>('[data-slot]').forEach((li) => {
+          const s = Number(li.dataset.slot);
+          const inRange = !!seek && s >= seek.lo! && s < seek.hi!;
+          li.classList.toggle('ij-in', inRange);
+          li.classList.toggle('ij-mid', !!seek && s === seek.mid);
+          li.classList.toggle('ij-at', !!cur && (cur.kind === 'fetch' || cur.kind === 'end') && cur.slot === s);
+          li.querySelector('[data-mark]')!.textContent = seek && s === seek.mid ? 'mid' : '';
+        });
+        q('[data-range]').textContent = seek
+          ? `Search range: slots [${seek.lo}, ${seek.hi})`
+          : last && cur && (cur.kind === 'fetch' || cur.kind === 'end')
+            ? `Found: first entry ≥ key at slot ${(last.right ? last.mid! + 1 : last.mid)}`
+            : 'Search range: none';
+        this.querySelectorAll<HTMLElement>('[data-oid]').forEach((li) => {
+          li.classList.toggle('ij-at', cur?.kind === 'fetch' && cur.oid === li.dataset.oid);
+          li.classList.toggle('ij-pass', cur?.kind === 'fetch' && cur.oid === li.dataset.oid && !!cur.pass);
+          li.classList.toggle('ij-reject', cur?.kind === 'fetch' && cur.oid === li.dataset.oid && !cur.pass);
+        });
+        q('[data-out]').replaceChildren(...done.filter((e) => e.kind === 'emit' || e.kind === 'pad').map((e) => {
+          const li = document.createElement('li');
+          li.textContent = `${e.pair![0]}, ${e.pair![1]}`;
+          if (e === cur) li.className = 'ij-new';
+          return li;
+        }));
+        let text = cur ? note(cur) : 'Press Next step to start with O1.';
+        if (k === evs.length) text += ' Done: five rows, one per request, two of them matched.';
+        q('[data-note]').textContent = text;
+        q<HTMLButtonElement>('[data-next]').disabled = k >= evs.length;
+        q<HTMLButtonElement>('[data-prev]').disabled = k <= 0;
+      };
+      const on = (sel: string, f: () => void) => q(sel).addEventListener('click', () => { f(); render(); });
+      on('[data-next]', () => { k = Math.min(evs.length, k + 1); });
+      on('[data-prev]', () => { k = Math.max(0, k - 1); });
+      on('[data-finish]', () => { k = evs.length; });
+      on('[data-reset]', () => { k = 0; });
+      this.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => b.addEventListener('click', () => {
+        this.querySelectorAll('[data-view]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        this.querySelectorAll<HTMLElement>('[data-panel]').forEach((p) => (p.hidden = p.dataset.panel !== b.dataset.view));
+      }));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
+      render();
+      enhanceLab(this);
+    }
+  }
+  if (!customElements.get('qe-index-join')) customElements.define('qe-index-join', QeIndexJoin);
+</script>
+
+<style is:global>
+  .ij-walk { display: grid; gap: 0.8rem; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); margin-top: 0.6rem; }
+  @media (min-width: 50rem) { .ij-walk { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 0.8fr); } }
+  .ij-sub { font-size: 0.74rem; font-weight: 700; margin: 0.6rem 0 0.3rem; text-align: left; }
+  .ij-list, .ij-index { list-style: none; margin: 0; padding: 0; font-size: 0.76rem; }
+  .ij-list li, .ij-index li {
+    border: 1px solid var(--sl-color-gray-5); border-radius: 4px; padding: 0.2rem 0.4rem; margin-bottom: 0.25rem;
+  }
+  .ij-list li.ij-cur { border: 2px solid var(--qe-pipe-probe); background: color-mix(in srgb, var(--qe-pipe-probe) 14%, transparent); }
+  .ij-list li.ij-done { color: var(--sl-color-gray-3); }
+  .ij-index li { display: flex; gap: 0.4rem; align-items: baseline; }
+  .ij-slot { font-size: 0.66rem; color: var(--sl-color-gray-3); min-width: 2.6rem; }
+  .ij-mark { margin-left: auto; font-size: 0.66rem; font-weight: 700; }
+  .ij-index li.ij-in { background: color-mix(in srgb, var(--qe-pipe-build) 16%, transparent); }
+  .ij-index li.ij-mid { border: 2px solid var(--qe-pipe-build); }
+  .ij-index li.ij-at, .ij-list li.ij-at { outline: 3px solid var(--sl-color-accent); outline-offset: -3px; }
+  .ij-list li.ij-pass { background: color-mix(in srgb, var(--qe-pipe-emit) 26%, transparent); }
+  .ij-list li.ij-reject { background: color-mix(in srgb, var(--qe-warn) 20%, transparent); }
+  .ij-out li { font-family: var(--sl-font-mono); font-size: 0.72rem; }
+  .ij-out li.ij-new { border-color: var(--qe-pipe-emit); border-width: 2px; }
+  .ij-range { font-size: 0.72rem; margin: 0.2rem 0 0; }
+  .ij-note { font-size: 0.8rem; margin: 0.6rem 0 0; min-height: 2.4rem; }
+  .ij-scroll { overflow-x: auto; }
+  .ij-t { border-collapse: collapse; font-size: 0.75rem; width: 100%; margin-bottom: 0.4rem; }
+  .ij-t th, .ij-t td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.3rem 0.45rem; text-align: left; vertical-align: top; }
+  .ij-t thead th { font-size: 0.7rem; }
+  .ij-t td { min-width: 6.5rem; }
+  .ij-t td.ij-best { outline: 2px solid var(--qe-pipe-probe); outline-offset: -2px; }
+  .ij-t td.ij-wrong { color: var(--qe-warn); font-weight: 700; }
+  .ij-bar { display: block; height: 0.5rem; border-radius: 2px; margin-bottom: 2px; }
+  .ij-bar-0 { background: var(--qe-pipe-build); }
+  .ij-bar-1 { background: var(--qe-pipe-emit); }
+  .ij-bar-2 { background: var(--qe-pipe-probe); }
+  .ij-small { display: block; font-size: 0.68rem; }
+  .ij-pq td { min-width: 8.5rem; }
+  .ij-foot { font-size: 0.78rem; margin: 0.5rem 0 0; }
+</style>
