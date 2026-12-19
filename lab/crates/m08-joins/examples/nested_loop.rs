@@ -8,6 +8,9 @@
 //! Run: cargo run --release -p m08-joins --example nested_loop
 //! Set M08_PLANS=1 to print DataFusion's full physical plan for each of the four engine queries.
 use std::collections::HashMap;
+
+/// A HashMap with foldhash, a fast hasher; std's default SipHash would make every hash join here slower.
+type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -81,7 +84,8 @@ fn nested_loop(outer: &[i64], inner: &[i64], out: &mut Vec<(u32, u32)>) {
 #[inline(never)]
 fn hash_join(outer: &[i64], inner: &[i64], out: &mut Vec<(u32, u32)>) {
     out.clear();
-    let mut table: HashMap<i64, Vec<u32>> = HashMap::with_capacity(inner.len());
+    let mut table: FastMap<i64, Vec<u32>> =
+        FastMap::with_capacity_and_hasher(inner.len(), Default::default());
     for (j, &r) in inner.iter().enumerate() {
         table.entry(r).or_default().push(j as u32);
     }

@@ -106,9 +106,10 @@ test('index join: the traced join probes, rejects and pads as a left join should
 test('index join: recorded crossover', () => {
   const at = (m) => indexCrossover.find((c) => c.m === m);
   assert.ok(at(1).indexMs * 1000 < at(1).hashMs, 'one key: the index is far faster');
-  assert.ok(at(100_000).indexMs < at(100_000).hashMs);
-  assert.ok(at(1_000_000).indexMs > at(1_000_000).hashMs, 'a million keys: the hash join wins');
-  assert.ok(at(1_000_000).sortedMs < at(1_000_000).indexMs);
+  assert.ok(at(10_000).indexMs * 3 < at(10_000).hashMs, 'ten thousand keys: the index still wins');
+  assert.ok(at(100_000).indexMs > at(100_000).hashMs, 'between 10,000 and 100,000 keys the hash join takes over');
+  assert.ok(at(1_000_000).indexMs > 5 * at(1_000_000).hashMs);
+  assert.ok(at(1_000_000).sortedMs * 3 < at(1_000_000).indexMs, 'sorted probes are much faster');
   // The hash join's cost barely depends on M up to 10,000 keys: it is the scan.
   assert.ok(at(10_000).hashMs < 2 * at(1).hashMs);
 });

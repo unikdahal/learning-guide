@@ -110,21 +110,23 @@ exists, compared with a hash join that builds a table of the M ids and then scan
 
 | M outer keys | Matches | Index nested loop | Index, probes sorted first | Hash join |
 | --- | --- | --- | --- | --- |
-| 1 | 2 | 0.0001 ms | 0.0001 ms | 39 ms |
-| 1,000 | 3,954 | 0.38 ms | 0.30 ms | 42 ms |
-| 100,000 | 399,443 | 65 ms | 31 ms | 81 ms |
-| 1,000,000 | 3,996,332 | 676 ms | 184 ms | 328 ms |
+| 1 | 2 | 0.0001 ms | 0.0001 ms | 20 ms |
+| 1,000 | 3,954 | 0.42 ms | 0.33 ms | 19 ms |
+| 10,000 | 39,556 | 5.4 ms | 3.4 ms | 21 ms |
+| 100,000 | 399,443 | 70 ms | 38 ms | 40 ms |
+| 1,000,000 | 3,996,332 | 694 ms | 189 ms | 87 ms |
 
-The hash join costs 40 to 55 ms for anything up to 10,000 keys, because it always reads all four million orders; only
-at 100,000 keys and more does building its table add much. The index nested loop costs under a microsecond per outer
-key (a seek and about four fetches), so it is hundreds of thousands of times faster for one key and still faster for a
-hundred thousand. Somewhere between 100,000 and 1,000,000 keys, M seeks and 4M random
-fetches cost more than one sequential scan, and the hash join wins.
+The hash join costs about 20 ms for anything up to 10,000 keys, because it always reads all four million orders; only
+at 100,000 keys and more does building and probing a bigger table add much. The index nested loop costs half a
+microsecond or more per outer key (a seek and about four fetches), so it is about 200,000 times faster for one key and
+still four times faster for ten thousand. Somewhere between 10,000 and 100,000 keys, M seeks and about 4M random fetches
+start to cost more than one sequential scan, and the hash join wins. At a million keys it is eight times faster.
 
 The sorted column is the interesting one. Sorting the M keys before probing makes consecutive seeks land next to each
-other in the index, so the index entries and the rows they point to are often already in the CPU cache. At a million
-keys, sorted probes beat the hash join. At that point the "index nested loop" is close to a merge of two sorted lists,
-which is the [sort-merge join](../sort-merge-join/) of the next article.
+other in the index, so the index entries and the rows they point to are often already in the CPU cache. That makes the
+index join up to 3.7 times faster at the same M, enough to tie with the hash join at 100,000 keys. At that point the
+"index nested loop" is getting close to a merge of two sorted lists, which is the [sort-merge join](../sort-merge-join/)
+of the next article.
 
 A rough model of the two costs makes the crossover predictable:
 
@@ -214,12 +216,12 @@ scan uses the filter to skip row groups and pages whose min/max statistics show 
 
 | M | File | No dynamic filter | Dynamic filter (default) |
 | --- | --- | --- | --- |
-| 10 | sorted by customer_id | 37 ms, 64 of 64 row groups | 3.3 ms, 10 of 64 row groups, 204,800 rows decoded |
-| 10 | random order | 44 ms, 64 of 64 | 46 ms, 64 of 64 |
-| 100 | sorted by customer_id | 44 ms, 64 of 64 | 44 ms, 63 of 64 |
-| 100,000 | sorted by customer_id | 57 ms, 64 of 64 | 58 ms, 64 of 64 |
+| 10 | sorted by customer_id | 37 ms, 64 of 64 row groups | 3.1 ms, 10 of 64 row groups, 204,800 rows decoded |
+| 10 | random order | 43 ms, 64 of 64 | 43 ms, 64 of 64 |
+| 100 | sorted by customer_id | 44 ms, 64 of 64 | 43 ms, 63 of 64 |
+| 100,000 | sorted by customer_id | 65 ms, 64 of 64 | 64 ms, 64 of 64 |
 
-On the sorted file, ten keys touched ten row groups and the query ran 11 times faster: a Parquet file sorted on the
+On the sorted file, ten keys touched ten row groups and the query ran 12 times faster: a Parquet file sorted on the
 join key, with min/max statistics, works like a very coarse index. It needs two things a B-tree doesn't. The data must
 be **clustered** on the key, or every row group's min/max range covers almost every key, as the random-order file shows.
 And the outer side must be **tiny**: a hundred random keys already land in 63 of the 64 row groups. Setting
@@ -293,13 +295,13 @@ python3 crates/m08-joins/python/index_join_engines.py    # PostgreSQL and DuckDB
 
 <details><summary>2. O5's key 40 is in the index. Why does the left join still emit (O5, NULL)?</summary>The only candidate, I4, fails the residual `o.amount >= 50`. An outer row is matched only when a candidate passes the whole ON condition.</details>
 
-<details><summary>3. In the plain Rust measurement, the hash join took about 40 ms for one key and about 50 ms for 10,000 keys. Why does it barely change?</summary>Its cost is dominated by scanning all 4,194,304 orders, which it does whatever M is. Building a table of M keys is small until M gets large.</details>
+<details><summary>3. In the plain Rust measurement, the hash join took about 20 ms both for one key and for 10,000 keys. Why does it barely change?</summary>Its cost is dominated by scanning all 4,194,304 orders, which it does whatever M is. Building a table of M keys is small until M gets large.</details>
 
 <details><summary>4. PostgreSQL picked a hash join at 10,000 keys, but the nested loop was faster. What made the planner wrong, and what fixed it?</summary>Its cost model charged index page reads at random_page_cost = 4, as if they might come from disk, while all the data was in memory. With random_page_cost = 1.1 it chose the nested loop at 10,000 keys.</details>
 
 <details><summary>5. DataFusion skipped 54 of 64 row groups for 10 keys on the sorted file, and none on the random file. Why?</summary>It skips a row group only if the row group's min/max range of customer_id contains none of the keys. In the random file, every row group contains ids from nearly the whole range, so no row group can be ruled out. Statistics prune only on clustered data.</details>
 
-<details><summary>6. Why did sorting the probe keys make the index join at a million keys faster than the hash join?</summary>Consecutive probes then land on neighbouring index entries and rows, which are often already in cache, so most seeks and fetches stop being random memory accesses. With a million sorted keys against a sorted index, the join behaves like a merge of two sorted lists.</details>
+<details><summary>6. Why did sorting the probe keys first make the index join up to 3.7 times faster?</summary>Consecutive probes then land on neighbouring index entries and rows, which are often already in cache, so many seeks and fetches stop being random memory accesses. With enough sorted keys against a sorted index, the join behaves like a merge of two sorted lists.</details>
 
 ## Further reading
 

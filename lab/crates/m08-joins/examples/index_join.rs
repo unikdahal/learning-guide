@@ -10,6 +10,9 @@
 //! Run: cargo run --release -p m08-joins --example index_join
 //! M08_METRICS=1 prints every Parquet scan metric for M = 10; M08_PLANS=1 prints each plan.
 use std::collections::HashMap;
+
+/// A HashMap with foldhash, a fast hasher; std's default SipHash would make every hash join here slower.
+type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 use std::fs::File;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -257,7 +260,8 @@ fn index_join_sorted(o: &Orders, keys: &[i64]) -> (u64, i64) {
 /// Hash join: build a table of the outer keys (with their multiplicity), then scan every order once.
 #[inline(never)]
 fn hash_join(o: &Orders, keys: &[i64]) -> (u64, i64) {
-    let mut table: HashMap<i64, u64> = HashMap::with_capacity(keys.len());
+    let mut table: FastMap<i64, u64> =
+        FastMap::with_capacity_and_hasher(keys.len(), Default::default());
     for &k in keys {
         *table.entry(k).or_default() += 1;
     }

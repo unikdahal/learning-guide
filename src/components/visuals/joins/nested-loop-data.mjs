@@ -149,44 +149,44 @@ export const nestedLoopScaling = [
   {
     "n": 1000,
     "output": 1001,
-    "nlMs": 0.282,
-    "nsPerCmp": 0.282,
-    "hashMs": 0.057
+    "nlMs": 0.285,
+    "nsPerCmp": 0.285,
+    "hashMs": 0.041
   },
   {
     "n": 2000,
     "output": 2026,
-    "nlMs": 1.09,
-    "nsPerCmp": 0.273,
-    "hashMs": 0.117
+    "nlMs": 1.094,
+    "nsPerCmp": 0.274,
+    "hashMs": 0.083
   },
   {
     "n": 4000,
     "output": 4032,
-    "nlMs": 4.287,
-    "nsPerCmp": 0.268,
-    "hashMs": 0.245
+    "nlMs": 4.309,
+    "nsPerCmp": 0.27,
+    "hashMs": 0.175
   },
   {
     "n": 8000,
     "output": 7799,
-    "nlMs": 16.99,
-    "nsPerCmp": 0.266,
-    "hashMs": 0.529
+    "nlMs": 17.049,
+    "nsPerCmp": 0.267,
+    "hashMs": 0.372
   },
   {
     "n": 16000,
     "output": 15788,
-    "nlMs": 67.433,
-    "nsPerCmp": 0.263,
-    "hashMs": 1.155
+    "nlMs": 67.739,
+    "nsPerCmp": 0.265,
+    "hashMs": 0.869
   },
   {
     "n": 32000,
     "output": 31602,
-    "nlMs": 268.533,
+    "nlMs": 269.711,
     "nsPerCmp": 0.263,
-    "hashMs": 2.934
+    "hashMs": 2.146
   }
 ];
 
@@ -194,56 +194,56 @@ export const nestedLoopBlocking = [
   {
     "block": 1,
     "passes": 64,
-    "ms": 1144.5,
-    "ns": 2.131,
+    "ms": 1127.85,
+    "ns": 2.101,
     "mib": 4096,
     "matches": 8
   },
   {
     "block": 2,
     "passes": 32,
-    "ms": 949.9,
-    "ns": 1.769,
+    "ms": 942.3,
+    "ns": 1.755,
     "mib": 2048,
     "matches": 8
   },
   {
     "block": 4,
     "passes": 16,
-    "ms": 703.5,
-    "ns": 1.31,
+    "ms": 731.5,
+    "ns": 1.362,
     "mib": 1024,
     "matches": 8
   },
   {
     "block": 8,
     "passes": 8,
-    "ms": 368.9,
-    "ns": 0.687,
+    "ms": 375.9,
+    "ns": 0.7,
     "mib": 512,
     "matches": 8
   },
   {
     "block": 16,
     "passes": 4,
-    "ms": 185.65,
-    "ns": 0.346,
+    "ms": 189.35,
+    "ns": 0.352,
     "mib": 256,
     "matches": 8
   },
   {
     "block": 32,
     "passes": 2,
-    "ms": 127.05,
-    "ns": 0.236,
+    "ms": 128.2,
+    "ns": 0.239,
     "mib": 128,
     "matches": 8
   },
   {
     "block": 64,
     "passes": 1,
-    "ms": 111.65,
-    "ns": 0.208,
+    "ms": 114.1,
+    "ns": 0.212,
     "mib": 64,
     "matches": 8
   }
@@ -253,27 +253,27 @@ export const nestedLoopCache = [
   {
     "block": 1,
     "passes": 4096,
-    "ms": 340.25,
-    "ns": 0.634
+    "ms": 324.85,
+    "ns": 0.605
   },
   {
     "block": 8,
     "passes": 512,
-    "ms": 160.0,
-    "ns": 0.298
+    "ms": 159.4,
+    "ns": 0.297
   },
   {
     "block": 64,
     "passes": 64,
-    "ms": 108.25,
-    "ns": 0.202
+    "ms": 110.1,
+    "ns": 0.205
   }
 ];
 
 export const nestedLoopBand = {
-  "oursMs": 53.45,
-  "oursNs": 0.535,
-  "pairsMs": 54.0,
+  "oursMs": 53.15,
+  "oursNs": 0.53,
+  "pairsMs": 67.75,
   "rows": 1000000,
   "sum": 3950000
 };
@@ -290,7 +290,7 @@ export const nestedLoopEngines = [
         "op": "HashJoinExec",
         "nl": false,
         "detail": "HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(lo@0, amount@0)], projection=[rate@1]",
-        "ms": 3.8
+        "ms": 4.6
       },
       {
         "engine": "DuckDB 2.0.1",
@@ -326,7 +326,7 @@ export const nestedLoopEngines = [
         "op": "NestedLoopJoinExec",
         "nl": true,
         "detail": "NestedLoopJoinExec: join_type=Inner, filter=amount@0 >= lo@1 AND amount@0 < hi@2, projection=[rate@2]",
-        "ms": 204.95
+        "ms": 206.55
       },
       {
         "engine": "DuckDB 2.0.1",
@@ -362,7 +362,7 @@ export const nestedLoopEngines = [
         "op": "NestedLoopJoinExec",
         "nl": true,
         "detail": "NestedLoopJoinExec: join_type=Inner, filter=amount@0 < lo@1, projection=[rate@1]",
-        "ms": 165.25
+        "ms": 167.15
       },
       {
         "engine": "DuckDB 2.0.1",
@@ -398,7 +398,7 @@ export const nestedLoopEngines = [
         "op": "NestedLoopJoinExec",
         "nl": true,
         "detail": "NestedLoopJoinExec: join_type=Inner, filter=amount@0 = lo@1 OR amount@0 = hi@2, projection=[rate@2]",
-        "ms": 157.2
+        "ms": 158.4
       },
       {
         "engine": "DuckDB 2.0.1",
