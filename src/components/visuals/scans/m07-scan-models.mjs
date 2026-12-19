@@ -1,11 +1,4 @@
-// Pure simulation models for Module 07 (8 remaining scans & pruning articles).
-
-export const fileReadStages = [
-  { stage: '1. Read Footer (last 8B + Thrift FileMetaData)', io: '1 small tail GET (~32 KB)', note: 'Discovers schema, row groups, column offsets, and min/max stats.' },
-  { stage: '2. Prune Row Groups & Pages', io: '0 bytes (in-memory metadata)', note: 'Drops row groups whose min/max or Bloom filters cannot match WHERE.' },
-  { stage: '3. Issue Coalesced Range Reads', io: 'Projected column byte ranges only', note: 'Skips unreferenced columns and pruned row groups completely.' },
-  { stage: '4. Decompress & Decode → Arrow RecordBatch', io: 'CPU: ZSTD/Snappy + RLE/Dict/Dremel', note: 'Produces aligned 8,192-row Arrow batches for downstream operators.' },
-];
+// Pure simulation models for Module 07 (7 remaining scans & pruning articles).
 
 export function predicatePushdownClassify(expr = 'amount > 100') {
   const map = {

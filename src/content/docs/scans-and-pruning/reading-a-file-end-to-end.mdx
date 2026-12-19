@@ -8,63 +8,214 @@ pagefind: true
 sidebar:
   order: 1
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import FileReadPathLab from '@components/visuals/scans/FileReadPathLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import FileBatchesLab from '@components/visuals/scans/FileBatchesLab.astro';
 
-<ArticleMeta module="07" slug="reading-a-file-end-to-end" minutes={12} lab="m07-scans/src/lib.rs" />
+<ArticleMeta module="07" slug="reading-a-file-end-to-end" minutes={10} lab="m07-scans/examples/scan_path.rs" />
 
-In an analytical query plan, every operator sits above a leaf **`TableScan` (`ParquetExec`)**. Understanding what happens inside that single scan operator—between receiving a file path like `s3://bucket/orders/part-0042.parquet` and emitting the first aligned Arrow `RecordBatch`—reveals why 90% of analytical performance engineering happens before the first `Join` or `Aggregate` ever runs.
+A ten-row Parquet file fits in a batch of sixteen rows. Ask DataFusion to read it that way and the first batch contains four rows. Stop there and six orders go missing.
+
+The file is intact. Its writer divided the orders into groups. The reader has its own decisions to make about which bytes to fetch and when to hand decoded rows to the next operator.
 
 ## The question
 
-What exact sequence of I/O requests, metadata checks, and decoding steps transforms a Parquet file on disk or object storage into Arrow record batches?
+How does a scan locate the values in a Parquet file, turn them into columns and decide when it has reached the end?
 
-## The 4-stage Parquet scan lifecycle
+## Start at the last eight bytes
 
-1. **Tail Footer Read (metadata discovery)**: Parquet places its Thrift `FileMetaData` at the *end* of the file. Instead of reading from byte 0, the scanner issues a single suffix GET (e.g., last 64 KB) to read the 4-byte `PAR1` magic, 4-byte `footer_len`, and `FileMetaData`—learning the schema, row-group byte offsets, column chunk offsets, and min/max statistics.
-2. **In-memory pruning (0 data bytes read)**: using the `FileMetaData` (and optional Page `ColumnIndex` / `OffsetIndex` + Bloom filters), the scanner eliminates entire row groups and pages that cannot satisfy pushed-down `WHERE` predicates.
-3. **Projected, coalesced range reads**: for surviving row groups, the scanner builds byte-range requests **only for columns referenced by the query** (projection pushdown), merges nearby ranges (coalescing), and issues concurrent async HTTP range GETs.
-4. **Decompress → Decode → Emit `RecordBatch`es**: for each compressed data page, the scanner decompresses (ZSTD/Snappy), decodes RLE/Dictionary/Delta/Dremel streams directly into aligned 8,192-row Arrow arrays, applies any `RowFilter` late-materialization mask, and yields `RecordBatch`es upstream.
+A **scan** is the part of a query plan that obtains rows from a source. The source here is a single local file. The query requests every column and every row.
 
-## Interactive lab: End-to-end Parquet file scan path stepper
+```sql
+SELECT * FROM orders
+```
 
-Step through all 4 scan stages to see which work is network I/O, which is pure metadata pruning, and which is CPU decoding.
+Imagine opening the file with only its length and the knowledge that it contains ordinary, unencrypted Parquet. You need to find the first order's quantity. Guessing a fixed number of bytes per order would assume that fields have fixed sizes and sit together. Neither assumption is safe.
 
-<FileReadPathLab />
+Parquet gives the reader a place to start. The file ends with a length followed by a four-byte signature. The length describes the serialized **file metadata**, the directory of information about the file's contents. The writer can append that directory after learning where every column landed.
 
-<Aside type="tip" title="Why reading the last 64 KB first saves an entire S3 round trip">
-A naive reader issues 3 sequential HTTP requests just to open a Parquet file: `HEAD` (to learn file size), `GET` (last 8 bytes for `footer_len`), and `GET` (the footer itself). Modern readers (`arrow-rs`, DuckDB) issue a single **suffix range request (`bytes=-65536`)** that retrieves both the 8-byte trailer and the entire Thrift footer in **1 RTT** (falling back to a second GET only if `footer_len > 64 KB`).
-</Aside>
+The Rust program uses parquet-rs 60.2.0 to write the orders. It then opens the file again and reads its trailer. These are the recorded bytes in hexadecimal (abridged).
+
+```text
+File: 2298 bytes
+Trailer: [67, 05, 00, 00, 50, 41, 52, 31]
+Metadata: [907, 2290) = 1383 bytes
+```
+
+Start on the right. The final four bytes spell `PAR1` in ASCII. The four before them encode the length as a **little-endian** integer. The least significant byte comes first. Reading `67` as hexadecimal and giving `05` the next place yields a metadata length of 1,383 bytes.
+
+The trailer begins at byte offset 2,290. Subtract the metadata length to find offset 907. The notation `[907, 2290)` includes the byte at 907 and excludes the one at 2,290. Adjacent ranges can meet at the same offset without sharing a byte.
+
+That arithmetic locates the metadata. A reader still needs to validate the length against the file size and parse the contents. A recognizable signature alone cannot establish that the referenced data is present or usable.
+
+## Find the three pieces of an order
+
+A **row group** is a horizontal slice of a table. In this file the first group covers orders 1 through 4. The next covers orders 5 through 8. The last contains orders 9 and 10. The program tells the writer to put at most four rows in each group.
+
+Within a row group the values for each physical column occupy a contiguous **column chunk**. These orders have three simple fields. Each group has an ID chunk, a units chunk and a city chunk. Reading one complete row means bringing values from all three into alignment.
+
+Here is the first group from the metadata trace (abridged).
+
+```text
+Group 0: 4 rows
+  id [4, 71) 67 bytes
+  units [71, 127) 56 bytes
+  city [127, 186) 59 bytes
+```
+
+The first four file bytes hold the opening signature. The ID chunk starts immediately afterward. Notice that the units chunk starts at 71, exactly where the ID chunk ends. These offsets identify ranges in the file. They tell us nothing yet about how many operating system reads took place.
+
+The reader can determine the location of the city chunk without decoding a single quantity. That independence is the basis of [projection pushdown](../projection-pushdown/). The current query needs all three chunks, which makes it a useful baseline.
+
+### Account for the gap
+
+The last city chunk ends at offset 533. The file metadata starts at 907. What occupies the intervening bytes?
+
+The program asks each chunk for its column index and offset index ranges, sorts the ranges and checks that they touch. Their combined extent appears in the trace (abridged).
+
+```text
+Page indexes: [533, 907)
+```
+
+A **page** is a unit of encoding and compression within a chunk. The optional column index describes values in individual pages. The offset index helps locate those pages and the rows they cover. The indexes in this file sit outside the chunks whose pages they describe.
+
+This distinction matters when measuring a scan. Adding up the chunk lengths would leave out the indexes, file metadata and signatures. Conversely, knowing that an index exists does not establish that a particular query fetched it.
+
+## Decode values and recover their positions
+
+Knowing where the bytes live is only half the job. A **decoder** translates a stored representation into values that an execution operator can use. Compression and encoding answer different questions. A compression codec reduces a byte sequence. An encoding specifies how to interpret the values carried by those bytes.
+
+DuckDB's metadata inspection reports `UNCOMPRESSED` for the chunks in this file. It also reports `RLE_DICTIONARY`. There is no contradiction. With dictionary encoding a page can refer to a table of distinct values by integer identifiers. The reader must interpret those identifiers even when there is no compression codec to undo.
+
+Order 2 introduces a second problem. Its units are unknown. Order 3 has two units. A decoder that simply consumed the next available integer for every row could assign order 3's quantity to order 2.
+
+Parquet records **definition levels** that indicate how much of a value's path is present. For a flat optional field like this one, the distinction is whether the value exists. A missing quantity occupies a logical row position even though there is no corresponding integer value to decode.
+
+An Arrow **record batch** groups equal-length arrays under one schema. The reader must produce an ID, a quantity position and a city position for each output row. The [validity information](../../expression-evaluation/null-handling-in-kernels/) on the quantity array marks the missing positions. Order 4's zero is present and remains distinct from both missing quantities.
+
+## Worked example: keep reading after a short batch
+
+The Rust program scans the same file with four different batch targets. The trace lists the returned row counts first. Below those counts are the byte ranges from the file. The result table combines all batches so you can check the recovered orders.
+
+Choose **3 rows** and follow the first two numbers in the DataFusion trace. Then switch to **16 rows**. The file layout stays fixed. Compare both DuckDB interfaces before inspecting the physical plan.
+
+<FileBatchesLab />
+
+At a target of three rows the first four orders arrive in a batch of three and a batch of one. The second group follows the same pattern. The remaining two orders arrive together.
+
+```text
+Batch target: 3 rows
+Returned: [3, 1, 3, 1, 2] rows
+```
+
+The first short batch ends at order 4. A consumer that treated it as an end marker would miss the rest of the file. Keep asking the stream for its next batch until it signals completion. Handle a read error separately. An error after some successful batches still means the scan failed.
+
+The SQL here has no `ORDER BY`. The order of IDs describes the observed scan of this file. Code that requires a particular SQL result order must request it explicitly. Adding a sort to this experiment would introduce another operator that could change the batches delivered to the caller.
+
+## In real engines
+
+The comparison uses DataFusion 56.0.0, PyArrow 26.0.1 and DuckDB 2.0.1. Each cell lists rows per delivered batch. The companion program invokes the Rust writer in a private directory and opens the resulting file with each Python reader.
+
+| Requested rows | DataFusion | PyArrow | DuckDB relation | DuckDB DB-API |
+| ---: | --- | --- | --- | --- |
+| 3 | 3, 1, 3, 1, 2 | 3, 3, 3, 1 | 3, 1, 3, 1, 2 | 3, 3, 3, 1 |
+| 4 | 4, 4, 2 | 4, 4, 2 | 4, 4, 2 | 4, 4, 2 |
+| 6 | 4, 4, 2 | 6, 4 | 4, 4, 2 | 6, 4 |
+| 16 | 4, 4, 2 | 10 | 4, 4, 2 | 10 |
+
+### One file group, several row groups
+
+DataFusion's physical plan for the first scan reads as follows. The temporary directory name changes on reruns.
+
+```text
+DataSourceExec: file_groups={1 group: [[tmp/scan-97929/orders.parquet]]}, projection=[id, units, city], file_type=parquet
+```
+
+The file group in this line describes how the scan assigns files to execution work. There is only one input file. The three row groups are divisions inside that file. The five delivered batches are another division again. Counting any one of these objects cannot substitute for counting the others.
+
+PyArrow's `ParquetFile.iter_batches` documents a maximum batch size. At six rows its first batch crosses the first row group boundary. The DataFusion result in this run ended a batch there. Treat that as an observation about the configured reader. A consumer should work with either layout.
+
+### Two DuckDB interfaces
+
+The Python program asks for Arrow output through two paths. One starts from a relation created by `db.sql(sql)`. The other starts from a DB-API result obtained with `db.execute(sql)`. Both call `to_arrow_reader` with the requested size.
+
+At sixteen rows the relation delivered three batches. The DB-API result delivered one. A client looking only at that single batch could easily conclude that the file held a single row group. The independent metadata inspection rules that out. Neither export tells us the number of internal disk requests.
+
+Spark 4.3.0 also returned the ten orders. Its extended plan showed a batched Parquet scan followed by `ColumnarToRow`. The program collected rows from Spark. It did not measure the sizes of Spark's internal columnar batches, so the comparison table leaves them out.
+
+## Costs and trade-offs
+
+A tiny file makes it easy to inspect every range, but metadata occupies a conspicuous share of this example. Writing many small groups repeats chunk descriptions and creates more boundaries. Smaller groups can also help selective queries discard unrelated data. A full scan like this one cannot demonstrate that advantage.
+
+Larger output batches can spread per-batch work over more rows. They can also keep more decoded values live at once. A row target is a poor memory budget when a city string can vary in length. Measure the arrays a consumer retains as well as the sizes the reader produces.
+
+Finally, the Rust program reads the trailer explicitly for teaching and then opens a normal reader. It makes no claim that the reader issued a separate request for each displayed range. A reader can fetch several structures together or reuse bytes already available.
+
+## In Rust
+
+Run both commands from `lab/`. The companion needs PyArrow, DuckDB and PySpark with Java.
+
+```bash
+cargo run -p m07-scans --example scan_path
+python3 crates/m07-scans/python/scan_path.py
+```
+
+The manual inspection begins with a seek relative to the end of the file.
+
+```rust
+    let tail = input.seek(SeekFrom::End(-8))?;
+    let mut trailer = [0; 8];
+    input.read_exact(&mut trailer)?;
+    let length = u32::from_le_bytes(trailer[..4].try_into()?);
+    let start = tail.checked_sub(u64::from(length)).unwrap();
+    assert_eq!(&trailer[4..], b"PAR1");
+```
+
+The assertions assume the fixture the program just wrote. A production reader should return a structured error for malformed input. The program delegates metadata parsing to `ParquetRecordBatchReaderBuilder` and obtains actual chunk ranges from `byte_range`. The shared recorder collects the physical plan's output before formatting the rows.
 
 ## Check yourself
 
 <details>
-<summary>1. Why does a Parquet reader start by reading the <em>end</em> of the file rather than byte 0?</summary>
-Because Parquet writes its Thrift <code>FileMetaData</code> footer (schema, row-group offsets, column chunk offsets, and min/max statistics) at the end of the file so writers can stream row groups sequentially without knowing final sizes up front.
+<summary>Which offset marks the start of the file metadata?</summary>
+
+The trailer starts at 2,290. Subtracting the encoded length of 1,383 bytes gives offset 907.
+
 </details>
 
 <details>
-<summary>2. How does a single suffix range GET (<code>bytes=-65536</code>) cut file-open latency on S3/GCS?</summary>
-It fetches the 8-byte trailer and the entire footer in one network round trip instead of paying separate <code>HEAD</code> + 8-byte <code>GET</code> + footer <code>GET</code> RTTs.
+<summary>Why is the first units value after a missing entry still assigned to the right order?</summary>
+
+The definition levels identify which logical positions have values. The reader keeps a missing position in the output array without consuming a stored quantity for it.
+
 </details>
 
 <details>
-<summary>3. Between Stage 1 (Footer read) and Stage 3 (Data range reads), how many data bytes are read during Stage 2 (Pruning)?</summary>
-Zero data bytes! Row-group min/max pruning runs purely in memory over the footer statistics before any column-chunk bytes are requested.
+<summary>Does an uncompressed chunk still need decoding?</summary>
+
+Yes. This file uses dictionary encoding. A reader must interpret the identifiers to recover the values.
+
 </details>
 
 <details>
-<summary>4. What are the two primary CPU costs in Stage 4 when converting Parquet pages into Arrow <code>RecordBatch</code>es?</summary>
-Page decompression (Snappy/ZSTD/LZ4) and encoding/level decoding (dictionary/RLE/bit-packing/delta/Dremel level reconstruction into aligned Arrow buffers).
+<summary>What happens if the consumer stops at the first one-row batch?</summary>
+
+At a target of three the consumer has seen only four orders. Six remain. Stream completion is the reliable stopping signal.
+
 </details>
 
 <details>
-<summary>5. Why is caching parsed Parquet footers in memory across queries so impactful on cloud object stores?</summary>
-It eliminates the footer network RTT and Thrift deserialization cost completely on repeated queries over the same immutable Parquet files.
+<summary>Why is a four-row target a weak test of reader differences?</summary>
+
+It aligns with both full row groups. All four paths delivered the same sequence there. Other targets exposed the differences.
+
 </details>
 
 ## Further reading
 
-- Apache Arrow `arrow-rs` Parquet Async Reader (`ParquetRecordBatchStreamBuilder`) — production suffix-fetch, pruning, and async decoding pipeline.
-- `lab/crates/m07-scans/src/lib.rs` — executable projection-pushdown, zone-map, and generation-pinned cache models.
+- [Parquet file layout](https://parquet.apache.org/docs/file-format/), [row groups and pages](https://parquet.apache.org/docs/concepts/) and [page indexes](https://parquet.apache.org/docs/file-format/pageindex/)
+- [Parquet dictionary encoding](https://parquet.apache.org/docs/file-format/data-pages/encodings/) and [NULL encoding](https://parquet.apache.org/docs/file-format/nulls/)
+- [Arrow Rust 60.2.0, column chunk metadata](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/file/metadata/mod.rs) and [reader builder](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/arrow/arrow_reader/mod.rs)
+- [DataFusion 56.0.0, ParquetSource](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/source.rs)
+- [PyArrow, ParquetFile.iter_batches](https://arrow.apache.org/docs/python/generated/pyarrow.parquet.ParquetFile.html)
+- [DuckDB 2.0, Parquet inspection](https://duckdb.org/docs/2.0/data/parquet/overview.html) and [relation export](https://duckdb.org/docs/2.0/clients/python/relational_api.html)
+- [Spark 4.3.0, Parquet data source](https://spark.apache.org/docs/4.3.0/sql-data-sources-parquet.html)

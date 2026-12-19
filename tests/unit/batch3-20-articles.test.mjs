@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  fileReadStages,
   predicatePushdownClassify,
   bloomFalsePositiveRate,
   partitionPruningSim,
@@ -18,8 +17,7 @@ import {
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
 
-test('M07 models: file read, pushdown, Bloom FPR, partitions, late mat, async IO, coalescing, scanner', () => {
-  assert.equal(fileReadStages.length, 4);
+test('M07 models: pushdown, Bloom FPR, partitions, late mat, async IO, coalescing, scanner', () => {
   assert.ok(predicatePushdownClassify('CAST(ts_str AS DATE) >= 2026-01-01').pushable.includes('Blocked'));
   assert.ok(bloomFalsePositiveRate({ bitsPerKey: 10, hashes: 7 }).fprPct < 1.0);
   assert.ok(partitionPruningSim({ overPartitioned: true }).warning.includes('OVER-PARTITIONING'));

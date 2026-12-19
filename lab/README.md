@@ -29,6 +29,7 @@ DataFusion 55.2. Modules 05, 06 and 12 select DataFusion 56 in their own manifes
 | `m04-frontend` | Module 04: parsing, binding, coercion, the catalog, logical plans, subqueries and DataFrames compared across engines; `examples/mini_frontend.rs`, a complete SQL-to-logical-plan front end with tests; Substrait and EXPLAIN scripts in `python/` |
 | `m05-execution` | Module 05: physical plans, iterator and vectorized execution, pipelines, parallelism and materialization, measured with DataFusion 56 (newer than the rest of the lab) and small engines written from scratch; scripts for PostgreSQL, DuckDB and Spark in `python/` |
 | `m06-expressions` | Module 06: expression evaluation, Rust kernels and DataFusion 56 plans with cross-engine comparisons |
+| `m07-scans` | Module 07: DataFusion 56 Parquet scans and cross-reader checks. See [recorded findings](crates/m07-scans/FINDINGS.md). |
 | `m08-joins` | Module 08: every join type and join algorithm, checked against nested-loop definitions and measured with DataFusion 56; scripts for DuckDB and PostgreSQL in `python/` |
 | `m12-logical-opt` | Module 12: logical optimization, DataFusion 56 plans and cross-engine comparisons |
 
@@ -126,6 +127,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Date and timestamp arithmetic | `cargo run -p m06-expressions --example calendar_ops` and `python3 crates/m06-expressions/python/calendar_ops.py` |
 | JIT-compiling expressions | `cargo run -p m06-expressions --example compilation` and `python3 crates/m06-expressions/python/compilation.py` |
 | User-defined functions | `cargo run -p m06-expressions --example callbacks` and `python3 crates/m06-expressions/python/callbacks.py` |
+| Reading a file end to end | `cargo run -p m07-scans --example scan_path` and `python3 crates/m07-scans/python/scan_path.py` |
 | Join types: inner, outer, semi, anti, mark | `cargo run -p m08-joins --example join_types`, then `python3 crates/m08-joins/python/join_types_engines.py` |
 | Nested loop join | `cargo run --release -p m08-joins --example nested_loop`, then `python3 crates/m08-joins/python/nested_loop_engines.py` |
 | Index nested loop join | `cargo run --release -p m08-joins --example index_join`, then `python3 crates/m08-joins/python/index_join_engines.py` |
