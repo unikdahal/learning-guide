@@ -6,6 +6,9 @@ import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
 import {
+  hashTrace, hashRust, hashDataFusion, hashDataFusionChoices, hashPostgres, hashDuckdb,
+} from '../../src/components/visuals/joins/hash-join-data.mjs';
+import {
   mergeTrace, mergeRust, mergeDataFusion, mergeDataFusionChoices, mergePostgres, mergeDuckdb,
 } from '../../src/components/visuals/joins/sort-merge-data.mjs';
 import {
@@ -189,4 +192,34 @@ test('sort-merge: PostgreSQL and DuckDB plans', () => {
   assert.ok(clustered.ms < pg('index on orders, both tables clustered', 'hash join').ms);
   for (const d of mergeDuckdb) assert.equal(d.join, 'Hash Join');
   assert.ok(mergeDuckdb[1].ms < mergeDuckdb[0].ms);
+});
+
+test('hash join: the traced build chains rows per bucket and the probe compares keys', () => {
+  const ev = hashTrace.events;
+  const inserts = ev.filter((e) => e.kind === 'insert');
+  assert.deepEqual(inserts.map((e) => [e.row, e.bucket, e.next]), [['c1', 2, null], ['c2', 2, 'c1'], ['c3', 2, 'c2'], ['c5', 1, null]]);
+  assert.deepEqual(ev.filter((e) => e.kind === 'skip').map((e) => e.row), ['c4', 'o5']);
+  // o4 shares c5's bucket but not its key; o1 walks c3, c2, c1 and matches two of them.
+  assert.ok(ev.some((e) => e.row === 'o4' && e.kind === 'mismatch' && e.build === 'c5'));
+  assert.deepEqual(ev.filter((e) => e.row === 'o1' && (e.kind === 'match' || e.kind === 'mismatch')).map((e) => e.kind), ['match', 'mismatch', 'match']);
+  assert.equal(ev.filter((e) => e.kind === 'match' || e.kind === 'mismatch').length, 8);
+});
+
+test('hash join: building on the smaller side wins in Rust, DataFusion, PostgreSQL and DuckDB', () => {
+  const [small, large] = hashRust.sides;
+  assert.equal(small.build, 'customers');
+  assert.equal(small.tableBytes * 4, large.tableBytes);
+  assert.ok(small.buildMs + small.probeMs < (large.buildMs + large.probeMs) / 2);
+  assert.ok(small.firstMs * 3 < large.firstMs);
+  const [dfSmall, dfLarge] = hashDataFusion;
+  assert.equal(dfSmall.buildRows, 1_048_576);
+  assert.ok(dfSmall.buildMem * 3 < dfLarge.buildMem);
+  assert.ok(dfSmall.ms * 2 < dfLarge.ms);
+  for (const c of hashDataFusionChoices) assert.equal(c.build, 'customers');
+  for (const p of hashPostgres) assert.equal(p.build, 'customers');
+  for (const d of hashDuckdb) assert.equal(d.build, 'customers');
+  const pg = (wm) => hashPostgres.filter((p) => p.workMem === wm);
+  assert.ok(pg('4MB').every((p) => p.batches > 1));
+  assert.ok(pg('256MB').every((p) => p.batches === 1));
+  assert.ok(Math.max(...pg('4MB').map((p) => p.ms)) < Math.min(...pg('256MB').map((p) => p.ms)), 'the batched join was faster here');
 });

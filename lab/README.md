@@ -128,6 +128,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Nested loop join | `cargo run --release -p m08-joins --example nested_loop`, then `python3 crates/m08-joins/python/nested_loop_engines.py` |
 | Index nested loop join | `cargo run --release -p m08-joins --example index_join`, then `python3 crates/m08-joins/python/index_join_engines.py` |
 | Sort-merge join | `cargo run --release -p m08-joins --example sort_merge`, then `python3 crates/m08-joins/python/sort_merge_engines.py` |
+| Hash join: build and probe | `cargo run --release -p m08-joins --example hash_join`, then `python3 crates/m08-joins/python/hash_join_engines.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

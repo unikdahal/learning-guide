@@ -1,0 +1,276 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import { hashTrace, hashRust, hashDataFusion, hashDataFusionChoices, hashPostgres, hashDuckdb } from './hash-join-data.mjs';
+
+type Side = { build: string; buildRows: number; probeRows: number; buildMs: number; probeMs: number; firstMs: number; tableBytes: number };
+type Df = { build: string; ms: number; firstMs: number; buildRows: number; buildMem: number; buildTimeMs: number; joinTimeMs: number };
+type Pg = { workMem: string; order: string; ms: number; build: string; buckets: number; batches: number; memoryKb: number };
+type Dk = { order: string; ms: number; build: string };
+
+const uid = uniqueId(Astro.locals, 'qe-hj');
+const tr = hashTrace as unknown as { build: [string, number | null][]; probe: [string, number | null][]; buckets: number };
+const rs = hashRust as { rows: number; sum: number; sides: Side[] };
+const df = hashDataFusion as Df[];
+const choices = hashDataFusionChoices as { sql: string; build: string }[];
+const pg = hashPostgres as Pg[];
+const duck = hashDuckdb as Dk[];
+const show = (v: number | null) => (v === null ? 'NULL' : String(v));
+const fmt = (n: number) => n.toLocaleString('en-US');
+const ms = (x: number) => (x >= 100 ? fmt(Math.round(x)) : x.toFixed(1));
+const mib = (b: number) => `${(b / 1048576).toFixed(0)} MiB`;
+const rustMax = Math.max(...rs.sides.map((s) => s.buildMs + s.probeMs));
+const dfMax = Math.max(...df.map((d) => d.ms));
+const pct = (x: number, max: number) => `${((100 * x) / max).toFixed(2)}%`;
+const views = [
+  { key: 'rust', label: 'Plain Rust' },
+  { key: 'df', label: 'DataFusion 56' },
+  { key: 'pg', label: 'PostgreSQL 16' },
+  { key: 'duck', label: 'DuckDB 2.0.1' },
+];
+---
+<qe-hash-join class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="A hash join, build then probe">
+    <p class="qe-lab-h">Build, then probe</p>
+    <p class="qe-lab-cap">hash_join.rs, traced: <code>orders o JOIN customers c ON o.k = c.k</code>. The build side, customers, goes into a table of {tr.buckets} buckets using the toy hash <code>k mod 4</code>; each bucket holds a chain, newest row first. Then each order hashes its key, walks one chain and compares keys. DataFusion 56's HashJoinExec returned the same four rows.</p>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back</button>
+      <button type="button" class="qe-lab-btn" data-next>Next step</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
+      <span class="hj-phase" data-phase aria-live="polite">Build phase</span>
+    </div>
+    <div class="hj-walk">
+      <div>
+        <p class="hj-sub">customers (build side)</p>
+        <ol class="hj-list">{tr.build.map((r) => <li data-b={r[0]}><b>{r[0]}</b> <code>{show(r[1])}</code></li>)}</ol>
+      </div>
+      <div>
+        <p class="hj-sub">Hash table</p>
+        <ol class="hj-buckets" start="0">
+          {Array.from({ length: tr.buckets }, (_, b) => (
+            <li data-bucket={b}><span class="hj-bn">bucket {b}</span><span class="hj-chain" data-chain></span></li>
+          ))}
+        </ol>
+      </div>
+      <div>
+        <p class="hj-sub">orders (probe side)</p>
+        <ol class="hj-list">{tr.probe.map((r) => <li data-p={r[0]}><b>{r[0]}</b> <code>{show(r[1])}</code></li>)}</ol>
+      </div>
+      <div>
+        <p class="hj-sub">Output</p>
+        <ol class="hj-list hj-out" data-out></ol>
+      </div>
+    </div>
+    <p class="hj-note" data-note aria-live="polite">Press Next step to insert the first customer.</p>
+  </section>
+
+  <section class="qe-lab-part" aria-label="Which side to build on, measured">
+    <p class="qe-lab-h">Which side to build on</p>
+    <p class="qe-lab-cap">{fmt(rs.rows)} orders joined with 1,048,576 customers (about four orders per customer), single-threaded on a 2-core VM. Medians across six runs of each program.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Engine">
+      {views.map((v, i) => <button type="button" data-view={v.key} aria-pressed={i === 0 ? 'true' : 'false'}>{v.label}</button>)}
+    </div>
+
+    <div data-panel="rust">
+      <p class="hj-sub">hash_join.rs: the same chained table, built on each side</p>
+      <ul class="hj-bars">
+        {rs.sides.map((s) => (
+          <li>
+            <span class="hj-label">Build on <b>{s.build}</b> ({fmt(s.buildRows)} rows, table {mib(s.tableBytes)}), probe with {fmt(s.probeRows)}</span>
+            <span class="hj-track">
+              <span class="hj-seg hj-seg-build" style={`width:${pct(s.buildMs, rustMax)}`} title={`build ${ms(s.buildMs)} ms`}></span>
+              <span class="hj-seg hj-seg-probe" style={`width:${pct(s.probeMs, rustMax)}`} title={`probe ${ms(s.probeMs)} ms`}></span>
+            </span>
+            <span class="hj-val">{ms(s.buildMs + s.probeMs)} ms: build {ms(s.buildMs)}, probe {ms(s.probeMs)}; first output row after {ms(s.firstMs)} ms</span>
+          </li>
+        ))}
+      </ul>
+      <p class="hj-legend"><span class="hj-key hj-seg-build"></span> build <span class="hj-key hj-seg-probe"></span> probe</p>
+    </div>
+
+    <div data-panel="df" hidden>
+      <p class="hj-sub">DataFusion 56 over Parquet: HashJoinExec (CollectLeft, one partition) built directly on each side; times include reading the files</p>
+      <ul class="hj-bars">
+        {df.map((d) => (
+          <li>
+            <span class="hj-label">Build on <b>{d.build}</b> ({fmt(d.buildRows)} rows, build_mem_used {mib(d.buildMem)})</span>
+            <span class="hj-track">
+              <span class="hj-seg hj-seg-build" style={`width:${pct(d.buildTimeMs, dfMax)}`}></span>
+              <span class="hj-seg hj-seg-probe" style={`width:${pct(d.joinTimeMs, dfMax)}`}></span>
+              <span class="hj-seg hj-seg-other" style={`width:${pct(Math.max(0, d.ms - d.buildTimeMs - d.joinTimeMs), dfMax)}`}></span>
+            </span>
+            <span class="hj-val">{ms(d.ms)} ms: build_time {ms(d.buildTimeMs)}, join_time {ms(d.joinTimeMs)}; first batch after {ms(d.firstMs)} ms</span>
+          </li>
+        ))}
+      </ul>
+      <p class="hj-legend"><span class="hj-key hj-seg-build"></span> build_time <span class="hj-key hj-seg-probe"></span> join_time (probe) <span class="hj-key hj-seg-other"></span> reading Parquet and the rest</p>
+      <p class="hj-sub">What the planner builds on</p>
+      <ul class="hj-choices">
+        {choices.map((c) => <li><code>{c.sql}</code>: builds on <b>{c.build}</b></li>)}
+      </ul>
+    </div>
+
+    <div data-panel="pg" hidden>
+      <p class="hj-sub">PostgreSQL 16: the Hash node of EXPLAIN ANALYZE, for each SQL order and two work_mem settings</p>
+      <div class="hj-scroll" tabindex="0" role="region" aria-label="PostgreSQL hash join details">
+        <table class="hj-t">
+          <thead><tr><th scope="col">work_mem</th><th scope="col">SQL names first</th><th scope="col">Builds on</th><th scope="col">Buckets</th><th scope="col">Batches</th><th scope="col">Memory</th><th scope="col">Time</th></tr></thead>
+          <tbody>
+            {pg.map((p) => (
+              <tr><td>{p.workMem}</td><td>{p.order.replace(' first', '')}</td><td>{p.build}</td><td>{fmt(p.buckets)}</td><td>{p.batches}</td><td>{fmt(Math.round(p.memoryKb / 1024))} MiB</td><td>{fmt(Math.round(p.ms))} ms</td></tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div data-panel="duck" hidden>
+      <p class="hj-sub">DuckDB 2.0.1: the HASH_JOIN's right child is its build side</p>
+      <div class="hj-scroll" tabindex="0" role="region" aria-label="DuckDB hash join details">
+        <table class="hj-t">
+          <thead><tr><th scope="col">SQL names first</th><th scope="col">Builds on</th><th scope="col">Time</th></tr></thead>
+          <tbody>{duck.map((d) => <tr><td>{d.order.replace(' first', '')}</td><td>{d.build}</td><td>{ms(d.ms)} ms</td></tr>)}</tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</qe-hash-join>
+
+<script>
+  import { hashTrace } from './hash-join-data.mjs';
+  import { enhanceLab } from '../../../lib/lab-enhance';
+
+  type Ev = {
+    phase: string; row: string; kind: string; key?: number; bucket?: number; next?: string | null;
+    build?: string; buildKey?: number;
+  };
+  const tr = hashTrace as unknown as { build: [string, number | null][]; buckets: number; events: Ev[] };
+
+  function note(e: Ev, probeKey: number | null): string {
+    switch (e.kind) {
+      case 'insert':
+        return `Insert ${e.row}: key ${e.key} hashes to bucket ${e.bucket}. It becomes the head of that chain${e.next ? `, pointing to ${e.next}, the row that was there before` : ''}.`;
+      case 'skip':
+        return `${e.row} has a NULL key. NULL never equals anything, so ${e.phase === 'build' ? 'it is not inserted' : 'there is nothing to look up'}.`;
+      case 'bucket':
+        return `Probe ${e.row}: key ${e.key} hashes to bucket ${e.bucket}. Walk its chain and compare keys.`;
+      case 'match':
+        return `${e.build} has key ${e.buildKey} = ${probeKey}: emit (${e.row}, ${e.build}).`;
+      case 'mismatch':
+        return `${e.build} has key ${e.buildKey}, not ${probeKey}: same bucket, different key. Keep walking.`;
+      case 'end':
+        return `End of bucket ${e.bucket}'s chain: ${e.row} is done.`;
+      default:
+        return '';
+    }
+  }
+
+  class QeHashJoin extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const evs = tr.events;
+      let k = 0;
+      const q = <T extends Element = HTMLElement>(s: string) => this.querySelector<T>(s)!;
+      const render = () => {
+        const done = evs.slice(0, k);
+        const cur = k > 0 ? evs[k - 1] : null;
+        // Rebuild the chains from the inserts done so far.
+        const chains: string[][] = Array.from({ length: tr.buckets }, () => []);
+        for (const e of done) if (e.kind === 'insert') chains[e.bucket!].unshift(e.row);
+        const probing = cur && cur.phase === 'probe' ? cur.row : null;
+        const lastBucket = [...done].reverse().find((e) => e.phase === 'probe' && e.kind === 'bucket' && e.row === probing);
+        const activeBucket = !cur ? -1
+          : cur.bucket !== undefined ? cur.bucket
+          : (cur.kind === 'match' || cur.kind === 'mismatch') && lastBucket ? lastBucket.bucket! : -1;
+        this.querySelectorAll<HTMLElement>('[data-bucket]').forEach((li) => {
+          const b = Number(li.dataset.bucket);
+          const chain = li.querySelector('[data-chain]')!;
+          chain.replaceChildren(...(chains[b].length ? chains[b] : ['empty']).map((id, i) => {
+            const s = document.createElement('span');
+            s.className = id === 'empty' ? 'hj-empty' : 'hj-node';
+            s.textContent = id === 'empty' ? 'empty' : `${id}:${tr.build.find((r) => r[0] === id)![1]}`;
+            if (cur && (cur.kind === 'match' || cur.kind === 'mismatch') && cur.build === id) s.classList.add(cur.kind === 'match' ? 'hj-hit' : 'hj-miss');
+            if (cur && cur.kind === 'insert' && cur.row === id) s.classList.add('hj-new');
+            if (i < chains[b].length - 1) s.dataset.arrow = 'true';
+            return s;
+          }));
+          li.classList.toggle('hj-active', activeBucket === b);
+        });
+        this.querySelectorAll<HTMLElement>('[data-b]').forEach((li) => {
+          li.classList.toggle('hj-cur', cur?.phase === 'build' && cur.row === li.dataset.b);
+          li.classList.toggle('hj-done', done.some((e) => e.phase === 'build' && e.row === li.dataset.b) && !(cur?.phase === 'build' && cur.row === li.dataset.b));
+        });
+        this.querySelectorAll<HTMLElement>('[data-p]').forEach((li) => {
+          li.classList.toggle('hj-cur', probing === li.dataset.p);
+          li.classList.toggle('hj-done', done.some((e) => e.phase === 'probe' && e.row === li.dataset.p) && probing !== li.dataset.p);
+        });
+        q('[data-out]').replaceChildren(...done.filter((e) => e.kind === 'match').map((e) => {
+          const li = document.createElement('li');
+          li.textContent = `${e.row}, ${e.build}`;
+          if (e === cur) li.className = 'hj-new-out';
+          return li;
+        }));
+        const probeKey = lastBucket?.key ?? null;
+        let text = cur ? note(cur, probeKey) : 'Press Next step to insert the first customer.';
+        if (k === evs.length) text += ' Done: four rows. Every order looked at one chain, never at the whole build side.';
+        q('[data-note]').textContent = text;
+        q('[data-phase]').textContent = cur?.phase === 'probe' ? 'Probe phase' : 'Build phase';
+        q<HTMLButtonElement>('[data-next]').disabled = k >= evs.length;
+        q<HTMLButtonElement>('[data-prev]').disabled = k <= 0;
+      };
+      const on = (sel: string, f: () => void) => q(sel).addEventListener('click', () => { f(); render(); });
+      on('[data-next]', () => { k = Math.min(evs.length, k + 1); });
+      on('[data-prev]', () => { k = Math.max(0, k - 1); });
+      on('[data-finish]', () => { k = evs.length; });
+      on('[data-reset]', () => { k = 0; });
+      this.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => b.addEventListener('click', () => {
+        this.querySelectorAll('[data-view]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        this.querySelectorAll<HTMLElement>('[data-panel]').forEach((p) => (p.hidden = p.dataset.panel !== b.dataset.view));
+      }));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
+      render();
+      enhanceLab(this);
+    }
+  }
+  if (!customElements.get('qe-hash-join')) customElements.define('qe-hash-join', QeHashJoin);
+</script>
+
+<style is:global>
+  .hj-walk { display: grid; gap: 0.8rem; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); margin-top: 0.6rem; }
+  @media (min-width: 50rem) { .hj-walk { grid-template-columns: minmax(0, 0.7fr) minmax(0, 1.5fr) minmax(0, 0.7fr) minmax(0, 0.7fr); } }
+  .hj-sub { font-size: 0.74rem; font-weight: 700; margin: 0.5rem 0 0.3rem; }
+  .hj-phase { font-size: 0.76rem; font-weight: 700; }
+  .hj-list, .hj-buckets, .hj-choices { list-style: none; margin: 0; padding: 0; font-size: 0.76rem; }
+  .hj-list li { border: 1px solid var(--sl-color-gray-5); border-radius: 4px; padding: 0.2rem 0.4rem; margin-bottom: 0.25rem; }
+  .hj-list li.hj-cur { border: 2px solid var(--qe-pipe-probe); background: color-mix(in srgb, var(--qe-pipe-probe) 14%, transparent); }
+  .hj-list li.hj-done { color: var(--sl-color-gray-3); }
+  .hj-buckets li { display: flex; gap: 0.5rem; align-items: center; border: 1px solid var(--sl-color-gray-5); border-radius: 4px; padding: 0.3rem 0.4rem; margin-bottom: 0.3rem; min-height: 2.1rem; }
+  .hj-buckets li.hj-active { border: 2px solid var(--qe-pipe-build); }
+  .hj-bn { font-size: 0.68rem; color: var(--sl-color-gray-3); min-width: 3.4rem; }
+  .hj-chain { display: flex; flex-wrap: wrap; gap: 0.2rem; align-items: center; }
+  .hj-node { font-family: var(--sl-font-mono); font-size: 0.7rem; border: 1px solid var(--qe-pipe-build); border-radius: 3px; padding: 0 0.3rem; }
+  .hj-node[data-arrow]::after { content: ' →'; color: var(--sl-color-gray-3); }
+  .hj-node.hj-new { background: color-mix(in srgb, var(--qe-pipe-build) 28%, transparent); }
+  .hj-node.hj-hit { background: color-mix(in srgb, var(--qe-pipe-emit) 32%, transparent); outline: 2px solid var(--qe-pipe-emit); }
+  .hj-node.hj-miss { background: color-mix(in srgb, var(--qe-warn) 26%, transparent); outline: 2px solid var(--qe-warn); }
+  .hj-empty { font-size: 0.68rem; color: var(--sl-color-gray-3); }
+  .hj-out li { font-family: var(--sl-font-mono); font-size: 0.72rem; }
+  .hj-out li.hj-new-out { border: 2px solid var(--qe-pipe-emit); }
+  .hj-note { font-size: 0.8rem; margin: 0.5rem 0 0; min-height: 2.4rem; }
+  .hj-bars { list-style: none; margin: 0.3rem 0 0; padding: 0; }
+  .hj-bars li { margin-bottom: 0.6rem; }
+  .hj-label { display: block; font-size: 0.74rem; margin-bottom: 0.15rem; }
+  .hj-track { display: flex; height: 0.85rem; background: var(--sl-color-gray-6); border-radius: 2px; overflow: hidden; }
+  .hj-seg { display: block; height: 100%; }
+  .hj-seg-build { background: var(--qe-pipe-build); }
+  .hj-seg-probe { background: var(--qe-pipe-probe); }
+  .hj-seg-other { background: var(--sl-color-gray-4); }
+  .hj-val { display: block; font-size: 0.7rem; margin-top: 0.1rem; }
+  .hj-legend { font-size: 0.7rem; margin: 0.4rem 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
+  .hj-key { display: inline-block; width: 0.8rem; height: 0.8rem; margin-left: 0.4rem; border-radius: 2px; }
+  .hj-choices li { margin-bottom: 0.25rem; }
+  .hj-scroll { overflow-x: auto; }
+  .hj-t { border-collapse: collapse; font-size: 0.74rem; width: 100%; }
+  .hj-t th, .hj-t td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.25rem 0.45rem; text-align: left; }
+</style>

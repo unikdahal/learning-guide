@@ -10,104 +10,273 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import HashJoinBuildProbeLab from '@components/visuals/joins/HashJoinBuildProbeLab.astro';
+import HashJoinLab from '@components/visuals/joins/HashJoinLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="08" slug="hash-join-build-and-probe" minutes={12} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="hash-join-build-and-probe" minutes={22} lab="m08-joins/examples/hash_join.rs" />
 
-If you profile a modern analytical query engine on TPC-H or TPC-DS, you will find that **hash join** executes the vast majority of equi-joins. Its core idea is deceptively simple: instead of sorting both inputs or scanning the inner table repeatedly, materialize one input into an in-memory hash table (**build phase**) and stream the other input past it in $O(1)$ expected time per row (**probe phase**).
+Most equi-joins in an analytical engine are hash joins. The idea fits in two sentences: read one input and put its
+rows into a hash table keyed by the join key; then read the other input and, for each row, look its key up in the table.
+The first phase is the **build**, the second the **probe**. Every lookup goes straight to the few rows with the same
+key, so the join does work proportional to the sizes of its inputs and its output, without sorting anything.
 
-Yet the difference between a naive hash join and a production vectorized hash join (like DuckDB, Velox, or DataFusion) is often **10× in throughput and 5× in memory**. Almost all of that gap comes from four engineering decisions: choosing the right build side, keeping the build table cache-resident, hashing in batches, and separating key comparison from payload gathering.
+This article builds and probes a small hash table step by step, then measures the decision every hash join makes first:
+which input to build the table on.
 
-## The two phases of a hash join
+## The question
 
-### Phase 1: Build (pipeline breaker)
+How does a hash join find each row's partners without comparing it with every row of the other input, and why does it
+matter which input it builds the table on?
 
-The build operator consumes **all** batches from the smaller input (say, `customers`, 100K rows) before emitting a single output row:
+**Prerequisites:** [join types](../join-types-inner-outer-semi-anti-mark/),
+[nested loop join](../nested-loop-join/), and the idea of a hash table: a function turns a key into a bucket number, so
+looking a key up means looking in one bucket.
 
-1. Compute 64-bit hashes for the batch's join keys in a tight SIMD-friendly loop (using a fast non-cryptographic hash such as `xxh3`, `wyhash`, or `ahash` — never SipHash in a hot inner loop).
-2. Append the build-side payload columns into compact contiguous buffers (row-oriented `RowContainer` or column-oriented `RecordBatch` slabs).
-3. Insert `(hash, build_row_id)` entries into the hash directory, linking collisions either via an open-addressing probe sequence or a compact `next[build_row_id]` array.
+## The idea: two phases
 
-Because the probe phase cannot begin until the last build row is inserted, the build side is a **pipeline breaker**: its full footprint must fit in the operator's memory budget (or spill via Grace hash partitioning).
+```text
+build:  for each row b of the build input:
+            if b.key is not NULL: insert b into table[hash(b.key)]
+probe:  for each row p of the probe input:
+            for each b in table[hash(p.key)]:        -- the rows that share p's bucket
+                if b.key = p.key: emit(p, b)          -- same bucket is not enough; compare keys
+```
 
-### Phase 2: Probe (streaming pipeline)
+Three details make it correct:
 
-Once the hash table is frozen (read-only — meaning zero locks across worker threads!), the probe side (`orders`, 10M rows) streams through in batches of 1,024–8,192 rows:
+- **Compare keys, not just buckets.** Different keys can land in the same bucket: a hash function maps many possible
+  keys to few buckets. A bucket gives candidates; only equal keys are matches.
+- **Keep every build row.** Duplicate keys on the build side all go into the table, in the same bucket, so a probe row
+  finds every one of them.
+- **NULL keys never match**, with ordinary `=`. Build rows with a NULL key don't need to be inserted, and probe rows with
+  a NULL key don't need to look. (Outer joins still emit those rows, padded with NULLs; article 10 covers how.)
 
-1. Hash all probe keys in the batch into a `u64` array.
-2. Look up each hash in the directory (`hash & mask` for power-of-two table sizes).
-3. Verify **exact key equality** on candidate matches (a 64-bit hash match is a filter, not a proof; hash collisions must be rejected).
-4. Record matching `(probe_row_id, build_row_id)` index pairs into two small selection vectors, and emit an output batch once the selection vectors reach `batch_size`.
-5. Materialize output columns by gathering from the probe batch and build buffer using those index vectors.
+### What the table looks like
 
-## Why build-side selection matters so much
+A simple and common layout, used by DataFusion among others, is a **chained** table made of two arrays. `heads` has
+one slot per bucket, holding the position of the last build row inserted into that bucket (or "empty"). `next` has one
+slot per build row, holding the position of the row inserted into the same bucket before it. Inserting row `i` into
+bucket `b` is two writes: `next[i] = heads[b]; heads[b] = i`. A bucket's chain is read by starting at `heads[b]` and
+following `next` until it ends. The build rows themselves stay where they are, in the order they arrived; the table only
+stores their positions.
 
-Suppose you join a 50,000-row dimension table (`dim_store`) with a 50,000,000-row fact table (`fact_sales`):
+With about as many buckets as build rows and a good hash function, most chains are short, so a probe costs a hash, a
+read of `heads`, and a few steps along a chain: constant time on average, whatever the size of the build side.
 
-- **Build on `dim_store` (50K rows)**: Hash table occupies ~2 MB — fits comfortably inside L2/L3 CPU cache! Every probe from `fact_sales` hits L3 cache (~10 ns) instead of DRAM (~80 ns), and the build phase takes milliseconds.
-- **Build on `fact_sales` (50M rows)**: Hash table occupies ~2+ GB — blows past L3 cache by 50×, triggers memory-budget spilling, spends seconds allocating and hashing 50M rows, and every probe misses DRAM.
+## Worked example: five customers, six orders
 
-Even though both plans are asymptotically $O(|L| + |R|)$, flipping the build side changes wall-clock time by an order of magnitude because **cache hierarchy residency** and **memory footprint** depend exclusively on the build side.
+The build side is five customers; the probe side is six orders. For the walkthrough the table has four buckets and the
+hash is simply `key mod 4`, so that collisions are easy to see. Real engines compute a 64-bit hash of the key and use
+some of its bits.
 
-## Interactive lab: compare build-side choice and cache residency
+| customers | k |   | orders | k |
+| --- | --- | --- | --- | --- |
+| c1 | 2 |   | o1 | 2 |
+| c2 | 6 |   | o2 | 5 |
+| c3 | 2 |   | o3 | 6 |
+| c4 | NULL |   | o4 | 9 |
+| c5 | 5 |   | o5 | NULL |
+|   |   |   | o6 | 3 |
 
-Swap the build side, adjust table cardinalities, and vary the L3 cache size below to observe how hash-table memory footprint, cache miss rate, and total join latency change.
+Step through the lab. `hash_join.rs` printed every insert and every comparison; DataFusion's `HashJoinExec`, run on the
+same rows, returned the same four.
 
-<HashJoinBuildProbeLab />
+<HashJoinLab />
 
-## Vectorized probe and late payload gathering
+**Build.** c1 (key 2) goes to bucket 2. c2 (key 6) also goes to bucket 2, because 6 mod 4 = 2: it becomes the head and
+points to c1. c3 (key 2) goes to bucket 2 as well and becomes the new head. c4 has a NULL key and is skipped. c5 (key 5)
+starts bucket 1. Bucket 2 now holds the chain c3 → c2 → c1: two rows with key 2 and one with key 6.
 
-In a tuple-at-a-time Volcano engine, probing a single row executes a pointer chase into the hash table, a key comparison, and a payload copy — stalling the CPU pipeline on every DRAM miss. Vectorized engines break the probe loop into three tight stages over a batch of 2,048 rows:
+**Probe.** o1 (key 2) walks bucket 2: c3 matches, c2 has key 6 and doesn't, c1 matches. o2 (5) finds c5 in bucket 1.
+o3 (6) walks bucket 2 again and matches only c2. o4 (9) lands in bucket 1, but c5's key is 5, so there is no match:
+same bucket, different key. o5 has a NULL key and doesn't probe. o6 (3) lands in bucket 3, which is empty.
 
-1. **Vectorized hash**: Compute all 2,048 hashes with no data-dependent branches.
-2. **Batched prefetch + bucket lookup**: Issue software prefetch (`_mm_prefetch`) for `hash[i + 8] & mask` while resolving `hash[i]`, hiding 60–80 ns DRAM latency behind memory-level parallelism (MLP).
-3. **Two-step gather**: Only after filtering out non-matching probe rows (often 80–95% of the batch!) do you copy wide string or decimal payload columns into the output batch.
+The result is four rows: (o1, c3), (o1, c1), (o2, c5), (o3, c2). The join made 8 key comparisons for 6 probe rows,
+where a nested loop would have made 30.
 
-## Handling `NULL` join keys
+## The build is a pipeline breaker
 
-In standard SQL equi-joins (`L.k = R.k`), `NULL = NULL` evaluates to `UNKNOWN`, never `TRUE`. That gives hash joins a free optimization:
-- **During build** (for `INNER` and `LEFT` joins where build is the right side): skip inserting rows with a `NULL` join key entirely — they can never match any probe row. (For `RIGHT` or `FULL` outer joins, still keep them in the build buffer so the unmatched-build pass can emit them with `NULL` probe columns.)
-- **During probe**: mask out `NULL` probe keys before hashing so they never pollute the CPU cache with wasted table lookups.
+The probe can't produce anything until the whole table is built, because the last build row might be the partner of
+the first probe row. In the terms of [pipelines](../../execution-models/pipelines-and-pipeline-breakers/), the build
+input is a pipeline that ends at the hash table, and the probe input is a pipeline that starts from it. Two things
+follow:
 
-## Check your understanding
+- **Memory.** The whole build side is held in memory at once (until article 13, where it is partitioned and spilled).
+  The probe side streams through and is never stored.
+- **Time to the first row.** Nothing comes out until the build is finished. A query with `LIMIT 10` on top of a hash
+  join still builds the full table first.
 
-<details>
-<summary>1. Why is the build side of a hash join a pipeline breaker while the probe side is streaming?</summary>
+Both are reasons to build on the *smaller* input.
 
-A probe row cannot know whether it has matched *all* possible build rows (or zero build rows, for an outer/anti join) until every single row from the build input has been inserted into the hash table. Once the build table is complete and immutable, probe batches can stream through and emit output batches immediately without buffering the probe input.
+## Which side to build on, measured
 
-</details>
+Pick **Plain Rust** in the lab's second panel. `hash_join.rs` joins 4,194,304 orders with their 1,048,576 customers
+(about four orders per customer), using the chained table above with a multiplicative hash, built once on each side.
 
-<details>
-<summary>2. Why can flipping the build and probe sides cause a 5–10× slowdown even though both are $O(|L| + |R|)$?</summary>
+| Build on | Build rows | Table | Build | Probe | Total | First output |
+| --- | --- | --- | --- | --- | --- | --- |
+| customers | 1,048,576 | 16 MiB | 6.4 ms | 111 ms | 118 ms | after 6.4 ms |
+| orders | 4,194,304 | 64 MiB | 42 ms | 271 ms | 312 ms | after 42 ms |
 
-Only the build side is materialized in memory. Building on the smaller input minimizes RAM usage, avoids disk spilling, and often keeps the hash table inside L2/L3 CPU cache — turning 80 ns DRAM random misses into 5–15 ns cache hits across millions of probe rows.
+Building on the small side is 2.7 times faster in total, uses a quarter of the memory, and starts producing rows six
+times sooner. The output is identical. Two effects make the large-side build lose even more than the row counts
+suggest:
 
-</details>
+- **Bigger table, worse cache behaviour.** Each probe's bucket lookup is a random access into the table, so its cost
+  depends on which level of the memory hierarchy the table lives in. The bigger the table, the larger the share of
+  probes that miss the caches and wait for main memory. Article 8 measures this directly.
+- **Longer chains.** Built on orders, each customer's key appears about four times, so every probe walks a chain of
+  four rows at random positions. Built on customers, whose ids are unique, each probe finds one row.
 
-<details>
-<summary>3. Why can a hash join never skip exact key equality checks after a 64-bit hash match?</summary>
+Probing is not free either way: in the first row, the 4,194,304 probes take 111 ms, about 26 ns each, mostly time spent
+waiting for random reads of the table.
 
-Two distinct keys can map to the same bucket (`hash & mask`) and even collide on the full 64-bit hash (by the birthday paradox, collisions become non-negligible at ~$2^{32}$ distinct keys, and bucket collisions happen constantly at `hash & mask`). The hash narrows candidates to $O(1)$ rows; exact key comparison guarantees correctness.
+## In real engines
 
-</details>
+### DataFusion 56
 
-<details>
-<summary>4. Why do vectorized engines freeze the build hash table as read-only before starting the probe phase?</summary>
+Pick **DataFusion 56**. `hash_join.rs` writes both tables to Parquet and runs DataFusion's `HashJoinExec`, built
+directly on each side so that both can be measured. The operator reports its own metrics:
 
-Once the build phase finishes, the hash table is never mutated during probing (except an optional `matched` bitset for outer/right-semi joins, which uses lock-free atomic bit-sets or per-thread bitsets). Freezing the table allows all CPU cores to probe it concurrently with zero mutex contention.
+| Build on | Total | `build_time` | `join_time` (probe) | `build_mem_used` | First batch |
+| --- | --- | --- | --- | --- | --- |
+| customers | 143 ms | 21 ms | 74 ms | 20 MiB | after 25 ms |
+| orders | 510 ms | 91 ms | 379 ms | 84 MiB | after 107 ms |
 
-</details>
+The same pattern, 3.6 times slower when built on the large side, with four times the memory. DataFusion's planner
+doesn't leave this to the SQL: its `JoinSelection` rule uses the inputs' statistics (here, Parquet row counts) to put
+the smaller input on the build side, and the lab shows that it builds on customers whichever table the query names
+first.
 
-<details>
-<summary>5. When is it safe to drop `NULL` keys during the build phase of an equi-join?</summary>
+The table is the one described above.
+[`join_hash_map.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/join_hash_map.rs)
+documents it: a `hashbrown` hash table maps each 64-bit key hash to the most recent build row with that hash, and a
+`next` vector chains earlier rows, with 0 marking the end of a chain (row positions are stored plus one). Because the
+table is keyed by the full 64-bit hash, its chains link rows with equal *hashes*, nearly always equal keys; the probe
+still compares the actual key values afterwards, a batch at a time. Probing is vectorized: the operator hashes a whole
+probe batch, collects (build row, probe row) candidate pairs, checks their keys, and gathers the output columns with
+Arrow's `take` kernel. Article 9 looks at that loop.
 
-Whenever unmatched build rows do not need to be emitted — specifically `INNER`, `LEFT OUTER` (when building on the right), `LEFT SEMI`, and `LEFT ANTI` (non-null-aware). For `RIGHT OUTER` and `FULL OUTER` joins (or `NULL`-aware anti joins for `NOT IN`), build-side `NULL`s must be tracked so unmatched rows or `NULL`-poisoning semantics are preserved.
+With one partition, the build side is collected into a single table (`mode=CollectLeft`). With several partitions,
+DataFusion either still collects the build side once and shares it, or hash-partitions both inputs so that each
+partition builds and probes its own smaller table (`mode=Partitioned`).
 
-</details>
+### PostgreSQL 16
+
+Pick **PostgreSQL 16**. PostgreSQL's plan has a `Hash` node under the inner side of the `Hash Join`: that is the build.
+Whichever table the query names first, the planner builds on customers. `EXPLAIN ANALYZE` reports the table's shape:
+
+| work_mem | Builds on | Buckets | Batches | Memory | Time |
+| --- | --- | --- | --- | --- | --- |
+| 4MB (default) | customers | 262,144 | 16 | 5 MiB | 1.4 s |
+| 256MB | customers | 1,048,576 | 1 | 56 MiB | 3.0 s |
+
+With the default `work_mem`, the 1,048,576 customers don't fit: PostgreSQL splits both inputs into 16 *batches* by hash,
+writes the batches it can't hold to temporary files, and joins them one at a time (this is a grace hash join, article
+13). With 256 MB the table fits and there is a single batch. Yet the single in-memory batch took twice as long. A likely
+reason is the one above: a 56 MiB table is probed with random accesses that mostly miss the CPU caches, while each of
+the 16 batches has a table of a few MiB. Splitting a join into cache-sized pieces on purpose is the idea behind the
+radix-partitioned hash join of article 15.
+
+The executor code is in [`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c)
+(building the table and splitting it into batches) and
+[`nodeHashjoin.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHashjoin.c)
+(probing). PostgreSQL's table is also chained, with buckets pointing to lists of tuples copied into the hash table's
+own memory.
+
+### DuckDB 2.0.1
+
+Pick **DuckDB 2.0.1**. DuckDB's `HASH_JOIN` builds on its right child, and its optimizer arranges for that to be the
+smaller input: customers, whichever order the SQL uses. The join took about 83 ms single-threaded, against
+DataFusion's 143 ms and PostgreSQL's 1.4 s. Article 9 returns to why vectorized engines probe so much faster than a
+tuple-at-a-time executor.
+
+## Costs and trade-offs
+
+Let B be the build input and P the probe input.
+
+- **Work:** O(|B|) to build, O(|P|) probes, plus the output. Each probe is a hash and a few random memory accesses, so in
+  practice the cost per probe depends heavily on whether the table fits in cache.
+- **Memory:** the whole build side, plus the table's arrays: in the layout above, 4 bytes per bucket and 4 per row on
+  top of the rows themselves.
+- **Latency:** no output until the build is complete.
+- **Order:** the output follows the probe input's order within each probe row's matches, and nothing guarantees more.
+
+| Situation | Choice |
+| --- | --- |
+| Equi-join, one side clearly smaller | Hash join, building on the smaller side |
+| Both sides similar in size | Hash join on either; with several cores, partition both (`mode=Partitioned`) |
+| Build side larger than memory | Partition and spill: grace and hybrid hash joins (articles 13 and 14) |
+| Inputs already sorted on the key | A sort-merge join may be cheaper (article 4) |
+| No equality in the condition | A hash join can't help: nested loop or a range join (articles 2 and 18) |
+
+The choice of build side relies on the optimizer knowing which input is smaller. For a base table that is a row count
+from statistics; for the output of a filter or another join it is an estimate, and a wrong estimate can put the bigger
+input on the build side. Article 17 looks at how join orders and sizes are chosen.
+
+## In Rust
+
+The lab's table is two arrays and the keys, and the build and probe are a few lines each:
+
+```rust title="lab/crates/m08-joins/examples/hash_join.rs (excerpt)"
+/// Multiplicative hashing: the top bits of key x a large odd constant pick the bucket.
+fn bucket(k: i64, shift: u32) -> usize {
+    ((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
+}
+
+fn build(keys: &[i64]) -> Table {
+    let bits = (keys.len().next_power_of_two().trailing_zeros()).max(1);
+    let mut t = Table { shift: 64 - bits, heads: vec![0; 1 << bits], next: vec![0; keys.len()], keys: keys.to_vec() };
+    for (i, &k) in keys.iter().enumerate() {
+        let b = bucket(k, t.shift);
+        t.next[i] = t.heads[b];    // the old head becomes this row's successor
+        t.heads[b] = i as u32 + 1; // positions are stored plus one, so 0 can mean "empty"
+    }
+    t
+}
+
+// probe, for each probe row j with key k:
+let mut cur = t.heads[bucket(k, t.shift)];
+while cur != 0 {
+    let i = cur as usize - 1;
+    if t.keys[i] == k {
+        // emit (build row i, probe row j)
+    }
+    cur = t.next[i];
+}
+```
+
+The table has a power-of-two number of buckets, at least as many as build rows, so the bucket is just the top bits of
+the multiplied key. The example also has the traced join, the timing of both build sides, and the DataFusion plans,
+with assertions that every variant returns the same count and sum. From `lab/`:
+
+```bash
+cargo run --release -p m08-joins --example hash_join
+python3 crates/m08-joins/python/hash_join_engines.py    # PostgreSQL and DuckDB
+```
+
+## Check yourself
+
+<details><summary>1. In the example, o4 (key 9) landed in a bucket that had a row in it. Why is there no output?</summary>The bucket held c5, whose key is 5. 9 mod 4 = 5 mod 4 = 1, so they share a bucket, but the keys differ. A bucket only gives candidates; the join compares the keys.</details>
+
+<details><summary>2. Why are c4 and o5 skipped entirely?</summary>Their keys are NULL, and NULL = anything is never TRUE. A NULL build key would never be matched and a NULL probe key would never match. (An outer join would still emit those rows padded with NULLs.)</details>
+
+<details><summary>3. Building on orders made the probe of only 1,048,576 customers take 271 ms, slower than probing all 4,194,304 orders against the customers table. Give two reasons.</summary>The table built on orders is 64 MiB instead of 16 MiB, so probes miss the CPU caches more. And each customer key appears about four times among the orders, so each probe walks a chain of about four rows at random positions instead of finding one.</details>
+
+<details><summary>4. A query is `SELECT ... FROM big JOIN small ON ... LIMIT 10`. Which side should be the build side, and when does the first row come out?</summary>small. The first row comes out only after all of small has been read into the table, then as soon as a probe row from big finds a match.</details>
+
+<details><summary>5. PostgreSQL ran the join faster with 16 batches than with a single in-memory table. What does that suggest?</summary>That the cost of probing a large table is dominated by cache misses, and splitting the join into pieces whose tables fit in cache can pay for the extra pass over the data. (Here the batches' temporary files also stayed in the operating system's page cache.)</details>
+
+<details><summary>6. Why does the optimizer, not the SQL, decide the build side?</summary>Which input is smaller depends on table sizes and filter selectivities that the query text doesn't state. The optimizer estimates them from statistics; in all three engines here, the build side was customers whichever table the query named first.</details>
 
 ## Further reading
 
-- [Peter Boncz, Marcin Zukowski, Niels Nes, *MonetDB/X100: Hyper-Pipelining Query Execution* (CIDR 2005)](https://www.cidrdb.org/cidr2005/papers/P19.pdf)
-- [Stefan Manegold et al., *Optimizing Main-Memory Join on Modern Hardware* (IEEE TKDE 2002)](https://ir.cwi.nl/pub/14746)
-- [Apache DataFusion `HashJoinExec` Implementation](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/joins/struct.HashJoinExec.html)
+- DataFusion: [`join_hash_map.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/join_hash_map.rs)
+  and [`hash_join/exec.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/hash_join/exec.rs),
+  whose documentation describes the build and probe phases and the partition modes.
+- PostgreSQL: [`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c)
+  and [`nodeHashjoin.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHashjoin.c);
+  `work_mem` and `hash_mem_multiplier` in the
+  [resource configuration](https://www.postgresql.org/docs/16/runtime-config-resource.html).
+- Marcin Zukowski, *Balancing Vectorized Query Execution with Bandwidth-Optimized Storage*, PhD thesis, University of
+  Amsterdam, 2009, section 5.3: the bucket and next arrays layout that DataFusion's documentation cites.
