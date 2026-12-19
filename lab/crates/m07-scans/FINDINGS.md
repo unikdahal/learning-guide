@@ -64,3 +64,10 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - Run `cargo run -p m07-scans --example branches` and `python3 crates/m07-scans/python/branches.py`. The latter builds the shared Rust kernels with Cargo release in a temporary package. DuckDB 2.0.1 and DataFusion 56.0.0 supply the small SQL checks.
 - Rust 1.97.0 on AMD EPYC 9V74, 31 timed passes per loop, 4194304 flags. With exactly half passing, the conditional loop had the smaller median for grouped and alternating flags. Predication had the smaller median for shuffled flags. Timings are machine dependent. No branch miss counters were measured. No evidence of a bug. Tracker not checked.
 - [SQL and small traces](recordings/branches-56.txt) · [Samples, assembly and DuckDB](recordings/branches-other.txt)
+
+## 9. A NULL mask can produce extra output slots
+
+- Run `cargo run -p m07-scans --example masks` and `python3 crates/m07-scans/python/masks.py`. The Rust fixture has a three-bit slice offset and set value bits at all three invalid positions.
+- DataFusion 56.0.0, Arrow Rust 60.2.0, DuckDB 2.0.1 and PyArrow 26.0.1 in drop mode keep four true positions. PyArrow emit_null returns seven slots including three NULLs. For flag AND NOT flag it emits three NULLs while SQL returns nothing.
+- The difference follows the explicit null selection policy. No evidence of a bug. Tracker not checked.
+- [Rust trace](recordings/masks-56.txt) · [Companion runs](recordings/masks-other.txt)

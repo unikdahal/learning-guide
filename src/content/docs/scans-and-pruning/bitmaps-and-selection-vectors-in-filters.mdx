@@ -8,267 +8,300 @@ pagefind: true
 sidebar:
   order: 9
 ---
-import ArticleMeta from '@components/ArticleMeta.astro';
-import FilterMemoryLab from '@components/visuals/representation/FilterMemoryLab.astro';
-import FilterFormsStepper from '@components/visuals/representation/FilterFormsStepper.astro';
-import Figure from '@components/Figure.astro';
 
-<ArticleMeta module="07" slug="bitmaps-and-selection-vectors-in-filters" minutes={18} lab="m07-scans/src/lib.rs" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import MaskPositionsLab from '@components/visuals/scans/MaskPositionsLab.astro';
+
+<ArticleMeta module="07" slug="bitmaps-and-selection-vectors-in-filters" minutes={10} lab="m07-scans/examples/masks.rs" />
+
+An Arrow Boolean column has seven set value bits in ten rows.
+A SQL query using that column as a filter returns only four IDs.
+The missing three are easy to find once you know which other buffer to inspect.
+
+The surviving rows fit in two bytes as a bitmap or sixteen bytes as a list of 32-bit positions.
+Both descriptions can retrieve the same four IDs. They have different rules for combining filters, handling NULLs and preserving order.
 
 ## The question
 
-A scan has decoded a batch of orders. A predicate rejects most of them, but the expensive payload column is still in memory. How should the filter tell the next operator which rows survived, without copying that payload immediately?
+How do we turn a nullable Boolean expression into a correct selection of rows?
+When can we move between a bitmap and a position list without losing information?
 
-This article builds on [selection vectors vs filtered copies](../../data-representation/selection-vectors-vs-filtered-copies/) and [Arrow physical layout](../../data-representation/arrow-physical-layout/). Here we focus on the mechanics of conversion rather than re-running the representation benchmarks. You should know how a column maps a zero-based row index to a value, and that SQL WHERE keeps only TRUE, not FALSE or UNKNOWN.
+## Start with three states
 
-## The idea
+The input is a batch of orders with IDs 100 through 109.
+A nullable Boolean column named `flag` records a decision about each order.
+The SQL case called True asks for this result.
 
-A filter defines a subset of the input batch's row positions. It can express that subset in two equivalent ways:
+```sql
+SELECT id FROM orders WHERE flag ORDER BY id
+```
 
-- A **selection bitmap** has one bit per input row. One means keep; zero means drop.
-- A **selection vector** stores the positions of the kept rows in increasing order, using integers rather than bits.
+An Arrow Boolean array can have two **bitmaps**.
+A bitmap stores one bit per position. The value bitmap carries true or false.
+The validity bitmap indicates which positions have a value at all.
+A zero in validity means the corresponding value bit has no authority over the SQL result.
 
-Neither structure contains the selected values. Both refer to the same input batch, whose buffers must remain alive until the consumer finishes. The consumer can gather values, sum only selected values, or apply another filter. A dense filtered copy instead gives the consumer newly packed values.
+The Rust program deliberately sets the value bit at every missing position.
+This is legal because a missing entry's underlying value is unspecified.
+The input looks like this when read in logical row order (abridged).
 
-<Figure caption="The two representations describe the same input rows; neither is itself a copied payload.">
-  <svg class="qe-diagram" width="320" viewBox="0 0 320 190" role="img" aria-label="Input row positions map to a bitmap or index vector, both identifying the same kept payload.">
-    <g class="build">
-      <rect class="qe-batch" x="55" y="8" width="210" height="30" rx="4" />
-      <text x="160" y="27" text-anchor="middle">Input batch: 10 rows</text>
-    </g>
-    <path class="qe-edge probe" d="M160 38 V52 H80 V64 M160 52 H240 V64" />
-    <g class="probe">
-      <rect class="qe-batch" x="7" y="64" width="146" height="43" rx="4" />
-      <rect class="qe-batch" x="167" y="64" width="146" height="43" rx="4" />
-      <text x="80" y="81" text-anchor="middle">Bitmap (hex)</text>
-      <text x="80" y="98" text-anchor="middle">AA 02</text>
-      <text x="240" y="81" text-anchor="middle">Index vector</text>
-      <text x="240" y="98" text-anchor="middle">1, 3, 5, 7, 9</text>
-    </g>
-    <path class="qe-edge emit" d="M80 107 V123 H160 V140 M240 107 V123 H160" />
-    <g class="emit">
-      <rect class="qe-batch" x="55" y="140" width="210" height="39" rx="4" />
-      <text x="160" y="156" text-anchor="middle">Gather payload</text>
-      <text x="160" y="171" text-anchor="middle">B, D, F, H, J</text>
-    </g>
-  </svg>
-</Figure>
+```text
+Input value bits: 1101010111
+Input valid bits: 1011101101
+Predicate: T?FTF?FT?T
+Keep bits: 1001000101
+```
 
-The mapping is invertible only for an ordered set of unique, in-range positions. A general gather vector can repeat or permute positions, but a bitmap cannot represent multiplicity or ordering.
+Read the first character of each line as position zero.
+Position zero has a valid one, so order 100 passes.
+Position one also has a one in the value buffer, but a zero in validity.
+Order 101 has an unknown flag and does not pass.
 
-## Worked example
+For `WHERE flag` the keep bitmap is the bitwise AND of validity and values.
+A set keep bit therefore means the predicate was valid and true.
+Once that decision has been made, a single bit per row suffices to represent it.
 
-Use this batch for the query `SELECT payload FROM orders WHERE amount > 50`. Amount is a nullable integer. Payload is non-null text; its distinct labels make positional mistakes visible. Within the batch we preserve source order, though SQL without ORDER BY does not promise global result ordering.
+That conversion discards information. The zero for order 101 and the zero for order 102 look identical in the keep bitmap.
+The predicate was unknown for the former and false for the latter.
+We still need that distinction if SQL asks for `NOT flag`.
 
-| Row | Amount | Payload | Predicate | Keep |
-| --- | ---: | --- | --- | ---: |
-| 0 | 12 | A | FALSE | 0 |
-| 1 | 90 | B | TRUE | 1 |
-| 2 | NULL | C | UNKNOWN | 0 |
-| 3 | 75 | D | TRUE | 1 |
-| 4 | 20 | E | FALSE | 0 |
-| 5 | 90 | F | TRUE | 1 |
-| 6 | 5 | G | FALSE | 0 |
-| 7 | 60 | H | TRUE | 1 |
-| 8 | NULL | I | UNKNOWN | 0 |
-| 9 | 51 | J | TRUE | 1 |
+## Negate before you collapse NULLs
 
-The validity bitmap (rows 0 through 9) is distinct from the predicate value bitmap. For a nullable Boolean predicate, the WHERE mask is its validity AND its value bits. The value bit of an invalid slot is unspecified; it must not cause that row to survive. Do not collapse UNKNOWN to FALSE while evaluating arbitrary Boolean expressions: for example NOT UNKNOWN is still UNKNOWN. Collapse only when making the final WHERE decision.
+Suppose we invert the keep bitmap from the first query.
+Every position it rejected would now pass, including all the missing flags.
+That would implement “is not true” on this input.
 
-### Build and pack the bitmap
+SQL `NOT flag` asks for something narrower.
+Negating an unknown value leaves it unknown.
+The correct procedure inverts the value bits and then intersects them with validity.
+The inversion must apply only to the logical positions of the array.
 
-Allocate two zero bytes for ten rows. Row i lives in byte i / 8 (integer division), at bit i % 8. Use least-significant-bit numbering as in Arrow's bitmap convention.
+| Original flag | `WHERE flag` | `WHERE NOT flag` | `WHERE flag IS NULL` | `WHERE flag IS NOT FALSE` |
+| --- | --- | --- | --- | --- |
+| True | Keep | Drop | Drop | Keep |
+| False | Drop | Keep | Drop | Drop |
+| NULL | Drop | Drop | Keep | Keep |
 
-| Event | Byte 0 (hex) | Byte 1 (hex) |
-| --- | --- | --- |
-| Initialize | 00 | 00 |
-| Keep row 1 | 02 | 00 |
-| Keep row 3 | 0A | 00 |
-| Keep row 5 | 2A | 00 |
-| Keep row 7 | AA | 00 |
-| Keep row 9 | AA | 02 |
+The first two result sets exclude the same three missing positions.
+Their union covers just the valid entries.
+The last condition accepts those missing positions as well as every true flag.
 
-Rows 0, 2, 4, 6 and 8 leave the bytes unchanged. In conventional binary printing, byte 0 is 10101010; in row order its bits read 01010101. The second byte is 00000010: row 8 is bit 0, row 9 bit 1, and the upper six bits are outside the logical length. We zero those padding bits in this model.
+There is a useful optimization for final selections.
+A conjunction is true exactly where both inputs are true.
+A disjunction is true where at least one is true.
+For these operations, intersecting or uniting already computed **keep** bitmaps gives the correct final positions for `WHERE`.
 
-### Convert, then gather
+That shortcut cannot reconstruct the three-valued expression for a later negation.
+If a parent in the expression tree still needs the distinction between false and unknown, preserve it until the parent has run.
 
-Start with an empty vector. Scan bit positions from 0 to 9. Append 1, 3, 5, 7 and 9; skip all zeros. The output vector is `[1, 3, 5, 7, 9]`, not `[0, 1, 2, 3, 4]`. Those latter numbers are output positions, not source positions.
+## Find the start of the batch
 
-Advance the lab one operation at a time. The first ten steps construct the bitmap; the next ten inspect bits and append indices; the last gathers payload values. Change the threshold to explore sparse, empty and all-valid cases. This deliberately uses a per-bit scan to expose the mapping; the optimized algorithm below skips zero runs.
+A column can be a **slice**, a view onto part of a larger array.
+The Rust program builds thirteen flags and exposes ten starting at bit three.
+Here is the underlying storage as decimal byte values (abridged).
 
-<FilterFormsStepper />
+```text
+Flag offset: 3 bits
+Raw flag bytes: [95, 29]
+Raw validity: [239, 22]
+```
 
-The final output is B, D, F, H, J. Both rows with amount 90 remain: filtering is not deduplication. Converting back allocates a zero bitmap of the original length and sets bits at those five source positions. The recovered bytes must equal AA 02.
+Arrow numbers bits from the least significant bit of each byte.
+For logical position `i` in this slice, add three to get the physical bit number.
+Divide that number by eight to get the byte index. The remainder gives the position inside the byte.
 
-### Skip zeros with a machine word
+Logical position five therefore lands at physical bit eight, the first bit of the second byte.
+The second value byte is 29, an odd number, so its low bit is set.
+The second validity byte is 22, an even number, so its low bit is clear.
+That pair denotes NULL for order 105.
 
-A scalar per-bit loop works but makes n decisions. Instead load a 64-bit word of the bitmap (with the final word safely padded and masked), then repeat while it is nonzero:
+Using the first bit of the raw buffer as the start of the batch would shift every lookup.
+Processing the whole last byte would also include bits beyond the slice.
+The array's offset and length belong to the selection alongside its buffers.
 
-1. Count trailing zeros to find the least significant set bit.
-2. Append the word's base row plus that bit number.
-3. Clear that bit using `word &= word - 1`.
+## Worked example: pack the positions twice
 
-For byte 0 of our example, shown as a small word, AA becomes A8, A0, 80, then 00, emitting positions 1, 3, 5, 7. Byte 1 starts at row 8; 02 becomes 00, emitting 9. Termination follows because each iteration clears exactly one set bit. Increasing word order and increasing bit order preserve source order.
+Start on **True**. Find the four set bits in the keep line, counting from zero.
+Compare them with the list of positions.
+Then choose **False** and check whether position one reappears.
 
-Population count can determine the number of survivors before allocating an index buffer. An alternative is to append dynamically or reserve a known upper bound. Word loads must respect logical length, byte order, and buffer bounds; never read a full word past the actual buffer unless its allocation contract explicitly permits it.
+<MaskPositionsLab />
 
-### Combine selections without losing the coordinate system
+The newly packed keep bitmap starts at offset zero.
+For True the first byte has bits zero, three and seven set.
+Their weights add up to 137. The remaining match, position nine, sets bit one of the second byte, giving two.
+The program prints both representations (abridged).
 
-Two masks over the same input can be ANDed word by word for intersection, or ORed for union of already resolved keep decisions. In our example a second predicate `amount >= 75` keeps rows 1, 3, 5; intersecting it with the first selection yields those rows. If that second filter instead runs on the five-row logical output of the first, its local positions are 0, 1, 2. Compose the mappings: original = first[local]. The result is again 1, 3, 5, not 0, 1, 2.
+```text
+Packed bytes: [137, 2]
+Positions: [0, 3, 7, 9]
+Index bytes: 16
+```
 
-A sorted pair of selection vectors can likewise be intersected with two cursors in O(k1 + k2). Do not bitwise combine masks that refer to different batches, offsets, or lengths. Do not implement SQL NOT by complementing a final WHERE mask: its zeros may include UNKNOWNs.
+A **selection vector** stores the positions explicitly.
+The [branchless filter](../branchless-filter-evaluation/) example built one with a cursor.
+Here the Rust program enumerates set bits in increasing order and collects them as unsigned 32-bit indexes.
+It then gathers the IDs using Arrow's `take` operation.
 
-## Edge cases and invariants
+| Case | Positions in the ten-row slice | Packed bytes, decimal | Index payload |
+| --- | --- | --- | ---: |
+| True | 0, 3, 7, 9 | 137, 2 | 16 bytes |
+| False | 2, 4, 6 | 84, 0 | 12 bytes |
+| Unknown | 1, 5, 8 | 34, 1 | 12 bytes |
+| Either | 0, 1, 3, 5, 7, 8, 9 | 171, 3 | 28 bytes |
+| Empty | None | 0, 0 | 0 bytes |
 
-- Empty input: zero bytes and zero indices. No word or array slot is read.
-- No matches: all zero bits, empty vector. All matches: identity vector; an engine can represent it implicitly.
-- A partially used final byte or word: ignore tail bits beyond the row count. The example has six unused bits.
-- A slice of an Arrow array may begin at a nonzero bit offset. Logical row zero need not equal physical bit zero; normalize or incorporate the offset before converting.
-- The vector must be strictly increasing for this filter representation, not merely sorted with duplicates. Check range before indexing. A 32-bit index holds positions up to 2^32 - 1; larger batches need wider indices or smaller chunks.
-- Selected payloads can themselves be NULL; gather their validity as well as their values. Predicate validity and payload validity describe different columns.
+Notice that Either's keep bits happen to match the input value bits.
+The writer chose ones under all three NULLs. An equally valid input could place zeros there.
+The result of `IS NOT FALSE` must be identical for both encodings.
 
-A useful invariant after processing a prefix of rows: the vector contains exactly the set bits in that prefix, once each, in ascending order. This proves equivalence by induction; each next position either appends once or does nothing.
+### When a round trip changes the answer
+
+Start with a bitmap and enumerate its set positions in order.
+Set the corresponding bits in a fresh zeroed bitmap of the same logical length.
+Each original one appears exactly once and every original zero stays clear.
+
+The reverse trip needs stronger assumptions.
+A general gather can request positions in any order and can request the same position repeatedly.
+The Python companion asks PyArrow for positions nine, zero and nine (abridged).
+
+```text
+Repeated gather [109, 100, 109]
+```
+
+There are only two distinct positions. Setting a bit twice makes no record of the second request.
+Reading the set bits in increasing order would also put position zero first.
+A bitmap preserves membership. A general gather list can also carry order and multiplicity.
 
 ## In real engines
 
-**Arrow and DataFusion.** The [Arrow columnar specification](https://arrow.apache.org/docs/22.0/format/Columnar.html#validity-bitmaps) defines LSB-first bitmap numbering. In [arrow-rs 56.2.0 filter.rs](https://github.com/apache/arrow-rs/blob/56.2.0/arrow-select/src/filter.rs), FilterBuilder normalizes nullable Boolean predicates using prep_null_mask_filter, chooses an iteration strategy and can cache indices or ranges for reuse across columns. filter_record_batch applies the prepared predicate to arrays; special cases can avoid copying, but the general result is a batch of selected values, not a universal external index-vector wrapper. [DataFusion 50.0.0 FilterExec](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/filter.rs) evaluates a Boolean predicate and calls Arrow's filter_record_batch on the batch (or its projection).
+### DataFusion 56.0.0 and Arrow Rust 60.2.0
 
-**DuckDB.** The [v1.4.0 physical filter](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/operator/filter/physical_filter.cpp) calls SelectExpression to obtain passing positions and slices the input chunk with those positions when not all rows pass. The [execution format documentation](https://duckdb.org/docs/current/internals/vector) explains dictionary vectors: a child vector plus indices. Logical rows can refer to child storage through a mapping without eagerly copying every value. A general dictionary mapping is more expressive than a filter subset.
+The **Either** query uses `flag IS NOT FALSE`.
+The physical filter displays a different spelling (abridged).
 
-These are specific implementation paths, not a claim that either engine always uses one form. A scan may also prune whole pages before decoding; its file-level row ranges are not necessarily the same coordinate space as a decoded batch's bitmap.
+```text
+  FilterExec: flag@1 IS DISTINCT FROM false, projection=[id@0]
+```
+
+A true flag differs from false. A NULL also counts as distinct from the non-NULL value false under this comparison.
+The filter therefore returns seven IDs.
+Testing ordinary inequality against false would leave the missing comparisons unknown.
+
+Arrow Rust's `prep_null_mask_filter` intersects Boolean values with validity.
+The program checks the result of Arrow `filter` against an independent path that enumerates positions and calls `take`.
+It then checks the IDs against the DataFusion query.
+For the True case the direct Arrow call receives the original offset slice, including the set bits under NULLs.
+
+### DuckDB 2.0.1 and PyArrow 26.0.1
+
+The companion registers an Arrow table with DuckDB.
+It runs each SQL filter and separately asks DuckDB to return the predicate as a nullable column.
+PyArrow's `compute.filter` accepts that column with a choice of how to treat a missing decision.
+
+Here are the two policies for True (abridged).
+
+```text
+drop [100, 103, 107, 109]
+emit_null [100, None, 103, None, 107, None, 109]
+```
+
+The `drop` policy agrees with SQL filtering.
+The `emit_null` policy reserves an output position for each missing decision and places a NULL there.
+Order 101 has a valid ID. Its output slot is missing because of the mask.
+
+The sharpest difference occurs in Empty.
+
+```sql
+SELECT id FROM orders WHERE flag AND NOT flag ORDER BY id
+```
+
+No flag makes the condition true. A missing flag makes both terms unknown.
+Both SQL engines return zero rows. PyArrow shows why a caller needs to choose its selection policy explicitly (abridged).
+
+```text
+drop []
+emit_null [None, None, None]
+```
 
 ## Costs and trade-offs
 
-Let n be input rows, k survivors, w index bytes, and W bits per machine word. Excluding object overhead, capacity slack and alignment, a bitmap costs ceil(n/8) bytes, a selection vector costs wk bytes. For 32-bit indices, the ideal storage crossover is k/n = 1/32 (3.125%) when n is divisible by 8.
+For a freshly packed keep bitmap with `n` rows, divide `n` by eight and round up to a whole byte.
+For a non-null list of `k` unsigned 32-bit positions the payload is `4k` bytes.
+For a batch length divisible by eight, those payloads are equal when one row in 32 passes.
 
-| For 8,192 rows | Bitmap | 32-bit indices |
-| --- | ---: | ---: |
-| 0 kept | 1,024 B | 0 B |
-| 82 kept (about 1%) | 1,024 B | 328 B |
-| 256 kept (3.125%) | 1,024 B | 1,024 B |
-| 4,096 kept (50%) | 1,024 B | 16,384 B |
+This is a storage calculation. It excludes allocation capacity, object headers and any original validity buffer.
+The sliced input can also keep a larger backing allocation alive.
+A memory profiler and a count of logical payload bytes can therefore give different numbers.
 
-These are calculated payload sizes, not timings. For our ten-row example the bitmap costs two bytes and the vector twenty; at zero survivors the vector costs zero payload bytes.
-
-Bitmap construction requires evaluating n rows (unless pruning has already eliminated work). Word-based conversion costs O(ceil(n/W) + k) and emits k positions; reverse conversion costs O(ceil(n/8) + k) including clearing the destination. A scalar per-bit conversion costs O(n). Bitmap intersection is O(ceil(n/W)) with sequential loads and bitwise instructions. SIMD comparisons and bitmask extraction can produce many decision bits together; exact instructions depend on hardware and representation.
-
-A bitmap can be traversed densely or by set bits; it does not inherently force reading every payload. A sparse selection vector enables downstream kernels to skip rejected positions directly, but scattered gathers can miss caches or defeat prefetching. Dense survivors clustered in runs can favor copying ranges. A compacted output can improve locality for several subsequent operators, at the cost of allocation and moving data. Wide or variable-length payloads amplify the copy cost; the original batch retained by a selection may itself be large.
-
-The storage crossover is not a speed crossover. Distribution, branch predictability, SIMD support, payload width, buffer lifetime and number of downstream consumers all matter. Parallelize across independent batches to avoid shared bitmap writes; for a single batch partition by whole words or merge private masks, then concatenate vectors with the correct base offsets. Batch-local positions are not global row identifiers.
+A sparse list lets the next operator visit just the chosen positions.
+A bitmap can combine many decisions at once with operations on whole words.
+Converting representations takes work. If the next operation already consumes a mask, building an index list just to discard it adds a pass.
 
 ## In Rust
 
-This standalone stable-Rust example uses bytes to pack bits and skip zero bits using trailing_zeros, exactly the small-word algorithm above. It assumes a zero-based, canonical bitmap and models a signed nullable integer predicate. It rejects noncanonical tail bits and invalid selection vectors. usize is used for indexing in the example; the 32-bit storage calculations above assume a separate u32 representation.
+From `lab/` run the example and the DuckDB and PyArrow comparison.
 
-```rust
-fn bitmap(values: &[Option<i64>], threshold: i64) -> Vec<u8> {
-    let mut bits = vec![0u8; values.len().div_ceil(8)];
-    for (i, v) in values.iter().enumerate() {
-        if v.is_some_and(|x| x > threshold) {
-            bits[i / 8] |= 1 << (i % 8);
-        }
-    }
-    bits
-}
-
-fn to_indices(bits: &[u8], n: usize) -> Vec<usize> {
-    assert_eq!(bits.len(), n.div_ceil(8));
-    let mut out = Vec::new();
-    for (j, &byte) in bits.iter().enumerate() {
-        let mut word = byte;
-        while word != 0 {
-            let i = j * 8 + word.trailing_zeros() as usize;
-            assert!(i < n, "nonzero tail bit");
-            out.push(i);
-            word &= word - 1;
-        }
-    }
-    out
-}
-
-fn from_indices(indices: &[usize], n: usize) -> Vec<u8> {
-    assert!(indices.windows(2).all(|w| w[0] < w[1]));
-    let mut bits = vec![0u8; n.div_ceil(8)];
-    for &i in indices {
-        assert!(i < n);
-        bits[i / 8] |= 1 << (i % 8);
-    }
-    bits
-}
-
-fn main() {
-    let a = [Some(12), Some(90), None, Some(75),
-             Some(20), Some(90), Some(5), Some(60),
-             None, Some(51)];
-    let payload = ["A","B","C","D","E","F","G","H","I","J"];
-    let b = bitmap(&a, 50);
-    assert_eq!(b, [0xAA, 0x02]);
-    let idx = to_indices(&b, a.len());
-    assert_eq!(idx, [1, 3, 5, 7, 9]);
-    let got: Vec<_> = idx.iter().map(|&i| payload[i]).collect();
-    assert_eq!(got, ["B","D","F","H","J"]);
-    assert_eq!(from_indices(&idx, a.len()), b);
-
-    assert!(to_indices(&bitmap(&[], 50), 0).is_empty());
-    assert!(to_indices(&bitmap(&a, 100), a.len()).is_empty());
-    assert_eq!(to_indices(&bitmap(&a, 89), a.len()), [1, 5]);
-    assert_eq!(to_indices(&bitmap(&a, 0), a.len()),
-               [0, 1, 3, 4, 5, 6, 7, 9]);
-    assert_eq!(to_indices(&[0xFF, 0x03], 10),
-               (0..10).collect::<Vec<_>>());
-    // Exhaust every subset of ten positions.
-    for mask in 0u16..1024 {
-        let bytes = mask.to_le_bytes();
-        let expected: Vec<_> = (0..10)
-            .filter(|&i| mask & (1 << i) != 0).collect();
-        assert_eq!(to_indices(&bytes, 10), expected);
-        assert_eq!(from_indices(&expected, 10), bytes);
-    }
-    println!("all assertions passed");
-}
+```sh
+cargo run -p m07-scans --example masks
+python3 crates/m07-scans/python/masks.py
 ```
 
-Save as filter.rs, then run `rustc --edition=2021 filter.rs && ./filter`. Expected output is the final line only, after all assertions succeed. These are reproducible assertions, not a report of a measured benchmark or a compiled run. For negative tests, try `to_indices(&[0x80], 1)` or `from_indices(&[1, 1], 2)` separately; each should panic. Production APIs should return errors rather than panic on untrusted input.
+The example makes the SQL keep rule explicit before collecting positions.
 
-<FilterMemoryLab />
+```rust
+        let keep = BooleanBuffer::from_iter(mask.iter().map(|v| v == Some(true)));
+        let indices = UInt32Array::from_iter_values(keep.set_indices_u32());
+        let gathered = take(&ids, &indices, None)?;
+        let filtered = filter(&ids, mask)?;
+        assert_eq!(gathered.as_ref(), filtered.as_ref());
+```
+
+The iterator respects the logical offset and yields optional values.
+Only `Some(true)` survives. The resulting positions refer to the ten IDs beginning with 100, regardless of the original flag offset.
 
 ## Check yourself
 
 <details>
-<summary>Why does row 2 not survive even if its physical Boolean value bit is one?</summary>
+<summary>Why is order 101 absent from both True and False?</summary>
 
-Its predicate validity bit is zero; SQL WHERE drops UNKNOWN. The final keep bit is value AND validity.
+Its flag is missing. Both the flag and its negation are unknown, so neither passes a WHERE clause.
+
 </details>
 
 <details>
-<summary>What byte represents rows 0, 2 and 7 passing in an eight-row batch?</summary>
+<summary>Where does logical position five live in the input buffers?</summary>
 
-0x85, because 1 + 4 + 128 = 133. Printing bits most-significant first gives 10000101.
+Adding the offset of three gives physical bit eight. It is the least significant bit in the second byte of each buffer.
+
 </details>
 
 <details>
-<summary>Can a bitmap encode the selection vector [3, 1, 3]?</summary>
+<summary>Could the packed bytes alone tell you how many input rows there were?</summary>
 
-It can record membership of rows 1 and 3, but loses ordering and the second occurrence of 3. This is not a canonical filter vector.
+No. The final byte can have unused bits. Keep the logical length so the reader knows where to stop.
+
 </details>
 
 <details>
-<summary>Why might a 50% selection vector still outperform a much smaller bitmap?</summary>
+<summary>Why can the Empty case emit three NULLs in PyArrow?</summary>
 
-The next kernel may benefit from an already-built list, or from skipping rejected expensive payload work. Conversely, dense bitmap traversal may avoid gathers. Storage alone cannot predict latency.
+The predicate has three unknown positions. The emit_null policy preserves a missing slot for each one, even though no decision is true.
+
 </details>
 
 <details>
-<summary>The first vector is [1, 3, 5, 7, 9] and a second filter returns local indices [1, 4]. Which source rows survive?</summary>
+<summary>Can a membership bitmap reproduce a gather of nine, zero and nine?</summary>
 
-Rows 3 and 9. Compose the local indices through the first vector, rather than treating them as original positions.
+It loses the repeated nine and the order of the requests. Retain the position sequence for that gather.
+
 </details>
 
-## Summary and further reading
+## Further reading
 
-A selection bitmap describes membership; an ordered unique index list describes the same subset explicitly. Preserve the original logical length and row coordinate system, mask invalid predicates at the WHERE boundary, and choose the representation based on the consumer and data distribution rather than size alone.
-
-- [Arrow columnar format, validity bitmaps](https://arrow.apache.org/docs/22.0/format/Columnar.html#validity-bitmaps).
-- [arrow-rs 56.2.0 filter implementation and tests](https://github.com/apache/arrow-rs/blob/56.2.0/arrow-select/src/filter.rs).
-- [DataFusion 50.0.0 physical filter](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/filter.rs).
-- [DuckDB v1.4.0 physical filter](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/operator/filter/physical_filter.cpp) and [execution format](https://duckdb.org/docs/current/internals/vector).
+- [Arrow columnar format, validity bitmaps and bit numbering](https://arrow.apache.org/docs/format/Columnar.html)
+- [Arrow Rust 60.2.0, BooleanBuffer offsets and set bits](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-buffer/src/buffer/boolean.rs)
+- [Arrow Rust 60.2.0, filter](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-select/src/filter.rs) and [take](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-select/src/take.rs)
+- [DataFusion 56.0.0, FilterExec](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/filter.rs)
+- [DuckDB 2.0, vector formats](https://duckdb.org/docs/2.0/internals/vector)
+- [PyArrow filter policies](https://arrow.apache.org/docs/python/generated/pyarrow.compute.filter.html) and [take](https://arrow.apache.org/docs/python/generated/pyarrow.compute.take.html)

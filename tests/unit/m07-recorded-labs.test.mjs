@@ -163,3 +163,22 @@ test('Equal population can reverse the measured ranking when flag order changes'
   }
   assert.match(branches[1].full, /0, 0, 0 \(flag 0\)\n0, 1, 1 \(flag 1\)/);
 });
+
+import { cases as masks } from '../../src/components/visuals/scans/masks-data.mjs';
+
+test('Sliced Boolean predicates pack the same positions as the filtered SQL IDs', () => {
+  complete(masks, 5);
+  for (const c of masks) {
+    assert.match(c.full, /Flag offset: 3 bits/);
+    const positions = JSON.parse(c.full.match(/Positions: (.*)/)[1]);
+    const bytes = JSON.parse(c.full.match(/Packed bytes: (.*)/)[1]);
+    const bits = [...c.full.match(/Predicate: (.*)/)[1]];
+    assert.deepEqual(positions, bits.flatMap((v, i) => v === 'T' ? [i] : []));
+    assert.deepEqual(positions, bits.flatMap((_, i) => bytes[i >> 3] & (1 << (i % 8)) ? [i] : []));
+    assert.deepEqual(positions.map(i => i + 100), [...c.result.matchAll(/\| (\d+) /g)].map(m => Number(m[1])));
+    assert.ok(c.full.includes('Index bytes: ' + positions.length * 4));
+  }
+  assert.match(masks[0].full, /Packed bytes: \[137, 2\]/);
+  assert.match(masks[3].physical, /IS DISTINCT FROM false/);
+  assert.match(masks[4].full, /Predicate: F\?FFF\?FF\?F/);
+});
