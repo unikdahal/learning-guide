@@ -140,3 +140,29 @@ test('MonetDB trace: four column operations whose outputs scale with selectivity
   assert.ok(all.steps[1].us < 100, 'projection of a dense candidate list copies nothing');
   assert.ok(materializeNumpy.some((l) => l.startsWith('peak extra memory')));
 });
+
+import { vectorTrace, vectorBatches, vectorPrimitives, vectorDataFusionFilter } from '../../src/components/visuals/execution/vectorized-data.mjs';
+
+test('vectorized trace: every scan batch is followed by its filter and projection, and they agree', () => {
+  assert.equal(vectorTrace.length % 3, 0);
+  for (let b = 0; b < vectorTrace.length; b += 3) {
+    const [scan, filter, proj] = vectorTrace.slice(b, b + 3);
+    assert.deepEqual([scan.op, filter.op, proj.op], ['scan', 'filter', 'project']);
+    const expected = scan.amount.map((a, i) => [a, i]).filter(([a]) => a > 20).map(([, i]) => i);
+    assert.deepEqual(filter.sel, expected);
+    assert.deepEqual(proj.id, filter.sel.map((i) => scan.id[i]));
+    assert.deepEqual(proj['amount*2'], filter.sel.map((i) => scan.amount[i] * 2));
+  }
+});
+
+test('vectorized whole query: calls fall with batch size and so does time per row', () => {
+  const [one, sixteen, big] = vectorBatches;
+  assert.deepEqual([one.size, sixteen.size, big.size], [1, 16, 1024]);
+  assert.equal(one.calls[0], 10000001);
+  assert.equal(big.calls[0], Math.ceil(10000000 / 1024) + 1);
+  assert.ok(one.ns > sixteen.ns && sixteen.ns > big.ns);
+  const p = Object.fromEntries(vectorPrimitives.map((x) => [`${x.name}|${x.data}`, x.ns]));
+  assert.ok(p['with a branch|random order'] > 3 * p['without a branch|random order']);
+  assert.ok(p['compute all, mask: AVX2|random order'] < p['compute all, mask: SSE2 (default target)|random order']);
+  assert.match(vectorDataFusionFilter, /selectivity=80%/);
+});

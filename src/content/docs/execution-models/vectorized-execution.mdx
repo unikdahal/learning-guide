@@ -9,136 +9,262 @@ sidebar:
   order: 5
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import VectorizedBatchLab from '@components/visuals/execution/VectorizedBatchLab.astro';
+import VectorizedLab from '@components/visuals/execution/VectorizedLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import ExecModelCycleSvgLab from '@components/visuals/execution/ExecModelCycleSvgLab.astro';
 
-<ArticleMeta module="05" slug="vectorized-execution" minutes={13} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="vectorized-execution" minutes={17} lab="m05-execution/examples/vectorized.rs" />
 
-Volcano pays millions of virtual calls per query. Full column materialization eliminates virtual calls but blows out CPU caches and saturates DRAM bandwidth. **Vectorized execution** lands directly on the sweet spot between them: operators exchange **batches ("vectors") of ~1,024 to 8,192 rows** stored column-by-column.
-
-That one change simultaneously amortizes operator dispatch by **1,000×+**, unlocks **SIMD auto-vectorization**, keeps intermediate buffers **resident inside L1/L2 cache**, and preserves **early exit for `LIMIT`**.
+Two models so far, two opposite problems. The [iterator model](../the-iterator-volcano-model/) handles one row per
+call and spends most of its time on the calls. The [materialization model](../the-materialization-model/) handles a
+whole column per call, which removes the call overhead but fills memory with intermediate results and loses the cache.
+**Vectorized execution** takes the middle path: keep the iterator's interface and its pipelining, but have each call
+pass a **batch** (also called a vector) of about a thousand rows. Each operator then runs a tight loop over arrays that
+fit in the cache. This is how DuckDB, DataFusion, Velox, ClickHouse and most analytical engines built since 2005 run
+queries. This article builds a small vectorized engine, watches batches move through it, and measures the techniques
+that make the inner loops fast.
 
 ## The question
 
-Why does processing 1,024–4,096 values per operator call create a U-shaped performance curve, and how do selection vectors keep filtered batches fast without copying?
+What changes when `next()` returns a batch instead of a row, why does that make execution so much faster, and how do
+the loops inside each operator get the most out of the processor?
 
-## The U-shaped batch-size curve
+## The idea: the same interface, a bigger unit
 
-Suppose a pipeline has 4 live 8-byte columns (`32 bytes/row` working set) and runs on a core with 32 KB L1d and 256 KB L2 cache:
+A vectorized operator has the same shape as an iterator operator: open, next, close, with the parent pulling from its
+child. Only the unit changes:
 
-- **Too small (`batch = 1..32`)**: virtual `next()` dispatch, loop setup, and batch-header allocation dominate—behaving just like Volcano.
-- **Sweet spot (`batch = 1,024..4,096`)**: `2,048 × 32 B = 64 KB` fits cleanly inside L2 cache! Dispatch overhead drops by 2,048× to ~0.02 cycles/row, and every operator runs a tight `for i in 0..len` loop that LLVM compiles to AVX2/NEON SIMD instructions.
-- **Too large (`batch = 65,536+`)**: `65,536 × 32 B = 2 MB` overflows L2 cache—each operator evicts the previous operator's output out to L3/DRAM, recreating the MonetDB materialization bottleneck.
-
-| Engine | Default vector / batch size | Representation |
+| | Iterator model | Vectorized model |
 | --- | --- | --- |
-| **DuckDB** | `2,048` rows (`STANDARD_VECTOR_SIZE`) | `DataChunk` + `SelectionVector` + dictionary/constant vectors |
-| **Apache DataFusion** | `8,192` rows (`batch_size`) | Apache Arrow `RecordBatch` |
-| **Meta Velox** | `1,024`–`4,096` rows | `RowVector` + `SelectivityVector` bitmask |
-| **ClickHouse** | `65,505` rows (granule-aligned, tuned for I/O + compression) | `Block` of `IColumn`s |
+| `next()` returns | one row | a batch of rows, stored column by column |
+| Calls through a pointer | once per row per operator | once per batch per operator |
+| Expressions are interpreted | once per row | once per batch |
+| Work inside an operator | a few instructions for one row | a loop over hundreds or thousands of values |
+| Memory for intermediates | one row | one batch, small enough to stay in cache |
 
-## Interactive lab: Vector size sweet-spot explorer
+The overhead per call stays the same, but it is now shared by every row in the batch. With batches of 1,024 rows, a
+cost of 30 ns per call becomes 0.03 ns per row. And because each operator's work is a loop over an array of one type,
+the compiler and the processor can do what they do best: unroll, pipeline, and use SIMD instructions.
 
-Click batch sizes from `1` (Volcano) up to `65,536` (L3/RAM overflow) to inspect the working-set cache tier, amortized call overhead, and estimated cycles per row.
+Two more ideas complete the model.
 
-<VectorizedBatchLab />
+**Batches are stored as columns.** A batch of orders is not 1,024 rows of three fields; it is three arrays of 1,024
+values. An operator that needs only `amount` loops over one array.
 
-## Handling sparse filters: selection vectors & constant vectors
+**Filters don't move data; they mark it.** When a filter removes rows from a batch, many engines don't copy the
+survivors into a new batch. They attach a **selection vector**, the list of positions still alive, and the next
+operator only touches those positions. Copying is postponed until it is worth doing, or skipped entirely.
 
-If a filter passes only 10% of rows in a 2,048-row batch, copying all remaining columns into a brand-new 205-row batch wastes memory bandwidth. Vectorized engines use two tricks:
+## Worked example: batches through a plan
 
-1. **Selection vectors (`u16` / `u32` index arrays)**: `Filter` leaves the input column buffers untouched and attaches a compact list of passing indices `[3, 19, 44, ...]`. Downstream operators iterate `for &idx in sel`—and only compact/materialize when density drops below a threshold or before a pipeline breaker.
-2. **Compressed / constant vector propagation**: DuckDB and Velox pass **Constant vectors** (1 value repeated 2,048 times) and **Dictionary vectors** directly between operators, letting `x + 1` or dictionary-encoded `GROUP BY` operate without decompressing!
+`vectorized.rs` implements scan, filter and project with this interface. Operators are still called through pointers
+(`Box<dyn VecOp>`) and expressions are still trees interpreted at run time, as in the textbook engine of the previous
+article. The only difference is the batch. The first part of the lab traces the first 12 orders through
+`SELECT id, amount * 2 FROM orders WHERE amount > 20` with a batch size of 4:
 
-<Aside type="tip" title="Why vectorized kernels love tight loops">
-In Rust or C++, a loop like `for i in 0..n { out[i] = a[i] + b[i]; }` over aligned `&[i64]` slices has zero branches, zero pointer chasing, and predictable stride-1 memory access—enabling both hardware prefetching and 4-wide/8-wide SIMD instructions in a single cycle.
-</Aside>
+<VectorizedLab />
 
-## Worked example
+Each call does a whole step for four rows. The scan returns a batch that points into the table's arrays, copying
+nothing. The filter evaluates `amount > 20` for all four rows in one loop and produces the selection vector `[1, 2, 3]`:
+row 0 (amount 1) is dead, the others live. The projection evaluates `id` and `amount * 2` only at those positions, in
+two loops, and outputs three rows. Three calls moved four rows through three operators. The tuple-at-a-time engine
+needed at least four calls per operator for the same rows.
 
-Consider a vectorized filter + arithmetic pipeline operating on **2,048-row `DataChunk`s** (DuckDB's `STANDARD_VECTOR_SIZE`):
+The second part of the lab runs the whole query, `SELECT sum(amount * 2) FROM orders WHERE amount > 20`, on
+10,000,000 rows:
 
-- Each `i64` or `f64` column vector is `2,048 * 8 B = 16 KB`.
-- A pipeline touching 4 active columns consumes `4 * 16 KB = 64 KB` of working set—fitting comfortably inside a modern CPU's **48 KB L1d + 512 KB–1 MB L2 private cache**.
-- Suppose a filter has 20% selectivity (~410 matching rows). Instead of copying 410 rows across all 10 payload columns (which would move `410 * 80 B = 32.8 KB` per chunk), the filter emits a **selection vector** (`[u16; 410]`, only **820 bytes**!). Downstream operators index directly through the selection vector (`col[sel[i]]`), avoiding copies until a pipeline breaker or high-overhead kernel triggers flattening.
-- Virtual dispatch drops from 100M calls to `100M / 2048 = 48,828` calls—amortizing a 15-cycle virtual call to **0.007 cycles/tuple**.
+| Batch size | Calls to `next_batch` (scan, filter, project) | Time | ns per row |
+| --- | --- | --- | --- |
+| 1 | 10,000,001, 8,000,001, 8,000,001 | 988.9 ms | 98.89 |
+| 16 | 625,001 each | 145.0 ms | 14.50 |
+| 1,024 | 9,767 each | 38.3 ms | 3.83 |
 
-<ExecModelCycleSvgLab />
+Times are medians of 3 runs, each the median of 5, on one thread.
+
+**With batches of 1,024, the same flexible engine is 26 times faster than with batches of 1.** Nothing about the
+operators changed. The calls fell from about 26 million to about 29,000, and with them every per-call cost: the virtual
+calls, the interpreter's decisions, and allocating the vectors each operator returns.
+
+**With batches of 1, vectorization is worse than no vectorization.** 98.9 ns per row is almost three times the
+textbook tuple-at-a-time engine's 36.4 ns. A batch has fixed costs, such as a vector for the selection, a vector per
+computed column and the bookkeeping around them, and with one row per batch every row pays all of them. Vectorization
+doesn't remove overhead; it moves it from each row to each batch, and that only helps if batches are big. The
+[next article](../choosing-a-batch-size/) measures how big.
+
+**At 1,024 the engine is within reach of a real one.** DataFusion 56 ran the same query at about 3 ns per row in the
+[previous article](../the-cost-of-tuple-at-a-time-execution/); this small engine, which allocates new vectors for every batch, managed
+3.8.
+
+## Inside the loops: branches and SIMD
+
+Once the overhead is amortized, the speed of each operator's inner loop is what matters, and it depends on details
+the iterator model never had to care about. The lab program times a filter's core, keep the values greater than 50, on
+10,000,000 values in vectors of 1,024:
+
+| Filter primitive | Data | ns per value |
+| --- | --- | --- |
+| With a branch (`if x > k { push(i) }`) | random order | 3.98 |
+| With a branch | sorted | 0.68 |
+| Without a branch | random order | 0.60 |
+| Without a branch | sorted | 0.56 |
+| No selection: compute for every value, multiply by the predicate (SSE2) | random order | 0.81 |
+| The same loop, compiled for AVX2 | random order | 0.38 |
+| The same loop, compiled for AVX-512 | random order | 0.34 |
+
+**A branch the processor can't predict costs more than the work.** With values in random order, half pass and half
+fail, so the processor's branch predictor guesses wrong about half the time, and each wrong guess throws away work in
+the pipeline. The same branchy code on sorted data, where the outcome changes only once, ran almost six times faster.
+
+**The fix is to not branch.** The branch-free version always writes the current position into the output, then
+advances the output's length by 1 if the value passed and 0 if not: `out[n] = i; n += (x > k) as usize;`. There is
+nothing to predict, so it runs at the same speed on random and sorted data. Vectorized engines use this trick
+everywhere filters build selection vectors. It only works because the loop runs over many values with no other
+decisions inside, which is exactly what vectorization provides.
+
+**Simple loops become SIMD.** The last three rows compute `(x > k) * (x * 2)` for every value and add it up, with no
+selection at all. The compiler turned that loop into SIMD instructions, which process several values per
+instruction. The program compiled the same Rust function three times, for the default x86-64 target (SSE2, 128-bit
+registers), for AVX2 (256-bit) and for AVX-512 (512-bit); the disassembly confirms the AVX2 version uses `ymm`
+registers and the AVX-512 version `zmm` registers. The wider registers more than doubled the speed. None of this is
+possible in a tuple-at-a-time engine, where each call processes one value.
+
+Computing for every value is sometimes cheaper than selecting first: when most values pass, or when the computation
+is cheap, doing a little extra arithmetic without branches beats skipping work with them. Good vectorized engines
+choose between the two per batch.
 
 ## In real engines
 
-- **DuckDB** processes `DataChunk`s of **2,048 rows** using four vector representations (`FLAT_VECTOR`, `CONSTANT_VECTOR`, `DICTIONARY_VECTOR`, `SEQUENCE_VECTOR`), letting operators run directly on compressed or filtered vectors via `SelectionVector`s without unpacking.
-- **Apache DataFusion** executes over Apache Arrow `RecordBatch`es (default **8,192 rows**). Arrow's immutable buffers make zero-copy slicing and IPC cheap, though filtering typically compacts arrays via `arrow::compute::filter_record_batch` rather than carrying a lazy selection vector across every operator.
-- **Meta Velox** and **Databricks Photon** are C++ vectorized engines that combine Arrow-like columnar vectors with dictionary-preserving execution and AVX-512/AVX2 SIMD kernels, powering Presto/Prestissimo, Spark Gluten, and Databricks SQL.
-- **ClickHouse** operates on `Block`s of **65,536 rows** (optimized for very wide scans and heavy LZ4/ZSTD decompression amortization), trading slightly higher L2 footprint for even lower dispatch overhead.
+**MonetDB/X100**, later Vectorwise, introduced the model in 2005: column operators from MonetDB, applied to vectors of
+about a thousand values, with *primitives*, small precompiled functions for each operator, type and argument shape,
+such as "greater than, 64-bit column, constant". Interpreting a query means choosing which primitive to call for each
+vector, once per vector.
+
+**DuckDB** passes vectors of 2,048 values (its standard vector size) between operators, uses selection vectors to
+represent filtered vectors without copying, and has several vector representations, such as constant and dictionary
+vectors, so that a column repeating one value costs almost nothing.
+
+**DataFusion** passes Arrow `RecordBatch`es, by default up to 8,192 rows. Unlike DuckDB, its filter usually copies the
+surviving rows into new, smaller arrays instead of attaching a selection vector, because Arrow arrays have no place for
+one. On the lab's query its `EXPLAIN ANALYZE` shows the filter producing 1,221 batches holding 8,000,000 rows, about
+61 MB of copied data, in 21.8 ms of compute: about 2.2 ns per input row. Operators downstream can then rely on dense
+arrays.
+
+**Velox** (Meta) and **ClickHouse** are vectorized too, with their own batch types: Velox's vectors carry encodings
+such as dictionary and constant, and ClickHouse processes blocks of up to about 65,000 rows by default.
+
+<Aside type="note" title="Vectorized is not the same as SIMD">
+"Vectorized execution" means processing a batch per call. SIMD means one instruction processing several values. The
+first makes the second possible, because it produces loops over arrays, but an engine can be vectorized without
+writing a single SIMD instruction and still be much faster than a tuple-at-a-time engine.
+</Aside>
 
 ## Costs and trade-offs
 
-| Design Choice | Upside | Trade-off |
-| :--- | :--- | :--- |
-| **Selection vector (lazy filtering)** | Zero data copying across consecutive filters; preserves L1 locality. | Every downstream kernel must accept an indirection array (`sel[i]`), complicating SIMD loads unless gathered or flattened at low selectivity. |
-| **Eager compaction (`filter_record_batch`)** | Downstream kernels always see dense, contiguous arrays—trivial to auto-vectorize. | Wastes memory bandwidth copying payload columns that a later filter will discard. |
-| **Vector size (1K–2K vs 8K–64K)** | 1K–2K stays in L1/L2 cache; 8K–64K amortizes Arrow metadata & decompression. | Too small (`<256`) brings back virtual call overhead; too large (`>64K`) spills out of L2 cache like full materialization. |
+**Every operator must handle whole batches.** Writing a vectorized operator is harder than writing an iterator: it must
+respect selection vectors, handle the end of the input in the middle of a batch, and deal with NULLs as a separate
+validity array. Engines need many specialized primitives to cover types and argument shapes.
+
+**Blocking still blocks.** A vectorized hash aggregate or sort still consumes all of its input before producing
+output; batches don't change which operators are pipeline breakers.
+
+**Some work is done for nothing.** Computing a whole batch when a `LIMIT 3` needed three rows, or evaluating an
+expression for rows a later filter discards, wastes work. Engines limit the waste with small first batches, early
+termination checks and lazy evaluation.
+
+**Batch size is a real trade-off.** Too small and the per-batch costs come back; too large and a batch no longer fits
+in the cache, which is the materialization model's problem again. The next article measures where that line is.
 
 ## In Rust
 
-A minimal vectorized `SelectionVector` filter and indexed sum demonstrates zero-copy filtering across operators:
+The filter operator and the branch-free selection primitive from `vectorized.rs`:
 
-```rust
-pub struct SelVec {
-    pub indices: Vec<u16>,
+```rust title="vectorized.rs (excerpt)"
+/// A batch of rows stored as columns. `sel`, if present, lists the positions of the rows still alive.
+struct Batch<'a> {
+    cols: Vec<Col<'a>>,
+    sel: Option<Vec<u32>>,
+    len: usize,
 }
 
-pub fn filter_gt_i64(col: &[i64], threshold: i64) -> SelVec {
-    let mut indices = Vec::with_capacity(col.len());
-    for (i, &v) in col.iter().enumerate() {
-        if v > threshold {
-            indices.push(i as u16);
+impl<'a> VecOp<'a> for Filter<'a> {
+    fn next_batch(&mut self) -> Option<Batch<'a>> {
+        loop {
+            let mut b = self.child.next_batch()?;
+            let keep = eval(&self.pred, &b);        // one loop over the whole batch
+            let old: Vec<u32> = b.sel.take().unwrap_or_else(|| (0..b.len as u32).collect());
+            let sel: Vec<u32> = old.iter().zip(&keep).filter(|(_, k)| **k != 0).map(|(i, _)| *i).collect();
+            if !sel.is_empty() {
+                b.sel = Some(sel);                  // mark rows dead; move no data
+                return Some(b);
+            }
         }
     }
-    SelVec { indices }
 }
 
-pub fn sum_selected_f64(col: &[f64], sel: &SelVec) -> f64 {
-    let mut total = 0.0;
-    for &idx in &sel.indices {
-        // SAFETY/bounds: idx < col.len() guaranteed by filter over same batch
-        total += col[idx as usize];
+/// Without a branch: always write the position, advance the output only if the row passed.
+fn select_branchless(v: &[i64], k: i64, out: &mut [u32]) -> usize {
+    let mut n = 0;
+    for (i, &x) in v.iter().enumerate() {
+        out[n] = i as u32;
+        n += (x > k) as usize;
     }
-    total
+    n
 }
+```
+
+```sh
+cargo run --release -p m05-execution --example vectorized
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does vectorized execution produce a U-shaped latency curve as batch size grows from 1 to 1,000,000?</summary>
-Very small batches pay high per-row virtual call and loop-setup overhead (left side of the U). Very large batches exceed L1/L2 CPU cache and force DRAM round-trips between operators (right side of the U). Batches of ~1,024–4,096 rows minimize both simultaneously.
+<summary>The same engine ran 26 times faster with batches of 1,024 than with batches of 1. What did the larger batch
+remove?</summary>
+
+Nothing was removed from the work; the number of calls fell from about 26 million to about 29,000. Every per-call
+cost, the virtual call, the interpreter's dispatch on the expression tree and the vectors allocated for each result,
+was shared by 1,024 rows instead of paid by each.
 </details>
 
 <details>
-<summary>2. How does a vectorized engine still support fast <code>LIMIT 10</code> short-circuiting?</summary>
-Because operators stream one small batch (e.g. 2,048 rows) at a time rather than materializing the entire table. As soon as <code>Limit</code> accumulates 10 rows from the first batch, it stops pulling further batches.
+<summary>Why was the vectorized engine with batches of 1 slower than the tuple-at-a-time engine?</summary>
+
+A batch carries fixed costs, such as allocating a selection vector and a vector for each computed column. A
+tuple-at-a-time engine doesn't have them. With one row per batch, each row pays them in full, on top of the call
+overhead both models share.
 </details>
 
 <details>
-<summary>3. Why do DuckDB and Velox attach a selection vector instead of immediately copying filtered rows?</summary>
-Copying wide columns (especially strings) on every filter wastes memory bandwidth. Passing a compact array of passing row indices lets downstream filters and projections touch only the surviving rows.
+<summary>The branchy filter ran almost six times faster on sorted data than on random data. Why, and how does the
+branch-free version avoid the problem?</summary>
+
+On random data half the values pass, so the branch predictor guesses wrong about half the time and the processor
+discards pipelined work at each mistake. On sorted data the outcome changes once. The branch-free version has no
+branch to predict: it writes every position and advances the output length by the comparison's result, 0 or 1.
 </details>
 
 <details>
-<summary>4. What happens if a wide table has 100 columns of 8 bytes each (`800 bytes/row`) and a fixed batch size of 8,192 rows?</summary>
-One batch's working set reaches <code>8,192 × 800 B ≈ 6.4 MB</code>, overflowing a 256 KB–1 MB L2 cache. Projection pruning (dropping unused columns early) and adaptive batch sizing keep wide queries cache-resident.
+<summary>What does a selection vector save, and what does DataFusion do instead?</summary>
+
+It saves copying: a filter records which positions survive and leaves the data where it is. DataFusion's filter copies
+the surviving rows into new, smaller Arrow arrays, which costs a copy but gives later operators dense arrays without
+a selection to check.
 </details>
 
 <details>
-<summary>5. Why does a constant vector make expressions like <code>price &#42; 1.08</code> faster in a vectorized engine?</summary>
-Instead of materializing an array of 2,048 identical copies of <code>1.08</code> in memory, the kernel broadcasts a single scalar <code>1.08</code> into a SIMD register once and multiplies every lane of <code>price</code> against that register.
+<summary>The masked loop got faster when compiled for AVX2 and AVX-512. Why couldn't a tuple-at-a-time engine get the
+same benefit?</summary>
+
+SIMD instructions process several adjacent values in one instruction, which needs a loop over an array of values.
+A tuple-at-a-time engine evaluates one value per call, so there is never more than one value to process at once.
 </details>
 
 ## Further reading
 
-- Peter Boncz, Marcin Zukowski, Niels Nes, *MonetDB/X100: Hyper-Pipelining Query Execution* (CIDR 2005).
-- Pedro Pedreira et al., *Velox: Meta's Unified Execution Engine* (VLDB 2022) — Section 4 on `SelectivityVector` and lazy/dictionary vector execution.
-- `lab/crates/m05-execution/src/lib.rs` — `batch_fits_cache` cache-budget helper and Rust vectorized engine lab.
+- Peter Boncz, Marcin Zukowski, Niels Nes,
+  ["MonetDB/X100: Hyper-Pipelining Query Execution"](https://www.cidrdb.org/cidr2005/papers/P19.pdf), CIDR 2005: the
+  paper that introduced vectorized execution.
+- Kenneth Ross, "Selection Conditions in Main Memory", ACM TODS 29(1), 2004: branch-free selection and when it wins.
+- Mark Raasveldt, Hannes Mühleisen, "DuckDB: an Embeddable Analytical Database", SIGMOD 2019 (demo).
+- Apache Arrow, [columnar format](https://arrow.apache.org/docs/format/Columnar.html): the batch layout DataFusion
+  passes between operators.
