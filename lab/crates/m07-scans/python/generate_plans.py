@@ -22,6 +22,11 @@ def generate(program):
         sections = re.split(r"^-- (\w+)\n", plans, flags=re.M)
         fields = dict(zip(sections[1::2], map(str.rstrip, sections[2::2]), strict=True))
         assert all(fields[k] for k in ("before", "after", "result"))
+        if program == "branches":
+            other = (source.parent / "branches-other.txt").read_text().split("=== ")[1:]
+            bench, = [case for case in other if case.startswith(name + "\n")]
+            lines = bench.splitlines()
+            fields["full"] = "\n".join([lines[1], lines[3], lines[5], "", fields["full"]])
         if program == "shops":
             paths = re.findall(r"sales/(shop=\d+/orders.parquet)", fields["physical"])
             assert paths or "EmptyExec" in fields["physical"]

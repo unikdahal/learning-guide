@@ -58,3 +58,9 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - DataFusion 56.0.0 counted 41654 bytes with reader filtering on, even with enable_page_index set to false. Rewriting without page indexes raised that to 274768 bytes for the same eight tags. An option value alone cannot prove what metadata was available to the decoder. No incorrect output observed. Tracker not checked.
 - `python3 crates/m07-scans/python/defer.py` also shows DuckDB 2.0.1 planning Empty Result for id % 128 = 129. DataFusion reads the ID chunk. Spark 4.3.0 shows a scan in its initial plan. All return zero rows.
 - [Rust trace](recordings/defer-56.txt) · [No indexes](recordings/defer-bare.txt) · [Companion runs](recordings/defer-other.txt)
+
+## 8. The same pass count reversed the faster loop
+
+- Run `cargo run -p m07-scans --example branches` and `python3 crates/m07-scans/python/branches.py`. The latter builds the shared Rust kernels with Cargo release in a temporary package. DuckDB 2.0.1 and DataFusion 56.0.0 supply the small SQL checks.
+- Rust 1.97.0 on AMD EPYC 9V74, 31 timed passes per loop, 4194304 flags. With exactly half passing, the conditional loop had the smaller median for grouped and alternating flags. Predication had the smaller median for shuffled flags. Timings are machine dependent. No branch miss counters were measured. No evidence of a bug. Tracker not checked.
+- [SQL and small traces](recordings/branches-56.txt) · [Samples, assembly and DuckDB](recordings/branches-other.txt)

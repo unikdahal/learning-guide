@@ -149,3 +149,17 @@ test('Eight tags can require one, two or eight note pages', () => {
   assert.match(notes[5].full, /pushdown_rows_pruned: 1024/);
   assert.match(notes[6].full, /No note offset index/);
 });
+
+import { cases as branches } from '../../src/components/visuals/scans/branches-data.mjs';
+
+test('Equal population can reverse the measured ranking when flag order changes', () => {
+  complete(branches, 5);
+  for (const [i, c] of branches.entries()) {
+    const [conditional, predicated] = [...c.full.matchAll(/median: (\d+) ns/g)].map(m => Number(m[1]));
+    assert.ok(conditional && predicated);
+    assert.equal(conditional < predicated, [true, true, false, true, false][i]);
+    assert.match(c.physical, /FilterExec/);
+    if (i < 3) assert.match(c.full, /4194304 flags, 2097152 matches/);
+  }
+  assert.match(branches[1].full, /0, 0, 0 \(flag 0\)\n0, 1, 1 \(flag 1\)/);
+});
