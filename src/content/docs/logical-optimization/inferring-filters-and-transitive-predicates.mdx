@@ -10,68 +10,225 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import TransitiveFilterLab from '@components/visuals/optimizer/TransitiveFilterLab.astro';
+import InferenceLab from '@components/visuals/optimizer/InferenceLab.astro';
 
-<ArticleMeta module="12" slug="inferring-filters-and-transitive-predicates" minutes={11} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="inferring-filters-and-transitive-predicates" minutes={10} lab="m12-logical-opt/examples/infer.rs" />
 
-Look closely at this everyday star-schema query:
+A query asks for buyer 1's sales. The SQL mentions the constant once. The optimized DataFusion plan tests it twice, once on each table. PostgreSQL goes a step further. The join in its execution plan has no equality test left to perform.
+
+Change the restriction to buyers above 2 and the plans diverge. The same mathematical argument still works. What changed is which consequences each optimizer chose to represent.
+
+## The question
+
+When can a restriction on one column justify a new filter on a different column? When can the optimizer then discard the original join condition?
+
+A **predicate** is a condition that can evaluate to true, false or unknown. [Predicate pushdown](../pushing-predicates-through-joins/) finds an earlier place to evaluate a condition. **Inference** derives an additional condition from facts the query already requires. Keep these operations separate when reading a plan. A single optimizer rule can do both.
+
+## Work backward from a surviving pair
+
+The buyers table has four rows with IDs 1 through 4. Sales 10 and 11 belong to buyer 1. Sale 12 belongs to buyer 2 and sale 13 to buyer 3. Sale 14 has a NULL buyer key. Buyer 4 has no sale.
 
 ```sql
-SELECT o.id, s.ship_date, i.total
-FROM orders o
-JOIN shipments s ON o.order_id = s.order_id
-JOIN invoices  i ON s.order_id = i.order_id
-WHERE o.order_id >= 9_500_000;
+SELECT id, sid FROM buyers JOIN sales ON id = buyer
+WHERE id = 1 ORDER BY id, sid
 ```
 
-Standard predicate pushdown pushes `o.order_id >= 9_500_000` down to `orders`—pruning 95% of `orders`. **Without transitive predicate inference**, `shipments` and `invoices` still perform **100% full table scans** and shuffle millions of rows that can never match!
+Pick any pair in the answer. Its left ID equals 1. Its right buyer key equals the left ID. Therefore the right key equals 1 too. This is **transitivity** of equality. If two values each equal a third value, they equal each other.
 
-Because `o.order_id = s.order_id` and `s.order_id = i.order_id`, all three columns belong to the same **equivalence class** `{o.order_id, s.order_id, i.order_id}`. Therefore, the optimizer can legally infer and synthesize two brand-new filters:
-- `s.order_id >= 9_500_000` (pushed straight into the `shipments` Parquet scan!)
-- `i.order_id >= 9_500_000` (pushed straight into the `invoices` Parquet scan!)
+That proves a necessary condition for a sale to contribute. Discard every sale failing the condition before pairing the tables. No successful pair disappears. Removing right rows cannot create a new pair in an inner join. Each surviving pair still occurs as many times as before. Sales 10 and 11 both remain.
 
-<TransitiveFilterLab />
+A NULL key makes ordinary equality unknown. It can't be part of a successful comparison here. That observation lets us use the equality argument even though the column admits missing values. It does not establish that the entire table is free of NULLs.
 
-## How equivalence classes work inside the optimizer
+Now consider the converse. After both inputs have been restricted to the same integer constant, can any remaining pair fail the equality? No. Even if the buyers input had duplicate rows for ID 1, every remaining combination would satisfy the join. A plan can pair the two filtered inputs without checking equality again.
 
-1. **Collect equality predicates**: From `WHERE` clauses and `INNER JOIN` `ON` conditions, build a Union-Find (disjoint-set) of column equivalence classes (e.g., `{o.order_id, s.order_id, i.order_id}`).
-2. **Propagate range & constant predicates**: For any predicate `col op literal` (`=`, `>`, `>=`, `<`, `<=`, `IN (...)`, `BETWEEN`, `IS NOT NULL`) on one member of the class, derive the identical predicate for every other member in the class.
-3. **Detect hidden contradictions**: If `a = b`, `a > 100`, and `b < 50`, propagating across the equivalence class yields `a > 100 AND a < 50` → `FALSE` → `EmptyRelation`!
-4. **Watch outer-join boundaries**: Never merge columns across a `LEFT`/`RIGHT`/`FULL OUTER JOIN` `ON` equality into a global equivalence class! If `l.k = r.k` is a `LEFT JOIN` condition and `WHERE l.k = 10`, you *can* safely push `r.k = 10` into the right input (filtering candidate matches before NULL-padding), **but** if `WHERE r.k IS NULL` or `ON` has `r.k = 10`, propagating `l.k = 10` back to the preserved left table would **wrongly delete unmatched left rows**!
+This last step takes a stronger proof. The inferred filter only had to hold for every successful pair. Dropping the join test requires **every possible pair of survivors** to be successful.
 
-## Avoiding duplicate-predicate selectivity bugs
+## Change a constant into a range
 
-There is one subtle cost-model trap: if the optimizer infers `s.order_id >= 9_500_000` from `o.order_id >= 9_500_000`, a naive cardinality estimator that assumes predicates are independent will multiply the selectivities twice ($0.05 \times 0.05 = 0.0025$ instead of $0.05$), severely underestimating join output size! Mature optimizers (PostgreSQL's `EquivalenceClass`, Calcite's `RelMdPredicates`) track **equivalence-class membership** so the cost model counts the shared filter's selectivity only once.
+```sql
+SELECT id, sid FROM buyers JOIN sales ON id = buyer
+WHERE id > 2 ORDER BY id, sid
+```
 
-## Check your understanding
+A successful pair has equal integer keys. Substituting one for the other in the comparison preserves its truth. So the sales branch can reject every buyer key that fails the same lower bound.
+
+Try removing the join condition now. Buyer 4 passes the lower bound. Sale 13 also passes because its buyer is 3. Pairing them would credit a sale to the wrong person. The range is useful on both branches and insufficient to replace the equality. The actual answer contains only buyer 3 and sale 13.
+
+Why insist on equal integer keys? A comparison might equate converted values. For example, converting digit strings to integers can erase leading zeros. Equality of the integers would give no reason to infer identical original string lengths. Check the types and casts in the [analyzed plan](../../query-frontend/reading-explain-output/) before substituting one expression for another.
+
+The restriction also needs to refer to the right property. In **Other column**, buyers 1, 3 and 4 have `active = 1`. The equality connects buyer IDs. It supplies no equation involving activity. Copying the constant 1 onto the sales key would silently discard sale 13. To restrict sales using activity we would need more information, such as the actual set of active IDs.
+
+## Separate matches from output rows
+
+A left join supplies a row for each buyer who finds no match. Equality is guaranteed on matched pairs. A padded row has no right key that must equal its left ID. The distinction changes which direction inference can travel.
+
+First consider a WHERE restriction on the preserved input.
+
+```sql
+SELECT id, sid FROM buyers LEFT JOIN sales ON id = buyer
+WHERE id > 2 ORDER BY id, sid
+```
+
+Buyers 1 and 2 cannot appear. Removing them before the join is safe. Every possible match for a surviving buyer must have a sales key above 2. Removing lower sales keys therefore leaves the complete set of matches for each surviving buyer intact. Buyer 4 still needs a padded row.
+
+Now place the restriction inside ON.
+
+```sql
+SELECT id, sid FROM buyers LEFT JOIN sales ON id = buyer AND id > 2
+ORDER BY id, sid
+```
+
+Buyers 1 and 2 must now appear. Their sales fail the extra condition, so each gets a blank sale ID. The **sales** restriction remains valid because it describes every possible match. A buyers scan restricted to IDs above 2 would lose required rows.
+
+Finally ask for rows where `buyer IS NULL` after the left join. Buyer 4 qualifies precisely because the join supplies a NULL. Inferring `id IS NULL` would remove that buyer. The implication fails because we're testing the output of padding. See [simplifying outer joins](../simplifying-outer-joins/) for the related question of when padding can be eliminated.
+
+There's another boundary in [subquery unnesting](../unnesting-subqueries-in-the-optimizer/). A NULL key on the right of NOT IN can prevent a left value from passing even without an equal key. Dropping that right row as an impossible match can change the answer.
+
+## Worked example: trace a constant through two joins
+
+<InferenceLab />
+
+In **Equality**, switch from the analyzed tree to **Extract + push**. The equality moves out of the join's residual filter, the condition printed after `Filter:` on the join line. The two input filters now test different columns against the same constant. The full DataFusion 56.0.0 plan keeps the join test (abridged).
+
+```text
+    Inner Join: buyers.id = sales.buyer
+      Filter: buyers.id = Int32(1)
+        TableScan: buyers projection=[id]
+      Filter: sales.buyer = Int32(1)
+        TableScan: sales projection=[sid, buyer]
+```
+
+Next try **Chain**. Both ends read buyers under different names. Only the final alias carries a restriction in the SQL.
+
+```sql
+SELECT b.id, sid, c.id AS other
+FROM buyers b JOIN sales ON b.id = buyer
+JOIN buyers c ON buyer = c.id
+WHERE c.id = 1 ORDER BY b.id, sid
+```
+
+Start at the upper join. Its successful pairs require `buyer = c.id`. This implies the restriction on the sales key. At the lower join the same key equals `b.id`. Follow the filters through the aliases. The middle plan already has three restricted inputs. One occurrence of a constant in SQL has reached both copies of buyers and the sales table.
+
+**Conflict** asks for buyer ID 1 and sales key 2 on an equality join. Each original restriction has witnesses in its own table. The impossibility belongs to the combination. After inference the buyers branch alone contains both requirements (abridged).
+
+```text
+      Filter: CAST(buyers.id AS Int64) = Int64(1) AND CAST(buyers.id AS Int64) = Int64(2)
+```
+
+The full optimizer produces the entire following plan.
+
+```text
+EmptyRelation: rows=0
+```
+
+This is a useful reason to create apparently redundant expressions. A later rule working on one filter can see a contradiction that originally spanned two relations.
+
+## In real engines
+
+The comparison program uses the same input values and SQL. The two middle columns ask whether the ordinary inner join acquired a corresponding sales restriction.
+
+| Engine | Equality | Range | Conflict |
+| --- | --- | --- | --- |
+| DataFusion 56.0.0 | Yes | Yes | EmptyRelation |
+| PostgreSQL 16.2 | Yes | No visible sales range | One-Time Filter false |
+| Spark 4.3.0 | Yes | Yes | Empty LocalRelation |
+| DuckDB 2.0.1 | Yes | Yes | Empty Result |
+
+DataFusion's `infer_join_predicates` in `push_down_filter.rs` gathers pairs of plain columns from the join keys. It skips null-aware joins. The code also checks how a derived condition treats NULL outside an inner join. Compare **Left ON** and **No match** for the two different obligations.
+
+Spark's `InferFiltersFromConstraints` considers both branches for inner joins. For left outer joins its join case adds inferred filters on the right. Here is the restriction on sales from Spark's optimized Range plan (abridged).
+
+```text
+         +- Filter ((buyer#3 > 2) AND isnotnull(buyer#3))
+```
+
+DuckDB's `FilterCombiner` groups expressions into equivalence sets and can report an unsatisfiable combination. In Range the optimized plan shows `buyer > 2` and an additional upper bound `id <= 3` on the buyers side. The largest known sales key in this input is 3. Buyer 4 cannot contribute to that inner join. Compare Left WHERE, where it must remain.
+
+PostgreSQL's optimizer README describes an **equivalence class**, a group of expressions known to be equal where the condition applies. A constant in the class lets the planner generate restrictions on individual members. The Equality execution shows the consequence (abridged).
+
+```text
+  ->  Nested Loop (actual rows=2 loops=1)
+        ->  Seq Scan on buyers (actual rows=1 loops=1)
+              Filter: (id = 1)
+              Rows Removed by Filter: 3
+        ->  Materialize (actual rows=2 loops=1)
+              ->  Seq Scan on sales (actual rows=2 loops=1)
+                    Filter: (buyer = 1)
+                    Rows Removed by Filter: 3
+```
+
+There is no join filter on that loop. One buyer pairs with two sales. In Range the recorded Merge Join instead has a merge condition on the two keys. The buyers scan has the lower bound and the sales scan has none. This observation is specific to these plans. The absence of a printed predicate alone says little about the cost of the chosen path.
+
+## Costs and trade-offs
+
+In PostgreSQL's Equality run, the sales scan rejected three rows and returned two. A selective restriction can reduce the number of rows entering a join even when a sequential scan still visits the table. With a suitable index the same restriction might change the access path.
+
+A copied comparison also has a price. If nearly every sale passes, evaluating a complicated expression on each sale might save little work. And a volatile expression could change its answer when evaluated again. The substitution argument here relies on a stable comparison of the same values.
+
+Long chains introduce a planning cost. Each newly inferred condition can suggest more substitutions, including a trip back to the column it came from. A rule system needs to recognize facts it already has. [Rule ordering and fixpoints](../rule-ordering-and-fixpoints/) examines when another pass can still change the plan.
+
+## In Rust
+
+The middle stage uses two rules in order.
+
+```rust
+    let optimizer = Optimizer::with_rules(vec![
+        Arc::new(ExtractEquijoinPredicate::new()),
+        Arc::new(PushDownFilter::new()),
+    ]);
+    let config = OptimizerContext::new().with_max_passes(1);
+```
+
+Extraction makes the equality available as a pair of join keys. PushDownFilter can then use those keys to derive new conditions. The program checks the schema and compares ordered output from the original and transformed plans under normal execution. The full plan comes from the default optimizer.
+
+Run from `lab/`. The Python comparison uses DuckDB, pgserver with psycopg, and PySpark.
+
+```bash
+cargo run -p m12-logical-opt --example infer
+python3 crates/m12-logical-opt/python/infer.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. How does transitive predicate inference speed up multi-table equi-joins on Parquet tables?</summary>
-By grouping equated join keys into an equivalence class and copying selective range/equality filters (`a.k >= 9500000`) onto every other joined table (`b.k >= 9500000`, `c.k >= 9500000`), enabling Parquet row-group zone-map pruning across all tables instead of just one.
+<summary>Why can PostgreSQL omit the equality test in Equality?</summary>
+
+Every remaining ID and every remaining sales key equals the same integer. All pairs pass.
+
 </details>
 
 <details>
-<summary>2. What data structure is typically used to track column equality chains like `a = b AND b = c`?</summary>
-A **Union-Find (disjoint-set)** structure representing **equivalence classes**, allowing $O(\alpha(n))$ merging of equal columns and propagation of predicates across the entire class.
+<summary>Which pair disproves the same shortcut for Range?</summary>
+
+Buyer 4 and sale 13 pass their separate bounds. Sale 13 belongs to buyer 3.
+
 </details>
 
 <details>
-<summary>3. Why is propagating a predicate from the right side to the left side of a `LEFT OUTER JOIN` illegal?</summary>
-Because unmatched rows from the left side must still appear in the output padded with `NULL`s; restricting the left scan using a right-side predicate would wrongly drop those preserved rows.
+<summary>Why can Left ON filter sales but keep all buyers?</summary>
+
+The test rules out matches for low IDs. A buyer without a match still receives a padded row.
+
 </details>
 
 <details>
-<summary>4. How can transitive predicate inference turn a multi-table join into an instant zero-row `EmptyRelation`?</summary>
-If `a.k = b.k`, `a.k > 100`, and `b.k < 50`, propagating `b.k < 50` to `a.k < 50` exposes the contradiction `a.k > 100 AND a.k < 50`, collapsing the entire join tree to `EmptyRelation`.
+<summary>Does No match find sale 14?</summary>
+
+No. Sale 14 has a NULL buyer key and cannot join by equality. The result comes from padding buyer 4.
+
 </details>
 
 <details>
-<summary>5. What cardinality-estimation bug can occur if inferred predicates are treated as independent filters?</summary>
-The estimator double-counts the selectivity (e.g., $0.05 \times 0.05 = 0.0025$), severely underestimating join output rows and potentially tricking the planner into picking a bad broadcast join downstream.
+<summary>Why inspect the middle plan in Conflict?</summary>
+
+It shows each input acquiring incompatible equalities. The final empty plan has erased the evidence of how the contradiction became local.
+
 </details>
 
 ## Further reading
 
-- PostgreSQL Internals, *Equivalence Classes (`src/backend/optimizer/README` and `equivclass.c`)*.
-- Apache Spark Catalyst, `InferFiltersFromConstraints` (`ConstraintPropagation`).
-- `lab/crates/m12-logical-opt/src/lib.rs` — `infer_transitive_gt`.
+- [DataFusion 56.0.0, inference inside PushDownFilter](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/push_down_filter.rs)
+- [DataFusion 56.0.0, default rule sequence](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/optimizer.rs)
+- [PostgreSQL 16.2, optimizer README and EquivalenceClasses](https://github.com/postgres/postgres/blob/REL_16_2/src/backend/optimizer/README)
+- [Spark 4.3.0, InferFiltersFromConstraints](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/Optimizer.scala)
+- [DuckDB 2.0.1, FilterCombiner](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/filter_combiner.cpp)

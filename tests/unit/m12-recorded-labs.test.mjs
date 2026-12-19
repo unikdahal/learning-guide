@@ -246,3 +246,24 @@ test('A shared CTE keeps consumer filters separate and preserves overlap', () =>
   assert.match(all.result, /^7 row/);
   assert.match(all.result, /\| 3  \|/);
 });
+
+import { cases as inference } from '../../src/components/visuals/optimizer/infer-data.mjs';
+
+test('Inference follows equal keys but respects the preserved branch', () => {
+  checkRecords(inference, 8);
+  const [equal, range, other, where, on, missing, chain, conflict] = inference;
+  assert.doesNotMatch(equal.before, /CAST\(sales.buyer/);
+  assert.match(equal.after, /CAST\(sales.buyer AS Int64\) = Int64\(1\)/);
+  assert.match(equal.result, /^2 row/);
+  for (const c of [range, where, on]) assert.match(c.full, /Filter: sales.buyer > Int32\(2\)/);
+  assert.doesNotMatch(other.full, /Filter: sales/);
+  assert.match(where.result, /^2 row/);
+  assert.match(on.full, /Left Join: .*Filter: buyers.id.*\n +TableScan: buyers/);
+  assert.match(on.result, /^4 row/);
+  assert.doesNotMatch(missing.full, /buyers.id IS NULL/);
+  assert.match(missing.result, /\| 4  \| +\|/);
+  assert.equal(chain.after.match(/Filter: CAST/g).length, 3);
+  assert.match(conflict.after, /Int64\(1\) AND .*Int64\(2\)/);
+  assert.equal(conflict.full, 'EmptyRelation: rows=0');
+  assert.match(conflict.result, /^0 row/);
+});
