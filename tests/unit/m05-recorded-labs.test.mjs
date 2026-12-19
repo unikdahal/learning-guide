@@ -393,3 +393,20 @@ test('fusion and specialization: fewer intermediates, fewer decisions, more code
   const perType = Object.values(fusionCodeSize.perType);
   assert.equal(perType.reduce((a, t) => a + t.instances, 0), fusionCodeSize.inBinary);
 });
+
+import { tinyEngine } from '../../src/components/visuals/execution/tiny-engine-data.mjs';
+
+test('tiny engine: batches amortize, small batches lose, limits over-scan', () => {
+  const full = Object.fromEntries(tinyEngine['no limit'].map((r) => [r.engine, r]));
+  const lim = Object.fromEntries(tinyEngine['LIMIT 10'].map((r) => [r.engine, r]));
+  for (const r of tinyEngine['no limit']) assert.equal(r.rowsOut, 1382400, r.engine);
+  assert.ok(full['batches of 8192'].nsPerRow < full['tuple at a time'].nsPerRow / 4);
+  assert.ok(full['batches of 16'].nsPerRow > 2 * full['tuple at a time'].nsPerRow);
+  // Per-row cost falls as batches grow, up to 8,192.
+  const sizes = [16, 64, 256, 1024, 8192].map((n) => full[`batches of ${n}`].nsPerRow);
+  for (let i = 1; i < sizes.length; i++) assert.ok(sizes[i] < sizes[i - 1]);
+  // LIMIT scans at least one whole batch.
+  for (const n of [64, 256, 1024, 8192, 65536]) assert.equal(lim[`batches of ${n}`].scanned, n);
+  assert.ok(lim['tuple at a time'].scanned < 100);
+  for (const r of tinyEngine['LIMIT 10']) assert.equal(r.rowsOut, 10);
+});

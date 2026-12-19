@@ -9,160 +9,323 @@ sidebar:
   order: 16
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import RustVectorEngineLab from '@components/visuals/execution/RustVectorEngineLab.astro';
+import TinyEngineLab from '@components/visuals/execution/TinyEngineLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import LateMatFusionSvgLab from '@components/visuals/execution/LateMatFusionSvgLab.astro';
 
-<ArticleMeta module="05" slug="lab-a-tiny-vectorized-engine-in-rust" minutes={16} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="lab-a-tiny-vectorized-engine-in-rust" minutes={24} lab="m05-execution/examples/tiny_engine.rs" />
 
-To feel the difference between Volcano tuple-at-a-time execution and vectorized columnar execution in your bones, nothing beats implementing **both** on the exact same query—`SELECT id, amount * 2 FROM orders WHERE amount > 50 LIMIT 2`—and watching operator call counts drop by orders of magnitude.
+This module has measured execution models from the outside. This lab builds one. In about 450 lines of Rust, plus tests, you'll write
+a pull-based engine over Apache Arrow record batches with four operators, scan, filter, project and limit, plus a small
+expression language, and a tuple-at-a-time twin with the same operators over rows. Then you'll run both on the same
+query, check that they agree to the last value, and see where the vectorized one wins, where it loses, and how it
+compares with DataFusion running the same SQL.
 
 ## The goal
 
-In `lab/crates/m05-execution/src/lib.rs`, we pair our existing tuple-at-a-time Volcano iterators (`SliceScan`, `FilterGreaterThan`) with a zero-dependency **vectorized batch engine** (`ColumnBatch`, `vec_filter_gt`, `vec_project_double`, `vec_limit`) using **selection vectors**.
+One query, three engines:
 
-## Interactive lab: Tiny vectorized engine trace
+```sql
+SELECT a, b * 2 + c FROM t WHERE a > 500 AND b < 700 [LIMIT 10]
+```
 
-Adjust the filter threshold and `LIMIT` to trace the exact selection vector (`[1, 3, 4]`), output tuples, and operator call count vs. tuple-at-a-time execution.
+The table has 4,000,000 rows and three `Int64` columns; `c` is NULL in about 5% of rows, so the engines must get SQL's
+NULL rules right: arithmetic with NULL gives NULL, and a row whose predicate is NULL is filtered out. The vectorized
+engine runs with batch sizes from 16 to 65,536 rows.
 
-<RustVectorEngineLab />
+Everything is in one file, `lab/crates/m05-execution/examples/tiny_engine.rs`. It uses Arrow through DataFusion's
+re-export (`datafusion::arrow`), so the crate needs no other dependency.
 
-## Hands-on Rust implementation (`lab/crates/m05-execution/src/lib.rs`)
+## Run it
+
+```sh
+cd lab
+cargo run --release -p m05-execution --example tiny_engine   # the comparison
+cargo test -p m05-execution --example tiny_engine            # the tests
+```
+
+## Worked example: the results
+
+<TinyEngineLab />
+
+| Engine | ns per input row | LIMIT 10: time | LIMIT 10: rows scanned |
+| --- | --- | --- | --- |
+| Tuple at a time | 31.05 | 1.3 µs | 38 |
+| Batches of 16 | 111.78 | 5.5 µs | 48 |
+| Batches of 64 | 34.09 | 2.2 µs | 64 |
+| Batches of 256 | 12.04 | 2.7 µs | 256 |
+| Batches of 1,024 | 6.68 | 4.7 µs | 1,024 |
+| Batches of 8,192 | **4.84** | 21.4 µs | 8,192 |
+| Batches of 65,536 | 5.38 | 240.6 µs | 65,536 |
+| DataFusion 56, batches of 8,192 | 5.42 | 671.7 µs | |
+
+Medians of six runs of seven. Every engine produced the same 1,382,400 rows, with the same sums and the same 281,903
+NULLs in the computed column; the program asserts it on every run. The DataFusion times include creating its physical
+plan.
+
+**At its best batch size, the vectorized engine was 6.4 times faster than the tuple engine**, and as fast as
+DataFusion, which runs the same Arrow kernels inside a far more general engine.
+
+**At 16 rows per batch, it was 3.6 times slower than the tuple engine.** Every Arrow kernel call has a fixed cost: checking
+types, allocating a new array, reference counting. A batch runs about half a dozen kernels, and with 16 rows that fixed
+cost dominates. The two engines broke even at about 64 rows per batch. This is the [batch size](../choosing-a-batch-size/)
+article's lesson again, now with a real library: a vector has to be large enough to pay for its own bookkeeping.
+
+**Bigger batches cost the LIMIT query.** The tuple engine stopped after scanning 38 rows. The vectorized engine always
+scans at least one whole batch, so with 8,192-row batches it processed 8,192 rows to return 10, and with 65,536-row
+batches it took 240 µs. DataFusion took 672 µs, most of it in setting up the query rather than scanning. For a query
+that wants ten rows, everything per query and per batch is overhead.
+
+## Step 1: the operator interface
+
+Every operator implements one trait. `next()` returns the next batch, an error, or `None` at the end; `schema()`
+describes the batches the operator produces:
 
 ```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnBatch {
-    pub ids: Vec<u32>,
-    pub amounts: Vec<i64>,
+trait Operator {
+    fn schema(&self) -> SchemaRef;
+    fn next(&mut self) -> Option<Result<RecordBatch>>;
+}
+```
+
+This is the [iterator model](../the-iterator-volcano-model/), with a `RecordBatch` where Volcano had a row. A
+`RecordBatch` is a schema and one Arrow array per column, all the same length. Operators own their child as a
+`Box<dyn Operator>`, so a plan is a chain of boxes, and calling `next()` on the top one pulls batches up from the scan.
+
+## Step 2: scan
+
+The scan hands out a table that is already in batches. Cloning a `RecordBatch` copies no data, only reference-counted
+pointers to its arrays. It also counts the rows it hands out, which is how the lab sees what `LIMIT` saves:
+
+```rust
+impl Operator for Scan {
+    fn schema(&self) -> SchemaRef {
+        self.batches[0].schema()
+    }
+    fn next(&mut self) -> Option<Result<RecordBatch>> {
+        let b = self.batches.get(self.pos)?.clone(); // cheap: the arrays are reference-counted
+        self.pos += 1;
+        self.scanned.set(self.scanned.get() + b.num_rows());
+        Some(Ok(b))
+    }
+}
+```
+
+## Step 3: expressions
+
+Expressions are a small tree: column references, integer literals, `+`, `*`, `>`, `<` and `AND`. Evaluating one on a
+batch gives either a whole column or a single value, because a literal shouldn't be copied into a column of 8,192
+identical values:
+
+```rust
+enum Columnar {
+    Array(ArrayRef),
+    Scalar(Scalar<Int64Array>),
 }
 
-/// Vectorized filter: returns compact row indices without copying payload columns!
-pub fn vec_filter_gt(batch: &ColumnBatch, threshold: i64) -> Vec<usize> {
-    let mut sel = Vec::new();
-    for (idx, &amt) in batch.amounts.iter().enumerate() {
-        if amt > threshold {
-            sel.push(idx);
+fn eval(e: &Expr, batch: &RecordBatch) -> Result<Columnar> {
+    Ok(match e {
+        Expr::Col(i) => Columnar::Array(Arc::clone(batch.column(*i))),
+        Expr::Lit(v) => Columnar::Scalar(Scalar::new(Int64Array::from(vec![*v]))),
+        Expr::Add(l, r) => Columnar::Array(numeric::add(eval(l, batch)?.datum(), eval(r, batch)?.datum())?),
+        Expr::Gt(l, r) => Columnar::Array(Arc::new(cmp::gt(eval(l, batch)?.datum(), eval(r, batch)?.datum())?)),
+        // Mul and Lt alike; AND uses and_kleene on two boolean arrays.
+        ...
+    })
+}
+```
+
+Arrow's arithmetic and comparison kernels take anything that implements `Datum`, an array or a scalar, so `b * 2` runs
+the array-by-scalar loop, the specialization that the [fusion and specialization](../operator-fusion-and-specialization/)
+article measured. The kernels also implement the NULL rules: a NULL input gives a NULL output, by combining validity
+bitmaps. `and_kleene` implements SQL's three-valued `AND`, where `NULL AND false` is false.
+
+## Step 4: filter
+
+The filter evaluates its predicate into a boolean array and keeps the rows where it is true, with Arrow's
+`filter_record_batch`, which treats NULL as false, exactly as `WHERE` does. If no row of a batch passes, it asks for the
+next one, so that it never returns an empty batch:
+
+```rust
+impl Operator for Filter {
+    fn next(&mut self) -> Option<Result<RecordBatch>> {
+        loop {
+            let batch = match self.input.next()? {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
+            let out = eval(&self.predicate, &batch)
+                .map(|m| m.into_array(batch.num_rows()))
+                .and_then(|m| filter_record_batch(&batch, as_bool(&m)?));
+            match out {
+                Ok(b) if b.num_rows() == 0 => continue, // nothing passed: ask for the next batch
+                other => return Some(other),
+            }
         }
     }
-    sel
-}
-
-/// Vectorized projection + limit: materializes ONLY the `limit` surviving rows.
-pub fn vec_project_double_limit(
-    batch: &ColumnBatch,
-    sel: &[usize],
-    limit: usize,
-) -> Vec<(u32, i64)> {
-    sel.iter()
-        .take(limit)
-        .map(|&idx| (batch.ids[idx], batch.amounts[idx] * 2))
-        .collect()
 }
 ```
 
-Run the Module 05 test suite from the repository root:
+`filter_record_batch` copies the passing rows into new arrays. That copy is one of this engine's costs, and the first
+exercise below replaces it.
 
-```bash
-cd lab && cargo test -p m05-execution
+## Step 5: project
+
+The projection evaluates each output expression into a column and assembles a new batch with its own schema. A
+projected literal would be expanded into a full column here, since a batch can't hold a scalar.
+
+## Step 6: limit
+
+The limit counts rows. It cuts the last batch with `slice`, which creates a view of the first `n` rows without copying,
+and once it has enough it returns `None` without calling its child again, so nothing below runs:
+
+```rust
+impl Operator for Limit {
+    fn next(&mut self) -> Option<Result<RecordBatch>> {
+        if self.remaining == 0 {
+            return None; // never calls next() again: everything below stops
+        }
+        let batch = match self.input.next()? {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        let n = batch.num_rows().min(self.remaining);
+        self.remaining -= n;
+        Some(Ok(batch.slice(0, n))) // zero-copy: a view of the first n rows
+    }
+}
 ```
 
-Notice three execution principles working together in just 20 lines of Rust:
-1. **Batch-level dispatch**: 3 function calls process the entire batch instead of `3 × N` virtual `next()` calls.
-2. **Selection vector (`Vec<usize>`)**: `vec_filter_gt` never touches or copies `batch.ids`!
-3. **Late materialization + `LIMIT`**: `vec_project_double_limit` multiplies `amount * 2` and reads `ids` **only for the `limit` winning indices**.
+## The tuple-at-a-time twin
 
-<Aside type="tip" title="Benchmarking extension">
-Try scaling `ColumnBatch` to `1_000_000` rows in `cargo bench` (split into `2,048`-row batches) and compare wall-clock throughput against `FilterGreaterThan<SliceScan>`—you will immediately measure the 5–15× dispatch and SIMD gap on your own CPU!
-</Aside>
+The second engine has the same four operators, but `next()` returns a `Row`, an array of three `Option<i64>`, and
+expressions are interpreted for each row. NULL is `None`, and the `?` operator propagates it through arithmetic:
 
-## Worked example
+```rust
+fn eval_row(e: &Expr, row: &Row) -> Option<i64> {
+    match e {
+        Expr::Col(i) => row[*i],
+        Expr::Lit(v) => Some(*v),
+        Expr::Add(l, r) => Some(eval_row(l, row)?.wrapping_add(eval_row(r, row)?)),
+        Expr::Gt(l, r) => Some(i64::from(eval_row(l, row)? > eval_row(r, row)?)),
+        // SQL's three-valued AND: false wins over NULL.
+        Expr::And(l, r) => match (eval_row(l, row), eval_row(r, row)) {
+            (Some(0), _) | (_, Some(0)) => Some(0),
+            (Some(_), Some(_)) => Some(1),
+            _ => None,
+        },
+        ...
+    }
+}
+```
 
-Let's benchmark what our tiny Rust vectorized engine actually does on a **10M-row** in-memory table (`id: i64`, `region: u32`, `amount: f64`) running `SELECT region, SUM(amount) FROM t WHERE amount > 50.0 GROUP BY region` with a **2,048-row batch size**:
+Rows live on the stack, so the tuple engine allocates nothing per row. Its cost is the one the
+[tuple-at-a-time](../the-cost-of-tuple-at-a-time-execution/) article measured: four virtual calls and a walk of the
+expression tree for every row.
 
-1. **Batch count**: `10,000,000 / 2,048 = 4,883` batches.
-2. **L1/L2 working set per batch**: `region` (8 KB) + `amount` (16 KB) + `SelectionVector` (4 KB) = **28 KB**—100% resident in a single core's 48 KB L1d cache!
-3. **Throughput budget**: At 12 bytes/row of input data (`120 MB` total), a single core reading at 25 GB/s DRAM bandwidth finishes the scan + filter + direct-indexed group sum in **~5–8 milliseconds** (~1.5 billion rows/sec per core), compared to ~120 ms for a naive `Vec<Row>` Volcano iterator with `HashMap<u32, f64>` lookups.
-4. **Why direct-indexed vs open-addressed hash table matters**: When `region` has low cardinality (`0..64`), indexing a flat `[f64; 64]` accumulator array eliminates hash-table probing entirely; for high cardinality (`100K+` groups), switching to an open-addressed `Vec<(u32, f64)>` with power-of-2 bitmasking keeps probe latency under 15 cycles.
+## Testing
 
-<LateMatFusionSvgLab />
+A second implementation is the best test of the first. The file's tests check:
+
+- **Agreement at every batch size.** On 10,000 rows, the vectorized engine matches the tuple engine for batch sizes 1,
+  3, 7, 64, 1,000 and 10,000, with no limit and with limits 0, 1, 10 and 5,000. Batch sizes that don't divide the table
+  catch off-by-one errors in `Limit` and at batch boundaries.
+- **LIMIT stops the scan.** With 100-row batches and `LIMIT 5`, the scan hands out at most 300 rows.
+- **NULL semantics.** A row with NULL in `c` still passes the filter and produces a NULL; `NULL AND true` is NULL and
+  `NULL AND false` is false.
+- **Empty batches.** When no row of the first two batches passes, the filter keeps pulling and returns the first
+  non-empty batch.
+
+The `drain` function that consumes each plan also checks that every batch matches its operator's declared schema.
 
 ## In real engines
 
-- **DuckDB** (`src/execution/operator/aggregate/physical_hash_aggregate.cpp`) uses the exact architecture you build in this lab—2,048-row `DataChunk`s, `SelectionVector`s, and a linear-probing `GroupedAggregateHashTable`—scaled up with radix partitioning and spill-to-disk.
-- **Apache DataFusion** (`datafusion/physical-plan/src/aggregates/group_values/`) uses vectorized `PrimitiveGroupsAccumulator`s over 8,192-row Arrow `RecordBatch`es, mapping group keys to dense `u32` group indices in a single pass before updating contiguous `Vec<f64>` sum buffers.
-- **Polars** (`polars-plan` / `polars-ops`) executes expressions over Arrow `ChunkedArray`s using Rayon work-stealing across morsels, achieving similar multi-GB/s throughput from idiomatic Rust.
+**DataFusion** has the same shape: each `ExecutionPlan` produces a stream of `RecordBatch`es, and `FilterExec`,
+`ProjectionExec` and `GlobalLimitExec` use the same Arrow kernels for filtering, arithmetic and slicing. What it adds is
+everything this lab leaves out: async streams, partitions, a planner and optimizer, statistics, memory accounting, and
+operators that coalesce small batches after selective filters.
+
+**DuckDB** passes `DataChunk`s of up to 2,048 rows, holds filter results as selection vectors instead of copying them,
+and pushes chunks through pipelines.
+
+**Velox** passes `RowVector`s and represents filtered results as dictionary-wrapped vectors, which avoids copying.
 
 ## Costs and trade-offs
 
-| Engine Design Choice in the Lab | Benefit | Production Upgrade Needed |
-| :--- | :--- | :--- |
-| **Fixed `Vec<f64>` / `Vec<u32>` columns** | Zero-overhead slice indexing and auto-vectorization. | Add Arrow-style validity bitmaps for `NULL` handling and dictionary/string-view columns. |
-| **2,048-row `Batch` + `SelVec`** | Fits in L1d cache; eliminates Volcano call overhead. | Add adaptive compaction when selectivity drops below ~10% before heavy kernels. |
-| **Single-threaded pipeline loop** | Simple, deterministic, easy to profile with `perf`. | Add `MorselDispatcher` + thread-local `HashAgg` sinks merged at pipeline end. |
+**Batches amortize, and only amortize.** Arrow kernels cost a fixed amount per call, so small batches pay it over and
+over: at 16 rows the vectorized engine lost to the tuple engine by 3.6 times. Above about a thousand rows the fixed cost
+mostly disappears.
 
-## In Rust
+**Copying filtered rows is simple and costly.** `filter_record_batch` copies every passing value. Selection vectors
+avoid the copy, at the price of every later operator having to understand them.
 
-Here is a complete, runnable end-to-end mini vectorized pipeline (`Scan -> Filter(SelVec) -> HashAgg`) in under 45 lines of Rust:
+**Big batches over-scan.** A `LIMIT` stops at batch granularity, so large batches process rows nobody asked for.
 
-```rust
-use std::collections::HashMap;
+**Generality costs setup.** DataFusion matched the lab's engine per row on the whole query, but took 0.7 ms to return
+ten rows, much of it planning and setting up the query. A specialized engine can be leaner for one query shape; a
+general one is ready for all of them.
 
-pub struct Batch<'a> {
-    pub region: &'a [u32],
-    pub amount: &'a [f64],
-}
+## Exercises
 
-pub fn run_tiny_engine(regions: &[u32], amounts: &[f64], min_amt: f64) -> HashMap<u32, f64> {
-    const BATCH: usize = 2048;
-    let mut sel = Vec::with_capacity(BATCH);
-    let mut groups: HashMap<u32, f64> = HashMap::new();
+1. **Selection vectors.** Make `Filter` return the batch with a selection (a `BooleanArray` or a list of row indices)
+   instead of copying, and teach `Project` and `Limit` to respect it. Measure at 1% and 50% selectivity; see
+   [selection vectors vs filtered copies](../../data-representation/selection-vectors-vs-filtered-copies/).
+2. **Push the limit into the scan.** For a plan with no filter, let `Limit` tell the scan how many rows it needs, so the
+   last batch is cut before anything runs on it.
+3. **Coalesce small batches.** After a selective filter, batches can be tiny. Add an operator that concatenates them up
+   to a target size, and measure the effect on `Project` at 0.1% selectivity.
+4. **A hash aggregate.** Add `GROUP BY a % 100` with `count(*)` and `sum(x)`, as the first pipeline breaker in the
+   engine. Check it against the tuple engine.
+5. **Push instead of pull.** Rewrite the operators as a pipeline of a source, operators and a sink, as in
+   [push vs pull](../push-vs-pull-execution/), and run two queries on one thread by stepping their pipelines in turn.
+6. **Morsels.** Run the pipeline on two threads, each taking the next batch from a shared counter, with a thread-local
+   result merged at the end ([morsel-driven parallelism](../morsel-driven-parallelism/)).
 
-    for (reg_blk, amt_blk) in regions.chunks(BATCH).zip(amounts.chunks(BATCH)) {
-        // 1. Vectorized Filter -> SelectionVector
-        sel.clear();
-        for (i, &a) in amt_blk.iter().enumerate() {
-            if a > min_amt {
-                sel.push(i as u16);
-            }
-        }
-        // 2. Vectorized HashAggregate Sink (late-materializing region only for matches)
-        for &idx in &sel {
-            let i = idx as usize;
-            *groups.entry(reg_blk[i]).or_insert(0.0) += amt_blk[i];
-        }
-    }
-    groups
-}
-```
+<Aside type="tip" title="Keep the twin">
+Whatever you change, keep the tuple-at-a-time engine and the agreement test. It's slow, but it's simple enough to be
+obviously right, which makes it the reference every faster version is checked against.
+</Aside>
 
 ## Check yourself
 
 <details>
-<summary>1. Why does <code>vec_filter_gt</code> return <code>Vec&lt;usize&gt;</code> indices instead of a brand-new filtered <code>ColumnBatch</code>?</summary>
-Returning a selection vector avoids copying <code>ids</code> (and any other untouched payload columns) for rows that might be dropped by a subsequent filter or <code>LIMIT</code>.
+<summary>Why was the vectorized engine slower than the tuple engine with 16-row batches?</summary>
+
+Each Arrow kernel call has a fixed cost: dispatching on types, allocating the result array, reference counting. A
+16-row batch pays it for about half a dozen kernels and spreads it over only 16 rows. The tuple engine has no per-batch cost at
+all.
 </details>
 
 <details>
-<summary>2. In the lab's 6-row example (<code>amount &gt; 50 LIMIT 2</code>), how many rows have <code>amount &#42; 2</code> computed?</summary>
-Only <strong>2 rows</strong> (the first 2 indices in the selection vector), because <code>.take(limit)</code> caps the projection before multiplying.
+<summary>How does the engine get SQL's NULL rules right without any NULL checks of its own?</summary>
+
+The Arrow kernels do it. Arithmetic and comparison kernels combine the inputs' validity bitmaps, so NULL in gives NULL
+out; `and_kleene` implements three-valued AND; and `filter_record_batch` treats a NULL in the mask as false, as `WHERE`
+does.
 </details>
 
 <details>
-<summary>3. If you scale this engine to 10,000,000 rows, why shouldn't you put all 10,000,000 rows into one giant <code>ColumnBatch</code>?</summary>
-A 10M-row batch (~160 MB) overflows L1/L2/L3 caches, causing DRAM round-trips between filter and projection and defeating <code>LIMIT</code> early exit. Splitting into ~2,048-row batches keeps everything L2-resident and streaming.
+<summary>With 8,192-row batches, `LIMIT 10` scanned 8,192 rows. Why, and what would fix it?</summary>
+
+The scan hands out whole batches, and the filter and projection run on the whole batch before the limit sees it. Smaller
+batches for small limits, or a limit pushed down into the scan when there is no filter, would scan less.
 </details>
 
 <details>
-<summary>4. How would you extend <code>ColumnBatch</code> to support <code>NULL</code> amounts without wrapping every integer in <code>Option&lt;i64&gt;</code>?</summary>
-Store a separate dense bit-packed validity bitmap (<code>Vec&lt;u64&gt;</code>, 1 bit per row) alongside a contiguous <code>Vec&lt;i64&gt;</code> values buffer—matching Apache Arrow's physical layout and preserving SIMD vectorization when <code>null_count == 0</code>.
+<summary>Why does the filter loop instead of returning an empty batch?</summary>
+
+Returning only non-empty batches keeps every operator above from processing empty work, and it makes "no batch" mean
+only one thing: the end of the input.
 </details>
 
 <details>
-<summary>5. What single trait change turns this synchronous Rust vectorized engine into a DataFusion-style async stream engine?</summary>
-Having each operator return a <code>Stream&lt;Item = Result&lt;ColumnBatch&gt;&gt;</code> (<code>poll_next</code>) instead of a synchronous <code>Iterator&lt;Item = ColumnBatch&gt;</code>, allowing scans to yield on async I/O.
+<summary>What does DataFusion have that this engine doesn't, and what does that cost for a ten-row query?</summary>
+
+Planning and optimization, partitions and async execution, statistics, memory management, and much more. Setting all
+that up made its `LIMIT 10` query take 0.7 ms, against 21 µs for the lab's engine with the same batch size.
 </details>
 
 ## Further reading
 
-- `lab/crates/m05-execution/src/lib.rs` — full executable Volcano + Vectorized Rust implementation and tests.
-- Apache Arrow `arrow-rs` `arrow-select::filter` — production vectorized filtering over Arrow `RecordBatch`es.
+- Peter Boncz, Marcin Zukowski, Niels Nes, "MonetDB/X100: Hyper-Pipelining Query Execution", CIDR 2005.
+- Apache Arrow documentation: the Rust `arrow` crate's `compute` kernels.
+- DataFusion source: `FilterExec`, `ProjectionExec` and `GlobalLimitExec` in `datafusion/physical-plan/src/`.
