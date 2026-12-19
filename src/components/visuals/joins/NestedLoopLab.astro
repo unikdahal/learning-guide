@@ -1,140 +1,306 @@
 ---
 import { uniqueId } from '../../../lib/ids';
-const uid = uniqueId(Astro.locals, 'qe-nl-join');
-const left = [{id:'A',key:2},{id:'B',key:1},{id:'C',key:null}];
-const right = [{id:'X',key:2},{id:'Y',key:2},{id:'Z',key:3}];
+import {
+  nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines,
+} from './nested-loop-data.mjs';
+
+type Row = { id: string; key: number | null };
+type Step = { pass: number; l: string; r: string; result: string };
+type Scale = { n: number; output: number; nlMs: number; nsPerCmp: number; hashMs: number };
+type Block = { block: number; passes: number; ms: number; ns: number; mib?: number };
+type Eng = { engine: string; op: string; nl: boolean; detail: string; ms: number };
+type Case = { name: string; on: string; rows: number; sum: number; engines: Eng[] };
+
+const uid = uniqueId(Astro.locals, 'qe-nl');
+const tr = nestedLoopTrace as { left: Row[]; right: Row[]; blocks: Record<string, Step[]> };
+const scaling = nestedLoopScaling as Scale[];
+const blocking = nestedLoopBlocking as Block[];
+const cache = nestedLoopCache as Block[];
+const band = nestedLoopBand as { oursMs: number; oursNs: number; pairsMs: number; rows: number; sum: number };
+const engines = nestedLoopEngines as Case[];
+const show = (v: number | null) => (v === null ? 'NULL' : String(v));
+const ms = (x: number) => (x >= 100 ? Math.round(x).toLocaleString('en-US') : x >= 10 ? x.toFixed(1) : x.toFixed(2));
+const maxScale = Math.max(...scaling.map((s) => s.nlMs));
+const maxBlock = Math.max(...blocking.map((b) => b.ms), ...cache.map((b) => b.ms));
+const pct = (x: number, max: number) => `${Math.max(0.4, (100 * x) / max).toFixed(2)}%`;
+const fmt = (n: number) => n.toLocaleString('en-US');
+const views = [
+  { key: 'scale', label: 'Quadratic growth' },
+  { key: 'block', label: 'Blocking' },
+  { key: 'engines', label: 'Engines on non-equi joins' },
+];
 ---
-<qe-nested-loop class="nlj not-content" data-left={JSON.stringify(left)} data-right={JSON.stringify(right)} data-uid={uid}>
-  <header><strong>Nested loop execution lab</strong><p>One step evaluates one pair. The outer block stays buffered for the inner pass.</p></header>
-  <div data-interactive hidden>
-    <div class="settings">
-      <label>Predicate / scenario
-        <select data-scenario>
-          <option value="eq">Equality (=)</option><option value="lt">Less than (&lt;)</option>
-          <option value="safe">NULL-safe (Z becomes NULL)</option><option value="empty">Empty right input</option>
-        </select>
-      </label>
-      <label>Outer block capacity
-        <select data-block><option value="1">1 row</option><option value="2">2 rows</option><option value="3">3 rows</option></select>
-      </label>
+<qe-nested-loop class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="A nested loop join, one comparison at a time">
+    <p class="qe-lab-h">Walk the loop</p>
+    <p class="qe-lab-cap">nested_loop.rs, traced: <code>L JOIN R ON L.key = R.key</code> on three rows a side. Each cell is one candidate pair; its number is the comparison that visited it. Switch to a block of two outer rows and watch R get read twice instead of three times, in a different order, with the same result.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Outer block size">
+      {Object.keys(tr.blocks).map((b, i) => (
+        <button type="button" data-block={b} aria-pressed={i === 0 ? 'true' : 'false'}>{b === '1' ? 'One outer row at a time' : `Blocks of ${b} outer rows`}</button>
+      ))}
     </div>
-    <div class="inputs">
-      <section class="side outer"><strong>Outer L · buffered</strong><div data-outer></div></section>
-      <section class="side inner"><strong>Inner R · scanned</strong><div data-inner></div></section>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back</button>
+      <button type="button" class="qe-lab-btn" data-next>Next comparison</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
     </div>
-    <p class="legend">✓ TRUE · × FALSE · ? UNKNOWN · · unvisited. Outline = current pair.</p>
-    <div data-matrix></div>
-    <div class="metrics" aria-live="polite" aria-atomic="true">
-      <div><small>Comparisons</small><strong data-progress>0 / 9</strong></div>
-      <div><small>Nonempty inner passes</small><strong data-passes>0</strong></div>
-      <div><small>Emitted rows</small><strong data-count>0</strong></div>
+    <div class="nl-walk">
+      <table class="nl-grid">
+        <caption class="nl-sub">Candidate pairs (L rows down, R rows across)</caption>
+        <thead>
+          <tr>
+            <th scope="col"><span class="nl-corner">L \ R</span></th>
+            {tr.right.map((r) => <th scope="col" data-rcol={r.id}>{r.id}<br /><code>{show(r.key)}</code></th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {tr.left.map((l) => (
+            <tr>
+              <th scope="row" data-lrow={l.id}>{l.id} <code>{show(l.key)}</code></th>
+              {tr.right.map((r) => <td data-cell={`${l.id}${r.id}`}><span class="nl-n"></span><span class="nl-res"></span></td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div class="nl-state">
+        <p class="nl-sub">Operator state</p>
+        <dl class="nl-dl">
+          <dt>Holding</dt><dd data-hold>nothing yet</dd>
+          <dt>Inner cursor</dt><dd data-cursor>before the first row</dd>
+          <dt>Comparisons</dt><dd data-cmp>0 of 9</dd>
+          <dt>R rows read</dt><dd data-read>0</dd>
+          <dt>Output</dt><dd data-out>none</dd>
+        </dl>
+        <p class="nl-legend"><span class="nl-key nl-true"></span> TRUE, emitted <span class="nl-key nl-false"></span> FALSE <span class="nl-key nl-unknown"></span> UNKNOWN (NULL)</p>
+      </div>
     </div>
-    <p class="operation" data-operation aria-live="polite"></p>
-    <div class="controls">
-      <button type="button" data-prev>Previous</button><button type="button" data-next>Next pair</button>
-      <button type="button" data-reset>Reset</button><button type="button" data-finish>Finish</button>
+    <p class="nl-note" data-note aria-live="polite">Press Next comparison to start.</p>
+  </section>
+
+  <section class="qe-lab-part" aria-label="Measured costs of nested loop joins">
+    <p class="qe-lab-h">What it costs, measured</p>
+    <p class="qe-lab-cap">nested_loop.rs and nested_loop_engines.py on a 2-core VM, one thread everywhere. Times are medians across six runs of each program.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Measurement">
+      {views.map((v, i) => <button type="button" data-view={v.key} aria-pressed={i === 0 ? 'true' : 'false'}>{v.label}</button>)}
     </div>
-    <section class="output"><strong>Output pairs (emission order)</strong><p data-output aria-live="polite">None yet.</p></section>
-  </div>
-  <div data-static><p>Default trace: A/X ✓, A/Y ✓, A/Z ×, B/X ×, B/Y ×, B/Z ×, C/X ?, C/Y ?, C/Z ?. NULL comparisons are UNKNOWN. Output: (A,X), (A,Y). Three inner passes with capacity one; two with capacity two.</p></div>
-  <noscript><p class="static-example">JavaScript is disabled. Block nested loop join buffers a chunk of outer rows in memory so each inner-table pass tests the entire outer block, reducing inner scans from O(N) to O(N / B) while preserving SQL bag and outer-join NULL semantics.</p></noscript>
+
+    <div data-panel="scale">
+      <p class="nl-sub">Equi-join of n × n random keys: a nested loop against a hash join, in Rust</p>
+      <div class="nl-scroll" tabindex="0" role="region" aria-label="Nested loop against hash join by input size">
+        <table class="nl-bars">
+          <thead><tr><th scope="col">n per side</th><th scope="col">Comparisons</th><th scope="col">Time (bar: nested loop)</th><th scope="col">Hash join</th><th scope="col">Ratio</th></tr></thead>
+          <tbody>
+            {scaling.map((s) => (
+              <tr>
+                <th scope="row">{fmt(s.n)}</th>
+                <td>{fmt(s.n * s.n)}</td>
+                <td class="nl-barcell"><span class="nl-bar nl-bar-nl" style={`width:${pct(s.nlMs, maxScale)}`}></span><span class="nl-bar nl-bar-h" style={`width:${pct(s.hashMs, maxScale)}`}></span><span class="nl-val">{ms(s.nlMs)} ms</span></td>
+                <td>{ms(s.hashMs)} ms</td>
+                <td>{Math.round(s.nlMs / s.hashMs)}×</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p class="nl-foot">Each doubling of n quadruples the nested loop's work, while the hash join's time grows roughly in proportion to n, so the gap widens. The nested loop's cost per comparison stays near {scaling[0].nsPerCmp.toFixed(2)} ns: it is not slow per step, it just takes n² steps. The thin bar under each row is the hash join on the same scale.</p>
+    </div>
+
+    <div data-panel="block" hidden>
+      <p class="nl-sub">64 outer rows against 8,388,608 inner rows (64 MiB): the same 537 million comparisons each time</p>
+      <div class="nl-scroll" tabindex="0" role="region" aria-label="Block nested loop timings">
+        <table class="nl-bars">
+          <thead><tr><th scope="col">Outer block</th><th scope="col">Inner passes</th><th scope="col">Inner bytes read</th><th scope="col">Time</th><th scope="col">Per comparison</th></tr></thead>
+          <tbody>
+            {blocking.map((b) => (
+              <tr>
+                <th scope="row">{b.block} row{b.block === 1 ? '' : 's'}</th>
+                <td>{b.passes}</td>
+                <td>{fmt(b.mib ?? 0)} MiB</td>
+                <td class="nl-barcell"><span class="nl-bar nl-bar-nl" style={`width:${pct(b.ms, maxBlock)}`}></span><span class="nl-val">{ms(b.ms)} ms</span></td>
+                <td>{b.ns.toFixed(2)} ns</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p class="nl-sub">Control: 4,096 outer rows against 131,072 inner rows (1 MiB, fits in cache), same comparison count</p>
+      <div class="nl-scroll" tabindex="0" role="region" aria-label="Block nested loop timings with a cache-resident inner input">
+        <table class="nl-bars">
+          <thead><tr><th scope="col">Outer block</th><th scope="col">Inner passes</th><th scope="col">Inner bytes read</th><th scope="col">Time</th><th scope="col">Per comparison</th></tr></thead>
+          <tbody>
+            {cache.map((b) => (
+              <tr>
+                <th scope="row">{b.block} row{b.block === 1 ? '' : 's'}</th>
+                <td>{fmt(b.passes)}</td>
+                <td>{fmt(b.passes)} MiB</td>
+                <td class="nl-barcell"><span class="nl-bar nl-bar-c" style={`width:${pct(b.ms, maxBlock)}`}></span><span class="nl-val">{ms(b.ms)} ms</span></td>
+                <td>{b.ns.toFixed(2)} ns</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p class="nl-foot">Both tables share one scale, and both read the same number of bytes from the inner input; in the second, those bytes come from cache. With the inner input in memory, a block of one costs {(blocking[0].ns / cache[0].ns).toFixed(1)}× what it costs with the inner input in cache: most of that time is waiting for memory. Blocks of 64 cost the same either way, because the inner input is read only once or a few times.</p>
+    </div>
+
+    <div data-panel="engines" hidden>
+      <p class="nl-sub">1,000,000 orders ⋈ 100 price bands; the same tables and the same <code>count(*), sum(b.rate)</code> in every engine</p>
+      <div class="nl-scroll" tabindex="0" role="region" aria-label="Join operator and time per engine and predicate">
+        <table class="nl-eng">
+          <thead>
+            <tr><th scope="col">ON</th>{engines[0].engines.map((e) => <th scope="col">{e.engine}</th>)}</tr>
+          </thead>
+          <tbody>
+            {engines.map((c) => (
+              <tr>
+                <th scope="row"><code>{c.on}</code><span class="nl-rows">{fmt(c.rows)} rows</span></th>
+                {c.engines.map((e) => (
+                  <td class={e.nl ? "nl-is-nl" : undefined} title={e.detail}>
+                    <span class="nl-op">{e.op}</span><span class="nl-ms">{ms(e.ms)} ms</span>
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p class="nl-foot">Shaded cells are nested loops. For the band, a plain Rust loop with the comparison and sum fused took {ms(band.oursMs)} ms ({band.oursNs.toFixed(2)} ns per pair), and {ms(band.pairsMs)} ms when it also wrote out each matching pair.</p>
+    </div>
+  </section>
 </qe-nested-loop>
+
 <script>
-  import { enhanceLab, type LabEnhancerHandle } from '../../../lib/lab-enhance';
-  import { tracePairs, type Row, type Scenario } from './nested-loop-model';
+  import { nestedLoopTrace } from './nested-loop-data.mjs';
+  import { enhanceLab } from '../../../lib/lab-enhance';
+
+  type Row = { id: string; key: number | null };
+  type Step = { pass: number; l: string; r: string; result: string };
+  const tr = nestedLoopTrace as { left: Row[]; right: Row[]; blocks: Record<string, Step[]> };
+
   class QeNestedLoop extends HTMLElement {
-    enhancer: LabEnhancerHandle | null = null;
-    private initialized = false;
     connectedCallback() {
-      if (this.initialized) return;
-      this.initialized = true;
-      const q = <T extends HTMLElement>(selector: string) => this.querySelector<T>(selector)!;
-      const l: Row[] = JSON.parse(this.dataset.left!);
-      const original: Row[] = JSON.parse(this.dataset.right!);
-      const scenario = q<HTMLSelectElement>('[data-scenario]');
-      const size = q<HTMLSelectElement>('[data-block]');
-      let position = 0;
-      const render = () => {
-        const mode = scenario.value as Scenario;
-        const b = Number(size.value);
-        const r = mode === 'empty' ? [] : original.map(row => mode === 'safe' && row.id === 'Z' ? {...row,key:null} : row);
-        const steps = tracePairs(l,r,b,mode);
-        position = Math.min(position,steps.length);
-        const seen = steps.slice(0,position);
-        const active = seen.at(-1);
-        const output = seen.filter(s=>s.result==='TRUE');
-        const start = active ? active.block*b : 0;
-        const key = (row: Row) => row.key===null?'NULL':String(row.key);
-        const chip = (row:Row,state:string,label:string) => '<span class="chip '+state+'"><b>'+row.id+'</b> · '+key(row)+'<small>'+label+'</small></span>';
-        q('[data-outer]').innerHTML=l.map((row,i)=>{
-          const buffered=steps.length>0 && i>=start && i<start+b;
-          return chip(row,active?.i===i?'current':buffered?'buffered':'',active?.i===i?'Active row':buffered?'In block':'Waiting / done');
-        }).join('');
-        q('[data-inner]').innerHTML=r.length?r.map((row,j)=>chip(row,active?.j===j?'current':'',active?.j===j?'Active row':'Inner row')).join(''):'<p>Empty input</p>';
-        const symbols={TRUE:'✓',FALSE:'×',UNKNOWN:'?'};
-        q('[data-matrix]').innerHTML=r.length?'<table><caption>Candidate grid · left × right</caption><thead><tr><th scope="col">L / R</th>'+r.map(row=>'<th scope="col">'+row.id+'</th>').join('')+'</tr></thead><tbody>'+l.map((row,i)=>'<tr><th scope="row">'+row.id+'</th>'+r.map((rr,j)=>{
-          const s=seen.find(step=>step.i===i&&step.j===j);
-          const current=active?.i===i&&active?.j===j;
-          return '<td class="'+(current?'current ':'')+(s?.result==='TRUE'?'match':'')+'"><span aria-label="'+row.id+' with '+rr.id+': '+(s?.result??'unvisited')+(current?', current pair':'')+'">'+(s?symbols[s.result]:'·')+'</span></td>';
-        }).join('')+'</tr>').join('')+'</tbody></table>':'<p>No candidate pairs exist.</p>';
-        q('[data-progress]').textContent=position+' / '+steps.length;
-        q('[data-passes]').textContent=String(active?active.block+1:0);
-        q('[data-count]').textContent=String(output.length);
-        q('[data-output]').textContent=output.length?output.map(s=>'('+l[s.i].id+', '+r[s.j].id+')').join(' · '):'None yet.';
-        const op=mode==='lt'?'<':mode==='safe'?'IS NOT DISTINCT FROM':'=';
-        q('[data-operation]').textContent=!steps.length?'Complete: empty inner input means zero candidate pairs. No nonempty pass begins.':!active?'Ready: buffer the first block and begin at the first inner row.':
-          (position===steps.length?'Complete. ':'')+'Block '+(active.block+1)+': '+l[active.i].id+' ('+key(l[active.i])+') '+op+' '+r[active.j].id+' ('+key(r[active.j])+') → '+active.result+'. '+(active.result==='TRUE'?'Emit this pair.':'Do not emit.')+(position===steps.length?' All candidates visited.':steps[position].block!==active.block?' Next: load the next block and rewind R.':steps[position].j!==active.j?' Next: advance the inner row.':' Next: compare another row in this block.');
-        q<HTMLButtonElement>('[data-prev]').disabled=position===0;
-        q<HTMLButtonElement>('[data-next]').disabled=position===steps.length;
-        q<HTMLButtonElement>('[data-finish]').disabled=position===steps.length;
-        q<HTMLButtonElement>('[data-reset]').disabled=position===0;
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      let block = Object.keys(tr.blocks)[0];
+      let k = 0;
+      const q = <T extends Element = HTMLElement>(s: string) => this.querySelector<T>(s)!;
+      const ids = tr.left.map((l) => l.id);
+      const keyOf = (rows: Row[], id: string) => {
+        const v = rows.find((r) => r.id === id)!.key;
+        return v === null ? 'NULL' : String(v);
       };
-      const reset=()=>{position=0;render();};
-      scenario.addEventListener('change',reset);
-      size.addEventListener('change',reset);
-      q('[data-prev]').addEventListener('click',()=>{position=Math.max(0,position-1);render();});
-      q('[data-next]').addEventListener('click',()=>{position++;render();});
-      q('[data-reset]').addEventListener('click',reset);
-      q('[data-finish]').addEventListener('click',()=>{position=Number.MAX_SAFE_INTEGER;render();});
+
+      const render = () => {
+        const steps = tr.blocks[block];
+        const done = steps.slice(0, k);
+        const cur = k > 0 ? steps[k - 1] : null;
+        this.querySelectorAll<HTMLElement>('[data-cell]').forEach((td) => {
+          const i = done.findIndex((s) => s.l + s.r === td.dataset.cell);
+          const s = i >= 0 ? done[i] : null;
+          td.classList.toggle('nl-true', s?.result === 'TRUE');
+          td.classList.toggle('nl-false', s?.result === 'FALSE');
+          td.classList.toggle('nl-unknown', s?.result === 'UNKNOWN');
+          td.classList.toggle('nl-cur', !!cur && cur.l + cur.r === td.dataset.cell);
+          td.querySelector('.nl-n')!.textContent = s ? String(i + 1) : '';
+          td.querySelector('.nl-res')!.textContent = s ? s.result : '';
+        });
+        const size = Number(block);
+        const pass = cur ? cur.pass : 0;
+        const held = pass ? ids.slice((pass - 1) * size, pass * size) : [];
+        this.querySelectorAll<HTMLElement>('[data-lrow]').forEach((th) => th.classList.toggle('nl-held', held.includes(th.dataset.lrow!)));
+        this.querySelectorAll<HTMLElement>('[data-rcol]').forEach((th) => th.classList.toggle('nl-held', cur?.r === th.dataset.rcol));
+        const passes = Math.ceil(ids.length / size);
+        q('[data-hold]').textContent = held.length
+          ? `${held.join(', ')} (outer block ${pass} of ${passes})`
+          : 'nothing yet';
+        q('[data-cursor]').textContent = cur ? `R row ${cur.r}, pass ${cur.pass} over R` : 'before the first row';
+        q('[data-cmp]').textContent = `${k} of ${steps.length}`;
+        const read = new Set(done.map((s) => `${s.pass}${s.r}`)).size;
+        q('[data-read]').textContent = `${read} (${passes} pass${passes === 1 ? '' : 'es'} × ${tr.right.length} when done)`;
+        const out = done.filter((s) => s.result === 'TRUE').map((s) => `(${s.l}, ${s.r})`);
+        q('[data-out]').textContent = out.length ? out.join(' ') : 'none';
+        let note = 'Press Next comparison to start.';
+        if (cur) {
+          const lk = keyOf(tr.left, cur.l);
+          const rk = keyOf(tr.right, cur.r);
+          if (cur.result === 'TRUE') note = `${cur.l}.key = ${cur.r}.key is ${lk} = ${rk}: TRUE, so (${cur.l}, ${cur.r}) is emitted.`;
+          else if (cur.result === 'FALSE') note = `${lk} = ${rk} is FALSE: no output.`;
+          else note = `${lk} = ${rk} is UNKNOWN because one side is NULL. ON keeps only TRUE, so nothing is emitted.`;
+          const next = steps[k];
+          if (k === steps.length) note += ` Done: ${steps.length} comparisons, ${passes} pass${passes === 1 ? '' : 'es'} over R, output ${out.join(' ')}.`;
+          else if (next.pass !== cur.pass) note += ` R is exhausted: load the next outer ${size === 1 ? 'row' : 'block'} and rewind R.`;
+        }
+        q('[data-note]').textContent = note;
+        q<HTMLButtonElement>('[data-next]').disabled = k >= steps.length;
+        q<HTMLButtonElement>('[data-prev]').disabled = k <= 0;
+      };
+
+      const on = (sel: string, f: () => void) => q(sel).addEventListener('click', () => { f(); render(); });
+      on('[data-next]', () => { k = Math.min(tr.blocks[block].length, k + 1); });
+      on('[data-prev]', () => { k = Math.max(0, k - 1); });
+      on('[data-finish]', () => { k = tr.blocks[block].length; });
+      on('[data-reset]', () => { k = 0; });
+      this.querySelectorAll<HTMLButtonElement>('[data-block]').forEach((b) => b.addEventListener('click', () => {
+        block = b.dataset.block!;
+        k = 0;
+        this.querySelectorAll('[data-block]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        render();
+      }));
+      this.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => b.addEventListener('click', () => {
+        this.querySelectorAll('[data-view]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        this.querySelectorAll<HTMLElement>('[data-panel]').forEach((p) => (p.hidden = p.dataset.panel !== b.dataset.view));
+      }));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
       render();
-      q('[data-interactive]').hidden=false;
-      this.enhancer = enhanceLab(this);
-      q('[data-static]').hidden=true;
+      enhanceLab(this);
     }
-    disconnectedCallback() { this.enhancer?.stop(); }
   }
-  if (!customElements.get('qe-nested-loop')) customElements.define('qe-nested-loop',QeNestedLoop);
+  if (!customElements.get('qe-nested-loop')) customElements.define('qe-nested-loop', QeNestedLoop);
 </script>
+
 <style is:global>
-  .nlj{display:block;margin:2rem 0;padding:clamp(.75rem,3vw,1.25rem);border:1px solid var(--sl-color-gray-5);border-radius:10px;background:var(--sl-color-gray-6);font:.9rem/1.5 var(--sl-font);color:var(--sl-color-white);min-width:0;}
-  .nlj [hidden]{display:none!important;}
-  .nlj p{margin:.5rem 0;}
-  .nlj header{border-bottom:1px solid var(--sl-color-gray-5);padding-bottom:.6rem;margin-bottom:.8rem;}
-  .nlj header strong{font-size:1.15rem;}
-  .nlj .settings,.nlj .inputs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65rem;margin:.75rem 0;}
-  .nlj label{display:grid;gap:.25rem;min-width:0;font-weight:650;}
-  .nlj select,.nlj button{font:inherit;min-height:2.75rem;border-radius:6px;border:1px solid var(--sl-color-gray-4);background:var(--sl-color-black);color:var(--sl-color-white);padding:.35rem .5rem;max-width:100%;}
-  .nlj select{width:100%;}
-  .nlj button{cursor:pointer;}
-  .nlj button:disabled{opacity:.55;cursor:default;}
-  .nlj button:focus-visible,.nlj select:focus-visible{outline:2px solid var(--sl-color-accent);outline-offset:2px;}
-  .nlj .side{min-width:0;border:1px solid var(--sl-color-gray-5);border-top:3px solid var(--qe-pipe-build);border-radius:8px;padding:.5rem;background:var(--sl-color-black);}
-  .nlj .inner{border-top-color:var(--qe-pipe-probe);}
-  .nlj .chip{display:block;margin:.35rem 0;padding:.3rem .4rem;border:2px solid transparent;border-radius:5px;overflow-wrap:anywhere;background:var(--sl-color-gray-6);}
-  .nlj .chip small{display:block;font-size:.72rem;color:var(--sl-color-gray-2);}
-  .nlj .chip.buffered{border-color:var(--qe-pipe-build);}
-  .nlj .chip.current,.nlj td.current{outline:2px solid var(--sl-color-accent-high);outline-offset:-2px;}
-  .nlj .legend{font-size:.78rem;color:var(--sl-color-gray-2);}
-  .nlj table{width:100%;display:table;table-layout:fixed;border-collapse:separate;border-spacing:4px;margin:.5rem 0;}
-  .nlj caption{text-align:left;font-weight:650;}
-  .nlj th,.nlj td{text-align:center;padding:.35rem .15rem;border:1px solid var(--sl-color-gray-4);border-radius:4px;background:var(--sl-color-black);}
-  .nlj td.match{border-color:var(--qe-pipe-emit);color:var(--qe-pipe-emit);font-weight:800;}
-  .nlj .metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.35rem;margin:.8rem 0;}
-  .nlj .metrics div{background:var(--sl-color-black);padding:.5rem;border-radius:5px;min-width:0;}
-  .nlj .metrics small{display:block;color:var(--sl-color-gray-2);min-height:3em;font-size:.75rem;overflow-wrap:anywhere;}
-  .nlj .metrics strong{font-size:1.15rem;font-variant-numeric:tabular-nums;}
-  .nlj .operation{padding:.65rem;border-left:3px solid var(--qe-pipe-probe);background:var(--sl-color-black);min-height:6em;overflow-wrap:anywhere;}
-  .nlj .controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.4rem;}
-  .nlj .output{border-left:3px solid var(--qe-pipe-emit);padding:.65rem;margin-top:.8rem;background:var(--sl-color-black);min-height:5em;overflow-wrap:anywhere;}
-  @media(max-width:420px){.nlj .settings{grid-template-columns:1fr;}.nlj .metrics strong{font-size:1rem;}}
+  .nl-walk { display: grid; gap: 0.9rem; grid-template-columns: minmax(0, 1fr); margin-top: 0.6rem; }
+  @media (min-width: 46rem) { .nl-walk { grid-template-columns: auto minmax(0, 1fr); align-items: start; } }
+  .nl-sub { font-size: 0.74rem; font-weight: 700; margin: 0.6rem 0 0.3rem; text-align: left; }
+  .nl-grid { border-collapse: collapse; font-size: 0.78rem; }
+  .nl-grid th, .nl-grid td { border: 1px solid var(--sl-color-gray-5); padding: 0.3rem 0.45rem; text-align: center; }
+  .nl-grid th { font-weight: 700; background: var(--sl-color-gray-7, var(--sl-color-black)); }
+  .nl-grid th.nl-held { outline: 2px solid var(--qe-pipe-build); outline-offset: -2px; background: color-mix(in srgb, var(--qe-pipe-build) 18%, transparent); }
+  .nl-corner { font-size: 0.68rem; font-weight: 400; }
+  .nl-grid td { width: 5.2rem; height: 3rem; vertical-align: middle; }
+  .nl-n { display: block; font-size: 0.66rem; color: var(--sl-color-gray-3); }
+  .nl-res { display: block; font-family: var(--sl-font-mono); font-size: 0.68rem; font-weight: 700; }
+  .nl-grid td.nl-true { background: color-mix(in srgb, var(--qe-pipe-emit) 30%, transparent); }
+  .nl-grid td.nl-false { background: var(--sl-color-gray-6); }
+  .nl-grid td.nl-unknown { background: color-mix(in srgb, var(--qe-warn) 22%, transparent); }
+  .nl-grid td.nl-cur { outline: 3px solid var(--sl-color-accent); outline-offset: -3px; }
+  .nl-dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.25rem 0.7rem; margin: 0; font-size: 0.78rem; }
+  .nl-dl dt { font-weight: 700; margin: 0; }
+  .nl-dl dd { margin: 0; font-family: var(--sl-font-mono); font-size: 0.74rem; overflow-wrap: anywhere; }
+  .nl-legend { font-size: 0.7rem; margin: 0.6rem 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
+  .nl-key { display: inline-block; width: 0.8rem; height: 0.8rem; border: 1px solid var(--sl-color-gray-4); margin-left: 0.4rem; }
+  .nl-key.nl-true { background: color-mix(in srgb, var(--qe-pipe-emit) 30%, transparent); }
+  .nl-key.nl-false { background: var(--sl-color-gray-6); }
+  .nl-key.nl-unknown { background: color-mix(in srgb, var(--qe-warn) 22%, transparent); }
+  .nl-note { font-size: 0.8rem; margin: 0.6rem 0 0; min-height: 2.4rem; }
+  .nl-scroll { overflow-x: auto; }
+  .nl-bars, .nl-eng { border-collapse: collapse; font-size: 0.75rem; width: 100%; }
+  .nl-bars th, .nl-bars td, .nl-eng th, .nl-eng td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.3rem 0.45rem; text-align: right; white-space: nowrap; }
+  .nl-bars thead th, .nl-eng thead th { font-size: 0.7rem; text-align: left; }
+  .nl-bars tbody th { text-align: left; }
+  .nl-barcell { width: 45%; min-width: 11rem; position: relative; text-align: left !important; }
+  .nl-bar { display: block; height: 0.65rem; border-radius: 2px; }
+  .nl-bar-nl { background: var(--qe-pipe-build); }
+  .nl-bar-h { background: var(--qe-pipe-probe); height: 0.3rem; margin-top: 2px; }
+  .nl-bar-c { background: var(--qe-pipe-probe); }
+  .nl-val { display: block; font-size: 0.7rem; margin-top: 2px; }
+  .nl-eng th, .nl-eng td { text-align: left; vertical-align: top; white-space: normal; min-width: 7rem; }
+  .nl-eng tbody th { min-width: 8.5rem; max-width: 11rem; }
+  .nl-eng tbody th code { font-size: 0.7rem; }
+  .nl-rows { display: block; font-weight: 400; font-size: 0.68rem; margin-top: 0.2rem; }
+  .nl-op { display: block; font-family: var(--sl-font-mono); font-size: 0.7rem; }
+  .nl-ms { display: block; font-weight: 700; margin-top: 0.15rem; }
+  .nl-eng td.nl-is-nl { background: color-mix(in srgb, var(--qe-warn) 14%, transparent); }
+  .nl-foot { font-size: 0.78rem; margin: 0.5rem 0 0; }
 </style>
