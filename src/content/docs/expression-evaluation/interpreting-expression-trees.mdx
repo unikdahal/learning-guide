@@ -8,98 +8,247 @@ pagefind: true
 sidebar:
   order: 1
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ExprTreeInterpLab from '@components/visuals/expressions/ExprTreeInterpLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import TreeVisitsLab from '@components/visuals/expressions/TreeVisitsLab.astro';
 
-<ArticleMeta module="06" slug="interpreting-expression-trees" minutes={12} lab="m06-expressions/src/lib.rs" />
+<ArticleMeta module="06" slug="interpreting-expression-trees" minutes={10} lab="m06-expressions/examples/tree.rs" />
 
-Every `WHERE` predicate, `SELECT` formula, and `JOIN` condition starts as an **expression tree**: `(a * b) + (c - 10)` is a tree of 7 nodes (`Add`, `Mul`, `Sub`, `Col(a)`, `Col(b)`, `Col(c)`, `Lit(10)`). The most straightforward way to evaluate that tree is a **recursive tree-walking interpreter**: write `eval(&self, row: &Row) -> Datum` on an `Expr` enum or trait object and call it once per row.
+An order has a quantity, a unit price and a shipping charge. Multiply the first two and add shipping. Now put shipping first in the addition. The amounts stay the same, but our Rust interpreter visits fewer expression nodes.
 
-It takes 30 lines of code to write—and it is **catastrophically slow** on analytical data.
+The difference comes from a single order whose shipping charge is missing. On that row, one version of the formula never reads the quantity or the price.
 
 ## The question
 
-Exactly what overhead does recursive per-row expression-tree evaluation pay on every node, and how do vectorized expression evaluation and bytecode/JIT compilation eliminate it?
+What does an engine do when a projection asks for a calculated column? How much of the formula must it evaluate for each row, and which parts of that work can it share across rows?
 
-## Tracing one row through a 7-node expression tree
+Start with an interpreter small enough to follow by hand. We'll check it against DataFusion 56.0.0 and look at where PostgreSQL, DuckDB and Spark make different implementation choices.
 
-Consider a classic Rust recursive evaluator:
+## Find the tree inside the plan
 
-```rust
-pub enum ScalarExpr {
-    Lit(i64),
-    Col(usize),
-    Add(Box<ScalarExpr>, Box<ScalarExpr>),
-    Sub(Box<ScalarExpr>, Box<ScalarExpr>),
-    Mul(Box<ScalarExpr>, Box<ScalarExpr>),
-}
+The orders table in the program uses signed 64-bit integers. All charges are in the same unit. Each order has a distinct ID so we can compare the answers in a stable order.
 
-pub fn eval_row(expr: &ScalarExpr, row: &[Option<i64>]) -> Option<i64> {
-    match expr {
-        ScalarExpr::Lit(v) => Some(*v),
-        ScalarExpr::Col(idx) => row[*idx],
-        ScalarExpr::Add(l, r) => Some(eval_row(l, row)? + eval_row(r, row)?),
-        ScalarExpr::Sub(l, r) => Some(eval_row(l, row)? - eval_row(r, row)?),
-        ScalarExpr::Mul(l, r) => Some(eval_row(l, row)? * eval_row(r, row)?),
-    }
-}
+```sql
+SELECT id, ((qty * price) + shipping) AS amount
+FROM orders ORDER BY id
 ```
 
-Look at what the CPU must do to execute **just three integer operations** (`*`, `-`, `+`) for a **single row**:
-1. **7 recursive function calls** (push/pop stack frames, save/restore registers).
-2. **7 `match` / vtable dispatches** (indirect branches that confuse the CPU branch predictor).
-3. **Pointer chasing across heap-allocated `Box<ScalarExpr>` nodes** (poor spatial locality).
-4. **7 `Option<i64>` null tag checks** and dynamic `Datum` enum tag boxing/unboxing (in a real engine supporting `Int32`, `Int64`, `Float64`, `Utf8`, `Decimal`).
+Here is the initial DataFusion logical plan.
 
-Multiply that by 1,000,000 rows: **7,000,000 recursive calls** to perform 3,000,000 single-cycle integer instructions!
+```text
+Sort: orders.id ASC NULLS LAST
+  Projection: orders.id, orders.qty * orders.price + orders.shipping AS amount
+    TableScan: orders
+```
 
-## Interactive lab: Recursive expression-tree dispatch counter
+The [physical planning article](../../execution-models/from-logical-to-physical-plans/) introduced the tree of operators. Start at the scan and follow its rows into the projection. The projection is responsible for two output columns. It can pass the ID through. To produce the amount it must evaluate a second, smaller tree.
 
-Scale row count and expression-tree depth to compare total recursive `eval()` dispatches against vectorized batch evaluation (2,048 rows per tight SIMD loop).
+An **expression tree** describes how to obtain a value from other values. Its **root** is the operation whose answer the caller wants. The root of the amount calculation is addition. Its left input, or **child**, is a multiplication. Its right child is a reference to shipping.
 
-<ExprTreeInterpLab />
+A **leaf** has no children. The multiplication has two leaves, quantity and price. Shipping is the third leaf. The arithmetic tree has five nodes in all. The output name `amount` tells us how to label the answer. Our interpreter counts only the arithmetic and its inputs. It doesn't visit the ID, sort or output label.
 
-## Three ways real engines escape tree interpretation
+A tree captures dependencies that are easy to miss in a flat line of SQL. The addition needs the result of multiplication. The multiplication has no need for shipping. Either child of the addition could in principle be evaluated first if switching them preserves the required behavior.
 
-| Strategy | Used by | How it eliminates per-node overhead |
+By this point [the frontend](../../query-frontend/reading-explain-output/) has already resolved the column references. Our small interpreter takes a similar shortcut. Each column leaf carries an index into a row. It never searches for the string `price` while computing an amount.
+
+## Follow one recursive call
+
+An **interpreter** reads a representation of a program and performs the operations it describes. Our representation is a Rust enum. A value of that enum can hold a column index, an integer literal or an arithmetic operation with two children.
+
+An evaluator takes an expression and a row. For a column it returns the stored value. For a literal it returns the constant. For an operation it calls itself on a child, gets a result back and continues. Calling the same evaluator on smaller pieces of the tree is **recursion**.
+
+Order 1 has quantity 2, price 7 and shipping 3. Follow the calls in the order the evaluator enters them.
+
+| Visit | Node | What the evaluator needs |
 | --- | --- | --- |
-| **Vectorized expression evaluation** | DuckDB, DataFusion, Velox | Each node runs *once per batch* (`eval(&RecordBatch) -> ArrayRef`), amortizing tree recursion by 2,048–8,192× and running SIMD loops inside each node. |
-| **Flat bytecode VM (linearized RPN)** | PostgreSQL (`ExprState` step array), SQLite VDBE | Flattens the heap pointer tree into a contiguous array of steps executed in a single loop—eliminating recursion and pointer chasing. |
-| **Expression JIT compilation** | PostgreSQL LLVM JIT, Gandiva (Arrow), HyPer | Compiles `(a * b) + (c - 10)` into 3 native machine instructions (`imul`, `sub`, `add`) inside a single loop. |
+| 1 | Addition | The product and shipping |
+| 2 | Multiplication | Quantity and price |
+| 3 | Quantity | The stored value 2 |
+| 4 | Price | The stored value 7 |
+| 5 | Shipping | The stored value 3 |
 
-<Aside type="note" title="PostgreSQL's famous v10 shift">
-PostgreSQL 10 replaced its decades-old recursive `ExecEvalExpr` tree walker with a **flattened step-array bytecode interpreter** (`ExprState`)—plus optional LLVM JIT in PostgreSQL 11—cutting expression evaluation overhead by 2–5× even inside a tuple-at-a-time Volcano engine!
-</Aside>
+The first operation entered is the last one to finish. After reading price, the multiplication returns 14 to the waiting addition. Only then does the addition ask for shipping. It returns 17.
+
+That distinction matters for counting work. A call can start, visit a child and return without doing any arithmetic. The program increments a counter on entry. It measures visits to the evaluator, including the leaves. It cannot tell us how many machine instructions executed.
+
+For an ordinary known value, the evaluator returns `Some(value)`. It uses Rust's `None` for SQL NULL. This gives the caller a way to distinguish a known zero from a missing number. We'll use both in the lab.
+
+## Stop when a missing input settles the answer
+
+For the integer operations here, an unknown operand makes the arithmetic result unknown. A function with that property is called **strict** in its arguments. If the left child is missing, its parent already knows the answer.
+
+Our evaluator takes advantage of that fact. It asks for the left value first. The Rust question mark on an optional result returns early from the current call if the result is None. The parent can in turn return early. Follow order 2, where quantity is missing.
+
+The addition calls the multiplication. The multiplication asks for quantity and gets None. It returns None without asking for price. The addition receives None and skips shipping. Three nodes were visited. Neither arithmetic operation produced an integer.
+
+Order 4 also has a missing product, this time because price is NULL. The multiplication must read the known quantity before discovering the missing price. The addition again skips shipping. This path takes four visits.
+
+Now consider order 3. Quantity and price are known but shipping is NULL. We perform the entire multiplication before discovering that the result cannot contribute. Try the swapped expression.
+
+```sql
+SELECT id, (shipping + (qty * price)) AS amount
+FROM orders ORDER BY id
+```
+
+The addition now reads shipping first. On order 3 it returns after just two visits. Multiplication and both of its inputs are skipped.
+
+Why is the swap legal here? If both operands are known, integer addition gives the same sum in either order. If either is missing, both formulas return NULL. The values in the exercise fit in the integer type and the inputs have no side effects.
+
+Those qualifications matter. A skipped subtree might contain a conversion that raises an error. A function might return a fresh value each time it runs. And some operators have different truth rules. When one input to OR is unknown, a true value on the other side can still settle the answer. An evaluator needs the contract of the particular operator before it can skip a child.
+
+## Worked example: change the first child
+
+<TreeVisitsLab />
+
+Start with **Product first** and select **Row visits**. These are the actual counters from the Rust run.
+
+```text
+id  qty  price  shipping  calls
+ 1     2      7         3      5
+ 2  NULL      7         3      3
+ 3     2      7      NULL      5
+ 4     2   NULL         3      4
+ 5     2      7         3      5
+Total visits: 22
+```
+
+Switch to **Shipping first**. The total falls to 21. The saving on order 3 was three visits. Where did the other two go? Orders 2 and 4 each read shipping before discovering a missing product. Each costs one extra visit. The frequency and position of missing values determine which order wins.
+
+Orders 1 and 5 have identical quantities, prices and charges. Both incur the full five visits. This interpreter starts again for each row. It has no memory of a previous row's answer.
+
+**Flat discount** subtracts a literal 1 from the amount. Count the subtraction and the literal separately. The subtraction is entered on every row. The evaluator reaches the literal only when the amount is known. That explains why the total rises from 22 to 29 across the five orders.
+
+Finally choose **Zero factor**. Could we replace the entire expression with zero? Here is the DataFusion result table, with NULL displayed as an empty cell.
+
+```text
++----+--------+
+| id | amount |
++----+--------+
+| 1  | 0      |
+| 2  |        |
+| 3  | 0      |
+| 4  |        |
+| 5  | 0      |
++----+--------+
+```
+
+A known zero multiplied by a missing product still yields NULL. Order 3 has a missing shipping charge but the expression never asks for shipping. A missing value matters only along a dependency the expression uses.
+
+## In real engines
+
+All four engines returned 17 for orders 1 and 5 and NULL for the other three in both addition orders. Their plans and source code tell us different things about how they got there.
+
+### DataFusion 56.0.0
+
+The physical plan for Product first contains the formula inside a projection.
+
+```text
+SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+  ProjectionExec: expr=[id@0 as id, qty@1 * price@2 + shipping@3 as amount]
+    DataSourceExec: partitions=1, partition_sizes=[1]
+```
+
+The suffixes give the positions of the inputs. The physical column evaluator takes an Arrow record batch and returns an array reference from the requested slot. A physical literal can return a single scalar, a value shared across rows.
+
+DataFusion's `BinaryExpr::evaluate` calls child evaluators with batches. Its arithmetic path can therefore evaluate a whole quantity column and a whole price column before combining them. One missing quantity on order 2 says nothing about the quantities on the other orders.
+
+The recursive structure is familiar. The unit of work has changed. The 22 calls in the lab belong to our Rust interpreter. Nothing in the printed DataFusion plan establishes that call count for the engine.
+
+### PostgreSQL 16.2
+
+The verbose execution plan prints the expression on the scan (abridged).
+
+```text
+        Output: id, ((qty * price) + shipping)
+```
+
+The executor README describes what happens to the tree during setup. `ExecInitExpr` prepares an `ExprState` with a flat array of evaluation steps. A step can fetch a value or apply an operation. Steps can pass intermediate values to one another along with their null flags.
+
+That design can interpret instructions without recursively walking the original expression tree for each row. The parentheses in EXPLAIN describe the computation. They don't reveal a runtime stack of recursive function calls.
+
+### DuckDB 2.0.1 and Spark 4.3.0
+
+DuckDB's `ExpressionExecutor::Execute` for a bound function evaluates child expressions into argument vectors. The implementation distinguishes a constant NULL argument from a vector containing a missing value at one position. With default null handling, a constant NULL can settle the whole result.
+
+Spark's optimized logical projection for the same calculation reads as follows (abridged).
+
+```text
++- Project [id#0L, ((qty#1L * price#2L) + shipping#3L) AS amount#5L]
+```
+
+The default interpreted `BinaryExpression.eval` in Catalyst evaluates the left child and checks for null before calling the right child. Individual expressions can override that method. Spark also has a code generation path. The logical projection alone cannot tell us how often the interpreted method ran.
+
+## Costs and trade-offs
+
+A multiplication may be cheap compared with deciding what to do next. The interpreter has to identify each node kind, follow child references, check for missing values and return to the waiting parent. It repeats those decisions on the next row even when the formula hasn't changed.
+
+A flat instruction sequence can move some decisions into setup. A batch evaluator can share a decision across many rows. It may also need intermediate arrays and may process values a row interpreter could skip. [Vectorized execution](../../execution-models/vectorized-execution/) explains the larger execution model.
+
+The counter isolates one source of work. It gives equal weight to a literal, a column read and a multiplication. It does not measure elapsed time, CPU instructions or cache misses. For a timing comparison we would also need to remove the instrumentation and control the input distribution.
+
+## In Rust
+
+Run from `lab/`. The comparison program uses DuckDB, pgserver with psycopg, and PySpark.
+
+```bash
+cargo run -p m06-expressions --example tree
+python3 crates/m06-expressions/python/tree.py
+```
+
+The example builds each formula as a `ScalarExpr` and generates the parenthesized SQL from that same tree. It reads the input columns in ID order and checks the row evaluator against the corresponding DataFusion result.
+
+```rust
+            let mut calls = 0;
+            let value = eval_row_counted(&tree, row, &mut calls);
+            assert_eq!(value, (!amounts.is_null(i)).then(|| amounts.value(i)));
+```
+
+The comparison checks whether an amount exists before reading its integer value. An implementation returning zero for a missing product would fail here. The recursive evaluator itself lives in `crates/m06-expressions/src/lib.rs`.
+
+For a small experiment, move the missing shipping charge to an order that also lacks quantity. Predict which subtree each version skips. Then change the input in a local copy and run the Rust program again. The counter can change even when both versions agree on every amount.
 
 ## Check yourself
 
 <details>
-<summary>1. How many recursive <code>eval()</code> calls does a tree-walking interpreter execute for a 9-node expression over 500,000 rows?</summary>
-<code>9 × 500,000 = 4,500,000</code> recursive calls—paying stack-frame, branch-dispatch, and heap pointer-chasing overhead on every single node of every single row.
+<summary>Why does the addition start before the multiplication finishes?</summary>
+
+The caller requests the root value. The addition must obtain its left child before it can complete, so it calls the multiplication and waits.
+
 </details>
 
 <details>
-<summary>2. Why does a dynamic <code>Datum</code> enum (<code>Int64 | Float64 | Utf8 | Null</code>) make per-row expression interpretation even slower?</summary>
-Every intermediate node must tag-check, unwrap, and re-wrap a tagged union (<code>Datum</code>) at runtime on every row—even though the expression's types are statically known at plan time!
+<summary>Why are orders 2 and 4 different in Product first?</summary>
+
+Order 2 stops at quantity. Order 4 reads quantity and then discovers the missing price. Both skip shipping.
+
 </details>
 
 <details>
-<summary>3. How does vectorized expression evaluation eliminate 99.95% of tree-walking overhead without needing LLVM?</summary>
-Instead of calling <code>eval()</code> per row, it walks the 7-node expression tree <strong>once per 2,048-row batch</strong>; each operator node executes a tight, monomorphic SIMD loop over contiguous column arrays.
+<summary>Why does Shipping first save only one visit overall?</summary>
+
+It saves three visits on order 3 and adds one each on orders 2 and 4. The other rows take the same paths through both subtrees.
+
 </details>
 
 <details>
-<summary>4. What problem did PostgreSQL 10 solve by flattening its expression tree into a linear array of <code>ExprEvalStep</code> instructions?</summary>
-It eliminated recursive function calls and heap pointer chasing across AST nodes, improving instruction locality and allowing threaded-code dispatch even when evaluating one tuple at a time.
+<summary>Can zero replace Zero factor for every row?</summary>
+
+No. Orders 2 and 4 have missing products. Replacing those amounts with zero would introduce known values.
+
 </details>
 
 <details>
-<summary>5. Why is a simple recursive tree interpreter still useful for constant folding during query optimization?</summary>
-Constant folding runs once at compile time on tiny constant subtrees (like <code>10 + 5</code>), where simplicity and clarity matter far more than per-row throughput.
+<summary>Does a tree in EXPLAIN establish recursive evaluation per row?</summary>
+
+No. PostgreSQL can prepare a flat sequence of steps. DataFusion can pass whole batches through child expressions. The tree describes dependencies shared by both approaches.
+
 </details>
 
 ## Further reading
 
-- Andres Freund, *Faster Expression Evaluation and Targetlist Projection* (PostgreSQL 10 Architecture) — flattening recursive expression trees into linear bytecode steps.
-- `lab/crates/m06-expressions/src/lib.rs` — executable Rust expression tree evaluator, constant folder, and 8-lane NULL-safe vectorized kernels.
+- [DataFusion 56.0.0, binary expression evaluation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/expressions/binary.rs)
+- [DataFusion 56.0.0, column lookup](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/expressions/column.rs)
+- [DataFusion 56.0.0, literal evaluation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/expressions/literal.rs)
+- [PostgreSQL 16.2, expression trees and ExprState](https://github.com/postgres/postgres/blob/REL_16_2/src/backend/executor/README)
+- [DuckDB 2.0.1, function arguments and constant vectors](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/expression_executor/execute_function.cpp)
+- [Spark 4.3.0, BinaryExpression](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala)

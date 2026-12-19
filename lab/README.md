@@ -15,7 +15,7 @@ cargo test --locked --workspace --lib --tests                 # law and SQL regr
 ```
 
 `rust-toolchain.toml` pins the compiler, and rustup installs it on first use. The workspace default is
-DataFusion 55.2. Module 12 selects DataFusion 56 in its own manifest. Use `--locked` to run the recorded version.
+DataFusion 55.2. Modules 05, 06 and 12 select DataFusion 56 in their own manifests. Use `--locked` to run the recorded version.
 
 ## Layout
 
@@ -28,6 +28,7 @@ DataFusion 55.2. Module 12 selects DataFusion 56 in its own manifest. Use `--loc
 | `m03-representation` | Module 03: row and column layouts of the same table, Arrow buffers and IPC, nested types, dictionary and run-end encoding, string views, selection vectors, lightweight encodings (`src/encodings.rs`), codecs, Parquet internals, and a pyarrow reader in `python/` |
 | `m04-frontend` | Module 04: parsing, binding, coercion, the catalog, logical plans, subqueries and DataFrames compared across engines; `examples/mini_frontend.rs`, a complete SQL-to-logical-plan front end with tests; Substrait and EXPLAIN scripts in `python/` |
 | `m05-execution` | Module 05: physical plans, iterator and vectorized execution, pipelines, parallelism and materialization, measured with DataFusion 56 (newer than the rest of the lab) and small engines written from scratch; scripts for PostgreSQL, DuckDB and Spark in `python/` |
+| `m06-expressions` | Module 06: expression evaluation, Rust kernels and DataFusion 56 plans with cross-engine comparisons |
 | `m12-logical-opt` | Module 12: logical optimization, DataFusion 56 plans and cross-engine comparisons |
 
 Each article's code is an example in its module crate's `examples/` folder. Shared code lives in the crate's
@@ -111,6 +112,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Async streams as an execution model | `cargo run --release -p m05-execution --example async_streams` |
 | Early vs late materialization | `cargo run --release -p m05-execution --example late_materialization` |
 | Operator fusion and specialization | `cargo run --release -p m05-execution --example fusion`, then `python3 crates/m05-execution/python/fusion_code_size.py target/release/examples/fusion` |
+| Interpreting expression trees | `cargo run -p m06-expressions --example tree` and `python3 crates/m06-expressions/python/tree.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

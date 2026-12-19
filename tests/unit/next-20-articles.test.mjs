@@ -17,7 +17,6 @@ import {
   fusionSpecializationModel,
   runTinyVectorEngine,
 } from '../../src/components/visuals/execution/m05-execution-models.mjs';
-import { evalExprTreePerRow } from '../../src/components/visuals/expressions/expr-tree-interp-model.mjs';
 
 test('M05 models: physical planning, Volcano vs Vectorized vs Materialization, and cache sweep', () => {
   assert.equal(choosePhysicalPlan({ preSorted: true }).algorithm, 'SortMergeJoinExec');
@@ -46,10 +45,4 @@ test('M05 models: produce/consume, breakers, morsels, late mat, fusion, and Rust
   assert.equal(fusionSpecializationModel({ fused: true, nonNullSpec: true }).memPasses, 1);
   const eng = runTinyVectorEngine(50, 2);
   assert.deepEqual(eng.out, [{ id: 2, doubled: 160 }, { id: 4, doubled: 240 }]);
-});
-
-test('M06 model: expression tree interpreter counts recursive dispatches per row', () => {
-  const r = evalExprTreePerRow({ rows: 100_000, nodes: 7 });
-  assert.equal(r.recursiveCalls, 700_000);
-  assert.ok(r.dispatchRatio > 4000);
 });
