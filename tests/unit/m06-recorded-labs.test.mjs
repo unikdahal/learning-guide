@@ -70,3 +70,20 @@ test('Hidden integers cannot create division errors or determine Boolean validit
   assert.match(and.result, /\| 2 +\| false/);
   assert.match(and.result, /\| 4 +\| +\|/);
 });
+
+import { cases as branches } from '../../src/components/visuals/expressions/branches-data.mjs';
+
+test('First match partitions CASE while AND preselection depends on the batch', () => {
+  complete(branches, 8);
+  const [two, first, and, or, filter, guard, one, more] = branches;
+  assert.equal(two.full, 'hit_a: [1, 4]\nhit_b: [2, 3, 5, 6]');
+  assert.equal(first.full, 'hit_a: [1, 4]\nhit_b: [2, 5]\nhit_c: [3, 6]');
+  for (const c of [and, or, filter, more]) assert.equal(c.full, 'hit_a: [1, 2, 3, 4, 5, 6]');
+  assert.match(and.result, /\| 3 +\| false/);
+  assert.match(and.result, /\| 6 +\| +\|/);
+  assert.match(or.result, /\| 6 +\| true/);
+  assert.match(filter.result, /\| 4 +\|/);
+  assert.equal(guard.full, 'hit_a: [1, 4]');
+  assert.equal(one.full, 'hit_a: [1]');
+  assert.match(more.physical, /hit_a/);
+});

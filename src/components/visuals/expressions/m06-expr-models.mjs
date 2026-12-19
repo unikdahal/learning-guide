@@ -1,24 +1,4 @@
-// Pure simulation models for Module 06 (7 remaining expression-evaluation articles).
-
-export function conditionalCaseEval({ rows = [0, 5, 0, 10], safeBranching = true } = {}) {
-  // CASE WHEN x != 0 THEN 100 / x ELSE 0 END
-  if (!safeBranching) {
-    return {
-      ok: false,
-      error: 'DIVIDE BY ZERO on row 0! Eagerly evaluating both branches before selecting crashed on x=0.',
-      results: [],
-    };
-  }
-  const results = rows.map((x) => (x !== 0 ? Math.trunc(100 / x) : 0));
-  const evaluatedDivs = rows.filter((x) => x !== 0).length;
-  return {
-    ok: true,
-    results,
-    evaluatedDivs,
-    skippedDivs: rows.length - evaluatedDivs,
-    note: `Masked/selection-vector evaluation ran 100/x only on ${evaluatedDivs} active rows and skipped ${rows.length - evaluatedDivs} zero rows safely.`,
-  };
-}
+// Pure simulation models for Module 06 (6 remaining expression-evaluation articles).
 
 export function cseSavings({ rows = 100_000, repeatedOps = 4 } = {}) {
   // e.g. (price*qty) used 4 times in SELECT/WHERE

@@ -8,80 +8,259 @@ pagefind: true
 sidebar:
   order: 4
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ConditionalCaseLab from '@components/visuals/expressions/ConditionalCaseLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import BranchCallsLab from '@components/visuals/expressions/BranchCallsLab.astro';
 
-<ArticleMeta module="06" slug="conditional-expressions-case-and-or" minutes={13} lab="m06-expressions/src/lib.rs" />
+<ArticleMeta module="06" slug="conditional-expressions-case-and-or" minutes={10} lab="m06-expressions/examples/branches.rs" />
 
-Consider one of the most common defensive SQL expressions ever written:
-```sql
-SELECT CASE WHEN denom != 0 THEN total / denom ELSE 0 END FROM metrics;
-```
-In a tuple-at-a-time interpreter, `CASE` evaluates `denom != 0` first and only executes `total / denom` when the condition is `TRUE`. In a **vectorized engine**, however, a naive `zip(cond, then_vec, else_vec)` kernel that eagerly evaluates `total / denom` across *all 2,048 rows* before picking lanes **crashes the entire query with a divide-by-zero error on the very first row where `denom = 0`**!
+One job out of six passes the first test in an AND. DataFusion evaluates the second test on one job. Change the cutoff so two jobs pass and the second test suddenly runs on all six.
+
+The answers are correct in both executions. The difference matters if the second test parses a document, calls expensive code or divides by a value that could be zero.
 
 ## The question
 
-How do vectorized engines evaluate `CASE`, `AND`, and `OR` without triggering runtime errors in unselected rows or wasting CPU on expensive branches?
+Which rows need the next condition or result branch to determine their answer? Which rows actually reach it in a batch engine?
 
-## Active-row filtering (selection-vector / masked evaluation)
+**Short-circuit evaluation** means skipping work once the result is determined. SQL's truth rules tell us when an answer is settled. The evaluation strategy determines whether an engine takes advantage of that fact. We'll measure the difference by recording the IDs that reach a function.
 
-Vectorized engines (DuckDB, Velox, DataFusion) track a **remaining active row mask** as they step through `WHEN` clauses:
+## Assign each row to its first true branch
 
-1. Start with `active = all rows [0..N)`.
-2. Evaluate `WHEN cond_1` **only on `active`** → split into `matched_1` (where `cond_1` is `TRUE`) and `remaining` (where `cond_1` is `FALSE` or `NULL`).
-3. If `matched_1` is non-empty, slice/gather inputs to `matched_1`, evaluate `then_1` **only on those rows**, and scatter results into the output buffer.
-4. Set `active = remaining` and repeat for `WHEN cond_2`, ..., finally evaluating `ELSE` only on whatever rows remain in `active`!
+The program uses six jobs. The column `units` contains positive numbers, zeros and missing values. The ID is always known.
 
-This guarantees two critical properties:
-- **Exact error safety**: `total / denom` **never sees** a row where `denom = 0`.
-- **Work avoidance**: if 99% of rows match `WHEN 1`, an expensive regex or JSON parse in `WHEN 2` runs on only 1% of rows (or 0% if `active` is empty!).
+| Job ID | Units | Units above zero | ID even |
+| --- | ---: | --- | --- |
+| 1 | 1 | True | False |
+| 2 | 0 | False | True |
+| 3 | NULL | Unknown | False |
+| 4 | 2 | True | True |
+| 5 | 0 | False | False |
+| 6 | NULL | Unknown | True |
 
-## Interactive lab: Vectorized `CASE` safety simulator
+Start with a searched CASE, the form that tests a sequence of conditions. The three functions in this query each return the ID unchanged. They also record their input IDs. We'll call them **probes**.
 
-Toggle between safe masked/active-row evaluation and naive eager full-vector evaluation on `x = [0, 5, 0, 10]` to observe why unselected lanes must be shielded from division.
+```sql
+SELECT id, CASE WHEN units > 0 THEN hit_a(id)
+WHEN units IS NOT NULL THEN -hit_b(id)
+ELSE 10 * hit_c(id) END AS answer FROM jobs ORDER BY id
+```
 
-<ConditionalCaseLab />
+The first condition claims jobs 1 and 4. They also satisfy the second condition. They must receive the first answer because CASE selects the earliest true condition. An unknown condition makes no claim on a row. The next condition gets to consider it.
 
-## Short-circuiting `AND` and `OR` with 3-valued logic
+After the first branch, only jobs 2, 3, 5 and 6 remain. The second condition claims jobs 2 and 5. Jobs 3 and 6 have no known unit count, so they reach ELSE.
 
-The same principle applies to `WHERE x > 0 AND (100 / x) > 5`:
-- Evaluate `x > 0` first; narrow the active selection vector to only rows where `x > 0` is `TRUE` (remember: in a `WHERE` filter, `FALSE` and `UNKNOWN` are both dropped!).
-- Evaluate `(100 / x) > 5` **only on the surviving rows**.
-- Outside `WHERE` (for example in `SELECT a AND b`), remember SQL 3-valued logic: `FALSE AND NULL` is **`FALSE`** (not `NULL`), and `TRUE OR NULL` is **`TRUE`**—so `a = FALSE` still short-circuits `b` cleanly!
+A batch implementation can keep a list of original positions that still need an answer. Evaluate each condition on the remaining rows. Gather the matches into a smaller batch, evaluate the result expression and write each answer back to its original position. That last step is called a **scatter**.
 
-<Aside type="caution" title="SQL standard nuance on evaluation order">
-The SQL standard guarantees `CASE WHEN` branches are evaluated in order and unselected branches do not raise errors, whereas plain `AND` / `OR` operands may be reordered by a cost-based optimizer (putting cheap selective predicates first). Never rely on `AND` order alone to guard division by zero—use `CASE` or `NULLIF(denom, 0)`.
-</Aside>
+Why preserve positions? The first result batch contains the answers for jobs 1 and 4. Simply appending the second result batch would put job 4 before job 2. Even without ORDER BY, attaching job 4's result to job 2's ID would be wrong.
+
+The first-match rule gives a useful check on this algorithm. Each selection removes its rows from consideration. No two result branches ever own the same position. An ELSE fills all remaining positions. Without an ELSE, those positions must receive NULL.
+
+## Decide whether another truth value is needed
+
+Now put the probe on the right of a Boolean expression.
+
+```sql
+SELECT id, units > 0 AND hit_a(id) % 2 = 0 AS answer
+FROM jobs ORDER BY id
+```
+
+The remainder test asks whether the ID is even. Suppose the left comparison is false. Regardless of the ID, the conjunction is false. Jobs 2 and 5 could skip the right side.
+
+A missing unit count needs more care. Job 3 has an odd ID. Unknown AND false is false. Job 6 has an even ID. Unknown AND true is unknown. Treating both missing inputs as false would corrupt the answer for job 6.
+
+The argument for OR is symmetric. A true left side settles the question. A false left side needs the right value. For an unknown left side a true right operand can still establish true. Job 6 shows that case.
+
+| Left value | Need right for projected AND? | Need right for projected OR? |
+| --- | --- | --- |
+| True | Yes | No |
+| False | No | Yes |
+| Unknown | Yes | Yes |
+
+Change the consumer and the proof changes. Consider the conjunction in a filter.
+
+```sql
+SELECT id FROM jobs WHERE units > 0 AND hit_a(id) % 2 = 0 ORDER BY id
+```
+
+WHERE admits only true. If the left side is unknown, the conjunction can be false or unknown. Neither passes. To decide survival, a filter need only ask the right question for the two jobs with positive units. Of those, only job 4 has an even ID.
+
+This is a statement about the information needed to decide the result. It does not prescribe a left-to-right execution order. [Null handling in kernels](../null-handling-in-kernels/) shows why the distinction becomes important when an operation can fail.
+
+## Decide whether skipping is worth the work
+
+A scalar interpreter can make a branch decision for the row in front of it. A vectorized evaluator may have to build a selection, gather columns, evaluate a shorter batch and scatter the answers. Some rows might already be settled and still cost less to evaluate than to remove.
+
+For a conjunction, a useful decision point comes after evaluating the first condition. Count how many positions are still undecided. A small number can justify gathering the remaining rows, especially for an expensive right operand.
+
+The potential saving also depends on the expression. A comparison between two integer columns can be cheap. A user-defined function might cross a language boundary. The proportion of rows alone cannot tell us what either alternative will cost.
+
+The two cutoff queries in the lab vary just one literal. Both compare job IDs, so there are no unknowns in the left result. We can predict exactly which jobs would need the probe if the evaluator skipped every settled position.
+
+## Worked example: read the IDs at the function boundary
+
+<BranchCallsLab />
+
+Choose **First match**. DataFusion 56.0.0 passed three separate selections to the result functions.
+
+```text
+hit_a: [1, 4]
+hit_b: [2, 5]
+hit_c: [3, 6]
+```
+
+Compare the call order with the output table.
+
+```text
++----+--------+
+| id | answer |
++----+--------+
+| 1  | 1      |
+| 2  | -2     |
+| 3  | 30     |
+| 4  | 4      |
+| 5  | -5     |
+| 6  | 60     |
++----+--------+
+```
+
+The signs and multiplication make an incorrect branch visible even though every probe returns its input. Jobs 1 and 4 get positive IDs. The zeros get negative IDs. Jobs with unknown units get ten times their ID.
+
+Now switch between **AND**, **OR** and **Filter**. All three pass the complete six-row batch to the probe in this DataFusion run. Only the filter discards rows. The number of rows in the final answer tells us very little about how many reached the right operand.
+
+Compare **One left** with **Two left**.
+
+```sql
+SELECT id, id <= 1 AND hit_a(id) % 2 = 0 AS answer FROM jobs ORDER BY id
+```
+
+With the cutoff at 1, the call log contains only ID 1. With the cutoff at 2, it contains IDs 1 through 6. The right operand is identical. The difference arises from how many positions the left operand settled.
+
+### Try a fallible right operand
+
+The program also runs a query without probes. A reader might expect the first condition to protect the division.
+
+```sql
+SELECT id FROM jobs WHERE units > 0 AND id / units > 0 ORDER BY id
+```
+
+DataFusion 56.0.0 returned this diagnostic.
+
+```text
+Arrow error: Divide by zero error
+```
+
+Compare **Guard division**. The division belongs inside the result branch of a CASE.
+
+```sql
+SELECT id, CASE WHEN units > 0 THEN hit_a(id) / units ELSE 0 END AS answer
+FROM jobs ORDER BY id
+```
+
+Only IDs 1 and 4 reached that branch. Jobs with zero or missing units received the explicit fallback. This second query is a projection that exposes the guarded values. It answers a different question from the filter above.
+
+The practical lesson concerns how we express a dependency. When computing a quotient should depend on a condition, make that dependency explicit. Even a CASE deserves scrutiny for expressions that might be evaluated at planning time. PostgreSQL's expression evaluation documentation gives examples of that limitation.
+
+## In real engines
+
+The following observations come from functions that return their input ID and record calls. The table lists IDs, so a batch call and several scalar calls can be compared. The same six rows were used in each run.
+
+| Query | DataFusion 56.0.0 | DuckDB 2.0.1 | PostgreSQL 16.2 |
+| --- | --- | --- | --- |
+| Projected AND | All six | All six | 1, 3, 4, 6 |
+| Projected OR | All six | All six | 2, 3, 5, 6 |
+| Filter | All six | 1, 4 | 1, 4 |
+| One left | 1 | All six | 1 |
+| Two left | All six | All six | 1, 2 |
+
+### DataFusion's selection threshold
+
+In `binary.rs`, `evaluate_conjunction` accumulates a Boolean result and can restrict the input before the next condition. The helper `rows_to_filter_before` considers positions whose current result isn't false. It also checks the cost and fallibility classification of the next expression.
+
+The source sets `PRE_SELECTION_THRESHOLD` to 0.2. The helper can select a smaller batch when at most that fraction of the original rows remain undecided and the other checks pass. One out of six falls below the threshold. Two out of six exceeds it.
+
+The nullable AND in this run has four undecided positions by the projected truth rules. The OR path has a separate check. Its array shortcut declines a left Boolean array containing NULLs. Neither path gives a general promise about skipping individual rows.
+
+For CASE, the general `case_when_no_expr` path in `case.rs` tracks remaining rows and their original indices. The implementation also has specialized paths for simpler cases. The traces describe the particular expressions we ran.
+
+### DuckDB, PostgreSQL and Spark
+
+DuckDB's `execute_case.cpp` evaluates matched branches with selection vectors. Our DuckDB probes are Python functions receiving Arrow arrays, registered with side effects enabled. In Filter they received only IDs 1 and 4. In the projected conjunction the function saw all rows.
+
+The PostgreSQL probes are volatile PL/pgSQL functions that emit notices. The Python driver collects those notices during execution. The projected AND needed both jobs with missing units. The filter skipped both. PostgreSQL documents that the order of subexpression evaluation is generally unspecified. These recordings describe the chosen plans.
+
+For Spark 4.3.0 the script removes the identity calls and compares the SQL answers without introducing Python functions into the plan. Spark's `CaseWhen.eval` tests branches in sequence and returns on the first true condition. The Spark run provides an answer check only. We did not measure its branch call counts.
+
+## Costs and trade-offs
+
+Instrumentation can affect the decision being observed. A volatile function that records IDs may receive different treatment from a cheap built-in comparison. The probes also allocate memory and collect logs. Their runtimes would make a poor measure of the cost of ordinary arithmetic.
+
+The cutoff experiment controls for some of that uncertainty by keeping the same function and batch. It demonstrates a change in the amount of work presented to the function. It doesn't establish a universally optimal threshold.
+
+When investigating a real workload, separate the cost of computing the predicate from the cost of moving selected rows. A large reduction in calls can coexist with expensive copying. A smaller batch can also have a different mix of true, false and missing conditions.
+
+## In Rust
+
+The program registers three named functions with the same implementation. Each records the known IDs in its argument and returns the original argument unchanged.
+
+```rust
+                let values = args[0].clone().into_array(1)?;
+                let array = values.as_any().downcast_ref::<Int64Array>().unwrap();
+                let ids = array.iter().flatten().collect::<Vec<_>>();
+                log.lock().unwrap().push(format!("{label}: {ids:?}"));
+                Ok(args[0].clone())
+```
+
+The IDs are non-NULL in the fixture. Using the nullable units column as the probe argument would lose the identities of the rows we're most interested in. The lock protects the shared log. The session targets one partition to keep the trace small.
+
+Run from `lab/`. The Python program requires PyArrow for the DuckDB probes, plus DuckDB, pgserver, psycopg and PySpark.
+
+```bash
+cargo run -p m06-expressions --example branches
+python3 crates/m06-expressions/python/branches.py
+```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does naive vectorized <code>zip(cond, then_arr, else_arr)</code> break <code>CASE WHEN x != 0 THEN 100 / x ELSE 0 END</code>?</summary>
-Because eagerly evaluating <code>then_arr</code> over the entire batch executes <code>100 / 0</code> on rows where <code>x = 0</code>, throwing a divide-by-zero runtime error even though those rows should take the <code>ELSE 0</code> branch.
+<summary>Why does job 4 skip the second matching CASE arm?</summary>
+
+Its first condition is true. It already has an answer when the next condition considers the remaining jobs.
+
 </details>
 
 <details>
-<summary>2. How does Velox's <code>SelectivityVector</code> (or DataFusion's filtered slice + scatter) avoid evaluating unselected <code>CASE</code> branches?</summary>
-It tracks the subset of active rows matching each <code>WHEN</code> predicate, evaluates the corresponding <code>THEN</code> expression only on those active rows, and scatters the computed values into the final output array.
+<summary>Why does projected AND need a right operand for job 3?</summary>
+
+The left comparison is unknown. The odd ID makes the right comparison false, settling the conjunction as false.
+
 </details>
 
 <details>
-<summary>3. In <code>SELECT FALSE AND (1 / 0 = 1)</code>, why can short-circuiting legally return <code>FALSE</code> without dividing by zero?</summary>
-Under SQL 3-valued logic, <code>FALSE AND X</code> is always <code>FALSE</code> regardless of whether <code>X</code> is <code>TRUE</code>, <code>FALSE</code>, or <code>NULL</code>, so evaluating <code>X</code> is unnecessary when the left operand is known <code>FALSE</code>.
+<summary>Why can a WHERE filter skip that same job?</summary>
+
+No right value can turn an unknown left operand into a true conjunction. The row cannot pass.
+
 </details>
 
 <details>
-<summary>4. When is eager branchless evaluation of <code>CASE</code> actually faster than slicing + scattering?</summary>
-When both branches are cheap, side-effect-free, and guaranteed never to error (such as <code>CASE WHEN flag THEN a + 1 ELSE a - 1 END</code> on non-overflowing floats), where SIMD <code>blend</code>/<code>select</code> avoids gather/scatter overhead.
+<summary>Why did increasing the cutoff by one add five IDs to the DataFusion probe?</summary>
+
+The undecided fraction crossed the implementation's selection threshold. The second execution evaluated the right expression on the full batch.
+
 </details>
 
 <details>
-<summary>5. Why is <code>total / NULLIF(denom, 0)</code> safer than <code>WHERE denom != 0 AND total / denom &gt; 5</code>?</summary>
-Because optimizers are allowed to reorder <code>AND</code> predicates based on cost/selectivity, potentially running <code>total / denom &gt; 5</code> first, whereas <code>NULLIF(denom, 0)</code> converts <code>0</code> to <code>NULL</code> directly inside the division expression.
+<summary>Does the call trace prove that an ordinary comparison follows the same path?</summary>
+
+No. The implementation considers the expression itself. The logging function changes that input to the decision.
+
 </details>
 
 ## Further reading
 
-- Meta Velox Documentation, *Expression Evaluation & Conjuncts / Switch (`SelectivityVector`)* — production masked short-circuiting.
-- Apache DataFusion `datafusion-physical-expr/src/expressions/case.rs` — Rust implementation of active-mask `CASE` evaluation.
+- [DataFusion 56.0.0, CASE evaluation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/expressions/case.rs)
+- [DataFusion 56.0.0, conjunction and OR selection](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/expressions/binary.rs)
+- [DataFusion 56.0.0, creating scalar functions](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr/src/expr_fn.rs)
+- [DuckDB 2.0.1, CASE execution](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/expression_executor/execute_case.cpp)
+- [PostgreSQL 16, expression evaluation rules](https://www.postgresql.org/docs/16/sql-expressions.html#SYNTAX-EXPRESS-EVAL)
+- [Spark 4.3.0, conditional expressions](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/conditionalExpressions.scala)

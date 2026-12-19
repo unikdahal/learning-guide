@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  conditionalCaseEval,
   cseSavings,
   castKernelSim,
   stringAccelPath,
@@ -27,9 +26,7 @@ import {
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
 
-test('M06 models: safe CASE, CSE, casts, strings, timestamps, JIT, UDF', () => {
-  assert.equal(conditionalCaseEval({ safeBranching: false }).ok, false);
-  assert.deepEqual(conditionalCaseEval({ safeBranching: true }).results, [0, 20, 0, 10]);
+test('M06 models: CSE, casts, strings, timestamps, JIT, UDF', () => {
   assert.equal(cseSavings({ rows: 100_000, repeatedOps: 4 }).reductionPct, 75);
   assert.equal(castKernelSim({ input: 'abc', target: 'INT32', mode: 'strict' }).ok, false);
   assert.equal(castKernelSim({ input: 'abc', target: 'INT32', mode: 'safe' }).out, 'NULL (TRY_CAST)');
