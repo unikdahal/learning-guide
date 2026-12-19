@@ -10,58 +10,219 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import CteMaterializeLab from '@components/visuals/optimizer/CteMaterializeLab.astro';
+import CteReuseLab from '@components/visuals/optimizer/CteReuseLab.astro';
 
-<ArticleMeta module="12" slug="ctes-inline-or-materialize" minutes={11} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="ctes-inline-or-materialize" minutes={10} lab="m12-logical-opt/examples/reuse.rs" />
 
-Common Table Expressions (`WITH cte AS (...) SELECT ...`) make complex analytical SQL readable, but they pose a classic optimizer dilemma: should the engine **inline** the CTE (copy-paste its subplan into every reference like a macro) or **materialize** it (compute it once into a temporary buffer/spool and read it multiple times)?
+Two reports read the same sales. One asks for fees of 7, the other for fees above 10. Give their input a name with WITH and it looks as though you've arranged to read the table once.
 
-Neither choice is universally better. PostgreSQL famously defaulted to *always materializing* CTEs for over a decade—making `WITH` an accidental "optimization fence" that blocked predicate pushdown and ruined query plans—until PostgreSQL 12 switched to **inlining single-use non-recursive CTEs by default** while adding explicit `MATERIALIZED` / `NOT MATERIALIZED` hints.
+In DataFusion 56.0.0 the analyzed plan already has two sales scans. PostgreSQL 16.2 shows one sales scan followed by two reads of its result. DuckDB 2.0.1 finds a way to share the work and still exclude sales that neither report wants.
 
-## The fundamental trade-off
+## The question
 
-1. **When Inlining Wins**:
-   - **Single-reference CTEs (`refCount = 1`)**: Almost always inline! Materializing adds write+read overhead with zero reuse, *and* blocks `PushDownFilter`, `OptimizeProjections`, and join reordering from crossing the CTE boundary.
-   - **Multi-reference CTEs with selective per-consumer filters**: Suppose `cte` scans 100M rows, Consumer 1 filters `WHERE region = 'APAC'` (2% of rows), and Consumer 2 filters `WHERE region = 'EMEA'` (3% of rows). Inlining pushes both filters into Parquet zone maps, scanning 5% total instead of materializing 100% of the table!
-2. **When Materializing Wins**:
-   - **Expensive multi-reference CTEs**: If a CTE runs a 5-way join + window function + heavy aggregation and is referenced 4 times with no selective pushdown filters, inlining executes that expensive pipeline 4 separate times! Materializing computes it once and serves all 4 consumers from RAM or a local spill spool.
-   - **Non-deterministic / volatile CTEs**: If a CTE calls `RANDOM()` or `NOW()`, inlining would produce *different* random values in each reference—violating SQL's single-evaluation semantics! Volatile CTEs **must** be materialized.
+When two parts of a query read a common table expression, which work can they share? Which restrictions can move into the definition without changing either answer?
 
-<CteMaterializeLab />
+A **common table expression**, or CTE, names a query within a statement. This discussion covers ordinary, nonrecursive SELECT definitions. A recursive definition that reads its own previous results needs a different argument.
 
-## DAG plans vs. tree plans
+## Follow the name to its readers
 
-Most logical optimizers represent plans as **trees**, which makes inlining trivial (just clone the subtree) and materialization awkward (requiring a `Spool` / `Exchange` / `CTEScan` node referencing a shared `CTEDef` ID). Engines that support **DAG (Directed Acyclic Graph) physical plans** (Spark's `ReusedExchangeExec`, DuckDB's `CTE` materialization buffer, Snowflake's shared scan/spool) can decide cost-based CTE materialization *after* seeing whether per-consumer predicates actually shrink the scan.
+Here is the two-report query. We combine the reports with UNION ALL so we can inspect every output row in one result.
 
-## Check your understanding
+```sql
+WITH s AS (SELECT id, fee FROM sales)
+SELECT id FROM s WHERE fee = 7
+UNION ALL
+SELECT id FROM s WHERE fee > 10
+ORDER BY id
+```
+
+The exercise uses five sales. IDs 1 and 2 have fee 7. ID 3 has a NULL fee. ID 4 has fee 2 and ID 5 has fee 12. The first reader needs IDs 1 and 2. The second needs ID 5. Neither comparison is true for ID 3.
+
+**Inlining** means replacing each reference to the name with a copy of the query it denotes. Imagine expanding the first reference into a derived table selecting ID and fee from sales. Repeat that substitution independently for the second reference.
+
+Why is that legal here? Each copy reads the same fixed rows. Each produces the same two columns and preserves the number of copies of every row. Substitution therefore supplies each reader with exactly the input it had before. The final sort specifies the order we care about.
+
+Now apply [filter pushdown](../pushing-predicates-through-joins/). Each copy projects two plain columns. Testing a fee after that projection gives the same answer as testing the corresponding sales column before it. Each copy can do this independently. The two branches begin with identical definitions and end with different plans.
+
+Keep the assumptions in view. Suppose the definition assigns a fresh random value to each sale and both readers are supposed to see the same assignment. Evaluating two copies independently could give one sale two different values. A proof about substituting a fixed relation says nothing about that case. Even a deterministic expression that can raise an error deserves separate scrutiny if the rewrite changes which rows reach it.
+
+## Give both readers the same rows
+
+**Materialization** makes the output of a plan available for subsequent reads. Call the plan that supplies those rows the producer. Each use of the result is a consumer. Sharing here lasts within the statement. No part of the query requests a permanent table.
+
+Imagine drawing a line under the CTE definition. Above the line, two readers can make different choices. Below it, a decision affects both. If we push the first reader's equality into the shared producer, ID 5 disappears. The second report becomes empty. Pushing the second test alone loses IDs 1 and 2.
+
+Combining the restrictions with AND makes matters worse. No fee can equal 7 and exceed 10. The producer needs to keep a row if **any** reader could use it. Try OR.
+
+For a row to survive the first reader, its equality must be true. That makes the combined OR true regardless of the other comparison. The same argument works for the second reader. The producer can safely discard rows where the OR is false or unknown. Neither reader could have accepted them.
+
+This argument uses only the truth required by WHERE. It still works if one reader explicitly requests NULL fees. That reader contributes its own `IS NULL` arm. A blanket rejection of NULL fees would then lose a required row.
+
+The combined test belongs on the output of the shared definition. Moving it further into that definition needs another proof. A definition that selects a limited prefix could change membership if we filtered before choosing the prefix.
+
+## Keep track of copies
+
+Why keep the readers' own conditions once the producer has the OR? Try handing all three surviving IDs to each report. The first reader would receive ID 5 and the second would receive IDs 1 and 2. Each reader must still decide which rows belong to it.
+
+An overlapping request makes a subtler error visible.
+
+```sql
+WITH s AS MATERIALIZED (SELECT id, fee FROM sales)
+SELECT id FROM s WHERE fee = 7
+UNION ALL
+SELECT id FROM s WHERE fee >= 7
+ORDER BY id
+```
+
+The producer need only supply IDs 1, 2 and 5. The first reader emits two rows and the second emits three. IDs 1 and 2 each belong in the answer twice. Sharing a computation does nothing to cancel those copies. Replacing both consumers with a single scan using OR would change the answer.
+
+Now drop the second condition entirely. An unrestricted consumer is equivalent to an arm that always succeeds. The combined restriction admits the entire relation. This is a useful test when inspecting a complicated plan. Find **all** readers of the shared name before deciding a missing filter is a missed opportunity.
+
+## Worked example: count definitions and reads
+
+<CteReuseLab />
+
+Select **Twice** and inspect the analyzed plan. Follow each alias down to the underlying sales table. Switch to **PushDownFilter only**. A condition that mentioned `s.fee` now mentions `sales.fee` inside each branch.
+
+Switch to **Shared**. The SQL adds MATERIALIZED. This time the isolated rule leaves the plan unchanged. Here is the full optimized DataFusion 56.0.0 plan.
+
+```text
+MaterializedCte: name=s
+  SubqueryAlias: s
+    TableScan: sales projection=[id, fee]
+  Sort: id ASC NULLS LAST
+    Union
+      Projection: s.id
+        Filter: s.fee = Int32(7)
+          MaterializedCteScan: name=s
+      Projection: s.id
+        Filter: s.fee > Int32(10)
+          MaterializedCteScan: name=s
+```
+
+Read the first child of `MaterializedCte` as the definition. The second child contains everything that uses it. Count the two scans of the name and the single scan of sales separately. Neither fee condition appears in the definition.
+
+**Inline** explicitly requests NOT MATERIALIZED. Its optimized plan matches Twice. Compare the three ordered results before moving to **Overlap** and **Unfiltered**. The latter returns seven rows. ID 3 finally appears because the unrestricted branch never asks about its fee.
+
+## In real engines
+
+The comparison uses the same five rows. The first two queries contain no materialization directive. The Spark run covers those two queries only.
+
+| Engine | Once | Twice |
+| --- | --- | --- |
+| DataFusion 56.0.0 | One sales branch | Two sales branches with separate filters |
+| Spark 4.3.0 | One LogicalRDD | Two LogicalRDD leaves with separate filters |
+| PostgreSQL 16.2 | Filter on sales | One sales scan and two CTE scans |
+| DuckDB 2.0.1 | No CTE in optimized plan | Shared CTE with a combined fee test |
+
+DataFusion's SQL planner makes the choice in `cte.rs`. For an independent definition with explicit MATERIALIZED it registers a scan of the shared result. Otherwise the ordinary definition in this example goes into the planning context directly. This explains why running an optimizer rule in isolation can't show the original name turning into two copies. That happened earlier.
+
+There's an important qualification in the source. If the body depends on a column of an outer query, this planner inlines it even with MATERIALIZED. A single shared value for all outer rows would require an argument about that dependency. See [unnesting subqueries](../unnesting-subqueries-in-the-optimizer/).
+
+DataFusion's `PushDownFilter` stops at a shared scan. Spark's `InlineCTE` considers reference count and determinism. Our deterministic definition qualifies despite its two references. Look at the separate attribute IDs in Spark's optimized plan (abridged).
+
+```text
+   :- Project [id#0]
+   :  +- Filter (isnotnull(fee#1) AND (fee#1 = 7))
+   :     +- LogicalRDD [id#0, fee#1], false
+   +- Project [id#6]
+      +- Filter (isnotnull(fee#7) AND (fee#7 > 10))
+         +- LogicalRDD [id#6, fee#7], false
+```
+
+PostgreSQL documents a different default for a side-effect-free, nonrecursive definition referenced more than once. Its execution counters for Twice show how much each consumer discarded (abridged).
+
+```text
+  CTE s
+    ->  Seq Scan on sales (actual rows=5 loops=1)
+  ->  Append (actual rows=3 loops=1)
+        ->  CTE Scan on s (actual rows=2 loops=1)
+              Filter: (fee = 7)
+              Rows Removed by Filter: 3
+        ->  CTE Scan on s s_1 (actual rows=1 loops=1)
+              Filter: (fee > 10)
+              Rows Removed by Filter: 4
+```
+
+Here both readers examine the whole intermediate result. In Inline the two filters instead appear on separate sequential scans of sales. A filter reaching a scan doesn't guarantee the scan can skip reading the rejected rows.
+
+DuckDB's `CTEFilterPusher` collects conditions from references and constructs a disjunction, the OR we derived. Both Twice and Shared contain `(fee = 7) OR (fee > 10)` on the producer side. The individual filters remain. The shared producer in Unfiltered has no such restriction. A shared result can still benefit from information collected across consumers.
+
+## Costs and trade-offs
+
+Count the expensive operation in the definition. Here it's just reading two columns. In a different report it might be parsing a document or grouping many events by account. Sharing can save repeated computation when consumers need much the same work.
+
+Then consider what crosses the sharing boundary. It includes every column needed by any consumer. Both reports output only ID, yet a shared result filtered by its readers must also carry fee. An inline copy can sometimes discard wide columns that only another branch wants. [Projection pruning](../projection-pruning/) gives a way to trace that requirement.
+
+Finally, distinguish rows produced from bytes read. An index on fee might make separate selective probes attractive. A full scan over a tiny table gives a different comparison. The recorded counts describe these executions. They provide no elapsed-time comparison and no general threshold for switching strategies.
+
+## In Rust
+
+The program first tries a minimal request in a default DataFusion 56.0.0 session. This is its diagnostic.
+
+```text
+Generic: WITH s AS MATERIALIZED (SELECT 1) SELECT * FROM s
+SQL error: ParserError("Expected: (, found: MATERIALIZED at Line: 1, Column: 11")
+```
+
+The sqlparser 0.63.0 code for this syntax checks the PostgreSQL dialect. All six lab queries use a second session.
+
+```rust
+    let settings = SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(settings);
+```
+
+This changes how DataFusion reads the SQL. Its own planner still decides what the name means. The program records the analyzed plan, one pass of PushDownFilter and the full optimized plan. It checks the ordered results after submitting the original and rewritten queries for normal execution.
+
+Run from `lab/`. The companion reads the captured SQL and uses DuckDB, pgserver with psycopg, and PySpark.
+
+```bash
+cargo run -p m12-logical-opt --example reuse
+python3 crates/m12-logical-opt/python/reuse.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why did PostgreSQL's pre-v12 "always materialize CTEs" rule frequently hurt performance?</summary>
-Because materialization acted as an optimization fence: outer `WHERE` filters, `LIMIT`s, and column pruning could not be pushed inside the CTE, forcing the engine to compute and buffer millions of unneeded rows.
+<summary>Why can't the shared producer keep only fees of 7?</summary>
+
+The second consumer needs ID 5. A fee of 12 fails the first test and passes the second.
+
 </details>
 
 <details>
-<summary>2. When can inlining a CTE referenced 3 times STILL be faster than materializing it once?</summary>
-When each of the 3 consumers applies a highly selective filter (or prunes different columns) that pushes down into Parquet row-group pruning or index lookups, making 3 tiny scans far cheaper than materializing the entire unfiltered CTE.
+<summary>If the producer applies OR, why do both filters remain?</summary>
+
+The OR says someone can use the row. Each consumer still needs to decide whether it can use that row.
+
 </details>
 
 <details>
-<summary>3. Why MUST a CTE containing `RANDOM()` or side-effecting writes be materialized when referenced multiple times?</summary>
-Inlining would re-execute `RANDOM()` separately for each consumer, causing self-joins or multi-branch queries to observe inconsistent values that violate SQL's semantics.
+<summary>Why does Overlap return five rows from three qualifying sales?</summary>
+
+IDs 1 and 2 qualify twice. ID 5 qualifies once. UNION ALL preserves every occurrence.
+
 </details>
 
 <details>
-<summary>4. What is the main cost of materializing a large CTE?</summary>
-It breaks pipelining (acting as a full pipeline breaker), allocates memory (or spills to disk) for the entire intermediate result, and prevents downstream operators from pushing filters or projections across it.
+<summary>Where did DataFusion decide to inline Twice?</summary>
+
+The SQL planner registered the ordinary definition. Both copies are present in the analyzed plan before the isolated optimizer pass.
+
 </details>
 
 <details>
-<summary>5. How do modern engines like PostgreSQL 12+ and DuckDB let engineers override the optimizer's CTE heuristic?</summary>
-Via explicit SQL syntax (`WITH cte AS MATERIALIZED (...)` or `WITH cte AS NOT MATERIALIZED (...)`) when the engineer knows a CTE is expensive to recompute or benefits from pushdown.
+<summary>Does an unfiltered reader prevent every kind of pruning?</summary>
+
+It needs every row. A column unused by all consumers may still be removable if the definition itself does not need it.
+
 </details>
 
 ## Further reading
 
-- PostgreSQL 12 Release Notes & Planner Docs, *CTE Inlining (`MATERIALIZED` / `NOT MATERIALIZED`)*.
-- DuckDB Engineering Blog, *Materializing vs. Inlining CTEs in DuckDB*.
-- Ahmed El-Helw et al., *Optimization of Common Table Expressions in MPP Database Systems* (VLDB, 2015).
+- [DataFusion 56.0.0, CTE planning](https://github.com/apache/datafusion/blob/56.0.0/datafusion/sql/src/cte.rs)
+- [DataFusion 56.0.0, PushDownFilter](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/push_down_filter.rs)
+- [sqlparser 0.63.0, parsing CTEs](https://docs.rs/sqlparser/0.63.0/src/sqlparser/parser/mod.rs.html#15045-15052)
+- [PostgreSQL 16, WITH query materialization](https://www.postgresql.org/docs/16/queries-with.html#QUERIES-WITH-CTE-MATERIALIZATION)
+- [DuckDB 2.0.1, CTEFilterPusher](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/cte_filter_pusher.cpp)
+- [Spark 4.3.0, InlineCTE](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/InlineCTE.scala)

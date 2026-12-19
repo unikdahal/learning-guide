@@ -228,3 +228,21 @@ test('Unnesting preserves the truth values visible to the consumer', () => {
   assert.match(shown.result, /\| 4 +\| +\|/);
   assert.match(empty.result, /\| 14 +\| false/);
 });
+
+import { cases as reuse } from '../../src/components/visuals/optimizer/reuse-data.mjs';
+
+test('A shared CTE keeps consumer filters separate and preserves overlap', () => {
+  checkRecords(reuse, 6);
+  const [once, twice, shared, inline, overlap, all] = reuse;
+  assert.match(once.after, /Filter: CAST\(sales.fee/);
+  assert.equal(twice.before.match(/TableScan: sales/g).length, 2);
+  assert.equal(twice.after.match(/Filter: CAST\(sales.fee/g).length, 2);
+  assert.equal(twice.full, inline.full);
+  assert.equal(twice.result, shared.result);
+  assert.equal(shared.after, shared.before);
+  assert.equal(shared.full.match(/TableScan: sales/g).length, 1);
+  assert.equal(shared.full.match(/Filter: s.fee.*\n +MaterializedCteScan/g).length, 2);
+  assert.match(overlap.result, /\| 1  \|\n\| 1  \|\n\| 2  \|\n\| 2  \|/);
+  assert.match(all.result, /^7 row/);
+  assert.match(all.result, /\| 3  \|/);
+});

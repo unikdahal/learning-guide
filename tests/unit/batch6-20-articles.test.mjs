@@ -15,7 +15,6 @@ import {
 } from '../../src/components/visuals/memory/m11-memory-models-ext.mjs';
 
 import {
-  cteStrategySim,
   transitiveFilterSim,
 } from '../../src/components/visuals/optimizer/m12-logical-opt-models.mjs';
 
@@ -65,10 +64,7 @@ test('Module 11 extended models (10 articles)', () => {
   assert.ok(hj.spilledPartitions > 0);
 });
 
-test('Module 12 logical optimization models (2 articles)', () => {
-  const cte = cteStrategySim({ refCount: 3, cteCostUnits: 100, pushdownGainPct: 70, strategy: 'auto' });
-  assert.equal(cte.chosen, 'inline');
-
+test('Module 12 logical optimization models (1 article)', () => {
   const tf = transitiveFilterSim({ tablesCount: 3, rowsPerTableM: 5, selectivityPct: 5, enabled: true });
   assert.equal(tf.inferredPredicates, 2);
   assert.ok(tf.savedPct > 90);

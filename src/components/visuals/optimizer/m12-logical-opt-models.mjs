@@ -1,29 +1,4 @@
-// Pure deterministic simulation models for Module 12 (Logical optimization, articles 9–10).
-
-export function cteStrategySim({
-  refCount = 3,
-  cteCostUnits = 100,
-  pushdownGainPct = 70,
-  strategy = 'auto',
-} = {}) {
-  const inlineCost = Math.round(refCount * cteCostUnits * (1 - pushdownGainPct / 100));
-  const materializeCost = Math.round(cteCostUnits + refCount * 15);
-  const chosen =
-    strategy === 'inline' ? 'inline' :
-    strategy === 'materialize' ? 'materialize' :
-    inlineCost <= materializeCost ? 'inline' : 'materialize';
-  const totalCost = chosen === 'inline' ? inlineCost : materializeCost;
-  return {
-    chosen,
-    inlineCost,
-    materializeCost,
-    totalCost,
-    note:
-      chosen === 'inline'
-        ? `Inlining wins (${inlineCost} vs ${materializeCost}): predicate pushdown per consumer shrinks each reference by ${pushdownGainPct}%.`
-        : `Materializing once wins (${materializeCost} vs ${inlineCost}): avoids repeating ${refCount}× expensive CTE computation.`,
-  };
-}
+// Pure deterministic simulation models for Module 12 (Logical optimization, article 10).
 
 export function transitiveFilterSim({
   tablesCount = 3,
