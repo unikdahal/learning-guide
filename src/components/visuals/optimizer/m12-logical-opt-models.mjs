@@ -1,23 +1,4 @@
-// Pure deterministic simulation models for Module 12 (Logical optimization, articles 4–10).
-
-export function projectionPruningImpact({
-  totalCols = 40,
-  usedCols = 4,
-  rowsM = 10,
-  avgColBytes = 16,
-} = {}) {
-  const unprunedMB = Math.round((totalCols * rowsM * 1_000_000 * avgColBytes) / (1024 * 1024));
-  const prunedMB = Math.round((usedCols * rowsM * 1_000_000 * avgColBytes) / (1024 * 1024));
-  const savedPct = Math.round((1 - prunedMB / Math.max(1, unprunedMB)) * 100);
-  return {
-    totalCols,
-    usedCols,
-    unprunedMB,
-    prunedMB,
-    savedPct,
-    note: `Pruning ${totalCols - usedCols} unused columns cuts scan + shuffle volume from ${unprunedMB} MB to ${prunedMB} MB (${savedPct}% reduction).`,
-  };
-}
+// Pure deterministic simulation models for Module 12 (Logical optimization, articles 5–10).
 
 export function expressionSimplifier({ exprCase = 'const-fold' } = {}) {
   const cases = {

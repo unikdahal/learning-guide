@@ -8,64 +8,339 @@ pagefind: true
 sidebar:
   order: 4
 ---
-
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ProjectionPruningLab from '@components/visuals/optimizer/ProjectionPruningLab.astro';
+import ColumnsLab from '@components/visuals/optimizer/ColumnsLab.astro';
 
-<ArticleMeta module="12" slug="projection-pruning" minutes={10} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="projection-pruning" minutes={10} lab="m12-logical-opt/examples/columns.rs" />
 
-Wide analytical tables routinely have **50 to 500 columns**—timestamps, JSON blobs, long user-agent strings, feature vectors—while a typical query touches only 3 to 6 of them. **Projection pruning** (also called *column pruning* or *projection pushdown*) walks the plan from top to bottom, tracks the exact set of referenced columns at every operator, and strips unused columns all the way down to the storage scan.
+A shop report returns one integer column. To produce it, the scan sometimes needs just the
+shop number. Sometimes it also needs the visitor ID. In one version even a free-text memo
+changes how many times a shop appears.
 
-## Why projection pruning is a multiplier on columnar storage
+In the opposite direction, a scan can return five rows with no columns at all.
+That is enough information to answer `count(*)`.
 
-On a row-oriented heap table, dropping unused columns still saves hash-table payload bytes, sort buffer memory, and network shuffle traffic—even though disk still reads full rows. On **columnar formats (Parquet, ORC, Lance, Vortex)**, projection pruning is transformative:
+## The question
 
-- **Disk & object-store I/O**: A Parquet reader literally issues HTTP byte-range `GET` requests *only* for the 4 referenced column chunks, skipping 90%+ of the file completely.
-- **Decompression & decoding CPU**: Unreferenced Zstd/dictionary/RLE columns are never decompressed or converted into Arrow arrays.
-- **In-memory hash tables & spills**: Keeping only needed payload columns shrinks hash-join build tables and sort runs proportionally, often turning a spilling query into an in-memory query!
+How does an optimizer decide which columns each operation must receive, which it must
+pass on, and which it can discard without changing the answer?
 
-<ProjectionPruningLab />
+## Follow the demand for a column backward
 
-## How top-down required-column propagation works
+A **projection** constructs the output columns for each input row.
+It can select columns, change their order, rename them or compute new values.
+An ordinary SQL projection preserves repeated rows. **Projection pruning** removes columns
+and expressions that no later operation needs.
 
-The algorithm is a single clean top-down pass maintaining a `required: HashSet<ColumnId>` set:
-1. At the root `Projection`, initialize `required` with all columns referenced in the output expressions.
-2. At a `Filter(input, pred)`, union `pred.referenced_cols()` into `required` before recursing into `input`.
-3. At a `Join(left, right, on)`, union `on.referenced_cols()` into `required`, then partition `required` into `required_left` and `required_right` and recurse into each child.
-4. At an `Aggregate(input, group_exprs, aggr_exprs)`, replace `required` with the columns referenced by `group_exprs` and `aggr_exprs` (discarding anything above!).
-5. At a `TableScan`, attach `projection = Some(required_col_indices)` directly to the scan node.
+Here is the entire `visits` table used in the lab. Two visits differ only in the memo.
+The last two are identical in every field.
 
-**Edge case — `COUNT(*)`**: When `required` becomes empty (as in `SELECT COUNT(*) FROM events`), the scanner must **not** read zero rows—it either reads a single cheap metadata/row-count footer from Parquet (`num_rows`) or projects a zero-width dummy batch with the right `row_count`.
+| shop | visitor | spend | channel | memo |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 10 | 4 | 2 | a |
+| 1 | 10 | 4 | 2 | b |
+| 1 | 11 | NULL | 1 | c |
+| 2 | 10 | 8 | 1 | d |
+| 2 | 10 | 8 | 1 | d |
 
-## Check your understanding
+Start at the top of the plan, where the consumer is the person who wrote the query.
+
+```sql
+SELECT shop FROM visits WHERE spend > 5 ORDER BY shop
+```
+
+The client asks for `shop`. Sorting by shop needs that same column.
+The filter has an extra requirement. To decide whether to keep each row,
+it needs `spend`. The scan must therefore supply both values if the filter runs
+as a separate operation.
+
+Once the comparison has run, the amount can disappear. It has already done its job.
+Both visits to shop 2 survive. They look identical after projection, and the report
+still owes the client two copies.
+
+Here is the full optimized logical plan from DataFusion 56.0.0.
+
+```text
+Sort: visits.shop ASC NULLS LAST
+  Projection: visits.shop
+    Filter: visits.spend > Int32(5)
+      TableScan: visits projection=[shop, spend]
+```
+
+Read the requirements downward and the rows upward. Downward, the filter adds a requirement.
+Upward, the projection drops the column once the filter is finished.
+The best place to discard a value is often just above its last use.
+
+A hidden sort key works the same way.
+
+```sql
+SELECT shop FROM visits ORDER BY channel, shop
+```
+
+DataFusion's optimized plan puts the projection above the sort.
+
+```text
+Projection: visits.shop
+  Sort: visits.channel ASC NULLS LAST, visits.shop ASC NULLS LAST
+    TableScan: visits projection=[shop, channel]
+```
+
+The returned sequence of shops is 1, 2, 2, 1, 1.
+The first three visits in that sequence came from channel 1.
+Sorting on the visible column alone would put every 1 before every 2.
+A column can affect the order even when the client never sees its values.
+
+## Which columns define a duplicate?
+
+Consider a report with one row per shop and visitor pair.
+The outer query hides the visitor ID.
+
+```sql
+SELECT shop FROM (SELECT DISTINCT shop, visitor FROM visits) t ORDER BY shop
+```
+
+The inner `DISTINCT` compares both fields. Visitor 10 appears twice at shop 1,
+so those visits contribute one pair. Visitor 11 contributes another.
+The two visits to shop 2 contribute one pair between them.
+Only after counting those pairs may we forget the visitor.
+
+```text
++------+
+| shop |
++------+
+| 1    |
+| 1    |
+| 2    |
++------+
+```
+
+This is the DataFusion result. Moving the final projection below duplicate elimination
+would merge the two visitors at shop 1. It would change the question to
+`SELECT DISTINCT shop FROM visits ORDER BY shop`.
+
+Now ask for distinct complete visits and again display only the shop.
+
+```sql
+SELECT shop FROM (SELECT DISTINCT * FROM visits) t ORDER BY shop
+```
+
+The memos `a` and `b` distinguish the first two visits.
+The two visits with memo `d` still collapse into one.
+Here are the recorded results from the three versions, with the output column written as a sequence.
+
+| Comparison made by DISTINCT | Shops returned | Rows |
+| --- | --- | ---: |
+| Shop | 1, 2 | 2 |
+| Shop and visitor | 1, 1, 2 | 3 |
+| All five fields | 1, 1, 1, 2 | 4 |
+
+A useful test for pruning is to change only the field you plan to discard.
+Could two previously different rows now compare equal? The memo provides a concrete witness.
+Even a field that happens to agree across today's rows needs a proof before it can be removed
+from the comparison for all future inputs.
+
+## Removing a calculation while keeping the groups
+
+Grouping asks two separate questions. Which rows belong together?
+Which summaries should we compute for each group?
+A parent can lose interest in a summary while still depending on the groups.
+
+```sql
+SELECT shop FROM (SELECT shop, sum(spend) AS total FROM visits GROUP BY shop) t ORDER BY shop
+```
+
+The query displays no total and never filters or sorts on it.
+The sum cannot influence which groups exist here. The optimizer can remove the calculation.
+That also removes the last use of `spend`. Dropping the grouping operation would be wrong.
+Five visits would reach the client instead of two shops.
+
+Here is the result of running DataFusion's `OptimizeProjections` rule alone.
+
+```text
+Sort: t.shop ASC NULLS LAST
+  SubqueryAlias: t
+    Aggregate: groupBy=[[visits.shop]], aggr=[[]]
+      TableScan: visits projection=[shop]
+```
+
+The empty list after `aggr` means there are no summary values to compute.
+The grouping key remains. If the outer query tested the total, the sum would have a consumer
+again, even if the client still requested just the shop.
+
+This reasoning assumes that dropping an expression has no observable side effect.
+A function that advances a sequence could change later values if an engine skipped it.
+The optimizer must respect its engine's rules for such functions before discarding a calculation.
+
+## Worked example: find the last use
+
+<ColumnsLab />
+
+Start with **All rows**. The analyzed plan says only `TableScan: visits`.
+Switch to **OptimizeProjections only** and look for the brackets.
+
+```text
+Projection: count(Int64(1)) AS count(*) AS n
+  Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+    TableScan: visits projection=[]
+```
+
+An explicit empty column list is different from a scan with no projection specified.
+Here the count needs the number of rows and no field values.
+The input still represents five visits. The constant 1 contributes once per row.
+
+Choose **Known spend**. The count drops from 5 to 4. A count of an expression ignores
+NULLs, so the engine must distinguish the missing amount from the known amounts.
+DataFusion now requests `spend`. It needs to know whether each value is present,
+even though no arithmetic on the amounts is required.
+
+Finish with **Distinct pairs**. The isolated rule keeps a `Distinct` node.
+The full optimizer expresses the comparison as grouping. Check the fields on the scan
+in both versions. They agree even though the operation above them has changed.
+
+## In real engines
+
+**DataFusion 56.0.0** starts `OptimizeProjections` with all output positions required.
+It passes required column positions down the tree. At a filter or sort it adds columns
+mentioned by the operation itself. At an ordinary `DISTINCT` it requests every input field.
+At a scan it maps the positions back through any projection already on the scan.
+
+That last step protects column identity. A parent uses positions in its child's current
+output. After a projection, those positions can refer to different fields from the same
+positions in the original table. The rule has to translate between the two schemas.
+A separate rule, `replace_distinct_aggregate`, accounts for the grouping form in the full plan.
+
+**Spark 4.3.0** makes the grouping inputs and outputs especially easy to distinguish.
+Here is part of the optimized logical plan for **Distinct pairs** from
+`explain("extended")` (abridged).
+
+```text
++- Aggregate [shop#0, visitor#1], [shop#0]
+   +- Project [shop#0, visitor#1]
+      +- LogicalRDD [shop#0, visitor#1, spend#2, channel#3, memo#4], false
+```
+
+The first list after `Aggregate` contains both keys. The second lists only the shop.
+Spark's `ColumnPruning` rule guards against dropping fields used for comparison.
+The source here is an in-memory DataFrame created from Python rows.
+All five columns still appear at the leaf. The projection narrows what reaches the aggregate.
+
+**PostgreSQL 16.2** preserves an unexpected trace of the unused sum.
+The lab asked for `EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF)`.
+The verbose output lists what each node supplies. Here is the aggregate (abridged).
+
+```text
+        ->  HashAggregate (actual rows=2 loops=1)
+              Output: visits.shop, NULL::bigint
+              Group Key: visits.shop
+```
+
+The second position still exists. PostgreSQL's `remove_unused_subquery_outputs` replaces
+eligible unused expressions with NULL constants of the original type.
+The source gives the reason. Keeping the positions stable avoids renumbering the other columns.
+The placeholder tells us nothing about the actual sums at either shop.
+
+**DuckDB 2.0.1** shows why comparing scan column lists alone can mislead.
+Here is part of the physical plan for **Filter** (abridged).
+
+```text
+│ Projections: shop                │
+│ Filters: spend > 5               │
+```
+
+DuckDB evaluates the comparison in the scan. It can return just the shop to its parent.
+In `remove_unused_columns.cpp` the optimizer tracks columns needed by the projection
+separately from those needed by the projection or the filters.
+The DataFusion logical plan had a separate filter and requested both fields.
+Both plans account for the same dependency at different boundaries.
+
+## Costs and trade-offs
+
+A smaller set of columns can save work in several places.
+A reader that can fetch columns independently may avoid reading the memo at all.
+A sort that carries its input values alongside its keys may retain less data.
+An unused aggregate can disappear together with the state it would maintain for each group.
+
+These are different savings. A projection above an in-memory source cannot undo the work
+that created the source. Dropping a column from a batch also need not release its storage
+while another batch still references it. The Arrow implementation of `RecordBatch::project`
+clones references to the selected arrays.
+
+The five-row experiment measures plans and answers. It gives no byte count for storage reads.
+For that question, first find the boundary where a field disappears.
+Then measure the reader with the same file and filter in both runs.
+Counting the names in `SELECT` misses both the hidden sort key and the potentially large memo.
+
+## In Rust
+
+The example makes a separate check on the Arrow batch returned by `SELECT *`.
+It projects away every column and checks that the number of rows survives.
+
+```rust title="columns.rs (excerpt)"
+        let empty = batch.project(&[])?;
+        println!(
+            "Projected batch: {} columns, {} rows",
+            empty.num_columns(),
+            empty.num_rows()
+        );
+        assert_eq!(batch.num_rows(), empty.num_rows());
+```
+
+The DataFusion 56.0.0 build with Arrow 60.2.0 printed
+
+```text
+Projected batch: 0 columns, 5 rows
+```
+
+Arrow stores a row count separately from the column arrays.
+This experiment shows how to represent the input to a count.
+It does not establish which physical algorithm executed the SQL count.
+
+Run from `lab/`. The Python script uses the same queries with DuckDB, PostgreSQL and Spark.
+
+```sh
+cargo run -p m12-logical-opt --example columns
+python3 crates/m12-logical-opt/python/columns.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why does projection pruning deliver an even bigger speedup on Parquet than on a row-oriented table?</summary>
-Because Parquet stores each column in separate contiguous byte ranges; pruning unused columns lets the reader skip fetching, decompressing, and decoding those column chunks from disk or S3 entirely.
+<summary>Why must spend reach the filter if the client asks only for shop?</summary>
+
+It determines which visits survive. Once the comparison has run, the remaining sort and output need only shop.
 </details>
 
 <details>
-<summary>2. What happens to the `required` column set when top-down pruning passes through a `Filter` node?</summary>
-Any column referenced by the filter predicate is added (unioned) to the required set before recursing into the child, so the child still produces the columns needed to evaluate the filter.
+<summary>Why does shop 1 appear twice for distinct pairs and three times for distinct rows?</summary>
+
+It has two visitors. Visitor 10 made two visits with different memos, which count separately only in the full-row comparison.
 </details>
 
 <details>
-<summary>3. Why can projection pruning eliminate spilling even when row count stays identical?</summary>
-Because hash joins, sorts, and window operators buffer payload columns in RAM; dropping 36 unused columns (especially wide strings or JSON blobs) can cut per-row memory footprint by 5×–20×.
+<summary>Can the unused sum and the grouping disappear together?</summary>
+
+The sum has no consumer. The grouping still converts five visits into two shop rows.
+Removing it would return duplicates.
 </details>
 
 <details>
-<summary>4. How must a projection-pruning pass handle `SELECT COUNT(*) FROM t` where zero columns are referenced?</summary>
-It must preserve the table's row count rather than producing an empty schema with 0 rows—either answering directly from Parquet file metadata or scanning a single narrow/metadata column to count rows.
+<summary>What distinguishes an empty projection from an empty relation?</summary>
+
+The projection has no columns but can retain all five rows. An empty relation has no rows and can still have columns.
 </details>
 
 <details>
-<summary>5. Why is nested struct/field pruning (e.g., `user.address.zip`) harder than top-level column pruning?</summary>
-Because the optimizer must track field paths inside `Struct`/`Map` expressions across projections, joins, and UDFs and push partial sub-column schemas down into the Parquet nested-column reader.
+<summary>Does DuckDB's single projected field prove that it never examined spend?</summary>
+
+No. The scan also applies the spend filter. Its output list describes what leaves the scan.
 </details>
 
 ## Further reading
 
-- Apache DataFusion, `OptimizeProjections` rule (`datafusion-optimizer/src/optimize_projections/`).
-- Apache Parquet Format Specification, *Column Chunks and Byte-Range Projection Pushdown*.
-- DuckDB Blog, *Columnar Execution and Projection Pushdown*.
+- DataFusion 56.0.0 [OptimizeProjections](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/optimize_projections/mod.rs)
+  and [ReplaceDistinctWithAggregate](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/replace_distinct_aggregate.rs).
+- Arrow 60.2.0 [RecordBatch and project](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-array/src/record_batch.rs).
+- PostgreSQL 16 [EXPLAIN VERBOSE](https://www.postgresql.org/docs/16/sql-explain.html)
+  and [remove_unused_subquery_outputs](https://github.com/postgres/postgres/blob/REL_16_2/src/backend/optimizer/path/allpaths.c).
+- Spark 4.3.0 [ColumnPruning](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/Optimizer.scala).
+- DuckDB 2.0.1 [RemoveUnusedColumns](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/remove_unused_columns.cpp).

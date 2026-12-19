@@ -15,7 +15,6 @@ import {
 } from '../../src/components/visuals/memory/m11-memory-models-ext.mjs';
 
 import {
-  projectionPruningImpact,
   expressionSimplifier,
   outerJoinSimplifier,
   joinEliminationCheck,
@@ -70,10 +69,7 @@ test('Module 11 extended models (10 articles)', () => {
   assert.ok(hj.spilledPartitions > 0);
 });
 
-test('Module 12 logical optimization models (7 articles)', () => {
-  const pp = projectionPruningImpact({ totalCols: 40, usedCols: 4, rowsM: 10, avgColBytes: 16 });
-  assert.equal(pp.savedPct, 90);
-
+test('Module 12 logical optimization models (6 articles)', () => {
   const es = expressionSimplifier({ exprCase: 'null-and-trap' });
   assert.equal(es.safe, false);
 

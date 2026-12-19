@@ -108,3 +108,24 @@ test('PushDownFilter respects which side creates unmatched rows', () => {
   assert.match(either.full, /Inner Join:.*active.* OR .*fee/);
   assert.match(either.result, /^4 row/);
 });
+
+import { cases as columns } from '../../src/components/visuals/optimizer/columns-data.mjs';
+
+test('Pruning keeps private keys without changing multiplicity', () => {
+  const expected = ['', 'spend', 'shop, spend', 'shop, channel', 'shop', 'shop, visitor', 'shop',
+    'shop, visitor, spend, channel, memo'];
+  assert.equal(columns.length, expected.length);
+  columns.forEach((c, i) => {
+    assert.ok(c.name && c.sql);
+    assert.match(c.before, /TableScan: visits/);
+    for (const plan of [c.after, c.full]) assert.ok(plan.endsWith('projection=[' + expected[i] + ']'));
+    assert.ok(c.result.startsWith([1, 1, 2, 5, 2, 3, 2, 4][i] + ' row(s)'));
+  });
+  assert.match(columns[0].result, /\| 5 \|/);
+  assert.match(columns[1].result, /\| 4 \|/);
+  assert.match(columns[4].before, /sum\(/);
+  assert.doesNotMatch(columns[4].after, /sum\(/);
+  assert.match(columns[4].after, /Aggregate: groupBy=\[\[visits.shop\]\]/);
+  assert.match(columns[5].after, /Distinct:/);
+  assert.match(columns[5].full, /groupBy=\[\[visits.shop, visits.visitor\]\]/);
+});
