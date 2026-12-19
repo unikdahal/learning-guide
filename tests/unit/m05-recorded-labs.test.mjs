@@ -277,3 +277,29 @@ test('push vs pull: same work, different control', () => {
     for (const e of pushPullTrace[s]) assert.equal(e.stack.length, e.depth + 1);
   }
 });
+
+import { morselConfigs, morselSizes, morselTimelines, morselDataFusion } from '../../src/components/visuals/execution/morsels-data.mjs';
+
+test('morsels: balance skewed work, size trade-off, elasticity', () => {
+  const c = morselConfigs;
+  // Static halves leave a thread idle on skewed input; morsels keep both busy.
+  assert.ok(c['skewed, static'].utilization < 0.6);
+  assert.ok(c['skewed, morsels of 100000'].utilization > 0.98);
+  assert.ok(c['skewed, morsels of 100000'].wallMs < 0.8 * c['skewed, static'].wallMs);
+  // Uniform input: static is fine.
+  assert.ok(c['uniform, static'].utilization > 0.9);
+  // Size: tiny morsels cost overhead, huge ones leave a tail.
+  const by = Object.fromEntries(morselSizes.map((s) => [s.rows, s]));
+  assert.ok(by[256].utilization < by[16384].utilization);
+  assert.ok(by[2097152].tailMs > 5 * by[16384].tailMs);
+  assert.ok(by[8388608].utilization < 0.6);
+  // Elasticity: the second query no longer waits for the first.
+  assert.ok(c.elastic.latencyMs < c['finish the long query first'].latencyMs / 2);
+  // Timelines cover all the input, once.
+  for (const [k, ev] of Object.entries(morselTimelines)) {
+    const rows = ev.filter((e) => e.query === 0).reduce((a, e) => a + e.rows, 0);
+    assert.equal(rows, 16777216, k);
+    for (const e of ev) assert.ok(e.t0 <= e.t1 && (e.thread === 0 || e.thread === 1));
+  }
+  assert.ok(morselDataFusion.onMs < morselDataFusion.offMs);
+});

@@ -106,6 +106,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Vectorization vs compilation | `cargo run --release -p m05-execution --example vec_vs_compiled` |
 | Pipelines and pipeline breakers | `cargo run --release -p m05-execution --example pipelines` |
 | Push vs pull execution | `cargo run --release -p m05-execution --example push_pull` |
+| Morsel-driven parallelism | `cargo run --release -p m05-execution --example morsels` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

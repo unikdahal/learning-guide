@@ -9,119 +9,275 @@ sidebar:
   order: 11
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import MorselParallelismLab from '@components/visuals/execution/MorselParallelismLab.astro';
+import MorselTimelineLab from '@components/visuals/execution/MorselTimelineLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import MorselVsExchangeSvgLab from '@components/visuals/execution/MorselVsExchangeSvgLab.astro';
 
-<ArticleMeta module="05" slug="morsel-driven-parallelism" minutes={14} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="morsel-driven-parallelism" minutes={18} lab="m05-execution/examples/morsels.rs" />
 
-If you divide a 100-million-row table statically across 8 CPU cores (12.5M rows per core), everything looks balanced—until core #3 hits a dense partition where 90% of rows pass the filter and trigger expensive hash-table probes, while the other 7 cores finish in 50 ms and sit completely idle for the next 4 seconds.
-
-In 2014, Viktor Leis, Peter Boncz, Alfons Kemper, and Thomas Neumann introduced **Morsel-Driven Parallelism** (in HyPer, later adopted by DuckDB and Umbra): instead of statically assigning huge partitions to threads, **chop the input into small work units ("morsels", e.g., ~100,000 rows)** and let a pool of worker threads dynamically pull the next morsel whenever they finish their current one.
+The obvious way to run a pipeline on several cores is to cut its input into as many pieces as there are threads and
+give each thread one piece. It works when every piece costs the same, and real data rarely obliges: one range of a
+table has more rows that pass a filter, one file is in the page cache and another isn't, one core gets interrupted.
+The query finishes when the slowest thread does. **Morsel-driven parallelism** cuts the input into many small pieces
+instead, called morsels, and lets each thread take the next one whenever it finishes the last. Threads that get cheap
+morsels simply take more of them. Because a thread asks for work at every morsel boundary, the scheduler can also give
+it a morsel of a different pipeline or a different query, which makes parallelism adjustable while a query runs.
 
 ## The question
 
-How does morsel-driven parallelism eliminate straggler skew, preserve NUMA locality, and support elastic concurrency across multiple queries?
+How do small units of work keep every core busy when the work is uneven, how small should they be, and what else does
+deciding the work at run time make possible?
 
-## How morsel scheduling works
+## The idea
 
-1. **Small morsels (`~100K` rows / ~50 vectors)**: large enough that grabbing the next morsel via a single atomic counter (`fetch_add(1)`) costs nanoseconds, yet small enough that if 1 morsel is 10× slower due to data skew, the other 7 cores simply keep grabbing the remaining morsels!
-2. **Thread-local execution through the entire pipeline**: a worker thread runs its morsel *all the way* from `Scan` through `Filter`, `Project`, and `HashProbe` into a lock-free thread-local sink (or lock-free partitioned hash table) **without crossing any inter-thread queue**.
-3. **NUMA-aware work stealing**: on multi-socket servers, each worker prefers morsels residing in its local NUMA socket's RAM—and only **steals** a remote morsel when its local socket's queue runs dry.
-4. **Elastic parallelism**: because threads grab work one morsel at a time, if a second high-priority query arrives mid-execution, the scheduler can seamlessly move 4 of the 8 threads onto Query 2 at the very next morsel boundary—without re-partitioning or restarting Query 1!
+The scheme comes from Viktor Leis, Peter Boncz, Alfons Kemper and Thomas Neumann's 2014 paper on HyPer. Its parts fit
+together like this:
 
-## Interactive lab: Morsel work stealing vs. static partitioning
+- **A fixed pool of workers.** One worker thread per hardware thread, created once and pinned to its core. A query
+  doesn't get threads; it gets work done by the pool's threads.
+- **Pipelines as jobs.** The plan is split into [pipelines](../pipelines-and-pipeline-breakers/). A pipeline whose
+  inputs are ready, paired with its input's morsels, is a *pipeline job*. A hash join's probe pipeline only becomes a
+  job once its build pipeline has finished.
+- **Morsels.** A morsel is a small, contiguous range of the pipeline's input, about 100,000 rows in the paper. A worker
+  that needs work asks the dispatcher, gets a morsel, pushes it through the whole pipeline, and asks again.
+- **No dispatcher thread.** The dispatcher is a data structure. Its code runs in the worker that asks for work.
+- **NUMA awareness.** On machines with several processor sockets, each core gets morsels from memory on its own socket
+  first, and steals from other sockets only when its own run out.
+- **Thread-local state.** Each worker writes into its own part of the sink: its own hash table for an aggregate, its
+  own storage area for a join's build side. The parts are combined when the pipeline finishes.
 
-Adjust worker thread count and skew factor on a heavy morsel to compare worst-case makespan under static partitioning vs. dynamic morsel work stealing.
+That last point is what lets the same pipeline run on any number of threads without locks on every row. It's also the
+push model of the [previous article](../push-vs-pull-execution/) put to work: a pipeline that returns to its caller after
+every chunk can just as well return after every morsel, and the caller can be any worker.
 
-<MorselParallelismLab />
+## Worked example: two threads, skewed input
 
-<Aside type="tip" title="Morsels vs. vectors: don't confuse the two!">
-A **morsel** (~100,000 rows) is the unit of **parallel work distribution** across threads. Inside a worker thread, that morsel is processed one **vector** (~2,048 rows) at a time so data stays inside L1/L2 cache. One morsel = ~50 consecutive vectors processed by the same core.
-</Aside>
+`morsels.rs` runs one pipeline, scan → filter → hash aggregate, over 16,777,216 rows on this machine's two cores. The
+input is skewed on purpose. In the first half, no row passes the filter, so each row costs a comparison. In the second
+half, every row passes and is added to a hash table of 1,048,576 groups, far larger than the cache. Each thread
+aggregates into its own table; at the end the tables are merged.
 
-## Worked example
+The program runs the pipeline in several ways, taking turns so that changes in this virtual machine's speed affect them
+alike. For each one it records when every morsel started and finished, how much time each thread spent working, and when
+the last thread finished. The timelines below are from one run; the figures under them, and in the tables, are medians
+of six.
 
-Suppose an 8-core machine runs a parallel scan + hash-join probe over **80M rows** where partition 0 has a **4x data skew** (e.g., a hot `customer_id` or `NULL` key):
+<MorselTimelineLab />
 
-- **Static Exchange (8 fixed hash partitions)**: Partition 0 receives `4 / (7 + 4) = 36.4%` of all rows (~29.1M rows), while cores 1–7 each receive only `9.1%` (~7.3M rows). Cores 1–7 finish in ~91 ms and sit **completely idle** for the remaining 273 ms waiting on Core 0! Total wall-clock time is **364 ms** with **65% wasted CPU capacity**.
-- **Morsel-driven parallelism (100K-row morsels)**: The 80M rows are split into **800 morsels**. Each of the 8 worker threads runs the entire pipeline on its own core, pulling the next available morsel from a NUMA-local work queue whenever it finishes. Even if some morsels take 3x longer due to skewed filter/join selectivity, fast cores simply steal more morsels. All 8 cores finish within ~2 ms of each other at **~132 ms**—a **2.75x speedup** with under 5% idle time.
+| Schedule, 2 threads | Time | Threads busy | One thread idle at the end |
+| --- | --- | --- | --- |
+| One thread, for reference | 169.3 ms | | |
+| Static: each thread gets one half | 149.9 ms | 53.1% | 137.8 ms |
+| Morsels of 100,000 rows | 111.4 ms | 99.5% | 0.6 ms |
 
-<MorselVsExchangeSvgLab />
+"Threads busy" is the time the threads spent processing morsels divided by two threads times the time until the last
+one finished.
+
+**Static halves leave one core idle.** The thread with the first half finished its comparisons almost at once and then
+waited 137.8 ms for the other, which did all the expensive work alone. Two cores were barely faster than one: 149.9 ms
+against 169.3.
+
+**Morsels keep both busy.** Each thread took the next 100,000 rows whenever it finished, so both spent their time in the
+second half together and finished within 0.6 ms of each other. The run took 111.4 ms, 1.52 times faster than one thread.
+
+On uniform input, where every other row passes, static halves did fine: the threads were busy 98.2% of the time, against
+99.7% with morsels. Skew is what static partitioning can't handle, and skew is common: a filter on a date column that
+matches only recent rows, files of different sizes, or a scan that prunes some row groups by their statistics and not
+others.
+
+### Why not twice as fast?
+
+Two things kept the speedup at 1.52 instead of 2:
+
+- **The merge.** After the pipeline, the two threads' tables were merged by one thread: 9.2 ms.
+- **Duplicate tables.** Every morsel contains keys from all over the key space, so each thread's table ends up with
+  nearly all of the 1,048,576 groups. The two threads together spent about 22% more processor time than one thread
+  alone, building two large tables that compete for the same caches and memory.
+
+The paper's aggregation avoids both. Each thread pre-aggregates into a small, fixed-size table, and flushes it into
+partitions by hash whenever it fills. When the input is consumed, each partition is aggregated on its own, by any
+worker, in parallel. No table holds every group twice, and the merge runs on all cores.
+
+### How small should a morsel be?
+
+| Morsel size | Morsels | Time | Threads busy | Idle at the end |
+| --- | --- | --- | --- | --- |
+| 256 rows | 65,536 | 128.8 ms | 93.6% | 0.0 ms |
+| 1,024 | 16,384 | 113.6 ms | 98.0% | 0.0 ms |
+| 4,096 | 4,096 | 106.2 ms | 99.3% | 0.0 ms |
+| 16,384 | 1,024 | 105.0 ms | 99.6% | 0.2 ms |
+| 131,072 | 128 | 105.3 ms | 99.2% | 1.2 ms |
+| 524,288 | 32 | 99.4 ms | 96.9% | 5.1 ms |
+| 2,097,152 | 8 | 122.2 ms | 91.2% | 19.0 ms |
+| 4,194,304 | 4 | 119.9 ms | 89.8% | 21.6 ms |
+| 8,388,608 | 2 | 144.6 ms | 53.1% | 133.1 ms |
+
+Both ends lose:
+
+- **Too small**, and the work spent per morsel starts to count. Taking a morsel costs an atomic increment on a counter
+  shared by all threads, and here also two clock readings and a timeline entry. At 256 rows, the threads spent 6.4% of
+  their time outside the pipeline.
+- **Too large**, and the last morsels decide the finish. With 2 million rows per morsel, one thread was still working on
+  its last morsel 19 ms after the other had run out. Two morsels of 8 million is static partitioning again.
+
+Between about 4,000 and 500,000 rows, the choice barely mattered. That matches the paper, which chose about 100,000 rows
+as a trade-off and found the overhead negligible above about 10,000 on its machine. The precise number matters less
+than keeping it well clear of both ends. Morsels don't need to fit in the cache: a pipeline processes a morsel in
+vectors or rows, so the morsel is a unit of scheduling, not of memory.
+
+### Elasticity: a second query arrives
+
+The program starts the long query, and after 40 ms a second query arrives: the same pipeline over 2,097,152 rows of
+uniform data, which takes 12.5 ms on both threads when it runs alone. The threads take morsels in one of two orders
+(times are to the second query's last morsel; merging its tables adds a few milliseconds in every case):
+
+| When the second query arrives | Second query done after | Long query took |
+| --- | --- | --- |
+| Threads finish the long query first | 77.7 ms (68 to 86) | 128.4 ms |
+| Threads take the second query's morsels first | 17.3 ms (15 to 19) | 125.0 ms |
+
+With morsels, a query's parallelism can change at every morsel boundary. When the second query arrived, both threads
+switched to it as soon as their current morsel was done, finished it in 17.3 ms, and went back to the long query, which
+took no longer in total. The paper calls this **elasticity**: the degree of parallelism of a query "can be reduced or
+increased at any point", at morsel boundaries. Without it, the second query waits for the first. Choose "Second query
+first" in the timeline to watch both threads switch.
 
 ## In real engines
 
-- **HyPer** introduced morsel-driven parallelism (Leis et al., SIGMOD 2014) with **~100,000-tuple morsels**, NUMA-aware thread pinning, and lock-free/atomic work stealing so 32–128 core servers scale linearly without inserting `Exchange` operators into the plan.
-- **DuckDB** adopted morsel-driven execution as its core scheduler: pipelines spawn `PipelineTask`s over **row-group morsels** (~122,880 rows, matching DuckDB's storage row-group size), executing 2,048-row vectors inside each morsel with thread-local sink states (`LocalSinkState`) merged only at pipeline completion.
-- **Umbra** extends morsel-driven execution with fine-grained cooperative task stealing and NUMA-local hash table partitions so even skewed parallel aggregations avoid cross-socket cache-line bouncing.
-- **ClickHouse** uses a morsel-like dynamic mark-range scheduler (`ReadFromMergeTree` pulling ranges of 8,192-row granules from a shared pool) so fast threads automatically pick up extra granules when another thread hits a dense or compressed granule.
+**HyPer and Umbra** implement the scheme described above: a pool of pinned workers, a dispatcher that hands out
+pipeline jobs and morsels, NUMA-local morsels with stealing across sockets, and thread-local hash tables for joins and
+aggregates. A *query execution plan object* hands pipelines to the dispatcher only once the pipelines they depend on
+have finished.
+
+**DuckDB** uses morsel-driven parallelism inside its push-based pipelines. Its unit is the row group, 122,880 rows by
+default in its own storage format and also the default row group size of the Parquet files it writes. Its
+documentation notes the consequence: a query needs at least *threads* × 122,880 rows to keep all threads busy. Sinks
+keep per-thread *local state* that is combined into a *global state* when a pipeline finishes.
+
+**Velox** gives each pipeline a number of *drivers*, each running a copy of the pipeline on one thread. Drivers take
+*splits*, units of input from a connector, as they become free.
+
+**Spark** splits each stage into many more tasks than cores, and executors take tasks as they finish others: morsels
+the size of a file split. It also runs *speculative* copies of tasks that fall far behind the rest of their stage.
+
+**DataFusion** decides its partitions at planning time, one stream per partition (see
+[exchange-based parallelism](../exchange-based-parallelism/)). But its file scans now behave like morsels: since
+version 54 the scan has an experimental morsel API, and in DataFusion 56 a partition that runs out of files takes files
+or byte ranges assigned to a sibling. This is the setting `datafusion.execution.enable_file_stream_work_stealing`, on
+by default. The lab runs the same skew through DataFusion 56: eight Parquet files on two partitions, files 0–3 assigned
+to the first and 4–7 to the second. The first partition's files hold no rows that pass the filter, and their statistics
+let the scan skip them entirely, so all the work lands on the second partition:
+
+| DataFusion 56, 8 files on 2 partitions | Time |
+| --- | --- |
+| Work stealing off | 450.4 ms |
+| Work stealing on (the default) | 296.1 ms |
+
+With work stealing, the idle partition took over files assigned to the busy one, and the query ran 1.52 times faster.
+Only the scan rebalances, though: the operators above each partition still belong to that partition.
 
 ## Costs and trade-offs
 
-| Aspect | Morsel-Driven Parallelism | Static Partitioned Execution |
-| :--- | :--- | :--- |
-| **Skew resilience** | Excellent—idle cores steal remaining morsels dynamically. | Poor—a single hot partition stalls the entire stage. |
-| **Plan simplicity** | No `Exchange` operators cluttering the plan tree; parallelism is orthogonal to operators. | Requires explicit `Exchange` / `Repartition` nodes and partition-count tuning. |
-| **NUMA locality** | Strong when morsels are queued per NUMA node with local-first stealing. | Requires careful partition-to-core pinning. |
-| **Distributed clusters** | Single-node shared-memory only (must still use network shuffles across machines). | Generalizes directly to multi-node distributed clusters (Spark, Trino). |
+**Per-morsel overhead.** Every morsel costs a dispatch, a pipeline start and some bookkeeping. Small morsels give better
+balance, and better elasticity, until that overhead becomes visible.
+
+**Thread-local state has to be combined.** Per-thread hash tables avoid locks on every row but have to be merged or
+partitioned at the end of the pipeline, and they can duplicate state, as the lab's aggregate did. Doing that merge well,
+in parallel, is as important as the morsels.
+
+**Order is lost.** Morsels finish in no particular order. A query that must preserve the input order, or a scan whose
+output must stay sorted, has to restore it, for example by numbering morsels and reordering at the end, as DuckDB does
+when insertion order must be preserved.
+
+**The scheduler becomes part of the engine.** Elasticity needs a policy: which query, which pipeline gets the next
+morsel. The paper's dispatcher handles priorities and NUMA locality; a simple shared counter, as in the lab, handles
+neither.
+
+<Aside type="note" title="Two cores is a small machine">
+This lab has two cores, so the speedups are at most 2. The effects it shows grow with the number of cores: with 64
+threads, a single slow piece of a static split leaves 63 cores idle, and the merge after the pipeline must itself be
+parallel or it will dominate.
+</Aside>
 
 ## In Rust
 
-A lock-free morsel dispatcher uses a single `AtomicUsize` cursor so worker threads grab fixed-size morsels with near-zero contention:
+The morsel loop from `morsels.rs`. Each worker takes the next range from a shared atomic counter, runs the pipeline
+over it into its own hash table, and stops when the input is used up:
 
-```rust
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-pub struct MorselDispatcher {
-    cursor: AtomicUsize,
-    total_rows: usize,
-    morsel_size: usize,
+```rust title="morsels.rs (simplified)"
+fn run_morsels(inp: &Input, threads: usize, morsel: usize) -> Vec<Groups> {
+    let next = AtomicUsize::new(0);
+    let n = inp.key.len();
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let next = &next;
+                s.spawn(move || {
+                    let mut groups = Groups::default(); // thread-local: no locks per row
+                    loop {
+                        let start = next.fetch_add(morsel, Ordering::Relaxed);
+                        if start >= n {
+                            break;
+                        }
+                        process(inp, start, (start + morsel).min(n), &mut groups);
+                    }
+                    groups
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect() // merged by the caller
+    })
 }
+```
 
-impl MorselDispatcher {
-    pub fn new(total_rows: usize, morsel_size: usize) -> Self {
-        Self { cursor: AtomicUsize::new(0), total_rows, morsel_size }
-    }
+The elastic version adds a second counter for the second query and, before each morsel, checks it first.
 
-    pub fn next_morsel(&self) -> Option<(usize, usize)> {
-        let start = self.cursor.fetch_add(self.morsel_size, Ordering::Relaxed);
-        if start >= self.total_rows {
-            return None;
-        }
-        let end = (start + self.morsel_size).min(self.total_rows);
-        Some((start, end))
-    }
-}
+```sh
+cargo run --release -p m05-execution --example morsels
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does morsel-driven parallelism dramatically reduce tail latency under skewed filters compared to static partitioning?</summary>
-Because work is handed out dynamically in small morsels rather than 1/T static slices. While one thread is busy with a slow, high-selectivity morsel, the other threads automatically absorb the remaining morsels instead of sitting idle.
+<summary>On skewed input, static halves made two threads barely faster than one. Why?</summary>
+
+All the expensive rows were in one half. The thread with the other half finished almost at once and then sat idle for
+137.8 ms, so the query took as long as one thread doing the expensive half alone.
 </details>
 
 <details>
-<summary>2. What is the difference between a <em>morsel</em> and a <em>vector</em> in an engine like DuckDB?</summary>
-A <strong>morsel</strong> (~100K rows) is the scheduling granularity handed to a worker thread to amortize atomic coordination; a <strong>vector</strong> (~2,048 rows) is the cache-resident batch size processed inside each operator loop on that thread.
+<summary>Why do morsels fix that without knowing where the skew is?</summary>
+
+Threads take work as they finish it. A thread that gets cheap morsels finishes them quickly and takes more, so the
+expensive morsels are shared out automatically, and the threads finish within one morsel of each other.
 </details>
 
 <details>
-<summary>3. How does NUMA-aware morsel scheduling balance memory locality with load balancing?</summary>
-Each thread preferentially pulls morsels stored on its local NUMA node's memory to avoid slow cross-socket interconnect traffic, and only steals morsels from remote NUMA nodes after its local work queue is exhausted.
+<summary>What goes wrong with morsels of 256 rows, and with morsels of 4 million?</summary>
+
+With 256 rows, the cost of taking and starting each of 65,536 morsels became visible: the threads spent 6.4% of their
+time outside the pipeline. With 4 million rows there were only four morsels, and one thread worked alone on the last
+one for over 20 ms.
 </details>
 
 <details>
-<summary>4. Why does morsel-driven parallelism enable <em>elastic</em> thread allocation across concurrent queries?</summary>
-Because threads are not statically bound to fixed partitions; at the end of any short morsel (~1 ms), the global scheduler can reassign a worker thread to another query without repartitioning state.
+<summary>How did the second query finish 17 ms after arriving, although the long query was still running?</summary>
+
+Between morsels, each thread asks the dispatcher for work, and the dispatcher offered the second query's morsels first.
+Both threads switched to it within one morsel, finished it, and returned to the long query.
 </details>
 
 <details>
-<summary>5. What synchronization primitive is typically used to hand out morsels from a scan?</summary>
-A single lock-free atomic cursor (such as <code>AtomicUsize::fetch_add</code> over row-group / morsel indices), avoiding mutexes or per-row inter-thread queues.
+<summary>The lab's two threads used about 22% more processor time than one thread. Where did it go?</summary>
+
+Each thread built its own hash table, and since every morsel contains keys from the whole key space, both tables ended
+up with nearly all of the million groups. The work of building them was partly duplicated, and two large tables
+competed for the same caches and memory. Partitioned pre-aggregation avoids this.
 </details>
 
 ## Further reading
 
-- Viktor Leis, Peter Boncz, Alfons Kemper, Thomas Neumann, *Morsel-Driven Parallelism: A NUMA-Aware Query Evaluation Framework for the Many-Core Age* (SIGMOD 2014) — the foundational paper.
-- DuckDB Architecture Documentation — morsel-driven parallel pipelines (`PipelineExecutor` + `TaskScheduler`).
+- Viktor Leis, Peter Boncz, Alfons Kemper, Thomas Neumann, "Morsel-Driven Parallelism: A NUMA-Aware Query Evaluation
+  Framework for the Many-Core Age", SIGMOD 2014.
+- DuckDB documentation, "Tuning Workloads": row groups and parallelism.
+- Velox documentation, "What's in the Task?": drivers and splits.
+- DataFusion source: `datafusion/datasource/src/morsel/` and the setting `enable_file_stream_work_stealing`.

@@ -1,0 +1,203 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import { morselTimelines } from './morsels-data.mjs';
+
+type Ev = { thread: number; query: number; startRow: number; rows: number; t0: number; t1: number };
+const uid = uniqueId(Astro.locals, 'qe-ms');
+const tl = morselTimelines as Record<string, Ev[]>;
+const scenarios = [
+  { key: 'static', label: 'Static halves' },
+  { key: 'morsels', label: 'Morsels of 100,000' },
+  { key: 'fifo', label: 'Second query waits' },
+  { key: 'elastic', label: 'Second query first' },
+];
+// One time scale for all four timelines, so they can be compared.
+const maxUs = Math.max(...Object.values(tl).flat().map((e) => e.t1));
+const W = 1000, LANE = 30;
+const x = (us: number) => (W * us) / maxUs;
+const pct = (us: number) => `${((100 * us) / maxUs).toFixed(2)}%`;
+const HALF = 8_388_608;
+const cls = (e: Ev) => (e.query === 1 ? 'ms-short' : e.startRow >= HALF ? 'ms-hot' : 'ms-cold');
+const first = tl.static;
+const ticks = Array.from({ length: Math.floor(maxUs / 20000) + 1 }, (_, i) => i * 20000);
+const height = 2 * LANE;
+---
+<qe-morsels class="qe-lab not-content" data-uid={uid} data-max={maxUs}>
+  <section class="qe-lab-part" aria-label="Worker threads taking morsels">
+    <p class="qe-lab-h">Two worker threads, one pipeline</p>
+    <p class="qe-lab-cap">morsels.rs: scan → filter → hash aggregate over 16,777,216 rows on this machine's 2 cores. In the second half of the input every row passes the filter and is expensive to aggregate. Each block is one morsel, drawn from when a thread started it to when it finished; recorded in one run.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Scheduling">
+      {scenarios.map((s, i) => (
+        <button type="button" data-sc={s.key} aria-pressed={i === 0 ? 'true' : 'false'}>{s.label}</button>
+      ))}
+    </div>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back 10 ms</button>
+      <button type="button" class="qe-lab-btn" data-next>Forward 10 ms</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Start</button>
+    </div>
+    <div class="ms-chart">
+      <div class="ms-lanes" aria-hidden="true"><span>thread 0</span><span>thread 1</span></div>
+      <div class="ms-plot">
+        <p class="ms-arrive-label ms-off" data-arrive style={`left:${pct(40000)}`}>second query arrives</p>
+        <svg class="ms-svg" viewBox={`0 0 ${W} ${height}`} preserveAspectRatio="none" role="img" aria-labelledby={`${uid}-desc`}>
+          <desc id={`${uid}-desc`} data-desc>Timeline of morsels per worker thread.</desc>
+          {ticks.map((us) => (
+            <line x1={x(us)} x2={x(us)} y1="0" y2={height} class="ms-tick" vector-effect="non-scaling-stroke" />
+          ))}
+          <line data-arrive x1={x(40000)} x2={x(40000)} y1="0" y2={height} class="ms-arrive ms-off" vector-effect="non-scaling-stroke" />
+          <g data-blocks>
+            {first.map((e) => (
+              <rect x={x(e.t0)} y={e.thread * LANE + 3} width={Math.max(0.8, x(e.t1) - x(e.t0))} height={LANE - 6} class={cls(e)} />
+            ))}
+          </g>
+          <line data-cursor x1={x(maxUs)} x2={x(maxUs)} y1="0" y2={height} class="ms-cursor" vector-effect="non-scaling-stroke" />
+        </svg>
+        <div class="ms-axis" aria-hidden="true">
+          {ticks.map((us) => <span style={`left:${pct(us)}`}>{us / 1000} ms</span>)}
+        </div>
+      </div>
+    </div>
+    <p class="ms-legend">
+      <span class="ms-key ms-cold"></span> first half of the input (cheap rows)
+      <span class="ms-key ms-hot"></span> second half (expensive rows)
+      <span class="ms-key ms-short"></span> second query
+    </p>
+    <p class="ms-now" data-now aria-live="polite"></p>
+    <p class="ms-stats" data-stats></p>
+  </section>
+</qe-morsels>
+
+<script>
+  import { morselTimelines, morselConfigs } from './morsels-data.mjs';
+  import { enhanceLab } from '../../../lib/lab-enhance';
+
+  type Ev = { thread: number; query: number; startRow: number; rows: number; t0: number; t1: number };
+  type Cfg = { finishMs: number; utilization: number; tailMs: number; latencyMs?: number; morsels: number };
+  const CONFIG: Record<string, string> = {
+    static: 'skewed, static',
+    morsels: 'skewed, morsels of 100000',
+    fifo: 'finish the long query first',
+    elastic: 'elastic',
+  };
+  const NS = 'http://www.w3.org/2000/svg';
+  const W = 1000, LANE = 30, HALF = 8_388_608, STEP = 10_000;
+
+  class QeMorsels extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const tl = morselTimelines as Record<string, Ev[]>;
+      const cfgs = morselConfigs as Record<string, Cfg>;
+      const maxUs = Number(this.dataset.max);
+      const x = (us: number) => (W * us) / maxUs;
+      let sc = 'static';
+      let cursor = maxUs;
+      const $ = <T extends Element>(sel: string) => this.querySelector<T>(sel)!;
+
+      const draw = () => {
+        const g = $('[data-blocks]');
+        g.replaceChildren(...tl[sc].map((e) => {
+          const r = document.createElementNS(NS, 'rect');
+          r.setAttribute('x', String(x(e.t0)));
+          r.setAttribute('y', String(e.thread * LANE + 3));
+          r.setAttribute('width', String(Math.max(0.8, x(e.t1) - x(e.t0))));
+          r.setAttribute('height', String(LANE - 6));
+          r.setAttribute('class', e.query === 1 ? 'ms-short' : e.startRow >= HALF ? 'ms-hot' : 'ms-cold');
+          r.dataset.t0 = String(e.t0);
+          return r;
+        }));
+        this.querySelectorAll('[data-arrive]').forEach((el) => el.classList.toggle('ms-off', !(sc === 'fifo' || sc === 'elastic')));
+        const c = cfgs[CONFIG[sc]];
+        const parts = [
+          `Median of 6 runs: last morsel done after ${c.finishMs} ms`,
+          `threads busy ${(100 * c.utilization).toFixed(1)}% of that time`,
+          `one thread idle at the end for ${c.tailMs} ms`,
+        ];
+        if (c.latencyMs !== undefined) parts.push(`second query done ${c.latencyMs} ms after it arrived`);
+        $('[data-stats]').textContent = `${parts.join('; ')}.`;
+        $('[data-desc]').textContent = `Morsel timeline: ${tl[sc].length} morsels on 2 threads. ${parts.join('; ')}.`;
+      };
+
+      const describe = (t: number, ev: Ev[]) => {
+        const lanes = [0, 1].map((th) => {
+          const e = ev.find((v) => v.thread === th && v.t0 <= t && t < v.t1);
+          if (!e) {
+            const done = ev.filter((v) => v.thread === th).every((v) => v.t1 <= t);
+            return `thread ${th} ${done ? 'has finished' : 'is between morsels'}`;
+          }
+          const q = e.query === 1 ? 'second query' : 'first query';
+          return `thread ${th}: ${q}, rows ${e.startRow.toLocaleString('en-US')}–${(e.startRow + e.rows - 1).toLocaleString('en-US')}`;
+        });
+        return lanes.join('; ');
+      };
+
+      const show = () => {
+        this.querySelectorAll<SVGRectElement>('[data-blocks] rect').forEach((r) =>
+          r.classList.toggle('ms-future', Number(r.dataset.t0) > cursor));
+        const cur = $('[data-cursor]');
+        cur.setAttribute('x1', String(x(cursor)));
+        cur.setAttribute('x2', String(x(cursor)));
+        const ev = tl[sc];
+        const doneCount = ev.filter((e) => e.t1 <= cursor).length;
+        $('[data-now]').textContent = cursor >= maxUs
+          ? `${ev.length} morsels in all. Press Start, then Forward or Play, to watch the threads take them.`
+          : `At ${(cursor / 1000).toFixed(0)} ms: ${doneCount} of ${ev.length} morsels done; ${describe(cursor, ev)}.`;
+        $<HTMLButtonElement>('[data-next]').disabled = cursor >= maxUs;
+        $<HTMLButtonElement>('[data-prev]').disabled = cursor <= 0;
+      };
+
+      this.querySelectorAll<HTMLButtonElement>('[data-sc]').forEach((b) =>
+        b.addEventListener('click', () => {
+          sc = b.dataset.sc!;
+          this.querySelectorAll('[data-sc]').forEach((o) => o.setAttribute('aria-pressed', String(o === b)));
+          draw();
+          show();
+        }));
+      const on = (sel: string, f: () => void) => $(sel).addEventListener('click', () => { f(); show(); });
+      on('[data-next]', () => { cursor = Math.min(maxUs, cursor + STEP); });
+      on('[data-prev]', () => { cursor = Math.max(0, cursor - STEP); });
+      on('[data-finish]', () => { cursor = maxUs; });
+      on('[data-reset]', () => { cursor = 0; });
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((el) => (el.hidden = false));
+      draw();
+      show();
+      enhanceLab(this);
+    }
+  }
+  if (!customElements.get('qe-morsels')) customElements.define('qe-morsels', QeMorsels);
+</script>
+
+<style is:global>
+  .ms-chart { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 0.4rem; margin-top: 1.4rem; }
+  .ms-lanes { display: grid; grid-template-rows: 1fr 1fr; height: 4.4rem; font-size: 0.7rem; font-family: var(--sl-font-mono); }
+  .ms-lanes span { align-self: center; }
+  .ms-plot { position: relative; min-width: 0; }
+  .ms-svg { width: 100%; height: 4.4rem; display: block; }
+  .ms-axis { position: relative; height: 1.2rem; font-size: 0.66rem; font-family: var(--sl-font-mono); }
+  .ms-axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; top: 0.15rem; }
+  .ms-axis span:first-child { transform: none; }
+  .ms-axis span:last-child { transform: translateX(-100%); }
+  @media (max-width: 40rem) { .ms-axis span:nth-child(even) { display: none; } }
+  .ms-arrive-label {
+    position: absolute; top: -1.25rem; margin: 0; font-size: 0.68rem; white-space: nowrap;
+    border-left: 2px dashed var(--qe-warn); padding-left: 0.25rem;
+  }
+  qe-morsels .ms-off { display: none; }
+  .ms-tick { stroke: var(--sl-color-gray-5); stroke-width: 1; }
+  .ms-arrive { stroke: var(--qe-warn); stroke-width: 2; stroke-dasharray: 4 3; }
+  .ms-cursor { stroke: var(--sl-color-white); stroke-width: 2; }
+  .ms-cold { fill: var(--qe-pipe-probe); }
+  .ms-hot { fill: var(--qe-pipe-build); }
+  .ms-short { fill: var(--qe-warn); }
+  qe-morsels rect { stroke: var(--sl-color-bg, #fff); stroke-width: 1; vector-effect: non-scaling-stroke; }
+  qe-morsels rect.ms-future { fill-opacity: 0.12; }
+  .ms-legend { font-size: 0.74rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.5rem; margin: 0.4rem 0 0; }
+  .ms-key { display: inline-block; width: 1.1rem; height: 0.65rem; border-radius: 2px; }
+  .ms-key.ms-cold { background: var(--qe-pipe-probe); }
+  .ms-key.ms-hot { background: var(--qe-pipe-build); }
+  .ms-key.ms-short { background: var(--qe-warn); }
+  .ms-now { font-size: 0.8rem; margin: 0.5rem 0 0; min-height: 2.4em; }
+  .ms-stats { font-size: 0.8rem; margin: 0.3rem 0 0; }
+</style>
