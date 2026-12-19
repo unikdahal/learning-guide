@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  jitBreakeven,
   udfBoundaryCost,
 } from '../../src/components/visuals/expressions/m06-expr-models.mjs';
 import {
@@ -22,8 +21,7 @@ import {
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
 
-test('M06 models: JIT, UDF', () => {
-  assert.equal(jitBreakeven({ rows: 10_000_000 }).winner, 'JIT Compiled');
+test('M06 models: UDF', () => {
   assert.ok(udfBoundaryCost({ mode: 'arrow_vec' }).ms < udfBoundaryCost({ mode: 'python_row' }).ms);
 });
 

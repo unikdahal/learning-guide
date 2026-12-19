@@ -124,6 +124,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | String functions at speed | `cargo run -p m06-expressions --example strings` and `python3 crates/m06-expressions/python/strings.py` |
 | Decimal arithmetic | `cargo run -p m06-expressions --example money` and `python3 crates/m06-expressions/python/money.py` |
 | Date and timestamp arithmetic | `cargo run -p m06-expressions --example calendar_ops` and `python3 crates/m06-expressions/python/calendar_ops.py` |
+| JIT-compiling expressions | `cargo run -p m06-expressions --example compilation` and `python3 crates/m06-expressions/python/compilation.py` |
 | Join types: inner, outer, semi, anti, mark | `cargo run -p m08-joins --example join_types`, then `python3 crates/m08-joins/python/join_types_engines.py` |
 | Nested loop join | `cargo run --release -p m08-joins --example nested_loop`, then `python3 crates/m08-joins/python/nested_loop_engines.py` |
 | Index nested loop join | `cargo run --release -p m08-joins --example index_join`, then `python3 crates/m08-joins/python/index_join_engines.py` |

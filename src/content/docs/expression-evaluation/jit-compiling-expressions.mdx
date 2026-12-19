@@ -8,76 +8,219 @@ pagefind: true
 sidebar:
   order: 11
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import JitBreakevenLab from '@components/visuals/expressions/JitBreakevenLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import CompilerTraceLab from '@components/visuals/expressions/CompilerTraceLab.astro';
 
-<ArticleMeta module="06" slug="jit-compiling-expressions" minutes={13} lab="m06-expressions/src/lib.rs" />
+<ArticleMeta module="06" slug="jit-compiling-expressions" minutes={10} lab="m06-expressions/examples/compilation.rs" />
 
-Vectorized expression kernels eliminate per-row tree recursion, yet a deep formula like `(price * qty) * (1 - discount) * (1 + tax) - shipping` still runs **5 separate kernel loops** and allocates **4 temporary vectors** per batch.
+Compiling a price calculation made a small PostgreSQL query slower. On a million rows, the median went the other way. Both executions used the same SQL and returned the same sum for each table.
 
-**Expression JIT compilation** (pioneered in Arrow's **Gandiva** and PostgreSQL's LLVM expression compiler) takes a targeted middle ground: keep your simple vectorized operators (`Scan`, `HashJoin`, `HashAgg`), and **compile just the hot expression trees into a single fused LLVM SIMD loop** over Arrow buffers!
+The multiplication was already running on a processor capable of integer arithmetic. The opportunity lay in the machinery around it. Once an engine knows the columns, types and operations, it can generate instructions for this particular calculation.
 
 ## The question
 
-When does JIT-compiling expressions beat vectorized kernel interpretation, how does Gandiva fuse validity bitmaps, and why is **expression plan caching** essential?
+What does a query engine compile at run time, how can we inspect the result, and when might the work of compiling pay for itself?
 
-## How Gandiva compiles an expression over Arrow batches
+## Specialize an evaluator
 
-Given `(a * b) + (c - 10)`:
-1. **Emit LLVM IR**: generate one loop `for (i = 0; i < len; ++i)` that loads `a[i]`, `b[i]`, `c[i]` directly into SSA registers, executes `mul`, `sub`, `add`, and stores directly into `out[i]`—zero temporary arrays.
-2. **Pre-compute the combined validity bitmap**: for null-propagating arithmetic, Gandiva intersects `valid_a & valid_b & valid_c` in 64-bit word chunks *outside* the main arithmetic loop, leaving the inner loop completely branchless so LLVM auto-vectorizes it with AVX2/AVX-512!
-3. **Run LLVM optimization + MCJIT**: emits native machine code callable via a C function pointer on every 8,192-row `RecordBatch`.
+Take this expression on nullable integer columns.
 
-## The compile-cost vs. run-cost breakeven
+```sql
+SELECT id, qty * price + 3 AS amount FROM items ORDER BY id
+```
 
-Suppose LLVM compilation takes `T_compile = 35 ms`, vectorized interpretation runs at `12 ns/row`, and JIT runs at `2 ns/row`:
-- On **100,000 rows**: interpreter takes `1.2 ms`; JIT takes `35 + 0.2 = 35.2 ms` (**JIT is 29× slower!**).
-- On **10,000,000 rows**: interpreter takes `120 ms`; JIT takes `35 + 20 = 55 ms` (**JIT is 2.2× faster!**).
-- **Breakeven**: `N* = T_compile / (t_interp - t_jit) = 35 ms / 10 ns = 3,500,000 rows`.
+A general [expression interpreter](../interpreting-expression-trees/) can handle many formulas. At some point it must decide which inputs to fetch, which operations to apply and where to put intermediate results. The engine already knows much of this when it finishes planning.
 
-## Interactive lab: LLVM expression JIT breakeven calculator
+For this projection, the input positions are fixed. The multiplication accepts signed 64-bit quantities and prices. The addition uses the product and a known constant. The engine can write a small program with those decisions embedded in it. Only the row values and their validity remain to be discovered on each iteration.
 
-Slide row count and LLVM compile latency to see exactly where JIT pays off—and where a vectorized interpreter wins cleanly.
+**Specialization** means taking advantage of information already known about the calculation to produce a less general implementation. **Just-in-time compilation**, or JIT, produces executable code during the running program's lifetime. PostgreSQL can use LLVM, a compiler infrastructure, to turn a representation of the expression into native instructions for the host processor.
 
-<JitBreakevenLab />
+There are other places to specialize. A [vectorized kernel](../vectorized-expression-kernels/) can be compiled when the engine is built. The running engine selects that implementation for a batch of a particular type. One such choice can cover many rows. A query compiler can instead specialize the combination of operations, potentially keeping the product in a local variable until the addition consumes it.
 
-## Expression caching: amortizing `T_compile` to zero
+These choices concern different questions. How many values does one call handle? When does the implementation become specific to this expression? An engine can generate code for a loop over a batch.
 
-In BI dashboards and recurring ETL pipelines, the exact same expression shape (`(col0 * col1) * (1 - col2)`) runs thousands of times with different literal constants. By **parameterizing literals** (`lit($0)`) and caching compiled machine-code handles in an LRU cache keyed by `(canonical_expr_shape, input_types)`, the second execution pays **`0 ms` compile time**—making JIT win even on 10,000-row queries!
+## Compile the missing-value rules too
 
-<Aside type="note" title="Lightweight alternatives to full LLVM">
-Embedding LLVM adds ~100 MB+ to binary size and high compile latency. Newer engines explore **Cranelift** (written in Rust, much faster compile times than LLVM), **Copy-and-Patch JIT** (Xu & Kjolstad, OOPSLA 2021 — sub-millisecond compilation by stitching pre-compiled stencils), or adaptive tiered execution.
-</Aside>
+The product can be missing for two independent reasons. The quantity may be NULL or the price may be NULL. The addition of a known fee cannot repair either. A correct implementation must carry a validity decision alongside the numeric product.
+
+Consider an implementation with a local integer and a Boolean flag. It starts with the flag set to indicate a missing result. It checks the quantity. If present, it reads the price and checks that too. Only when both are present can it compute the product and clear the flag.
+
+This arrangement lets the integer contain an arbitrary placeholder while the result is missing. Reading that placeholder as a real price would mix two separate channels of information. The [kernel validity rules](../null-handling-in-kernels/) apply just as much to generated code.
+
+Change the expression slightly.
+
+```sql
+SELECT id, COALESCE(qty * price, 0) + 3 AS amount FROM items ORDER BY id
+```
+
+Now the addition has a valid left operand even when the product is missing. The generated program needs a path that supplies zero before adding the fee. Moving the fallback outside the addition would change what the customer pays on those rows.
+
+## Decide how much to compile
+
+An engine can compile one expression, a group of expressions or a sequence of operators. **Fusion** means placing cooperating operations in the same generated routine so that one can consume the other's output directly.
+
+A filter followed by a projection is a natural candidate. The generated loop can test the current row and continue to the next one immediately if the test fails. A sort imposes a different requirement. The engine may need to see later inputs before it can emit the first ordered result. A generated projection does not remove that dependency.
+
+Distinguish three pieces of evidence when examining a run.
+
+- An execution plan identifies the operations and their inputs.
+- A compiler report can show whether the engine generated functions or combined operators.
+- Generated source reveals which tests and arithmetic the generator emitted. Later compiler passes may still transform it.
+
+Only the answer tells you whether the tested rows survived the change correctly. Only a measurement can establish the cost on a particular workload.
+
+## Worked example: read a generated null check
+
+The fixture contains two identical purchases with different IDs, an unknown quantity, a known zero quantity and a missing price. All three engines ran the same four projections in ID order.
+
+| ID | Quantity | Price in cents |
+| --- | ---: | ---: |
+| 1 | 2 | 7 |
+| 2 | NULL | 8 |
+| 3 | 0 | 9 |
+| 4 | 2 | 7 |
+| 5 | 3 | NULL |
+
+Start with **Product**. The PostgreSQL panel shows the rows and the JIT field from two executions with different settings. `None` after a row ID means SQL NULL. On the `JIT off` line it means the plan had no JIT field. Switch to **Spark Java** to inspect the generated expression.
+
+<CompilerTraceLab />
+
+The first part of Spark 4.3.0's generated product is worth reading line by line (abridged).
+
+```text
+/* 036 */       boolean rdd_isNull_1 = rdd_row_0.isNullAt(1);
+/* 037 */       long rdd_value_1 = rdd_isNull_1 ?
+/* 038 */       -1L : (rdd_row_0.getLong(1));
+/* 039 */       if (!rdd_isNull_1) {
+/* 040 */         boolean rdd_isNull_2 = rdd_row_0.isNullAt(2);
+/* 041 */         long rdd_value_2 = rdd_isNull_2 ?
+/* 042 */         -1L : (rdd_row_0.getLong(2));
+/* 043 */         if (!rdd_isNull_2) {
+```
+
+Position zero holds the ID. Line 036 checks the quantity at position one. The value `-1L` is the placeholder. Line 039 guards the entire price read, including its validity test. The generated call to `multiplyExact` sits inside both conditions.
+
+Item 2 fails the first test. Item 5 passes the first and fails the second. Item 3 passes both because zero is a present value. It produces a real zero. Select **Fee** to see the additional test before `addExact`. Then choose **Fallback** and compare the results for those three items. All three now show three cents, for different reasons.
+
+**Guard** asks a different question. The [conditional expression](../conditional-expressions-case-and-or/) selects the product only for a positive quantity. Item 2 takes the default because its missing quantity cannot satisfy the test. Item 5 selects the product and still returns NULL.
+
+## In real engines
+
+### PostgreSQL 17.12
+
+The experiment used the Debian x86-64 PostgreSQL 17.12 package with LLVM support. The program checked `pg_jit_available()` and set `jit_above_cost` to zero. It disabled optional inlining and expensive optimization through their separate thresholds. Here is the report from **Product** with JIT enabled (abridged).
+
+```text
+JIT on {'Functions': 2, 'Options': {'Inlining': False, 'Optimization': False, 'Expressions': True, 'Deforming': True}}
+```
+
+**Tuple deforming** extracts individual field values from the stored row representation. The report shows expression compilation and support for this extraction. It counts generated functions for the plan. It does not imply two multiplications per row. The same count appeared for **Fallback**, despite its different control flow.
+
+Under ordinary cost-based selection, PostgreSQL compares the planner's estimated total cost with the JIT threshold. That estimate uses planner cost units. It is neither an observed duration nor a count of rows. Forcing the decision lets us examine a small query that might otherwise never enter the compiler.
+
+### Spark 4.3.0 and DataFusion 56.0.0
+
+Spark's `WholeStageCodegenExec` combines compatible operators into Java code. The script disabled adaptive execution and used one shuffle partition. It ran each query with whole-stage generation disabled and enabled. Spark's code generation report changed from zero to two whole-stage subtrees for **Product**. Disabling this feature alone does not establish that every expression used an interpreter.
+
+The Java source in the lab comes from `explain("codegen")`. Spark compiles generated classes and the Java virtual machine can further compile hot methods. The source listing cannot establish which methods the virtual machine compiled to native instructions during these short runs.
+
+DataFusion supplies the reference calculation. The physical plan for **Fee** contains this projection (abridged).
+
+```text
+  ProjectionExec: expr=[id@0 as id, qty@1 * price@2 + 3 as amount]
+```
+
+The `BinaryExpr::evaluate` implementation evaluates child expressions and dispatches arithmetic to Arrow kernels. The Rust program records the plans and checks the resulting array's type and NULL count. It makes no claim to have invoked LLVM for DataFusion.
+
+## Costs and trade-offs
+
+Compilation adds setup work. To repay it within one execution, the savings across all evaluations must exceed that setup cost. The number of input rows alone cannot predict the outcome. An early filter may prevent most rows from reaching the expensive expression.
+
+The PostgreSQL experiment used two temporary tables with consecutive IDs starting at one. Quantity was the remainder after division by seven, with zero replaced by NULL. Price was the remainder after division by 97. The larger table used the following query.
+
+```sql
+SELECT SUM(COALESCE(qty * price, 0) + 3) FROM bench_1000000
+```
+
+The script analyzed each table, disabled parallel query workers and used a single connection without automatic statement preparation. It ran a warm-up pair and nine measured pairs per size, alternating which setting went first. These are medians of PostgreSQL's `Execution Time` from `EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)`. Per-node timers were off. The server still measured the full execution.
+
+| Input rows | JIT off | Forced JIT | Sum in both runs |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 0.084 ms | 1.549 ms | 144005 |
+| 1,000,000 | 72.543 ms | 67.935 ms | 146996733 |
+
+The small query paid a large cost relative to its work. At a million rows the forced-JIT median was lower, but samples overlapped. One enabled run took 87.043 ms and one disabled run took 71.261 ms. These are server execution times on this machine, including the scan and aggregation. They do not isolate compiler time or establish a row count at which compilation always wins.
+
+### What can be cached?
+
+Reusing compiled code across executions can spread the cost over more work. A cache must distinguish programs whose assumptions differ. The same SQL text against a different schema might require a different field access or arithmetic implementation.
+
+Apache Arrow 18.1.0's Gandiva `Projector` provides a concrete source example. Its LLVM object cache key includes the schema, configuration, expressions and selection vector mode. That last choice describes how the evaluator identifies the rows to process. Spark's `CodeGenerator` cache lookup includes the class loader reference, backend and generated code. These are implementation examples. The benchmark did not measure cache hits in either system.
+
+## In Rust
+
+From `lab/` run the reference first. For the companion, configure the usual PostgreSQL connection variables for a JIT-enabled server that permits temporary tables. The script uses psycopg and PySpark.
+
+```bash
+cargo run -p m06-expressions --example compilation
+python3 crates/m06-expressions/python/compilation.py
+```
+
+The Rust loop keeps the SQL and the observations together (abridged).
+
+```rust
+        let sql = format!("SELECT id, {expr} AS amount FROM items ORDER BY id");
+        let result = common::record(&ctx, name, &sql).await?;
+        println!(
+            "Type: {}\nNULLs: {}",
+            result.column(1).data_type(),
+            result.column(1).null_count()
+        );
+```
+
+The Python script reads those queries from the saved Rust output. It asserts equality with PostgreSQL JIT off and on for each small projection. The dedicated `generate_compilation.py` script joins the recordings by query and extracts the Java lines shown above.
 
 ## Check yourself
 
 <details>
-<summary>1. Why can JIT-compiling a 6-operator expression be 20× <em>slower</em> than vectorized interpretation on a 50,000-row table?</summary>
-Because LLVM IR generation and optimization passes take tens of milliseconds (<code>T_compile</code>), which dwarfs the ~0.6 ms it takes a vectorized interpreter to scan 50,000 rows.
+<summary>Why is the generated minus-one placeholder safe?</summary>
+
+A separate Boolean records validity. The guarded multiplication reads the value only on the present path. A genuine negative value can therefore remain distinct from NULL.
+
 </details>
 
 <details>
-<summary>2. How does Gandiva keep its compiled inner arithmetic loop branchless even when input Arrow arrays contain <code>NULL</code>s?</summary>
-For pure null-propagating expressions, it computes the output validity bitmap separately via 64-bit wordwise bitwise <code>AND</code>s, allowing the value loop to run unconditionally with SIMD instructions (while sanitizing divide-by-zero lanes where needed).
+<summary>Which items distinguish Fee from Fallback?</summary>
+
+Items 2 and 5 have missing products. Fee returns NULL for them. Fallback supplies zero before adding three.
+
 </details>
 
 <details>
-<summary>3. How does parameterizing constants make an expression JIT cache dramatically more effective?</summary>
-If <code>amount &gt; 100</code> and <code>amount &gt; 250</code> both canonicalize to <code>col0 &gt; $param0</code>, they hit the exact same cached machine-code function instead of triggering a fresh LLVM compile for every distinct constant.
+<summary>Does a PostgreSQL report with two functions mean two calls per row?</summary>
+
+It counts compiled functions for the plan. It supplies no per-row invocation count.
+
 </details>
 
 <details>
-<summary>4. What is the difference between Gandiva's expression JIT and HyPer's whole-query compilation?</summary>
-Gandiva only JIT-compiles scalar expression trees inside a vectorized engine (leaving joins, scans, and aggregations as standard operators), whereas HyPer compiles entire pipelines across scan, filter, join probe, and aggregate into one fused loop.
+<summary>Why did the benchmark force compilation?</summary>
+
+The planner might otherwise skip JIT for the small table. Forcing the decision exposes its cost while holding the query fixed.
+
 </details>
 
 <details>
-<summary>5. Why are Copy-and-Patch JIT and Cranelift gaining traction over full LLVM for query engines?</summary>
-They compile expressions 10–100× faster than LLVM (sub-millisecond to low single-digit milliseconds) with a much smaller binary footprint, drastically lowering the row-count breakeven threshold.
+<summary>Can the lower million-row median justify enabling JIT for every query?</summary>
+
+No. The small case went the other way. Even the larger samples overlapped, and the measurement covered one expression and one server configuration.
+
 </details>
 
 ## Further reading
 
-- Apache Arrow Gandiva Architecture — LLVM-based expression compiler over Arrow `RecordBatch`es.
-- Haoran Xu & Fredrik Kjolstad, *Copy-and-Patch Compilation: A Fast Compilation Algorithm for High-Level Languages and Bytecode* (OOPSLA 2021).
+- [PostgreSQL 17, JIT operations](https://www.postgresql.org/docs/17/jit-reason.html), [cost decisions](https://www.postgresql.org/docs/17/jit-decision.html) and [EXPLAIN timing](https://www.postgresql.org/docs/17/sql-explain.html)
+- [Spark 4.3.0, WholeStageCodegenExec](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/WholeStageCodegenExec.scala) and [CodeGenerator](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/codegen/CodeGenerator.scala)
+- [DataFusion 56.0.0, BinaryExpr](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/expressions/binary.rs)
+- [Arrow 18.1.0, Gandiva Projector and object cache](https://github.com/apache/arrow/blob/apache-arrow-18.1.0/cpp/src/gandiva/projector.cc)

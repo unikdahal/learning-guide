@@ -1,11 +1,4 @@
-// Pure simulation models for Module 06 (2 remaining expression-evaluation articles).
-
-export function jitBreakeven({ rows = 1_000_000, compileMs = 35, interpNsPerRow = 12, jitNsPerRow = 2 } = {}) {
-  const interpMs = Number(((rows * interpNsPerRow) / 1e6).toFixed(2));
-  const jitMs = Number((compileMs + (rows * jitNsPerRow) / 1e6).toFixed(2));
-  const breakevenRows = Math.ceil((compileMs * 1e6) / Math.max(1, interpNsPerRow - jitNsPerRow));
-  return { interpMs, jitMs, breakevenRows, winner: jitMs < interpMs ? 'JIT Compiled' : 'Vectorized Interpreter' };
-}
+// Pure simulation models for Module 06 (1 remaining expression-evaluation articles).
 
 export function udfBoundaryCost({ rows = 1_000_000, mode = 'python_row' } = {}) {
   const map = {

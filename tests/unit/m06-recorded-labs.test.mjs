@@ -188,3 +188,20 @@ test('New York calendar operations preserve different invariants than elapsed du
   assert.match(together.result, /2024-03-31/);
   assert.match(together.result, /2024-03-30/);
 });
+
+import { cases as compiled } from '../../src/components/visuals/expressions/compilation-data.mjs';
+
+test('Compiled projections preserve null rules across the PostgreSQL JIT switch', () => {
+  complete(compiled, 4);
+  for (const c of compiled) {
+    const [off, disabled, on, enabled] = c.pg.split('\n');
+    assert.equal(off.slice(8), on.slice(7));
+    assert.equal(disabled, 'JIT off None');
+    assert.match(enabled, /'Functions': 2.*'Expressions': True/);
+    assert.match(c.java, /isNullAt.*multiplyExact/s);
+  }
+  assert.match(compiled[1].java, /multiplyExact.*addExact/s);
+  assert.match(compiled[1].full, /NULLs: 2/);
+  assert.match(compiled[2].full, /NULLs: 0/);
+  assert.match(compiled[3].full, /NULLs: 1/);
+});
