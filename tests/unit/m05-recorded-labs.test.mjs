@@ -331,3 +331,28 @@ test('exchange: plans, scaling, what crosses, hot keys', () => {
   assert.deepEqual(exchangeSkew['join: hot key, one shared table'].partitions.map((p) => p.rows), [4000000, 4000000]);
   assert.equal(exchangeSkew['join: hot key, partitioned join'].mode, 'Partitioned');
 });
+
+import { asyncWait, asyncWaitTraces, asyncShare, asyncBatchMs } from '../../src/components/visuals/execution/async-data.mjs';
+
+test('async streams: overlapping waits, cancellation, no preemption', () => {
+  const by = Object.fromEntries(asyncWait.map((r) => [r.partitions, r]));
+  // Awaited waits overlap across partitions; blocking waits are limited to the 2 threads.
+  assert.ok(by[50].awaitMs < by[1].awaitMs / 20);
+  assert.ok(Math.abs(by[50].blockMs - by[2].blockMs) < 0.05 * by[2].blockMs);
+  const overlap = (ev) => {
+    const pts = ev.flatMap((e) => [[e.t0, 1], [e.t1, -1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let c = 0, best = 0;
+    for (const [, d] of pts) { c += d; best = Math.max(best, c); }
+    return best;
+  };
+  assert.equal(overlap(asyncWaitTraces.await), 8);
+  assert.ok(overlap(asyncWaitTraces.block) <= 2);
+  // Cancellation is prompt when batches are cheap; a slow batch delays yields by Tokio's budget of 128.
+  const s = asyncShare;
+  assert.ok(s['GROUP BY, same runtime'].abortMs < 5);
+  assert.equal(s['slow UDF, same runtime'].batchesAfter, 128);
+  const expected = 128 * asyncBatchMs['slow UDF'];
+  assert.ok(Math.abs(s['slow UDF, same runtime'].gapMs - expected) < 0.1 * expected);
+  assert.ok(s['slow UDF, on its own 1-thread runtime'].gapMs < 10);
+  assert.ok(s['slow UDF, on its own 1-thread runtime'].abortMs > 500);
+});

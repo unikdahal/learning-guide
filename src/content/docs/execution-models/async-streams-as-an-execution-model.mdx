@@ -9,137 +9,246 @@ sidebar:
   order: 13
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import AsyncStreamsLab from '@components/visuals/execution/AsyncStreamsLab.astro';
+import AsyncWaitLab from '@components/visuals/execution/AsyncWaitLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import MorselVsExchangeSvgLab from '@components/visuals/execution/MorselVsExchangeSvgLab.astro';
 
-<ArticleMeta module="05" slug="async-streams-as-an-execution-model" minutes={13} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="async-streams-as-an-execution-model" minutes={18} lab="m05-execution/examples/async_streams.rs" />
 
-Apache DataFusion took a bold architectural path compared to C++ engines like DuckDB and Velox: instead of building a custom OS thread pool and morsel scheduler from scratch, every physical operator implements `ExecutionPlan::execute(partition: usize) -> SendableRecordBatchStream`—a **pull-based Rust `futures::Stream` yielding `Result<RecordBatch>`** driven by Tokio's async runtime.
-
-That design gives DataFusion extraordinary cloud-native I/O ergonomics—and a very specific set of runtime traps that every Rust query engineer needs to understand.
+DataFusion took an unusual route to running queries. Instead of writing its own scheduler, it expresses every operator
+as a Rust *async stream* of record batches and lets an async runtime, usually Tokio, run them. A query becomes a set of
+futures; Tokio's worker threads poll them; a stream that has to wait returns "not ready" and the thread moves on to
+something else. That design comes with things DataFusion didn't have to build: overlapping waits for remote storage,
+cancellation by dropping a query, and work-stealing between threads. It also comes with limits that are easy to miss,
+because an async runtime schedules tasks, not queries, and can only switch tasks when they let it. This article measures
+both sides.
 
 ## The question
 
-How does modeling partitions as Rust async streams unify vectorized execution with cloud object-store I/O, and where does Tokio's cooperative scheduler fall short for CPU-bound operators?
+What does running query operators as async streams on a general-purpose runtime give an engine, and what does it leave
+for the engine to handle itself?
 
-## How `SendableRecordBatchStream` works
+## Streams, partitions and tasks
 
-In DataFusion, a physical plan is partitioned into `P` independent output streams (typically `P = target_partitions = num_cpus`). Calling `plan.execute(p, task_ctx)` returns a `Pin<Box<dyn RecordBatchStream + Send>>`.
+An async stream is the asynchronous version of an iterator. Its one method, `poll_next`, either returns the next item,
+says the stream has ended, or returns `Pending`: "not ready yet, I'll arrange to be woken". In DataFusion, every physical
+operator's `execute(partition)` returns such a stream of record batches for one partition:
 
-When a consumer polls `stream.next().await`:
-- **Async I/O (`ParquetExec` over S3/GCS/ADLS)**: issuing an HTTP range read returns `Poll::Pending` immediately, freeing the Tokio worker thread to poll another partition or decode another Parquet row group without blocking an OS thread!
-- **Backpressure & cancellation for free**: if `GlobalLimitExec` stops polling after 10 rows and drops the stream, Rust's `Drop` semantics automatically cancel in-flight upstream futures and close S3 HTTP streams.
-- **Partitioned parallelism via `RepartitionExec`**: DataFusion spawns `P` Tokio tasks pulling from upstream partitions and feeding bounded `tokio::sync::mpsc` channels (`Exchange`-style parallelism over async tasks).
+```rust
+pub type SendableRecordBatchStream = Pin<Box<dyn RecordBatchStream + Send>>;
 
-## Interactive lab: Rust async streams runtime auditor
+// The Stream trait, from the futures crate:
+fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch>>>;
+```
 
-Switch between I/O-bound object-store scans and CPU-bound hash/sort loops to see where Tokio's cooperative polling excels and where it risks worker starvation.
+Operators wrap their children's streams. A filter's `poll_next` polls its child, filters what comes back and returns
+it, or passes `Pending` up if the child isn't ready. So DataFusion is a pull engine, like the
+[iterator model](../the-iterator-volcano-model/), with batches instead of rows and with one addition: any `next()` can
+answer "not yet". That answer is what makes it possible to pause in the middle of a pull, as the
+[push vs pull](../push-vs-pull-execution/) article noted.
 
-<AsyncStreamsLab />
+Parallelism comes from partitions, as in [exchange-based parallelism](../exchange-based-parallelism/). One partition's
+chain of streams is polled by one task. Exchanges are where new tasks appear: a `RepartitionExec` or
+`CoalescePartitionsExec` spawns a Tokio task for each input partition, which pulls from that partition and sends its
+batches through channels to the consumers. Tokio runs all these tasks on a fixed pool of worker threads, one per core by
+default, and lets an idle thread steal tasks from a busy one.
 
-## What Tokio does NOT give you (the CPU starvation trap)
+## Worked example: waiting
 
-Tokio is a **cooperative** async runtime, not a preemptive OS scheduler: a task only yields its worker thread when it hits an `.await` that returns `Poll::Pending`.
+`async_streams.rs` registers a custom source with DataFusion 56 as a streaming table, so it controls exactly what
+happens before each batch. The runtime has 2 worker threads. In the first experiment, the source waits about 4 ms before
+each batch, the way a read from object storage waits for the network, in one of two ways:
 
-If a `HashJoinExec` probe or `SortExec` runs a tight synchronous vectorized loop for 25 milliseconds without yielding, it **monopolizes that Tokio worker thread**—delaying S3 I/O completions, gRPC Flight heartbeats, and tail latency of short queries sharing the same runtime!
+- `tokio::time::sleep(d).await`: the stream returns `Pending`, the thread is free, and the timer wakes the stream later;
+- `std::thread::sleep(d)`: the thread itself sleeps, and Tokio doesn't know it.
 
-<Aside type="tip" title="The production rule: separate I/O and CPU Tokio runtimes">
-Production DataFusion deployments (including InfluxDB 3.0 and Comet-adjacent services) run **two separate Tokio runtimes**: a small I/O runtime exclusively for network/object-store sockets and Flight RPCs, and a dedicated CPU-bound compute runtime for `ExecutionPlan::execute()`, bridging them with `SpawnedTask` / channels so heavy analytical CPU loops can never starve network I/O.
-</Aside>
+The query reads 200 batches in all, spread over 1 to 50 partitions:
 
-## Worked example
+<AsyncWaitLab />
 
-Consider scanning **64 Parquet files** from S3 (each with 40 ms network TTFB) on an 8-core machine using an async `RecordBatch` stream vs synchronous blocking I/O:
+| Partitions | Waiting with `.await` | Waiting by blocking the thread |
+| --- | --- | --- |
+| 1 | 1,034 ms | 826 ms |
+| 2 | 516 ms | 415 ms |
+| 8 | 131 ms | 414 ms |
+| 50 | 23 ms | 414 ms |
 
-- **Synchronous 8-thread scan**: Each thread blocks for 40 ms waiting on an HTTP range request before decoding 10 ms of Parquet data. CPU utilization during the first wave is only `10 / 50 = 20%`.
-- **Async stream (`futures::Stream` on Tokio)**: A single `ParquetExec` stream can issue **16–32 concurrent S3 range GETs** via `buffered(N)` while keeping CPU-bound Arrow decoding on a dedicated compute thread pool. While 24 requests are in flight over the network, all 8 CPU cores stay **100% saturated** decoding already-arrived row groups.
-- **The cooperative-starvation trap**: If a CPU-heavy hash-join probe runs for 200 ms inside an async `poll_next()` without yielding on the *same* Tokio runtime handling network I/O, it starves timers and S3 socket reads, spiking tail latency. Production Rust engines split **I/O Tokio runtimes** from **CPU compute runtimes** (or yield between batches).
+With `.await`, waits overlap. With 8 partitions, all 8 waited at the same time, and the query took 131 ms; with 50, it
+took 23 ms, on 2 threads. Waiting costs no thread, so the number of reads in flight is limited by the partitions,
+not the cores. With blocking waits, a thread asleep is a thread lost: at most 2 waits could be in progress at once,
+and the query took about 414 ms however many partitions there were. (With one partition, blocking was faster only
+because Tokio's timer works in whole milliseconds: each 4 ms `.await` sleep took 5.2 ms, each blocking sleep 4.1 ms.)
 
-<MorselVsExchangeSvgLab />
+That's the main reason DataFusion is async: tables on S3, GCS or Azure Blob storage are read by many requests in
+flight at once, and an async engine overlaps them without a thread per request.
+
+## Worked example: sharing the runtime
+
+The second experiment uses no waiting at all. Two partitions of in-memory batches feed a query, and two things run
+beside it on the same runtime: a *heartbeat* task that sleeps 1 ms in a loop and records the longest gap between its
+ticks, and, after 100 ms, an abort of the query's task. The query is either the usual kind, a `GROUP BY` that spends
+0.31 ms on a batch of 8,192 rows, or one that calls a deliberately slow UDF, which spends 4.0 ms on each batch.
+
+| Query, runtime | Longest heartbeat gap | Abort took effect after | Batches produced after the abort |
+| --- | --- | --- | --- |
+| `GROUP BY`, same runtime | 6.6 ms | 0.2 ms | 3 |
+| Slow UDF, same runtime | **512 ms** | 5.4 ms | **128** |
+| Slow UDF, on its own 1-thread runtime | 3.0 ms | **914 ms** | 230 |
+
+**Cancellation is free when tasks yield.** Aborting the `GROUP BY` took effect within 0.2 ms: dropping the query's
+future drops its streams, and dropping an exchange's handles aborts the tasks it spawned, each at its next yield. The
+source produced 3 more batches and stopped. No query code had to check a flag.
+
+**But a task yields only between polls.** Tokio can't preempt a task. A thread running `poll_next` stays in it until
+it returns, and a task returns to the scheduler only when one of its streams returns `Pending`. Streams over
+in-memory data never have to, so DataFusion makes its sources yield on purpose: each batch they produce consumes one
+unit of Tokio's per-task budget, and when the budget of 128 runs out, the next poll returns `Pending`. With 0.31 ms
+batches, the heartbeat never waited more than 6.6 ms. With 4 ms batches, the two
+partition tasks occupied both threads for 128 batches each between yields: 128 × 4.0 ms = 512 ms, exactly the gap the
+heartbeat saw. The abort reached the query's main task quickly, but the partition tasks kept producing batches until
+their next yield, 128 of them.
+
+**A separate runtime protects other tasks, not the query.** With the slow query on a runtime of its own, the heartbeat
+ticked normally: its runtime's threads were free, and the operating system shared the cores. But the query runtime's
+single thread was now running a partition task that wouldn't yield for half a second, so the abort itself had to wait:
+914 ms, and 230 more batches. Separate runtimes are a common pattern in servers built on DataFusion, keeping
+latency-sensitive work and network I/O away from CPU-bound query execution. They don't make a CPU-bound task yield.
+
+## What the runtime gives, and what it doesn't
+
+**It gives:**
+
+- **Overlapped waiting.** Thousands of outstanding reads cost no threads.
+- **Cancellation by dropping.** Dropping the stream at the top of a plan cancels everything below, at the next yield.
+- **Work stealing between threads.** A thread whose tasks are done takes tasks from a busy one, which is why
+  [more partitions than cores](../exchange-based-parallelism/) helped a little.
+- **A shared pool.** Many queries, and the server around them, share the same threads.
+
+**It doesn't give:**
+
+- **Preemption.** Control returns only at `Pending`. One slow `poll_next`, whether a slow UDF, a huge batch or a blocking
+  call, holds its thread, and the budget only helps between batches.
+- **Query-level scheduling.** Tokio sees tasks, not queries. It has no notion of a query's priority, of giving a short
+  query cores ahead of a long one, as [morsel](../morsel-driven-parallelism/) dispatchers do, or of limiting how many
+  threads one query takes.
+- **Parallelism within a partition.** A partition's chain of streams is polled by one task at a time. Parallelism is
+  the number of partitions, fixed when the plan was made, apart from what the scans now rebalance between them.
+- **Protection from blocking code.** A blocking call inside a stream is invisible to the runtime, as the blocking
+  waits showed. CPU-heavy work is, from the runtime's point of view, also blocking.
 
 ## In real engines
 
-- **Apache DataFusion** models every physical operator as a `SendableRecordBatchStream` (`Pin<Box<dyn RecordBatchStream + Send>>`), where `poll_next()` yields `Poll::Ready(Some(Ok(RecordBatch)))`. Backpressure is automatic: if a downstream `HashJoin` stops polling, upstream `RepartitionExec` channels fill up and pause S3 Parquet reads without OOMing.
-- **RisingWave** (a Rust streaming SQL database) builds its entire incremental execution engine on `async` Rust streams (`#[try_stream]`), enabling thousands of concurrent streaming actors to share a fixed pool of OS threads with low memory overhead.
-- **InfluxDB 3.0 (IOx)** and **GreptimeDB** build on DataFusion's async stream model and explicitly isolate object-store I/O tasks on a separate Tokio runtime from DataFusion's CPU execution runtime to prevent async worker starvation.
-- **DuckDB** stays synchronous/thread-pool driven for CPU pipelines, using explicit task-suspension states (`Task::Blocked`) when waiting on async HTTP/S3 prefetch buffers rather than Rust-style stackless coroutines.
+**DataFusion** is built this way: `ExecutionPlan::execute` returns a `SendableRecordBatchStream` per partition;
+exchanges spawn tasks; and the `EnsureCooperative` optimizer rule wraps sources that don't yield on their own in a
+`CooperativeExec`, which consumes Tokio's budget for each batch. Built-in sources and exchanges already yield, as
+did the streaming table in the lab.
+
+**DuckDB** isn't built on async, but its pipelines can report that a source or sink is *blocked*, so that a task can be
+set aside while it waits instead of holding a thread.
+
+**Velox and Presto** use futures in a similar way: an operator's `isBlocked` returns a future, and the driver gives up
+its thread until the future completes.
 
 ## Costs and trade-offs
 
-| Aspect | Async `Stream` Execution (Rust/Tokio) | Dedicated Thread-Pool / Morsel Execution |
-| :--- | :--- | :--- |
-| **Object-store I/O overlap (S3/GCS)** | Effortless—thousands of concurrent I/O futures with tiny memory footprint. | Requires manual async prefetch queues or many blocking threads. |
-| **Backpressure** | Built-in via pull-driven `poll_next` and bounded channels. | Must be engineered explicitly per queue. |
-| **CPU-bound scheduling overhead** | Risk of Tokio worker starvation if CPU batches exceed ~1–5 ms without runtime isolation. | Predictable core pinning and cache locality; zero async state-machine overhead. |
-| **Debugging & stack traces** | Deeply nested `Pin<Box<dyn Stream>>` futures obscure profiler flamegraphs. | Flat, clean synchronous stack frames in `perf` / `vtune`. |
+**Async is cheap per batch, not per row.** Polling, waking and dynamic dispatch cost little next to a batch's work.
+They would be expensive per row, which is one more reason DataFusion processes batches.
+
+**The engine must yield on purpose.** Without preemption, every long-running loop must reach a yield point regularly.
+DataFusion does this per batch, so a batch's cost is the unit of scheduling delay: keep batches modest, keep UDFs fast
+per batch, and never block inside a stream.
+
+**A general-purpose runtime is a shortcut.** It avoids writing a scheduler, at the price of the scheduler not knowing
+anything about queries. Engines that need priorities, admission control or per-query CPU limits build them around the
+runtime: with separate runtimes, limits on concurrent queries, or their own task queues.
+
+<Aside type="caution" title="Blocking inside async">
+Anything that blocks a thread inside a stream, from `std::thread::sleep` to a synchronous file read or a lock held
+across a long computation, takes a worker away from every other task on the runtime. For blocking I/O, Tokio has
+`spawn_blocking`, which runs the call on a separate thread pool; for CPU-heavy work, a separate runtime.
+</Aside>
 
 ## In Rust
 
-A minimal async `FilterStream` wraps an upstream `BatchStream` and applies a predicate lazily with zero extra buffering:
+The lab's source, with its two kinds of waiting. It's an ordinary stream built with `futures::stream::unfold`, wrapped
+so DataFusion can use it as a partition of a table:
 
-```rust
-use std::pin::Pin;
-use std::task::{Context, Poll};
-
-pub trait SimpleStream {
-    type Item;
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>;
-}
-
-pub struct FilterBatchStream<S> {
-    input: S,
-    threshold: i64,
-}
-
-impl<S: SimpleStream<Item = Vec<i64>> + Unpin> SimpleStream for FilterBatchStream<S> {
-    type Item = Vec<i64>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Vec<i64>>> {
-        loop {
-            match Pin::new(&mut self.input).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(batch)) => {
-                    let out: Vec<i64> = batch.into_iter().filter(|&v| v > self.threshold).collect();
-                    if !out.is_empty() {
-                        return Poll::Ready(Some(out));
-                    }
+```rust title="async_streams.rs (simplified)"
+impl PartitionStream for Source {
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let (schema, wait, batches) = (Arc::clone(&self.schema), self.wait, self.batches);
+        let s = Arc::clone(&schema);
+        let stream = futures::stream::unfold(0usize, move |i| {
+            let schema = Arc::clone(&s);
+            async move {
+                if i == batches {
+                    return None;
                 }
+                match wait {
+                    Wait::None => {}
+                    Wait::Async(d) => tokio::time::sleep(d).await, // returns Pending; the thread is free
+                    Wait::Blocking(d) => std::thread::sleep(d),    // the thread sleeps; Tokio can't tell
+                }
+                Some((make_batch(schema, i), i + 1))
             }
-        }
+        });
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 }
+```
+
+Aborting a running query is dropping its future, here through Tokio's task handle:
+
+```rust
+let handle = tokio::spawn(async move { df.collect().await });
+tokio::time::sleep(Duration::from_millis(100)).await;
+handle.abort(); // takes effect at the task's next yield point
+```
+
+```sh
+cargo run --release -p m05-execution --example async_streams
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why are Rust async streams an especially good fit for scanning Parquet files directly from S3 or ADLS?</summary>
-Object-store reads involve hundreds of concurrent high-latency HTTP range requests. Returning <code>Poll::Pending</code> while awaiting network bytes lets a handful of threads multiplex thousands of I/O reads with zero thread-per-request blocking.
+<summary>With 50 partitions on 2 threads, the 200 waits took 23 ms in all. How?</summary>
+
+Each wait returned `Pending` and freed its thread, so all 50 partitions could be waiting at once. The threads only had to
+run the short bursts of work between waits.
 </details>
 
 <details>
-<summary>2. How does dropping a <code>SendableRecordBatchStream</code> implement query cancellation and <code>LIMIT</code> early exit?</summary>
-Because Rust futures are lazy and poll-driven, dropping the downstream stream immediately stops polling upstream operators and recursively drops their state, aborting in-flight I/O and freeing buffers cleanly.
+<summary>Why did blocking waits take about 414 ms whatever the number of partitions?</summary>
+
+A blocked thread can't run another partition. With 2 threads, at most 2 waits were in progress at any moment, so 200
+waits of 4.1 ms took 200 × 4.1 / 2 = 410 ms, plus a little work: about 414 ms.
 </details>
 
 <details>
-<summary>3. Why can running heavy <code>SortExec</code> or <code>HashAggregateExec</code> loops directly on a shared Tokio I/O runtime cause network timeouts?</summary>
-Tokio schedules tasks cooperatively at <code>.await</code> points. Long synchronous CPU loops never yield, starving socket-polling tasks, health checks, and Flight RPC streams on the same worker threads.
+<summary>The heartbeat waited 512 ms while the slow-UDF query ran. Where does that number come from?</summary>
+
+A task yields only when one of its streams returns `Pending`. DataFusion's source made the task yield once Tokio's
+budget of 128 units ran out, one unit per batch. With both threads running partition tasks at 4.0 ms per batch, no thread
+was free for 128 × 4.0 ms = 512 ms.
 </details>
 
 <details>
-<summary>4. What is the standard production architecture for avoiding CPU/I/O interference in DataFusion?</summary>
-Running two dedicated Tokio runtimes—one for async network/object-store I/O and one sized to CPU cores for query execution—so synchronous vectorized batches never block socket progress.
+<summary>Moving the slow query to its own runtime fixed the heartbeat. What did it make worse, and why?</summary>
+
+Cancelling the query: 914 ms instead of 5 ms. The query runtime's single thread was busy in a partition task that
+wouldn't yield for about half a second, so the abort couldn't be processed until it did.
 </details>
 
 <details>
-<summary>5. How does DataFusion's execution model compare to DuckDB's in terms of control flow?</summary>
-DataFusion's <code>RecordBatchStream</code> is fundamentally <strong>pull-based</strong> (consumers poll <code>.next().await</code>) with <code>RepartitionExec</code> channels for parallelism, whereas DuckDB is <strong>push-based</strong> with a custom morsel-driven task scheduler.
+<summary>Name two things a morsel-driven scheduler provides that Tokio doesn't.</summary>
+
+Query-level decisions, such as giving a new short query the next pieces of work ahead of a long one; and parallelism
+that can change while a query runs, because work is handed out in small pieces rather than fixed partitions.
 </details>
 
 ## Further reading
 
-- Andrew Lamb et al., *Apache DataFusion: A Fast, Embeddable, Modular Analytic Query Engine* (SIGMOD 2024) — Section 4 on `ExecutionPlan` and async streams.
-- Andrew Lamb, *Using Rustlang's Async Tokio Runtime for CPU-Bound Tasks* (InfluxData Engineering Blog) — the classic guide to separating I/O and CPU Tokio runtimes.
+- Andrew Lamb et al., "Apache Arrow DataFusion: A Fast, Embeddable, Modular Analytic Query Engine", SIGMOD 2024.
+- "Using Rust async for Query Execution and Cancelling Long-Running Queries", Apache DataFusion blog, June 2025.
+- Tokio documentation, `tokio::task::coop`: cooperative scheduling and the task budget.
+- DataFusion source: `datafusion/physical-plan/src/coop.rs` and the `EnsureCooperative` rule.

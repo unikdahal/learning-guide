@@ -108,6 +108,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Push vs pull execution | `cargo run --release -p m05-execution --example push_pull` |
 | Morsel-driven parallelism | `cargo run --release -p m05-execution --example morsels` |
 | Exchange-based parallelism | `cargo run --release -p m05-execution --example exchange` |
+| Async streams as an execution model | `cargo run --release -p m05-execution --example async_streams` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

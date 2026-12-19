@@ -1,0 +1,139 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import { asyncWaitTraces, asyncWait } from './async-data.mjs';
+
+type Ev = { part: number; t0: number; t1: number };
+type Row = { partitions: number; awaitMs: number; blockMs: number };
+const uid = uniqueId(Astro.locals, 'qe-aw');
+const traces = asyncWaitTraces as Record<string, Ev[]>;
+const rows = asyncWait as Row[];
+const maxMs = Math.max(...Object.values(traces).flat().map((e) => e.t1));
+const LANES = 8, LANE = 12, W = 1000;
+const x = (t: number) => (W * t) / maxMs;
+const ticks = Array.from({ length: Math.floor(maxMs / 100) + 1 }, (_, i) => i * 100);
+const pct = (t: number) => `${((100 * t) / maxMs).toFixed(2)}%`;
+const maxBar = Math.max(...rows.map((r) => Math.max(r.awaitMs, r.blockMs)));
+const fmt = (v: number) => (v >= 100 ? v.toFixed(0) : v.toFixed(1));
+---
+<qe-async-wait class="qe-lab not-content" data-uid={uid} data-max={maxMs}>
+  <section class="qe-lab-part" aria-label="Waiting partitions with await and with blocking">
+    <p class="qe-lab-h">Eight partitions waiting for data</p>
+    <p class="qe-lab-cap">async_streams.rs: DataFusion 56 on a Tokio runtime with 2 threads. Each of 8 partitions reads 25 batches from a source that waits about 4 ms before each one, the way a read from object storage waits for the network. Each bar is one wait, recorded in one run.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="How the source waits">
+      <button type="button" data-mode="await" aria-pressed="true">tokio::time::sleep(..).await</button>
+      <button type="button" data-mode="block" aria-pressed="false">std::thread::sleep(..)</button>
+    </div>
+    <div class="aw-chart">
+      <div class="aw-lanes" aria-hidden="true">{Array.from({ length: LANES }, (_, i) => <span>p{i}</span>)}</div>
+      <div class="aw-plot">
+        <svg class="aw-svg" viewBox={`0 0 ${W} ${LANES * LANE}`} preserveAspectRatio="none" role="img" aria-labelledby={`${uid}-d`}>
+          <desc id={`${uid}-d`} data-desc>Waits per partition over time.</desc>
+          {ticks.map((t) => <line x1={x(t)} x2={x(t)} y1="0" y2={LANES * LANE} class="aw-tick" vector-effect="non-scaling-stroke" />)}
+          <g data-bars>
+            {traces.await.map((e) => (
+              <rect x={x(e.t0)} y={e.part * LANE + 2} width={Math.max(1, x(e.t1) - x(e.t0))} height={LANE - 4} class="aw-w" />
+            ))}
+          </g>
+        </svg>
+        <div class="aw-axis" aria-hidden="true">{ticks.map((t) => <span style={`left:${pct(t)}`}>{t} ms</span>)}</div>
+      </div>
+    </div>
+    <p class="aw-note" data-note aria-live="polite"></p>
+    <p class="aw-sub">Total time for the same 200 waits, spread over more partitions (medians of 6 runs):</p>
+    <div class="aw-table" data-table>
+      {rows.map((r) => (
+        <div class="aw-row">
+          <span class="aw-n">{r.partitions}</span>
+          <span class="aw-track"><span class="aw-a" style={`width:${(100 * r.awaitMs / maxBar).toFixed(1)}%`}></span></span>
+          <span class="aw-v">{fmt(r.awaitMs)} ms</span>
+          <span class="aw-track"><span class="aw-b" style={`width:${(100 * r.blockMs / maxBar).toFixed(1)}%`}></span></span>
+          <span class="aw-v">{fmt(r.blockMs)} ms</span>
+        </div>
+      ))}
+    </div>
+    <p class="aw-legend"><span class="aw-key aw-a"></span> waiting with <code>.await</code> <span class="aw-key aw-b"></span> waiting by blocking the thread; the first column is the number of partitions</p>
+  </section>
+</qe-async-wait>
+
+<script>
+  import { asyncWaitTraces } from './async-data.mjs';
+  import { enhanceLab } from '../../../lib/lab-enhance';
+
+  type Ev = { part: number; t0: number; t1: number };
+  const NS = 'http://www.w3.org/2000/svg';
+  const LANE = 12, W = 1000;
+
+  /** The most waits in progress at the same moment. */
+  function maxOverlap(ev: Ev[]) {
+    const points = ev.flatMap((e) => [[e.t0, 1], [e.t1, -1]] as [number, number][]);
+    points.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let cur = 0, best = 0;
+    for (const [, d] of points) { cur += d; best = Math.max(best, cur); }
+    return best;
+  }
+
+  class QeAsyncWait extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const traces = asyncWaitTraces as Record<string, Ev[]>;
+      const maxMs = Number(this.dataset.max);
+      const x = (t: number) => (W * t) / maxMs;
+      const render = (mode: string) => {
+        this.querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String((b as HTMLElement).dataset.mode === mode)));
+        const ev = traces[mode];
+        this.querySelector('[data-bars]')!.replaceChildren(...ev.map((e) => {
+          const r = document.createElementNS(NS, 'rect');
+          r.setAttribute('x', String(x(e.t0)));
+          r.setAttribute('y', String(e.part * LANE + 2));
+          r.setAttribute('width', String(Math.max(1, x(e.t1) - x(e.t0))));
+          r.setAttribute('height', String(LANE - 4));
+          r.setAttribute('class', mode === 'await' ? 'aw-w' : 'aw-w aw-bw');
+          return r;
+        }));
+        const end = Math.max(...ev.map((e) => e.t1));
+        const mean = ev.reduce((a, e) => a + e.t1 - e.t0, 0) / ev.length;
+        const text = mode === 'await'
+          ? `All 8 partitions wait at the same time (up to ${maxOverlap(ev)} at once): a waiting partition returns Pending and frees its thread. The last wait ended at ${end.toFixed(0)} ms. Each wait took ${mean.toFixed(1)} ms, because Tokio's timer rounds a 4 ms sleep up to whole milliseconds.`
+          : `At most ${maxOverlap(ev)} partitions wait at once, one per runtime thread: a blocked thread can't run another partition. The last wait ended at ${end.toFixed(0)} ms.`;
+        this.querySelector('[data-note]')!.textContent = text;
+        this.querySelector('[data-desc]')!.textContent = text;
+      };
+      this.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) => b.addEventListener('click', () => render(b.dataset.mode!)));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((el) => (el.hidden = false));
+      render('await');
+      enhanceLab(this);
+    }
+  }
+  if (!customElements.get('qe-async-wait')) customElements.define('qe-async-wait', QeAsyncWait);
+</script>
+
+<style is:global>
+  .aw-chart { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 0.4rem; margin-top: 0.7rem; }
+  .aw-lanes { display: grid; grid-template-rows: repeat(8, 1fr); height: 8.4rem; font-size: 0.66rem; font-family: var(--sl-font-mono); }
+  .aw-lanes span { align-self: center; }
+  .aw-plot { position: relative; min-width: 0; }
+  .aw-svg { width: 100%; height: 8.4rem; display: block; }
+  .aw-tick { stroke: var(--sl-color-gray-5); stroke-width: 1; }
+  .aw-w { fill: var(--qe-pipe-probe); }
+  .aw-w.aw-bw { fill: var(--qe-warn); }
+  .aw-axis { position: relative; height: 1.2rem; font-size: 0.66rem; font-family: var(--sl-font-mono); }
+  .aw-axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; top: 0.15rem; }
+  .aw-axis span:first-child { transform: none; }
+  .aw-axis span:last-child { transform: translateX(-100%); }
+  @media (max-width: 40rem) { .aw-axis span:nth-child(even) { display: none; } }
+  .aw-note { font-size: 0.8rem; margin: 0.5rem 0 0; }
+  .aw-sub { font-size: 0.76rem; font-weight: 600; margin: 0.8rem 0 0.3rem; }
+  .aw-table { display: grid; gap: 0.25rem; }
+  .aw-row {
+    display: grid; grid-template-columns: 1.6rem minmax(0, 1fr) 4.8rem minmax(0, 1fr) 4.8rem; align-items: center;
+    gap: 0.4rem; font-size: 0.72rem; font-family: var(--sl-font-mono);
+  }
+  .aw-track { height: 0.55rem; background: var(--sl-color-gray-6); border-radius: 2px; overflow: hidden; }
+  .aw-track > span { display: block; height: 100%; }
+  .aw-a { background: var(--qe-pipe-probe); }
+  .aw-b { background: var(--qe-warn); }
+  .aw-v { text-align: right; }
+  .aw-legend { font-size: 0.72rem; margin: 0.4rem 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
+  .aw-key { display: inline-block; width: 1.1rem; height: 0.6rem; border-radius: 2px; }
+</style>
