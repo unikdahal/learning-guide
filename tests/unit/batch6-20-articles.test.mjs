@@ -15,7 +15,6 @@ import {
 } from '../../src/components/visuals/memory/m11-memory-models-ext.mjs';
 
 import {
-  outerJoinSimplifier,
   joinEliminationCheck,
   subqueryUnnestingSim,
   cteStrategySim,
@@ -68,12 +67,7 @@ test('Module 11 extended models (10 articles)', () => {
   assert.ok(hj.spilledPartitions > 0);
 });
 
-test('Module 12 logical optimization models (5 articles)', () => {
-  const oj1 = outerJoinSimplifier({ joinType: 'LEFT', wherePred: 'r.amount > 100' });
-  assert.equal(oj1.resultJoin, 'INNER');
-  const oj2 = outerJoinSimplifier({ joinType: 'LEFT', wherePred: 'r.id IS NULL' });
-  assert.equal(oj2.resultJoin, 'LEFT');
-
+test('Module 12 logical optimization models (4 articles)', () => {
   const je1 = joinEliminationCheck({ joinType: 'LEFT', rightUnique: true, rightColsReferenced: false, fkNotNull: false });
   assert.equal(je1.eliminated, true);
   const je2 = joinEliminationCheck({ joinType: 'INNER', rightUnique: true, rightColsReferenced: false, fkNotNull: false });

@@ -1,36 +1,4 @@
-// Pure deterministic simulation models for Module 12 (Logical optimization, articles 6–10).
-
-export function outerJoinSimplifier({
-  joinType = 'LEFT',
-  wherePred = 'r.amount > 100',
-} = {}) {
-  const preds = {
-    'r.amount > 100': { nullRejectingRight: true, nullRejectingLeft: false },
-    'r.id IS NULL': { nullRejectingRight: false, nullRejectingLeft: false },
-    'COALESCE(r.amount, 0) > 100': { nullRejectingRight: true, nullRejectingLeft: false },
-    'COALESCE(r.amount, 500) > 100': { nullRejectingRight: false, nullRejectingLeft: false },
-    'l.region = \'US\'': { nullRejectingRight: false, nullRejectingLeft: true },
-  };
-  const p = preds[wherePred] || preds['r.amount > 100'];
-  let resultJoin = joinType;
-  if (joinType === 'LEFT' && p.nullRejectingRight) resultJoin = 'INNER';
-  else if (joinType === 'RIGHT' && p.nullRejectingLeft) resultJoin = 'INNER';
-  else if (joinType === 'FULL') {
-    if (p.nullRejectingLeft && p.nullRejectingRight) resultJoin = 'INNER';
-    else if (p.nullRejectingLeft) resultJoin = 'LEFT';
-    else if (p.nullRejectingRight) resultJoin = 'RIGHT';
-  }
-  const simplified = resultJoin !== joinType;
-  return {
-    joinType,
-    wherePred,
-    resultJoin,
-    simplified,
-    note: simplified
-      ? `Predicate \`${wherePred}\` rejects NULL-padded rows, safely simplifying ${joinType} OUTER JOIN → ${resultJoin} JOIN.`
-      : `Predicate \`${wherePred}\` can still pass NULL-padded rows, so ${joinType} OUTER JOIN must be preserved.`,
-  };
-}
+// Pure deterministic simulation models for Module 12 (Logical optimization, articles 7–10).
 
 export function joinEliminationCheck({
   joinType = 'LEFT',

@@ -8,72 +8,308 @@ pagefind: true
 sidebar:
   order: 6
 ---
-
 import ArticleMeta from '@components/ArticleMeta.astro';
-import OuterJoinSimplifyLab from '@components/visuals/optimizer/OuterJoinSimplifyLab.astro';
+import OuterReductionLab from '@components/visuals/optimizer/OuterReductionLab.astro';
 
-<ArticleMeta module="12" slug="simplifying-outer-joins" minutes={12} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="simplifying-outer-joins" minutes={10} lab="m12-logical-opt/examples/outer.rs" />
 
-Outer joins (`LEFT`, `RIGHT`, `FULL`) are notoriously restrictive for a query optimizer: they block join reordering, prevent pushing `WHERE` predicates onto the nullable side, and prevent putting the preserved side on the build side of certain hash joins.
+A reconciliation report lists buyers and sales, including buyers without sales and sales
+without buyers. Someone adds a filter for active buyers. DataFusion changes the full join
+to a left join. PostgreSQL prints a right join. Both return the same four rows.
 
-Fortunately, real-world BI views and ORM-generated SQL are packed with `LEFT OUTER JOIN`s whose unmatched NULL-padded rows are **immediately discarded** by a `WHERE` clause higher up in the query. **Outer-join simplification** detects those null-rejecting predicates and downgrades outer joins into `INNER` (or one-sided outer) joins—unlocking both predicate pushdown and full join reordering!
+To tell whether those plans agree, find the rows that the filter still allows the join
+to produce when a match is missing.
 
-## The null-rejection test
+## The question
 
-A predicate $P$ is **null-rejecting** (or *strict*) with respect to a set of columns $S$ if substituting `NULL` for every column in $S$ guarantees that $P$ evaluates to `FALSE` or `NULL` (never `TRUE`).
+What must an optimizer prove to change a full outer join into a left, right or inner join?
+How do we check the proof when the filter mentions both tables or supplies a fallback for NULL?
 
-- `r.amount > 100`: **null-rejecting** on `r` (`NULL > 100` is `NULL`).
-- `r.status = 'PAID'`: **null-rejecting** on `r`.
-- `r.id IS NULL`: **NOT null-rejecting** (`NULL IS NULL` is `TRUE`—this is the classic anti-join pattern!).
-- `COALESCE(r.amount, 0) > 100`: **null-rejecting** on `r` (`0 > 100` is `FALSE`).
-- `COALESCE(r.amount, 500) > 100`: **NOT null-rejecting** on `r` (`500 > 100` is `TRUE`!).
-- `A AND B`: null-rejecting if **either** `A` or `B` is null-rejecting.
-- `A OR B`: null-rejecting only if **both** `A` and `B` are null-rejecting.
+## Split the answer into three parts
 
-## Simplification rules
+Use the tables from [pushing predicates through joins](../pushing-predicates-through-joins/).
+The buyers have IDs 1 through 4. Buyer 2 is inactive. The other three buyers are active.
+Sales 10 and 11 belong to buyer 1, sale 12 to buyer 2 and sale 13 to buyer 3.
+Sale 14 has no buyer ID.
 
-Given a `WHERE` predicate above a join:
-- `LEFT OUTER JOIN` + null-rejecting on right → **`INNER JOIN`**
-- `RIGHT OUTER JOIN` + null-rejecting on left → **`INNER JOIN`**
-- `FULL OUTER JOIN` + null-rejecting on left only → **`LEFT OUTER JOIN`**
-- `FULL OUTER JOIN` + null-rejecting on right only → **`RIGHT OUTER JOIN`**
-- `FULL OUTER JOIN` + null-rejecting on both → **`INNER JOIN`**
+A full outer join includes every matching pair. It also includes every unmatched row
+from **either** side, with NULLs in the columns of the missing side.
+Start with a filter that accepts everything.
 
-<OuterJoinSimplifyLab />
+```sql
+SELECT id, sid, fee FROM buyers FULL JOIN sales ON id = buyer
+WHERE TRUE ORDER BY id NULLS LAST, sid NULLS LAST
+```
 
-## Why this rule must run *before* predicate pushdown and join reordering
+Here is the DataFusion 56.0.0 result. Blanks are NULL.
 
-Converting `LEFT JOIN` to `INNER JOIN` is a force multiplier: once downgraded, `PushDownFilter` can immediately push `r.amount > 100` down to the Parquet scan on `r`, and the cost-based join reorderer can freely swap join inputs or reorder a 6-table star join that was previously pinned by the outer join.
+```text
++----+-----+-----+
+| id | sid | fee |
++----+-----+-----+
+| 1  | 10  | 7   |
+| 1  | 11  | 7   |
+| 2  | 12  | 2   |
+| 3  | 13  |     |
+| 4  |     |     |
+|    | 14  | 9   |
++----+-----+-----+
+```
 
-## Check your understanding
+The first four rows are matches. Sale 13 has a missing fee, but its buyer ID matched.
+The next row represents buyer 4, who has no sale. The last row represents sale 14,
+whose NULL buyer ID cannot satisfy the equality.
+
+Call the last two kinds of rows **buyer-only** and **sale-only**.
+These names describe how the rows were produced. A missing fee alone cannot tell us
+which kind we have. Sale 13 and buyer 4 both have blank fees for different reasons.
+
+With buyers on the left, we can describe each join by the parts it produces.
+
+| Join | Matching pairs | Buyer-only rows | Sale-only rows |
+| --- | --- | --- | --- |
+| Full | Yes | Yes | Yes |
+| Left | Yes | Yes | No |
+| Right | Yes | No | Yes |
+| Inner | Yes | No | No |
+
+Keep the matching condition fixed. Changing the join type preserves every matching pair,
+including both sales for buyer 1. The only question is whether the rest of the query can
+observe any unmatched rows we propose to omit.
+
+## Test a missing side, one side at a time
+
+A filter is **null-rejecting on a side** if replacing all columns from that side with NULL
+makes it impossible for the condition to be true. The other side can have any permitted values.
+Both false and unknown reject a row in `WHERE`.
+
+Take `active = 1`. The column belongs to buyers.
+On every sale-only row, `active` must be NULL. The comparison gives unknown.
+The filter therefore rejects every sale-only row. A left join followed by the same filter
+is equivalent to the full join followed by that filter.
+
+Why keep a left join? Buyer 4 supplies a real active flag. Its missing sale cannot
+prevent that flag from being 1. An inner join would lose this buyer.
+
+The direction is easy to reverse by mistake. Rejecting NULLs **on the left** rules out
+rows **from the right alone**. The join still needs to preserve the left.
+
+Now consider `fee > 5`. On a buyer-only row the missing sale supplies a NULL fee.
+No buyer-only row can pass. Sale 14 supplies its own fee of 9 and passes without a buyer.
+We need a right join. Here is the recorded result.
+
+```text
++----+-----+-----+
+| id | sid | fee |
++----+-----+-----+
+| 1  | 10  | 7   |
+| 1  | 11  | 7   |
+|    | 14  | 9   |
++----+-----+-----+
+```
+
+The filter must remain part of the computation. Knowing that every buyer-only row fails
+says nothing about whether a matching pair passes. Sale 12 has a buyer and a fee of 2.
+The fee test still has work to do.
+
+## Combine the proofs
+
+For a top-level `AND`, a single failing condition suffices to reject a row.
+For an `OR`, every alternative must fail to be true on the same missing side.
+These rules give different answers even with exactly the same comparisons.
+
+| Filter | Can a buyer-only row pass? | Can a sale-only row pass? | Sufficient join |
+| --- | --- | --- | --- |
+| `active = 1 AND fee > 5` | No | No | Inner |
+| `active = 1 OR fee > 5` | Yes | Yes | Full |
+| `active + fee > 5` | No | No | Inner |
+
+For the conjunction, one comparison rejects each kind of unmatched row.
+The disjunction has a witness on each side. Buyer 4 passes on activity alone.
+Sale 14 passes on fee alone. Substituting NULL for **both** sides at once would give
+unknown and lead to an incorrect reduction. Each unmatched row still has one real input.
+
+The sum uses both inputs in a single expression. Integer addition with either argument NULL
+returns NULL. Comparing that result with 5 yields unknown.
+We can therefore reduce the join even though neither input can evaluate the whole comparison
+by itself. The proof for changing join type is different from the proof for moving a filter.
+
+The position of the condition matters too. All these proofs use a filter **above** the join.
+A condition in `ON` decides whether a match exists. A failed match can be the reason
+the join produces a padded row in the first place.
+
+## Worked example: change the fallback
+
+<OuterReductionLab />
+
+Choose **Sales** and switch from the analyzed plan to **EliminateOuterJoin only**.
+These are the lines below the projection in DataFusion 56.0.0 (abridged).
+
+```text
+    Filter: CAST(sales.fee AS Int64) > Int64(5)
+      Right Join:  Filter: buyers.id = sales.buyer
+        TableScan: buyers
+        TableScan: sales
+```
+
+The rule has changed the join and left the comparison above it.
+The full optimizer takes a further step (abridged).
+
+```text
+    Right Join: buyers.id = sales.buyer
+      TableScan: buyers projection=[id]
+      Filter: sales.fee > Int32(5)
+        TableScan: sales projection=[sid, buyer, fee]
+```
+
+Now compare **Fallback 0** and **Fallback 9**. Both use `coalesce`, which selects the
+first non-NULL argument. Substitute a missing fee before looking at the plans.
+
+With `coalesce(fee, 0) > 5`, a missing sale gives a comparison of zero with 5.
+It fails. A right join is sufficient. With `coalesce(fee, 9) > 5`, a missing sale
+passes. Buyer 4 reappears. So does sale 13, whose fee was already missing.
+The result grows from three rows to five.
+
+DataFusion kept a full join in both cases. This illustrates a distinction between a valid
+rewrite and one an optimizer recognizes. A conservative rule can miss the first opportunity
+and still get both answers right.
+
+Finally choose **Not equal**. The SQL uses `IS DISTINCT FROM`, which treats a NULL
+and a known value as different. A missing fee therefore passes the comparison with 5.
+An ordinary inequality would give unknown. All six rows pass here because none of the
+known fees equals 5.
+
+## In real engines
+
+Here are the joins recorded with the same data. The names describe which unmatched rows
+can reach the filter, expressed with buyers on the left. PostgreSQL shows an execution plan.
+The other columns use optimized logical plans.
+
+| Condition | DataFusion 56.0.0 | PostgreSQL 16.2 | Spark 4.3.0 | DuckDB 2.0.1 |
+| --- | --- | --- | --- | --- |
+| Active buyer | Left | Left | Left | Left |
+| Fee above 5 | Right | Right | Right | Right |
+| Both tests | Inner | Inner | Inner | Inner |
+| Either test | Full | Full | Full | Full |
+| Sum above 5 | Inner | Inner | Inner | Full |
+| Fee above 5 with fallback 0 | Full | Full | Right | Full |
+| Fee above 5 with fallback 9 | Full | Full | Full | Full |
+
+**PostgreSQL** demonstrates why the table needs a convention about input order.
+For active buyers the execution plan contains these lines (abridged).
+
+```text
+  ->  Hash Right Join (actual rows=4 loops=1)
+        Hash Cond: (sales.buyer = buyers.id)
+        ->  Seq Scan on sales (actual rows=5 loops=1)
+        ->  Hash (actual rows=3 loops=1)
+```
+
+The first input is sales. The second, under `Hash`, is the filtered buyers table.
+Preserving the right input here means preserving buyers.
+The planner's `reduce_outer_joins_pass2` checks which relations must supply non-NULL values
+and can reduce a full join in either direction.
+
+**DataFusion** records the two proofs separately in `extract_null_rejecting_sides`.
+For a top-level conjunction it takes the union of the sides rejected by either part.
+For a disjunction it takes their intersection.
+For an operator that returns NULL on NULL input, it can follow the evidence through
+the operands. That handles the addition in **Sum**.
+
+**Spark** goes further on the fallback. In `EliminateOuterJoin`, `buildNewJoinType`
+looks for conditions and constraints that refer to a single side.
+For suitable deterministic expressions, `canFilterOutNull` evaluates the condition
+on an all-NULL row. It accepts false or NULL as evidence. If evaluation throws a
+nonfatal exception, the helper declines to use it as proof.
+
+The optimized section of `explain("extended")` for **Fallback 0** shows the result (abridged).
+
+```text
+   +- Join RightOuter, (id#0 = buyer#3)
+      :- Project [id#0]
+      :  +- Filter isnotnull(id#0)
+      :     +- LogicalRDD [id#0, active#1], false
+      +- Filter (coalesce(fee#4, 0) > 5)
+         +- LogicalRDD [sid#2, buyer#3, fee#4], false
+```
+
+**DuckDB** kept the full join for **Sum** despite reducing it for **Both**.
+Those two conditions happen to return the same pairs on this data. They are different
+expressions with different proof obligations. DuckDB also prints the active-buyer case
+as a right join with sales first. Read the table names under the join before comparing labels.
+
+## Costs and trade-offs
+
+An outer join owes an answer for unmatched inputs. An implementation may need to remember
+which rows found matches so it can emit the rest. Reducing a full join can remove that
+obligation on one side. The remaining cost depends on the physical algorithm.
+
+The logical benefit is easier to see here. For **Both**, the full DataFusion plan puts
+one filter on each input of an inner join. Both inputs can now shrink before meeting.
+The isolated rule alone still has the combined comparison above the join.
+The same two rows reach the client.
+
+A rule that tried to evaluate arbitrary expressions during planning would need defenses
+against errors and changing values. For example, evaluating a fresh random draw once
+cannot prove what it will return for every unmatched row.
+Missing a reduction costs an opportunity. Accepting a bad proof loses data.
+
+## In Rust
+
+The program installs just the outer join rule for the middle stage.
+
+```rust title="outer.rs (excerpt)"
+    let optimizer = Optimizer::with_rules(vec![Arc::new(EliminateOuterJoin::new())]);
+    let config = OptimizerContext::new().with_max_passes(1);
+```
+
+It checks the schema and compares the ordered result from the original query with the
+result obtained from the rewritten tree. The ordering specifies `NULLS LAST` on both IDs
+so the two unmatched cases stay easy to find across engines.
+
+Run from `lab/`. The Python script uses the same nine queries.
+
+```sh
+cargo run -p m12-logical-opt --example outer
+python3 crates/m12-logical-opt/python/outer.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. What makes a predicate "null-rejecting" on the right side of a `LEFT OUTER JOIN`?</summary>
-Whenever every right-side column is set to `NULL` (as in an unmatched NULL-padded row), the predicate is guaranteed to evaluate to `FALSE` or `NULL`, never `TRUE`—meaning no NULL-padded row can survive the `WHERE` clause.
+<summary>Which rows does a filter on active buyers prove unnecessary?</summary>
+
+Sale-only rows. Their buyer columns are NULL. Buyer-only rows may still pass, so the join must preserve buyers.
 </details>
 
 <details>
-<summary>2. Why can't `LEFT OUTER JOIN ... WHERE r.id IS NULL` be simplified to an `INNER JOIN`?</summary>
-Because `r.id IS NULL` evaluates to `TRUE` for NULL-padded rows; it is explicitly *selecting* the unmatched rows (an anti-join pattern), not rejecting them.
+<summary>Why is testing a row with both inputs NULL unsafe for the disjunction?</summary>
+
+A padded row has a real input on one side. Its active flag or fee can make the disjunction true.
 </details>
 
 <details>
-<summary>3. When is `A OR B` null-rejecting with respect to right-table columns?</summary>
-Only when **both** `A` and `B` are null-rejecting on the right table. If either branch can evaluate to `TRUE` when right columns are `NULL` (for example, `r.amount > 100 OR l.vip = TRUE`), NULL-padded rows survive and the outer join must remain.
+<summary>Can a condition require both inputs and still justify an inner join?</summary>
+
+Yes. The sum comparison needs both inputs to evaluate, but a missing operand guarantees an unknown comparison.
 </details>
 
 <details>
-<summary>4. What does `FULL OUTER JOIN` simplify to when a `WHERE` predicate rejects NULLs only on the right table?</summary>
-It simplifies to a `RIGHT OUTER JOIN` (unmatched right rows padded with NULLs on the left can still survive, while unmatched left rows padded with NULLs on the right are rejected).
+<summary>Why does a fallback of 9 change two rows?</summary>
+
+It accepts the missing fee on sale 13 and the padded fee on buyer 4. The fallback of zero rejects both.
 </details>
 
 <details>
-<summary>5. Why does simplifying outer joins to inner joins often yield 10×–100× speedups?</summary>
-Because `INNER JOIN` unlocks two huge downstream optimizations that outer joins restrict: pushing selective filters down to the previously nullable table scan, and freely reordering joins in the cost-based optimizer.
+<summary>Does PostgreSQL's right join contradict DataFusion's left join for active buyers?</summary>
+
+No. PostgreSQL placed buyers on the right. Both plans preserve unmatched buyers.
 </details>
 
 ## Further reading
 
-- César Galindo-Legaria and Arnon Rosenthal, *Outerjoin Simplification and Reordering for Query Optimization* (ACM TODS, 1997).
-- Apache DataFusion, `EliminateOuterJoin` (`datafusion-optimizer/src/eliminate_outer_join.rs`).
-- `lab/crates/m12-logical-opt/src/lib.rs` — `is_null_rejecting` and `simplify_outer_join`.
+- DataFusion 56.0.0 [EliminateOuterJoin](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/eliminate_outer_join.rs).
+- Spark 4.3.0 [EliminateOuterJoin and canFilterOutNull](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/joins.scala).
+- PostgreSQL 16 [outer join reduction](https://github.com/postgres/postgres/blob/REL_16_2/src/backend/optimizer/prep/prepjointree.c)
+  and [comparison predicates](https://www.postgresql.org/docs/16/functions-comparison.html).
+- DuckDB 2.0.1 [full outer join filter handling](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/pushdown/pushdown_outer_join.cpp).

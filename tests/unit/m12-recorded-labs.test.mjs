@@ -158,3 +158,20 @@ test('Volatile comparison recording has a constant default plan and two draws in
   assert.match(control, /Projection: .*random\(\).*random\(\)/);
   assert.match(control, /\| false +\| [1-9]/);
 });
+
+import { cases as outer } from '../../src/components/visuals/optimizer/outer-data.mjs';
+
+test('Full join reduction preserves exactly the required unmatched rows', () => {
+  const kinds = ['Full', 'Left', 'Right', 'Inner', 'Full', 'Inner', 'Full', 'Full', 'Full'];
+  assert.equal(outer.length, kinds.length);
+  outer.forEach((c, i) => {
+    assert.ok(c.name && c.sql);
+    assert.match(c.before, /Full Join:/);
+    for (const plan of [c.after, c.full]) assert.ok(plan.includes(kinds[i] + ' Join:'));
+    assert.ok(c.result.startsWith([6, 4, 3, 2, 5, 2, 3, 5, 6][i] + ' row(s)'));
+    assert.equal(c.result.includes('| 4  |     |'), [0, 1, 4, 7, 8].includes(i));
+    assert.equal(c.result.includes('|    | 14  |'), [0, 2, 4, 6, 7, 8].includes(i));
+  });
+  assert.equal(outer[2].result, outer[6].result);
+  assert.match(outer[3].full, /Inner Join:.*\n[\s\S]*Filter: buyers.active[\s\S]*Filter: sales.fee/);
+});
