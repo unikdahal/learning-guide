@@ -222,3 +222,34 @@ test('vectorized vs compiled: compiled wins arithmetic, vectorized wins large ch
     for (const b of grp.bars) assert.ok(b.lo <= b.ns && b.ns <= b.hi, `${grp.workload} ${b.style}`);
   }
 });
+
+import { pipelineQueries } from '../../src/components/visuals/execution/pipelines-data.mjs';
+
+test('pipelines: breakers delay the first batch, streaming pipelines do not', () => {
+  const q = Object.fromEntries(pipelineQueries.map((x) => [x.title, x]));
+  assert.equal(pipelineQueries.length, 10);
+  // Streaming pipelines deliver early; full breakers deliver after consuming their input.
+  assert.ok(q.filter.firstMs < 0.2 * q.filter.totalMs);
+  assert.ok(q.sort.firstMs > 0.4 * q.sort.totalMs);
+  assert.equal(q['hash aggregate'].firstMs, q['hash aggregate'].totalMs);
+  // Sorted input turns the aggregate from a breaker into a streaming operator.
+  assert.equal(q['hash aggregate'].pipelines.length, 2);
+  assert.equal(q['aggregate on sorted input'].pipelines.length, 1);
+  assert.ok(q['aggregate on sorted input'].firstMs < q['hash aggregate'].firstMs / 10);
+  assert.ok(q['aggregate on sorted input'].peakMiB < q['hash aggregate'].peakMiB / 5);
+  // A top-k keeps k rows; a sort keeps everything.
+  assert.ok(q['top 10 by a computed key'].peakMiB < q.sort.peakMiB / 20);
+  assert.deepEqual(q['top 10 by a computed key'].scans, [{ file: 'orders', rows: 4000000 }]);
+  assert.ok(q['top 10'].scans[0].rows < 4000000);
+  assert.ok(q['filter and limit'].scans[0].rows <= 8192);
+  // The side the hash table is built on decides when output starts.
+  assert.equal(q['hash join'].buildRows, 100000);
+  assert.equal(q['hash join after a filter'].buildRows, 80000);
+  assert.ok(q['hash join'].firstMs < 0.2 * q['hash join'].totalMs);
+  assert.ok(q['hash join after a filter'].firstMs > 0.9 * q['hash join after a filter'].totalMs);
+  assert.equal(q['join, aggregate, sort'].pipelines.length, 4);
+  for (const x of pipelineQueries) {
+    assert.ok(x.note && x.firstMs <= x.totalMs, x.title);
+    for (const n of x.nodes) assert.ok(x.pipelines.some((p) => p.id === n.pipeline), x.title);
+  }
+});

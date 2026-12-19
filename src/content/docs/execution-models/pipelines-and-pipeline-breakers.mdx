@@ -9,143 +9,313 @@ sidebar:
   order: 9
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import PipelineBreakerLab from '@components/visuals/execution/PipelineBreakerLab.astro';
+import PipelineLab from '@components/visuals/execution/PipelineLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import PipelinePushPullSvgLab from '@components/visuals/execution/PipelinePushPullSvgLab.astro';
 
-<ArticleMeta module="05" slug="pipelines-and-pipeline-breakers" minutes={12} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="pipelines-and-pipeline-breakers" minutes={17} lab="m05-execution/examples/pipelines.rs" />
 
-Not every operator can emit rows as soon as it sees them. A `Filter` can decide immediately whether row #1 passes, so it streams rows in `O(1)` memory. A `Sort` cannot emit even the *first* output row until it has inspected the *very last* input row—because the final row might hold the global minimum!
-
-This single distinction—**streaming operators vs. pipeline breakers**—governs query memory usage, time-to-first-row latency, compilation boundaries, and parallel scheduling.
+A filter can pass a row on the moment it has checked it. A sort can't: the smallest value might be the last one to
+arrive, so it has to hold every row before it can emit any. That one difference shapes a large part of how an engine
+runs a query. It decides when the first result appears, how much memory a query needs, which parts of a plan can run at
+the same time, and what a compiler can fuse into one loop. Operators like the sort are called **pipeline breakers**, and
+the stretches of a plan between them are **pipelines**.
 
 ## The question
 
-Which operators are full, partial, or non-blocking pipeline breakers, and how does an execution engine decompose a physical plan tree into a DAG of pipelines?
+Which operators must see all of their input before they produce output, and how do they split a plan into pipelines
+that run one after another?
 
-## Three classes of operators
+## Streaming operators and breakers
 
-| Operator class | Memory requirement | Time to first output | Examples |
-| --- | --- | --- | --- |
-| **Streaming (non-blocking)** | `O(1)` (just current batch) | Immediate (1st batch) | `TableScan`, `Filter`, `Projection`, `HashJoin` (**probe side**), `Union` |
-| **Partial pipeline breaker** | `O(window / group / k)` | After a subset of rows | `StreamAggregate` (per sorted group), `MergeJoin`, `TopK` (bounded `O(K)` heap) |
-| **Full pipeline breaker** | `O(N)` or `O(G)` (may spill to disk) | Only after **100% of input** arrives | `Sort`, `HashAggregate`, `HashJoin` (**build side**), `Window` (full partition) |
+Every operator in a plan falls into one of two groups, for each of its inputs.
 
-Notice the asymmetry of `HashJoin`: its **build side is a full pipeline breaker** (the hash table must be completely populated before probing starts), while its **probe side is purely streaming** (each probe batch matches against the finished hash table and flows straight upward!).
+**Streaming operators** produce output while their input is still arriving, and keep only the current batch:
+
+- scans, filters and projections;
+- `LIMIT`, which also *stops* its input early once it has enough rows;
+- the probe side of a hash join: each probe row is looked up and its matches leave at once;
+- an aggregate whose input arrives grouped by its keys: when the key changes, the previous group is complete.
+
+**Pipeline breakers** must consume an input completely before they can emit anything derived from it:
+
+- a sort: the first output row could be the last input row;
+- a hash aggregate: any group could receive another row until the input ends;
+- the build side of a hash join: the probe can't start until the table holds every build row;
+- a top-k (`ORDER BY … LIMIT k`): it must see every row to know the best k, though it keeps only k of them;
+- window functions over unsorted input, and the inner side of a nested-loop join.
+
+Being a breaker is a property of an operator *and one of its inputs*. A hash join breaks on its build input and streams
+its probe input. It's also a property of the physical operator, not of the SQL: the same `GROUP BY` breaks when it runs
+as a hash aggregate and streams when its input is already sorted.
+
+Thomas Neumann's 2011 paper on compiling queries for HyPer gave the precise version used in compiled engines: an
+operator is a pipeline breaker for an input if it takes incoming rows out of the CPU's registers, and a *full* pipeline
+breaker if it materializes all incoming rows before continuing. By that definition, building a hash table breaks the
+pipeline, and probing one does not.
 
 ## Splitting a plan into pipelines
 
-Every **pipeline** is a maximal chain of streaming operators starting at a **Source** (a `TableScan` or the output of a finished breaker) and ending at a **Sink** (a pipeline breaker or the final query result):
+A **pipeline** is a chain of operators that a batch can pass through without stopping: from a *source*, through
+streaming operators, to a *sink*. Each breaker ends one pipeline as its sink and starts the next as its source. The
+split is mechanical:
 
+1. Start at the root. It is in the last pipeline, the one that delivers the result.
+2. Walk down. A streaming input continues the current pipeline.
+3. An input that the operator breaks on starts a new pipeline, which ends at that operator and must finish before the
+   current pipeline can start.
+
+For a query that joins orders to customers, groups by region and sorts:
+
+```text
+ProjectionExec            P1
+  SortExec                P1   (and the sink of P2)
+    AggregateExec         P2   (and the sink of P3)
+      HashJoinExec        P3   (and the build sink of P4)
+        scan customers    P4
+        scan orders       P3
+
+P4: scan customers → HashJoinExec (build)
+P3: scan orders → HashJoinExec (probe) → AggregateExec (sink)
+P2: AggregateExec (source) → SortExec (sink)
+P1: SortExec (source) → ProjectionExec → result
 ```
-Pipeline 1: TableScan(customers) → Filter(tier='VIP') → HashJoinBuild(HT)   [Sink = Breaker]
-Pipeline 2: TableScan(orders)    → HashJoinProbe(HT)  → HashAgg(region)     [Sink = Breaker]
-Pipeline 3: HashAgg(output)      → Sort(total DESC)                         [Sink = Breaker]
-Pipeline 4: Sort(output)         → Limit(10)          → ResultSink
-```
 
-Pipeline 2 **cannot start** until Pipeline 1 completes (`HT` is built); Pipeline 3 cannot start until Pipeline 2 completes; and Pipeline 4 starts only after `Sort` finishes.
+The pipelines run in the order P4, P3, P2, P1. Each must finish before the next starts, because each feeds a breaker:
+the probe needs the complete hash table, the sort needs every group, and the client needs the sorted output. Inside one
+pipeline, though, every operator works on the same batch at the same time.
 
-## Interactive lab: Pipeline splitter & pipeline-breaker classifier
+## Worked example: the same split, measured
 
-Toggle `HashJoinBuild`, `HashAggregate`, and `Sort` on and off to watch how a query plan automatically splits into sequential pipelines with dependency barriers.
+`pipelines.rs` plans ten queries with DataFusion 56 on one partition, so that each plan is a single chain. It prints
+each operator's emission type, splits the plan with the three rules above, and runs it on 4,000,000 orders and 100,000
+customers stored in Parquet. For each run it records three numbers: when the first batch of output arrived, when the last
+did, and the most memory the query had allocated at once, from a counting allocator.
 
-<PipelineBreakerLab />
+<PipelineLab />
 
-<Aside type="caution" title="Why pipeline breakers are where OOMs happen">
-Streaming operators need only a few kilobytes of RAM for the active vector. Every Out-Of-Memory crash or disk spill in an analytical engine happens inside a **full pipeline breaker** (`HashJoinBuild`, `HashAggregate`, `Sort`, `Window`). Knowing your breakers tells you immediately where memory reservations and spilling must live.
-</Aside>
+| Query | First batch | Last batch | Peak memory |
+| --- | --- | --- | --- |
+| filter | 5.6 ms | 46.1 ms | 3.5 MiB |
+| filter and limit | 1.9 ms | 1.9 ms | 3.4 MiB |
+| sort | 240 ms | 448 ms | 161.0 MiB |
+| top 10 | 13.4 ms | 13.4 ms | 3.6 MiB |
+| top 10 by a computed key | 59.0 ms | 59.0 ms | 3.6 MiB |
+| hash aggregate | 64.6 ms | 64.6 ms | 8.0 MiB |
+| aggregate on sorted input | 0.7 ms | 28.6 ms | 0.65 MiB |
+| hash join | 6.0 ms | 92.8 ms | 9.0 MiB |
+| hash join after a filter | 64.8 ms | 65.8 ms | 7.0 MiB |
+| join, aggregate, sort | 75.3 ms | 75.3 ms | 6.8 MiB |
 
-## Worked example
+Medians of 30 executions each; the machine is noisy, and the lab shows nothing that depends on differences smaller
+than about 20%.
 
-Consider a 3-way query:
-`SELECT c.region, SUM(o.amount) FROM orders o JOIN customers c ON o.cid = c.id GROUP BY c.region ORDER BY 2 DESC LIMIT 10`
+### When the first row arrives
 
-Even though the logical plan is a single tree of 6 operators, it splits into **3 sequential pipelines** separated by **2 full pipeline breakers**:
+A streaming pipeline delivers its first batch as soon as one batch has made it through: 5.6 ms for the filter, at 12%
+of its total time. A breaker delivers nothing until its input pipeline has finished. The sort's first batch came after
+240 ms, 54% of the total: by then it had read and sorted all 4 million rows, and emitting them in order took the rest.
+For an interactive user, or a `LIMIT` above the plan, that difference matters more than total time.
 
-1. **Pipeline 1**: `Scan(customers) -> Filter -> HashJoin[Build Sink]`. Must run to 100% completion across all threads before Pipeline 2 can probe a single row—making `HashJoin[Build]` a **full pipeline breaker**.
-2. **Pipeline 2**: `Scan(orders) -> Filter -> HashJoin[Probe] -> HashAgg[Sink]`. Notice that `HashJoin[Probe]` is *not* a breaker—it streams rows straight into `HashAgg[Sink]`. However, `HashAgg[Sink]` cannot emit final sums until every row of `orders` has been consumed, so it is **Pipeline Breaker 2**.
-3. **Pipeline 3**: `Scan(AggHT) -> TopN(10) -> ClientSink`. A `TopN(10)` maintains a bounded 10-element min-heap (only ~160 bytes) rather than sorting all groups, breaking only briefly before emitting 10 rows.
+The `LIMIT` shows the other side of streaming. DataFusion folded it into the filter (`fetch=10`), and once ten rows had
+passed, the pipeline stopped asking for more: the scan produced 8,192 rows, one batch, of 4 million. Only a streaming
+pipeline can stop early. Put a sort under the limit, and the whole input must be read anyway.
 
-If `customers` has 1M rows and `orders` has 100M rows, peak memory is bounded by **Breaker 1 (24 MB) + Breaker 2 (group table, ~1 MB)**—not the 800 MB `orders` table, because `orders` streams without ever being materialized!
+### What a breaker costs in memory
 
-<PipelinePushPullSvgLab />
+A breaker's memory depends on what it must keep, not on how much it reads:
+
+- the **sort** kept every row: 161.0 MiB, about 2.6 times the 61 MiB that the two columns occupy, because it also
+  needs room to sort and merge;
+- the **top 10 by a computed key** read the same 4 million rows but kept only ten: 3.6 MiB, no more than the filter;
+- the **hash aggregate** kept one entry per group: 8.0 MiB for 100,000 groups;
+- the **aggregate on sorted input** kept one group at a time: 0.65 MiB.
+
+The last pair is the same SQL. Over a file declared sorted by `customer_id`, DataFusion plans the aggregate with
+`group_clustering_mode=Full`: once the key changes, the previous group is complete and can leave. The breaker
+disappears, the first batch arrives after 0.7 ms instead of 65 ms, memory falls twelvefold, and the whole query takes
+less than half as long. Whether an operator breaks depends on the physical properties of its input, which is one reason
+optimizers track orderings (as [physical planning](../from-logical-to-physical-plans/) showed).
+
+### Which side breaks
+
+A hash join breaks on one input, and the optimizer chooses which. For the plain join, DataFusion built its hash table
+on the 100,000 customers and streamed the 4 million orders through it: the first rows came after 6.0 ms, 6% of the
+total. Add `WHERE o.amount > 98`, and the filtered orders become the smaller side. DataFusion built on them, 80,000 rows,
+which is the right choice for memory and total time. But now the build pipeline has to scan all 4 million orders before
+any output, and the first batch came at 98% of the total.
+
+### Breakers that send information back
+
+Because a breaker's input pipeline finishes before the next pipeline starts, its result is known in time to help that
+next pipeline. DataFusion 56 uses this in two places:
+
+- **Joins.** After the build, the probe side's scan receives a *dynamic filter*: the range of build keys, plus a lookup
+  in the hash table. In the plan it reads `DynamicFilter [ customer_id@1 >= 0 AND customer_id@1 <= 99999 AND hash_lookup ]`.
+  Here every order matches, so it saved nothing; on a selective join it lets the scan skip row groups whose key ranges
+  miss the table.
+- **Top-k.** As the top-k fills up, it passes its current tenth-best value down to the scan, which skips row groups that
+  can no longer qualify. For `ORDER BY amount DESC, id LIMIT 10`, the scan read one of the file's four row groups,
+  1,048,576 rows, and the query took 13.4 ms. Ordered by a computed key the file's statistics know nothing about, the
+  same top 10 read all 4 million rows and took 59.0 ms.
+
+### DataFusion's emission types
+
+Every DataFusion operator reports an `EmissionType`: `Incremental` if it emits output as input arrives, `Final` if only
+after all input has been processed, and `Both` if some rows come early and some at the end (a left join emits matches as
+it probes, and unmatched build rows at the end). The lab prints it next to each operator, and it doesn't quite say which
+operators break:
+
+- It describes an operator's *output*, and it is inherited. The `ProjectionExec` above a hash aggregate reports `Final`,
+  though it streams, because its input can't start until the aggregate finishes.
+- A `HashJoinExec` reports `Incremental`, because its output keeps pace with its probe input, even though it breaks on
+  its build input.
+
+So `pipelines.rs` classifies inputs by operator, and uses the emission type for what it was made for: telling the
+planner when output can begin. DataFusion's final check on a plan rejects a `Final` operator over an unbounded
+streaming source with "Cannot execute pipeline breaking queries", since such a query would never produce a row.
 
 ## In real engines
 
-- **DuckDB** models every physical plan explicitly as a DAG of `Pipeline` objects, where each pipeline has one `Source` (`PhysicalTableScan`, `PhysicalHashAggregate::GetData`), zero or more streaming `Operator`s (`PhysicalFilter`, `PhysicalProjection`, `PhysicalHashJoin::Execute`), and one `Sink` (`PhysicalHashJoin::Sink`, `PhysicalHashAggregate::Sink`, `PhysicalOrder::Sink`).
-- **HyPer / Umbra** define a pipeline as the maximal sequence of operators executed within a single compiled loop; every pipeline breaker corresponds to a materialized data structure (`HashTable`, `SortBuffer`) written by one pipeline and scanned by the next.
-- **Apache DataFusion** separates streaming operators (`FilterExec`, `ProjectionExec`, `CoalesceBatchesExec`) from breaking operators (`HashJoinExec` build side, `AggregateExec` Final mode, `SortExec`), and exposes `MemoryPool` reservations specifically on pipeline breakers so they can spill to disk when exceeding memory budgets.
+**DuckDB** builds pipelines explicitly. Each physical operator can act as a source, an operator or a sink: a hash join
+is the sink of its build pipeline, and a hash aggregate or an `ORDER BY` is the sink of one pipeline and the source of the
+next. The scheduler starts a pipeline once the pipelines it depends on have finished, and runs each one in parallel, as
+the [morsel-driven parallelism](../morsel-driven-parallelism/) article describes.
+
+**HyPer and Umbra** compile one function per pipeline: the generated loop in the
+[query compilation](../query-compilation-with-produce-consume/) article is exactly one pipeline, from scan to the
+hash-table insert that ends it.
+
+**Spark**'s whole-stage code generation compiles the operators between shuffles into one function with
+produce/consume. A breaker inside it, such as a hash aggregate, becomes two loops: one that consumes its whole input and
+one that emits its results. The scheduler splits a job into stages at the shuffles, which are the pipeline breakers
+between machines (see [exchange-based parallelism](../exchange-based-parallelism/)).
+
+**PostgreSQL** has no pipeline objects: a pull-based plan is a tree of iterators, and a breaker simply consumes its whole
+input on the first call to fetch a row. `EXPLAIN ANALYZE` shows the effect in each node's `actual time=first..last`, as
+the [iterator model](../the-iterator-volcano-model/) article measured.
+
+**DataFusion** has no pipeline objects either. Each operator's stream pulls from its input; a `SortExec` or a hash
+`AggregateExec` reads its whole input the first time it is polled. Emission types and boundedness, described above, are
+how the planner reasons about pipelines.
 
 ## Costs and trade-offs
 
-| Breaker Type | Memory Footprint | Spillable? | Example Operators |
-| :--- | :--- | :--- | :--- |
-| **Streaming (Non-breaker)** | $O(B)$ (1 batch, ~16–64 KB) | Not needed | `Filter`, `Project`, `HashJoin(Probe)`, `Limit` |
-| **Partial / Bounded breaker** | $O(K)$ (heap or window) | Rarely needed | `TopN(K)`, bounded `Window(ROWS BETWEEN ...)` |
-| **Full pipeline breaker** | $O(\text{build})$ or $O(\text{groups})$ | Must support spill-to-disk | `HashJoin(Build)`, `HashAgg`, `Sort`, `Window(ORDER BY)` |
+**Breakers set the memory budget.** Streaming operators need memory for a few batches; breakers need memory for what
+they keep. That is where engines spill to disk when memory runs short, and the reason top-k, sorted aggregation and a
+well-chosen build side matter.
+
+**Breakers set the latency to the first row.** A plan with a breaker near the top can't show anything until everything
+below it has run. Engines that serve interactive or streaming queries avoid them, or replace them with incremental
+versions.
+
+**Breakers are also synchronization points.** Every thread working on a pipeline must finish before the next pipeline
+starts. That can leave cores idle at the end of each pipeline, which the parallel execution articles return to.
+
+**Breakers are useful.** A finished build side is information: it gives the optimizer a known size, gives the probe scan
+a dynamic filter, and gives a compiler a natural boundary for its generated code.
+
+<Aside type="note" title="Breaking is a choice of algorithm">
+A sort breaks, but a sort of sorted input doesn't need to. A hash aggregate breaks, but a sorted aggregate streams. A
+hash join breaks on one side; a merge join of two sorted inputs breaks on neither. Choosing algorithms that keep data
+flowing is one of the jobs of physical planning.
+</Aside>
 
 ## In Rust
 
-Representing a pipeline explicitly with `Source`, streaming `Operator`, and breaking `Sink` traits makes memory boundaries obvious in code:
+The splitter from `pipelines.rs`. `inputs` says how an operator consumes each input; `split` walks the plan from the
+root and starts a new pipeline at every input that breaks:
 
-```rust
-pub struct Batch { pub keys: Vec<i64>, pub vals: Vec<f64> }
-
-pub trait PipeOp {
-    fn execute(&self, batch: Batch) -> Batch;
-}
-
-pub trait PipeSink {
-    fn sink(&mut self, batch: Batch);
-    fn finalize(self) -> Vec<(i64, f64)>;
-}
-
-pub fn run_pipeline<S: PipeSink>(
-    mut batches: impl Iterator<Item = Batch>,
-    ops: &[&dyn PipeOp],
-    sink: &mut S,
-) {
-    for mut b in &mut batches {
-        for op in ops {
-            b = op.execute(b);
-            if b.keys.is_empty() { break; }
+```rust title="pipelines.rs (simplified)"
+fn inputs(plan: &dyn ExecutionPlan) -> Vec<Input> {
+    let n = plan.children().len();
+    if plan.is::<SortExec>() || plan.is::<WindowAggExec>() {
+        vec![Input::Breaks]
+    } else if let Some(agg) = plan.downcast_ref::<AggregateExec>() {
+        // A hash aggregate breaks; one over input clustered on its keys streams.
+        if *agg.group_clustering_mode() == GroupClusteringMode::None {
+            vec![Input::Breaks]
+        } else {
+            vec![Input::Streams]
         }
-        if !b.keys.is_empty() {
-            sink.sink(b);
+    } else if plan.is::<HashJoinExec>() || plan.is::<CrossJoinExec>() || plan.is::<NestedLoopJoinExec>() {
+        vec![Input::Breaks, Input::Streams] // build side, probe side
+    } else {
+        vec![Input::Streams; n]
+    }
+}
+
+/// A node runs in the pipeline it emits into. Each input it breaks on starts a new pipeline,
+/// which ends at this node and must finish before the current one starts.
+fn split(plan: &Arc<dyn ExecutionPlan>, current: usize, pipes: &mut Vec<Pipeline>) {
+    pipes[current].ops.push(plan.name().to_string());
+    for (child, how) in plan.children().into_iter().zip(inputs(plan.as_ref())) {
+        if how == Input::Streams {
+            split(child, current, pipes);
+        } else {
+            pipes.push(Pipeline::default());
+            let p = pipes.len() - 1;
+            pipes[p].ops.push(format!("{} (sink)", plan.name()));
+            pipes[current].after.push(p);
+            split(child, p, pipes);
         }
     }
 }
 ```
 
+The program also labels each step (`source`, `sink`, `build`, `probe`) and records depths for printing. Run it with
+`M05_EXPLAIN=1` to see each query's `EXPLAIN ANALYZE`, including the dynamic filters:
+
+```sh
+cargo run --release -p m05-execution --example pipelines
+```
+
 ## Check yourself
 
 <details>
-<summary>1. Why is a <code>HashJoin</code> simultaneously a full pipeline breaker AND a streaming operator?</summary>
-Its <strong>build input</strong> is a full pipeline breaker—every build row must be inserted into the hash table before probing begins. Once the hash table is built, its <strong>probe input</strong> streams batch-by-batch without buffering.
+<summary>Is a hash join a pipeline breaker?</summary>
+
+For one input. It must read its build input completely into the hash table before it can produce any output, so the
+build side ends a pipeline. Its probe input streams: each probe row is looked up and its matches leave at once.
 </details>
 
 <details>
-<summary>2. How many pipelines exist in <code>TableScan → Filter → Projection → Limit(10)</code>?</summary>
-Exactly <strong>one</strong> pipeline! None of those operators is a pipeline breaker, so rows flow straight from scan to result and stop after 10 passing rows.
+<summary>How many pipelines does `SELECT region, count(*) FROM orders JOIN customers ON … GROUP BY region ORDER BY
+region` have, and in which order do they run?</summary>
+
+Four, with a hash join, hash aggregate and sort: scan customers into the hash table; scan orders, probe and feed the
+aggregate; the aggregate's groups into the sort; the sorted rows to the client. Each runs after the one before it.
 </details>
 
 <details>
-<summary>3. Why is <code>Sort</code> a full pipeline breaker, whereas <code>StreamAggregate</code> over pre-sorted input is only a partial breaker?</summary>
-<code>Sort</code> cannot safely emit the smallest row until the entire input has been read (the last row could be smaller). <code>StreamAggregate</code> only buffers one group at a time and emits it immediately as soon as the sorted group key changes.
+<summary>The top 10 by a computed key read all 4 million rows, like the sort. Why did it need 3.6 MiB instead of
+161 MiB?</summary>
+
+Both must read every row before emitting, but a top-k keeps only the best k rows seen so far, while a full sort keeps
+every row. A breaker's memory depends on what it keeps, not on what it reads.
 </details>
 
 <details>
-<summary>4. In a query with two full pipeline breakers (<code>HashAggregate</code> followed by <code>Sort</code>), can both breakers hold peak memory simultaneously?</summary>
-Only during the brief transition! As soon as Pipeline 2 finishes building the <code>HashAggregate</code> table and Pipeline 3 finishes scanning it into <code>Sort</code>, the engine can immediately free the hash-aggregate memory pool.
+<summary>Why did the same `GROUP BY customer_id` deliver its first batch after 0.7 ms on one file and 65 ms on
+another?</summary>
+
+The second file was declared sorted by `customer_id`. The aggregate can then emit a group as soon as the key changes,
+so it streams instead of building a hash table of all groups and emitting them at the end.
 </details>
 
 <details>
-<summary>5. Why do compiled engines (HyPer) and morsel-driven engines (DuckDB) both organize execution around pipelines rather than individual operators?</summary>
-Because everything inside one pipeline has zero synchronization barriers and can run as a single fused loop or a single parallel morsel task per worker thread, synchronizing only at pipeline-breaker boundaries.
+<summary>Adding `WHERE o.amount > 98` made the join return its first row later, though it produced 50 times fewer
+rows. Why?</summary>
+
+The filter made the orders the smaller side, so DataFusion built its hash table on them. The build pipeline then had to
+scan all 4 million orders before the probe could produce anything. Without the filter, it built on the 100,000
+customers, which took a few milliseconds.
 </details>
 
 ## Further reading
 
-- Thomas Neumann, *Efficiently Compiling Efficient Query Plans for Modern Hardware* (VLDB 2011) — formal definition of pipeline breakers.
-- Mark Raasveldt & Hannes Mühleisen, *Push-Based Execution in DuckDB* — how DuckDB represents `Pipeline(Source, Operators[], Sink)` and `PipelineEvent` dependencies.
+- Thomas Neumann, "Efficiently Compiling Efficient Query Plans for Modern Hardware", PVLDB 4(9), 2011: the definition
+  of pipeline breakers used in compiled engines.
+- Viktor Leis, Peter Boncz, Alfons Kemper, Thomas Neumann, "Morsel-Driven Parallelism: A NUMA-Aware Query Evaluation
+  Framework for the Many-Core Age", SIGMOD 2014: pipelines as the unit of parallel scheduling.
+- Mark Raasveldt, Hannes Mühleisen, "DuckDB: an Embeddable Analytical Database", SIGMOD 2019.
+- DataFusion source: `EmissionType` and `Boundedness` in `datafusion/physical-plan/src/execution_plan.rs`.
