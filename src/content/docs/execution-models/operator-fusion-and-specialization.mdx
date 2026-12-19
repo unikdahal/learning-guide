@@ -9,142 +9,247 @@ sidebar:
   order: 15
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import OperatorFusionLab from '@components/visuals/execution/OperatorFusionLab.astro';
+import FusionLab from '@components/visuals/execution/FusionLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import LateMatFusionSvgLab from '@components/visuals/execution/LateMatFusionSvgLab.astro';
 
-<ArticleMeta module="05" slug="operator-fusion-and-specialization" minutes={12} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="operator-fusion-and-specialization" minutes={17} lab="m05-execution/examples/fusion.rs" />
 
-Even inside a vectorized engine, running `Filter`, `Projection`, and `Aggregate` as separate generic loops pays two avoidable taxes: **redundant cache passes** over intermediate vectors and **per-row nullability/type checks** inside the hottest inner loop.
-
-**Operator fusion** merges adjacent loops into one memory pass, while **specialization** generates monomorphic fast paths tailored to exact data types (`Int64` vs `Float64`), encodings (flat vs. dictionary), and nullability (`null_count == 0`).
+A vectorized engine is an interpreter whose instructions are whole loops. It pays an interpretation cost once per
+vector instead of once per value, as the [vectorized execution](../vectorized-execution/) article measured, and then
+runs a tight loop compiled ahead of time. Two techniques make those loops tighter still. **Fusion** merges adjacent
+operations into one loop or one operator, so that intermediate results never leave the registers. **Specialization**
+compiles separate loops for the cases that matter, such as each data type, a constant operand, or a column without
+nulls, so that no loop decides anything per value. Both trade code for speed: every fused combination and every
+specialized case is another loop to compile, ship and keep in the instruction cache. This article measures what each
+buys and what it costs.
 
 ## The question
 
-How much performance do fusion and nullability specialization recover—and why does naive specialization trigger catastrophic binary-size and compile-time blowups?
+What do fusing operators and specializing kernels save, where do the savings come from, and why can't an engine fuse
+and specialize everything?
 
-## Two complementary levers
+## Fusion
 
-### 1. Operator & expression fusion
+Take `SELECT sum(x) FROM t WHERE x > K` with `x = (a + b) * c - d`. A vectorized engine built from one primitive per
+operator runs five loops for every vector: `a + b` into a temporary vector, times `c` into another, minus `d` into a
+third, a comparison that produces a selection vector, and a sum over the selected values. Each loop reads its inputs and
+writes its output, though the temporaries are thrown away right after.
 
-Instead of 3 separate loops:
-```rust
-// Unfused: 3 loops, 2 intermediate vectors written/read
-let tmp1 = mul_vec(price, qty);      // write tmp1
-let tmp2 = sub_vec(tmp1, discount);  // read tmp1, write tmp2
-let total = sum_vec(tmp2);           // read tmp2
-```
-Fusing them into 1 loop eliminates both intermediate allocations and keeps `price[i] * qty[i] - discount[i]` in a single SIMD register:
-```rust
-// Fused: 1 memory pass, 0 intermediate allocations
-let mut total = 0_i64;
-for i in 0..n {
-    total += price[i] * qty[i] - discount[i];
-}
-```
+Fusion merges some of these loops. The Vectorwise engine shipped *compound primitives* for common combinations of
+operations, generated when the engine was built. At the extreme, a compiling engine fuses a whole
+[pipeline](../pipelines-and-pipeline-breakers/) into one loop, as the
+[produce/consume](../query-compilation-with-produce-consume/) article showed.
 
-### 2. Nullability, type, and encoding specialization
+Fusion also happens at the level of whole operators. DataFusion's plans in this module already contained some: a
+`FilterExec` that carries its own projection (`FilterExec: amount@2 > 98, projection=[id@0, customer_id@1]`), a filter
+with a row limit folded into it (`fetch=10`), and a sort with a limit that runs as a top-k (`SortExec: TopK(fetch=10)`).
+Each saves an operator boundary, a batch copy, or, in the top-k's case, nearly all of the sort's memory.
 
-Checking `if bitmap.is_valid(i)` inside an inner loop adds bit-shift instructions and unpredictable branches on every element—often preventing LLVM from emitting AVX2/NEON vector instructions. Because an Arrow `Array` stores `null_count` in its header, engines check **`if arr.null_count() == 0` once per batch** and dispatch to a branchless, null-free SIMD fast path!
+## Specialization
 
-## Interactive lab: Fusion & specialization trade-off lab
+A kernel is *specialized* when a separate copy of its loop exists for one case, decided before the loop starts:
 
-Toggle loop fusion and non-null specialization to compare memory passes eliminated against the combinatorial explosion of compiled code variants.
+- **Types.** One loop for `i32 + i32`, another for `f64 + f64`. Rust generics, C++ templates and code generators all
+  produce these copies.
+- **Operand shapes.** `a + 5` can broadcast 5 into a vector and reuse the vector-plus-vector loop, or use a loop that
+  keeps 5 in a register. Arrow distinguishes arrays from scalars for exactly this (`ColumnarValue::Scalar` in DataFusion,
+  the `Datum` trait in arrow-rs); DuckDB distinguishes flat vectors from constant vectors.
+- **Nulls.** A loop that checks each value's validity bit is slower than one that doesn't. Arrow's approach is to
+  compute every slot, including nulls, and combine the inputs' validity bitmaps with a bitwise AND, 64 values at a time.
+  When neither input has nulls, the bitmaps can be skipped entirely.
 
-<OperatorFusionLab />
+## Worked example: measuring both
 
-## The combinatorial code-size trap
+`fusion.rs` measures each technique over 16,777,216 rows. The fusion experiment runs twice: once streaming the columns
+from memory, as a scan would, and once on a single 1,024-row vector that stays in the cache, repeated, which isolates
+the computation. The specialization and null experiments use cache-resident vectors too, because a loop that waits for
+memory hides what its instructions cost. Every variant's result is checked against the others.
 
-Specialization is addictive—and dangerous in ahead-of-time compiled languages like Rust and C++:
+<FusionLab />
 
-- 12 numeric types × 12 right-hand types × 4 vector encodings (flat, constant, dictionary, selection) × 2 nullability states = **1,152 monomorphized instantiations** for a *single* binary operator!
-- That explodes Rust/C++ compile times, bloats binary size by tens of megabytes, and **pollutes the CPU's L1 instruction cache (`I-cache`)**—paradoxically slowing down execution.
+| Fusion | Streamed from memory | One vector in cache |
+| --- | --- | --- |
+| 5 primitives per vector | 4.07 ns per row | 1.56 ns per row |
+| 1 fused expression primitive, then compare and sum | 3.58 | 1.11 |
+| One loop | 3.10 | 0.97 |
+| DataFusion 56, one partition | 7.18 | |
 
-<Aside type="tip" title="How production engines tame specialization">
-1. **Normalize before dispatching**: coerce mixed types in the frontend (`INT32 + INT64 → INT64 + INT64`) so kernels only specialize on `T` (12 variants, not `12 × 12 = 144`).
-2. **Specialize only the hot 95%**: fast-path `null_count == 0` + flat/constant vectors, and fall back to one generic loop for rare combinations (like dictionary + nulls + selection vector).
-3. **JIT-compile only what the query uses**: compiled engines generate only the exact 1 fused variant needed for the current query.
+**Fusion saved about a quarter from memory and 38% in cache.** In cache, merging the three arithmetic primitives into
+one cut the time from 1.56 to 1.11 ns per row; fusing everything into one loop reached 0.97. The saving is the loads
+and stores of intermediates: the five-primitive version writes and re-reads three temporary vectors per vector of
+input. From memory, the same fusion saved less, because every version had to stream 32 bytes per row from RAM.
+
+**DataFusion took 7.18 ns per row** for the same query. It evaluates each operator of the expression as a separate Arrow
+kernel over a whole batch of 8,192 rows, allocating a new array for every intermediate result, and it filters by
+building and applying a boolean mask. Unfused, general-purpose kernels are the price of an engine that handles any
+expression over any type.
+
+| Specialization, one vector in cache | ns per row |
+| --- | --- |
+| `a + b`, operator chosen per value | 0.56 |
+| `a + b`, operator chosen once per vector | 0.14 |
+| `a + 5`, 5 broadcast into a vector | 0.21 |
+| `a + 5`, 5 kept as a scalar | 0.09 |
+| `a + b` with nulls: branch on each validity bit | 1.75 (no nulls), 1.65 (10% nulls) |
+| `a + b` with nulls: compute every slot, AND the bitmaps | 0.12 |
+| `a + b` with nulls: skip the bitmaps when there are none | 0.12 |
+
+**Deciding once per vector instead of once per value was 4 times faster.** With the operator looked up for every value,
+the loop can't be vectorized: each iteration contains a branch. Deciding once and running a specialized loop let the
+compiler use SIMD instructions. The disassembly shows packed additions (`paddq`, two 64-bit additions per instruction)
+in the specialized loop and none in the per-value one.
+
+**A scalar operand was 2.3 times faster than a broadcast one.** The broadcast version loads two values per row and has
+to fill a vector with 5s first.
+
+**Null handling was the biggest difference: nearly 15 times.** Branching on each value's validity bit cost 1.75 ns per row
+even when no value was null, because the branch and the bit extraction prevent vectorization. Arrow's approach, adding
+every slot regardless and ANDing the bitmaps, cost 0.12, the same as with no null handling at all: 1,024 values need only
+16 ANDs of 64-bit words. Here, skipping the bitmaps when there are no nulls saved nothing measurable on top of that, but
+for operations that can't safely run on null slots, such as a division that could fault, the null-free fast path is
+where specialization pays.
+
+## The cost: code
+
+Every specialization is a copy of the kernel. `fusion.rs` contains one generic kernel for `+`, `-` and `*`, instantiated
+for 10 element types, 2 operand shapes (array or scalar) and 2 null modes: 120 combinations. A Python script reads the
+compiled binary's symbol table:
+
+| | |
+| --- | --- |
+| Combinations requested | 120 |
+| Distinct copies in the binary | 72 |
+| Machine code in all | 14,288 bytes |
+| Smallest and largest copy | 155 and 332 bytes |
+
+The 72 copies are 12 for each of six types. The compiler merged copies that compiled to identical machine code: adding,
+subtracting and multiplying signed and unsigned integers of the same width are the same instructions. That is one tiny
+kernel. A real engine has hundreds of functions and operators, dozens of types including nested ones, and more
+specializations per kernel: dictionary-encoded inputs, constant vectors, string views, overflow checks. The combinations
+multiply into large binaries and long compile times, and every copy competes for the instruction cache when a query
+uses many of them.
+
+So engines specialize selectively. They specialize the hot, simple cases, such as primitive arithmetic and comparisons,
+and fall back to generic code for the rare ones. They fuse at the operator level, where the combinations are few, rather
+than for every expression. And compiling engines sidestep the problem by generating only the specializations a query
+actually needs, at run time, at the cost of compilation time per query.
+
+<Aside type="note" title="Specialization the compiler does for you">
+Rust generics and C++ templates specialize automatically, which makes the combinatorial cost easy to miss. A single
+generic kernel called with 10 types, 3 operators and 4 variants becomes 120 functions without a line of extra source.
 </Aside>
-
-## Worked example
-
-Consider evaluating `SELECT SUM(a * b + c) FROM t WHERE a > 0 AND b < 100` over **10M `f64` rows** (80 MB per column):
-
-- **Unfused generic kernels** (5 separate passes over vectors):
-  1. `gt(a, 0)` writes 1.25 MB mask
-  2. `lt(b, 100)` writes 1.25 MB mask
-  3. `and(m1, m2)` writes 1.25 MB mask
-  4. `mul(a, b)` writes 80 MB temp vector
-  5. `add(tmp, c)` writes 80 MB temp vector
-  6. `sum(tmp2, mask)` reads 80 MB
-  Even with 2,048-row batching, this executes **6 separate loops** and writes **~164 MB** of L1/L2 intermediate vectors.
-- **Fused & type-specialized loop**: A single monomorphized loop reads `a[i]`, `b[i]`, `c[i]` once, evaluates the predicate and FMA (`a[i].mul_add(b[i], c[i])`) directly in SIMD registers (`vfmadd231pd`), and accumulates into 4 unrolled vector accumulators—**zero intermediate writes**, **1 loop**, and **~2.5x–4x** higher throughput.
-
-<LateMatFusionSvgLab />
 
 ## In real engines
 
-- **DuckDB** specializes hot hash-join, aggregate, and arithmetic loops using C++ templates (`TemplatedLoop`, `BinaryExecutor::Execute`) over concrete primitive types (`int32_t`, `int64_t`, `double`, `string_t`) and fuses `HashJoin(Probe) + Filter` and `Scan + ZoneMap + Filter` to eliminate intermediate materialization.
-- **Apache DataFusion** fuses `Filter` directly into `ParquetExec` (via `RowFilter`) and `TopK` (`SortExec` + `LimitExec` -> `TopK` heap), and monomorphizes aggregate accumulators (`GroupsAccumulatorAdapter` / `PrimitiveGroupsAccumulator<T>`) to avoid per-row `ScalarValue` enum dispatch.
-- **Meta Velox** uses **Adaptive Conjunct Reordering** (reordering `AND` predicates by measured selectivity/cost) plus **peeling** (unwrapping dictionary/constant encodings once per batch before invoking specialized SIMD kernels).
-- **Apache Spark (Photon & Catalyst WSCG)** fuses consecutive `Filter`, `Project`, and partial `HashAggregate` operators into a single tight kernel, specializing null-free fast paths when schema metadata guarantees `nullable = false`.
+**DataFusion and arrow-rs** use generic kernels monomorphized per Arrow type, with separate paths for scalar operands
+(`Datum`) and null handling by bitmap union, and evaluate expressions one Arrow kernel at a time. Fusion happens at the
+operator level: projections merged into filters, joins and scans; limits folded into filters and sorts.
+
+**DuckDB** implements its vectorized operators with C++ templates specialized on types, and its executors check whether
+each input vector is flat, constant or dictionary-encoded, and whether it has any nulls, before choosing a loop. A
+constant-by-constant operation is computed once.
+
+**Velox** lets functions be written once as *simple functions*, which the framework specializes; a function can also
+provide faster variants, for example one for inputs known to have no nulls or to be ASCII.
+
+**Vectorwise** generated its primitives, including compound primitives, from templates when the engine was built.
+
+**Spark, HyPer and Umbra** generate code per query, which fuses whole pipelines and specializes on the query's actual
+types and constants, so no combination is compiled unless a query needs it.
 
 ## Costs and trade-offs
 
-| Technique | Performance Gain | Engineering Cost |
-| :--- | :--- | :--- |
-| **Type specialization (templates / generics)** | Eliminates per-row `match DataType` branches; unlocks SIMD. | Binary bloat & compile time ($T^2$ explosion for binary ops if unchecked). |
-| **Null-free fast path specialization** | Drops validity-bitmap checks inside inner loops (1.2x–1.6x faster). | Doubles kernel variants (nullable vs non-nullable). |
-| **Operator fusion (`Filter + Project + Agg`)** | Eliminates intermediate L1/L2 vector writes; keeps values in registers. | Harder to modularize and measure individual operator timings. |
+**Fusion saves memory traffic, not arithmetic.** It removes the writes and re-reads of intermediates. The more
+intermediates and the cheaper the operations, the larger the saving; when a loop is waiting for memory anyway, the saving
+shrinks.
+
+**Specialization removes decisions from loops.** A decision per value, whether about the operator, the type or a null,
+prevents vectorization and costs a branch. Making it once per vector or once per query lets the compiler produce tight
+SIMD loops.
+
+**Both multiply code.** Every specialized case and every fused combination is more machine code to compile and to fit in
+the instruction cache. Engines specialize the hot cases and fall back to generic code for the rest.
 
 ## In Rust
 
-A specialized, null-free fused `Filter + FMA + Sum` kernel compiles to a tight AVX2/NEON loop with zero intermediate allocations:
+The generic kernel from `fusion.rs`. The type, the operator, the operand shape and the null mode are all compile-time
+parameters, so each combination becomes its own loop with no decisions left inside:
 
-```rust
-pub fn fused_filter_fma_sum(a: &[f64], b: &[f64], c: &[f64]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    assert_eq!(a.len(), c.len());
-    let mut acc = 0.0_f64;
-    for i in 0..a.len() {
-        let av = a[i];
-        let bv = b[i];
-        if av > 0.0 && bv < 100.0 {
-            acc += av.mul_add(bv, c[i]);
+```rust title="fusion.rs (excerpt)"
+#[inline(never)]
+pub fn kernel<T: Num, const OP: u8, const SCALAR_B: bool, const NULLS: bool>(
+    a: &[T],
+    b: &[T],
+    valid: &[u64],
+    out: &mut [T],
+) {
+    for i in 0..out.len() {
+        if NULLS && (valid[i / 64] >> (i % 64)) & 1 == 0 {
+            out[i] = T::default();
+            continue;
         }
+        let y = if SCALAR_B { b[0] } else { b[i] };
+        out[i] = match OP {
+            0 => a[i] + y,
+            1 => a[i] - y,
+            _ => a[i] * y,
+        };
     }
-    acc
 }
+```
+
+Every `if` and `match` on a const parameter is resolved when the copy is compiled. Calling it for 10 types and every
+combination of the other parameters produced 72 distinct functions.
+
+```sh
+cargo run --release -p m05-execution --example fusion
+python3 crates/m05-execution/python/fusion_code_size.py target/release/examples/fusion
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. What two hardware costs does fusing <code>(price &#42; qty) - discount</code> into one loop eliminate?</summary>
-It eliminates allocating/writing/reading intermediate vectors in L1/L2 cache and cuts loop-control overhead from 3 passes down to 1 register-resident pass.
+<summary>What exactly does fusing `(a + b) * c - d` into one primitive save?</summary>
+
+The intermediate vectors. Unfused, `a + b` and `(a + b) * c` are written to temporary vectors and read back by the next
+primitive. Fused, they stay in registers. In cache this cut the time per row from 1.56 to 1.11 ns.
 </details>
 
 <details>
-<summary>2. How can a vectorized engine specialize on non-null data in <code>O(1)</code> time per batch?</summary>
-By checking the batch's cached <code>null_count == 0</code> header once outside the loop and branching to a branchless, SIMD-vectorized inner loop that skips validity-bitmap checks entirely.
+<summary>Why did choosing the operator per value cost four times as much as choosing it per vector?</summary>
+
+A decision inside the loop is a branch on every iteration, which stops the compiler from vectorizing it. Deciding once
+per vector lets each operator have its own loop of SIMD instructions.
 </details>
 
 <details>
-<summary>3. Why can excessive Rust/C++ template specialization actually make a query engine slower?</summary>
-Combinatorial monomorphization across types, encodings, and nullability bloats binary size, slows build times, and overflows the CPU's small 32 KB L1 instruction cache (<code>I-cache</code>), causing instruction-fetch stalls.
+<summary>How does Arrow add two nullable columns without branching on nulls?</summary>
+
+It adds every slot, including those that are null, and computes the result's validity bitmap as the bitwise AND of the
+inputs' bitmaps, 64 values per instruction. The values in null slots are meaningless but never read as valid.
 </details>
 
 <details>
-<summary>4. How does frontend type coercion dramatically shrink kernel specialization explosion?</summary>
-By inserting explicit <code>CAST</code> nodes so every binary arithmetic kernel receives two operands of the <em>same</em> type <code>(T, T)</code>—reducing the specialization matrix from <code>O(K^2)</code> to <code>O(K)</code>.
+<summary>When is a separate null-free path still worth having?</summary>
+
+When an operation can't safely run on the meaningless values in null slots, for example a division that could divide by
+zero or an operation that could overflow and raise an error. Then the general path must check validity, and the
+null-free path avoids it.
 </details>
 
 <details>
-<summary>5. Why does a JIT compiler avoid ahead-of-time binary bloat when fusing arbitrary operator chains?</summary>
-Because a JIT compiler generates machine code only for the exact fused operator chain and types present in the running query, rather than pre-compiling every possible combination into the engine binary.
+<summary>Why don't vectorized engines specialize every kernel for every case?</summary>
+
+Each specialization is another copy of the code. Types, operand shapes, encodings and null modes multiply: one tiny kernel
+became 120 combinations here. Binaries, compile times and instruction-cache pressure grow with every copy, so engines
+specialize the hot cases and use generic code for the rest.
 </details>
 
 ## Further reading
 
-- Apache Arrow `arrow-rs` `arrow-arith` crate — real-world Rust specialization of `null_count() == 0` SIMD fast paths.
-- DuckDB `VectorOperations` & `UnifiedVectorFormat` — balancing specialized flat/constant loops with a unified fallback path.
+- Marcin Zukowski, "Balancing Vectorized Query Execution with Bandwidth-Optimized Storage", PhD thesis, University of
+  Amsterdam, 2009: primitives and compound primitives in Vectorwise.
+- Timo Kersten et al., "Everything You Always Wanted to Know About Compiled and Vectorized Queries But Were Afraid to
+  Ask", PVLDB 11(13), 2018.
+- arrow-rs source: `arrow_arith::arity` and `arrow_buffer::NullBuffer::union`.
+- Velox documentation, "How to add a scalar function?": simple functions and their fast paths.

@@ -375,3 +375,21 @@ test('late materialization: wins when whole units can be skipped', () => {
   assert.ok(pq('clustered', 0.01).whileMs < pq('clustered', 0.01).afterMs / 4);
   for (const r of lateParquet) assert.equal(r.rows, r.matched || r.rows);
 });
+
+import { fusionGroups, fusionCodeSize } from '../../src/components/visuals/execution/fusion-data.mjs';
+
+test('fusion and specialization: fewer intermediates, fewer decisions, more code', () => {
+  const g = Object.fromEntries(fusionGroups.map((x) => [x.id, Object.fromEntries(x.bars.map((b) => [b.label, b.ns]))]));
+  const cache = g['fusion-cache'];
+  assert.ok(cache['one loop'] < cache['1 expression primitive + 2'] && cache['1 expression primitive + 2'] < cache['5 primitives per vector']);
+  const mem = g['fusion-memory'];
+  assert.ok(mem['one loop'] < mem['5 primitives per vector']);
+  assert.ok(g.spec['a + b, operator chosen per value'] > 3 * g.spec['a + b, operator chosen per vector']);
+  assert.ok(g.spec['a + 5, 5 kept as a scalar'] < g.spec['a + 5, 5 broadcast into a vector']);
+  assert.ok(g.nulls['no nulls: branch per value'] > 10 * g.nulls['no nulls: AND the bitmaps']);
+  // 120 combinations requested; identical machine code is merged.
+  assert.equal(fusionCodeSize.requested, 120);
+  assert.ok(fusionCodeSize.inBinary < 120 && fusionCodeSize.inBinary >= 60);
+  const perType = Object.values(fusionCodeSize.perType);
+  assert.equal(perType.reduce((a, t) => a + t.instances, 0), fusionCodeSize.inBinary);
+});
