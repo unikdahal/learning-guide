@@ -207,3 +207,18 @@ test('codegen timings: optimized generated code beats DataFusion, unoptimized do
   const spark = Object.fromEntries(codegenSpark.map((r) => [`${r.mode}|${r.query}`, r.ms]));
   assert.ok(spark['whole-stage codegen on|q_join'] < spark['whole-stage codegen off|q_join']);
 });
+
+import { vvcGroups } from '../../src/components/visuals/execution/vec-vs-compiled-data.mjs';
+
+test('vectorized vs compiled: compiled wins arithmetic, vectorized wins large chained probes', () => {
+  const g = Object.fromEntries(vvcGroups.map((x) => [x.workload, Object.fromEntries(x.bars.map((b) => [b.style, b]))]));
+  assert.ok(g['TPC-H Q1 arithmetic']['compiled (fused loop)'].ns < g['TPC-H Q1 arithmetic']['vectorized (primitives)'].ns);
+  const chained = g['chained hash probe, 8,388,608 keys'];
+  assert.ok(chained['vectorized (two stages)'].ns < chained['compiled (fused loop)'].ns);
+  const open = g['hash probe, 8,388,608 keys'];
+  assert.ok(open['compiled, prefetch 16 ahead'].ns < open['compiled (fused loop)'].ns);
+  for (const grp of vvcGroups) {
+    assert.ok(grp.note, grp.workload);
+    for (const b of grp.bars) assert.ok(b.lo <= b.ns && b.ns <= b.hi, `${grp.workload} ${b.style}`);
+  }
+});

@@ -9,131 +9,242 @@ sidebar:
   order: 8
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import VectorVsCompileLab from '@components/visuals/execution/VectorVsCompileLab.astro';
+import VecVsCompiledLab from '@components/visuals/execution/VecVsCompiledLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import ProduceConsumeSvgLab from '@components/visuals/execution/ProduceConsumeSvgLab.astro';
 
-<ArticleMeta module="05" slug="vectorization-vs-compilation" minutes={12} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="vectorization-vs-compilation" minutes={16} lab="m05-execution/examples/vec_vs_compiled.rs" />
 
-For over a decade, database architects debated a central question: should a modern analytical engine use **vectorized interpretation** (MonetDB/X100, DuckDB, Velox, DataFusion, ClickHouse) or **data-centric query compilation** (HyPer, Umbra, SingleStore, Spark WholeStageCodegen)?
-
-In 2018, Timo Kersten, Viktor Leis, Alfons Kemper, Thomas Neumann, Andrew Pavlo, and Peter Boncz settled the debate empirically by building **two clean-room engines (Tectorwise and Typer)** sharing the exact same storage, hash tables, and hardware—changing *only* the execution model.
+Two answers to the cost of tuple-at-a-time execution have dominated analytical engines since the mid-2000s.
+[Vectorized execution](../vectorized-execution/) keeps an interpreter but amortizes it over batches of values.
+[Query compilation](../query-compilation-with-produce-consume/) removes the interpreter by generating a fused loop per
+pipeline. For years each camp's systems beat the other's in benchmarks, which said little, because the systems differed
+in a hundred other ways. This article looks at the one study that compared the two models fairly, reproduces its two
+key experiments in a lab program, and explains why most engines now use some of both.
 
 ## The question
 
-What did the head-to-head research actually find, when does compilation beat vectorization (and vice versa), and why do modern engines increasingly blend both?
+When the same operators are implemented both ways, where does compilation win, where does vectorization win, by how
+much, and what else should decide between them?
 
-## What Kersten et al. (VLDB 2018) actually found
+## The fair comparison
 
-The headline result surprised both camps: **on full analytical benchmarks (TPC-H), vectorized execution and query compilation land within ~10–25% of each other**—both crushing tuple-at-a-time Volcano by 10–30×!
+In 2018, Timo Kersten, Viktor Leis, Alfons Kemper, Thomas Neumann, Andrew Pavlo and Peter Boncz, people from both
+camps, built two engines in one framework: **Typer**, which compiles queries in HyPer's data-centric style, and
+**Tectorwise**, which runs them with Vectorwise-style vectorized primitives. Both shared the same storage, the same
+hash tables and the same algorithms, so that any difference came from the execution model alone. They ran TPC-H
+queries chosen to stress different parts of an engine, single-threaded and parallel.
 
-The real differences appear when you isolate *specific bottlenecks*:
+Their main findings:
 
-| Workload characteristic | Winner | Why |
-| --- | --- | --- |
-| **Compute-heavy expressions** (e.g., TPC-H Q1: `sum(price*(1-disc)*(1+tax))`) | **Compilation** | Keeps all intermediate arithmetic values in CPU registers with zero L1/L2 temporary vectors and fewer instructions retired. |
-| **Memory-bound large hash joins** (TPC-H Q9 / Q18) | **Tie / Slight edge to Vectorization** | DRAM random-access latency (~80 ns) dominates both; vectorized batching naturally hides cache misses via **out-of-order CPU memory-level parallelism (MLP)** and software prefetching! |
-| **Short sub-10ms interactive queries** | **Vectorization** | Zero JIT compilation latency; starts executing on microsecond 1. |
-| **Engineering complexity & debuggability** | **Vectorization** | Normal C++/Rust functions, standard profilers (`perf`), stack traces, and zero LLVM dependency (~100 MB+ binary & version churn). |
+- **Both models are efficient.** The differences between them were small compared with the gap between either one
+  and a tuple-at-a-time interpreter.
+- **Compilation was faster on computation-heavy queries**, such as TPC-H query 1, which evaluates arithmetic
+  expressions over many rows. Fused code keeps intermediates in registers and executes fewer instructions.
+- **Vectorization was faster on queries dominated by hash joins with large tables**, which spend their time waiting
+  for memory. Vectorized code separates the steps of a lookup into loops over many rows, so the processor can have
+  many memory accesses in flight at once.
+- Other properties, such as how easy each is to build, profile, and adapt while running, can matter as much as speed.
 
-## Interactive lab: Vectorization vs. compilation workload matrix
+## Worked example: reproducing the two effects
 
-Switch between deep arithmetic expressions, short interactive queries, and DRAM-bound hash joins to inspect why each execution model wins or converges.
+`vec_vs_compiled.rs` writes each workload twice: once as the single fused loop a data-centric compiler would
+generate, and once as a vectorized engine would run it, with separate primitive functions over vectors of 1,024 values
+and intermediate results in small buffers. It checks that both produce the same answer, then times each on
+10,000,000 rows. This virtual machine's speed varied by up to 30% between runs, so every bar is the median of 6 runs.
 
-<VectorVsCompileLab />
+<VecVsCompiledLab />
 
-## Why modern engines mix both (hybrid designs)
+| Workload | Compiled | Vectorized | Faster |
+| --- | --- | --- | --- |
+| TPC-H Q1 arithmetic | 2.85 ns per row | 5.02 | compiled, 1.8 times |
+| Hash probe, open addressing, 65,536 keys | 4.39 | 5.09 | compiled, 1.2 times |
+| Hash probe, open addressing, 8,388,608 keys | 22.27 | 27.37 | compiled, 1.2 times |
+| Hash probe, chaining, 65,536 keys | 8.28 | 9.38 | compiled, 1.1 times |
+| Hash probe, chaining, 8,388,608 keys | 67.38 | 60.58 | **vectorized, 1.1 times** |
 
-Because the two paradigms are complementary, state-of-the-art engines borrow each other's best ideas:
+**Computation favors compilation, clearly.** For the arithmetic of TPC-H query 1, the fused loop computed
+`price * (1 - disc)` and `* (1 + tax)` in registers and added them to four running sums. The vectorized version ran
+four primitives that each wrote a vector of results to a buffer, and four sums that read them back: more loads,
+more stores and more instructions for the same arithmetic. That cost 1.8 times as much.
 
-- **Vectorized engines adding expression compilation / fusion**: DataFusion, Velox, and ClickHouse keep vectorized operator pipelines (for zero startup latency, clean debugging, and easy SIMD/prefetching), while optionally JIT-compiling or specializing hot inner expression loops.
-- **Compiling engines adding vectorized batches ("Relaxed Operator Fusion" / SIMD)**: Menon et al. (VLDB 2017, Peloton/NoisePage) showed that inserting tiny cache-resident staging buffers inside compiled pipelines lets compiled engines issue **SIMD software prefetches** before hash-table probes—getting the best of both worlds!
+**Simple lookups also favored compilation.** With open addressing, a lookup is one memory access: hash the key, read
+its 16-byte slot, compare. The rows' lookups are independent, so even in the fused loop the processor runs ahead and
+overlaps several cache misses on its own. The vectorized version's extra pass over a buffer of slot numbers only added
+work, in the cache and out of it.
 
-<Aside type="tip" title="The pragmatic engineering takeaway">
-If you are building a new analytical engine in Rust or C++ today, **start with vectorized execution**. It delivers 85–95% of compiled peak throughput with a fraction of the engineering complexity, instant query startup, and rock-solid profiling—and you can always add targeted expression JIT later if compute-heavy UDFs become your bottleneck.
-</Aside>
+**Dependent lookups on a large table favored vectorization.** With chaining, the layout most join hash tables use,
+a lookup reads the bucket's head first and only then knows where the entry is: two cache misses, the second waiting
+for the first. In the fused loop, each row's two misses come one after the other, and the processor can overlap only
+as many rows as fit in its instruction window. The vectorized version reads the heads for all 1,024 rows of a vector in
+one simple loop, with every first miss independent of the others, and then walks the chains. On a table too large for
+the cache, that turned the result around: vectorized was 10% faster. On a table that fits in the cache, there were no
+misses to overlap and the extra pass cost more than it saved.
 
-## Worked example
+That is the mechanism behind the paper's join results, in miniature. The effect here is smaller than a real hash join's,
+whose probe also involves tags, collisions and copying payloads, but it points in the same direction for the same
+reason.
 
-In Kersten et al.'s landmark VLDB 2018 benchmark (*Everything You Always Wanted to Know About Compiled and Vectorized Queries But Were Afraid to Ask*), **Tectorwise** (vectorized) and **Typer** (compiled) were implemented on the exact same storage and hash-table primitives and tested on TPC-H:
+## Prefetching: neither model gets it for free
 
-- **Compute-heavy expression (`Q1` — 4 arithmetic ops + 8 aggregates per row)**: Compilation won by **~1.4x–1.8x** because intermediate expressions (`l_extendedprice * (1 - l_discount) * (1 + l_tax)`) stayed in CPU registers instead of round-tripping through L1 cache vectors between operators.
-- **Memory-latency-bound join (`Q9` / large hash probe exceeding L3 cache)**: Vectorization matched or beat naive compilation by **1.2x–2.0x**! Why? Because a vectorized probe loops over a batch of 1,024 keys, computing hashes for all 1,024 keys and issuing independent pointer loads so the CPU's out-of-order engine achieves **Memory-Level Parallelism (MLP)** (8–12 concurrent DRAM cache misses in flight), whereas a tuple-at-a-time compiled loop stalls waiting on one hash-bucket pointer chase before starting the next tuple.
-- **Takeaway**: Both models beat Volcano by **10x–30x**, while the gap between them is usually **under 1.5x**—and modern hybrids combine both!
+The program also tried software prefetching, which asks the memory system for a cache line before it is needed:
 
-<ProduceConsumeSvgLab />
+| Open addressing, 8,388,608 keys | ns per row |
+| --- | --- |
+| Compiled | 22.27 |
+| Compiled, prefetch 16 rows ahead | **17.53** |
+| Vectorized | 27.37 |
+| Vectorized, prefetch the whole vector first | 24.14 |
+| Vectorized, prefetch 16 rows ahead | 21.70 |
+
+Prefetching a fixed distance ahead made both versions about 21% faster, and with it the compiled loop was still the
+fastest. Prefetching the slots of a whole vector of 1,024 first, the obvious approach in a vectorized engine, helped
+less. The likely reason is capacity: 1,024 lines are 64 KiB, more than the 48 KiB L1 cache, so many prefetched lines
+would be evicted again before their lookup came. How
+memory latency is hidden turned out to matter more than which execution model hides it. Research systems have built on
+this: **relaxed operator fusion** (Menon, Pavlo and Mowry, 2017) adds short buffered stages to compiled pipelines
+precisely so that it can prefetch and overlap misses the way vectorized code does.
+
+## Why engines mix both
+
+The models aren't mutually exclusive, and most modern engines take something from each.
+
+**Vectorized engines specialize their primitives.** DuckDB, Velox and DataFusion ship many precompiled kernels per
+operation and type, chosen once per batch. That is compilation done ahead of time, for the shapes that occur most often.
+
+**Compiling engines vectorize scans.** HyPer's "Data Blocks" work kept its compiled pipelines but scans compressed
+storage with vectorized, SIMD-friendly code, because decompressing and filtering many values at once is exactly
+what vectorization is best at. Spark's generated code likewise consumes columnar batches from its vectorized Parquet
+reader, as the [compilation article](../query-compilation-with-produce-consume/)'s generated loop shows.
+
+**Databricks moved the other way.** Its Photon engine, published in 2022, replaced Spark's code generation with a
+vectorized C++ engine for its lakehouse workloads. The paper explains that choice with engineering reasons as much as
+speed: vectorized code is easier to build, debug and profile, it can see real batch statistics and adapt (for example
+to strings that turn out to be ASCII), and per-operator metrics come naturally.
+
+**Compilation pays off when queries run long and repeat.** Umbra and HyPer compile adaptively, interpreting first and
+compiling only what runs long. Engines that run many short queries tend toward vectorization; engines that run long,
+compute-heavy queries tend toward compilation.
 
 ## In real engines
 
-- **DuckDB** and **Meta Velox** chose **pure C++ vectorization** without LLVM JIT: zero compile latency, tiny portable binary (~20 MB), easy profiling, and SIMD-friendly kernels—relying on expression fusion and dictionary preservation to close the gap on compute-heavy queries.
-- **HyPer / Umbra** chose **compilation** (with Umbra's adaptive tiering) and added **Relaxed Operator Fusion (ROF)** / explicit software prefetching stages (`__builtin_prefetch`) to recover the MLP advantage of vectorization during large hash-table probes.
-- **Databricks Photon** uses a **vectorized C++ engine** for operators (scans, joins, aggregates) because Databricks workloads are heavily I/O and hash-probe bound, avoiding JVM/LLVM compile spikes while saturating SIMD units.
-- **ClickHouse** is primarily **vectorized**, but optionally enables **LLVM JIT expression compilation** (`compile_expressions = 1`) specifically for hot arithmetic expressions and `GROUP BY` key packing—getting the best of both worlds.
+The lab's numbers and earlier measurements in this module agree with the paper's picture:
+
+| Comparison | Result | Source |
+| --- | --- | --- |
+| Generated C (`-O2`) vs DataFusion 56, filter and sum | compiled 1.2 times faster | [query compilation](../query-compilation-with-produce-consume/) |
+| Generated C (`-O2`) vs DataFusion 56, join and group by | compiled 1.4 times faster | [query compilation](../query-compilation-with-produce-consume/) |
+| DuckDB 2.0 and DataFusion 56 vs PostgreSQL 16 | vectorized 19 to 24 times faster per row | [tuple-at-a-time cost](../the-cost-of-tuple-at-a-time-execution/) |
+| TPC-H Q1 arithmetic, fused vs primitives | compiled 1.8 times faster | this article |
+
+The gap between the two modern models was at most about 2 times in every comparison here. The gap between either and
+a tuple-at-a-time engine was an order of magnitude. That is the paper's headline in one table: choose either, and the
+choice between them is a second-order decision.
 
 ## Costs and trade-offs
 
-| Workload Characteristic | Winner | Why |
-| :--- | :--- | :--- |
-| **Sub-50 ms interactive / dashboard queries** | Vectorization | Zero JIT compile overhead; instant cold-start execution. |
-| **Deep arithmetic / `CASE` / regex chains** | Compilation (or hybrid JIT exprs) | Keeps intermediates in registers; avoids L1 vector traffic. |
-| **Huge hash joins (HT >> L3 cache)** | Vectorization (or Compiled + ROF prefetch) | Batching exposes 10+ concurrent memory requests (MLP). |
-| **Engineering velocity & portability (WASM/ARM)** | Vectorization | No 100 MB LLVM dependency; standard C++/Rust toolchain. |
+**Compilation: faster loops, slower start.** It wins on computation and keeps values in registers, but every new
+query pays compile time, and the generated code is harder to debug, profile and attribute to operators.
+
+**Vectorization: simpler engineering, more memory traffic.** Primitives are ordinary functions that can be tested,
+benchmarked and profiled one by one, and the engine can adapt between batches. The price is writing intermediates to
+buffers and reading them back.
+
+**SIMD is easier with vectors.** A primitive over an array is a loop the compiler can turn into SIMD instructions, as the
+[vectorized execution](../vectorized-execution/) article showed. A fused loop that mixes many operations is harder for
+the compiler to vectorize.
+
+**Neither choice matters as much as the algorithms.** Hash table layout, prefetching, partitioning and parallelism
+changed the lab's numbers as much as the execution model did. An engine with good algorithms in either model beats one
+with poor algorithms in the better model.
+
+<Aside type="caution" title="Benchmarks of whole systems">
+Comparing one vectorized product with one compiling product says little about the models: storage formats, optimizers,
+hash tables and parallelism all differ. That is why the 2018 study built both engines in one framework, and why the lab
+program implements both styles over the same data structures.
+</Aside>
 
 ## In Rust
 
-A hybrid **Relaxed Operator Fusion (ROF)** style probe in Rust stages a mini-batch of 64 keys to compute hashes and prefetch buckets before probing, combining compiled-loop simplicity with vectorized MLP:
+The chained-table probe in both styles, from `vec_vs_compiled.rs`. The only difference is whether each row's two
+dependent accesses happen together, or all rows' first accesses happen before any second access:
 
-```rust
-pub fn probe_batched(keys: &[u64], ht_keys: &[u64], ht_vals: &[i64], mask: usize) -> i64 {
-    const STAGE: usize = 64;
-    let mut slots = [0usize; STAGE];
-    let mut sum = 0i64;
-    for chunk in keys.chunks(STAGE) {
-        // Stage 1: compute hashes/slots in a tight arithmetic loop (high IPC)
-        for (i, &k) in chunk.iter().enumerate() {
-            slots[i] = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
+```rust title="vec_vs_compiled.rs (excerpt)"
+/// Data-centric: for each row, read its bucket head, then walk the chain.
+fn chained_compiled(t: &Chained, probes: &[i64]) -> i64 {
+    let mut total = 0;
+    for &k in probes {
+        total += t.walk(t.heads[t.bucket(k)], k);
+    }
+    total
+}
+
+/// Vectorized: read the bucket heads for a whole vector first, then walk all the chains.
+fn chained_vectorized(t: &Chained, probes: &[i64]) -> i64 {
+    let mut heads = vec![0u32; V];
+    let mut total = 0;
+    for chunk in probes.chunks(V) {
+        for (h, &k) in heads.iter_mut().zip(chunk) {
+            *h = t.heads[t.bucket(k)];         // independent loads: many misses in flight
         }
-        // Stage 2: independent bucket probes expose Memory-Level Parallelism
-        for (i, &k) in chunk.iter().enumerate() {
-            let mut s = slots[i];
-            while ht_keys[s] != 0 {
-                if ht_keys[s] == k { sum += ht_vals[s]; break; }
-                s = (s + 1) & mask;
-            }
+        for (&h, &k) in heads.iter().zip(chunk) {
+            total += t.walk(h, k);
         }
     }
-    sum
+    total
 }
+```
+
+```sh
+cargo run --release -p m05-execution --example vec_vs_compiled
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. In Kersten et al.'s VLDB 2018 comparison (Typer vs. Tectorwise), why did compilation outperform vectorization on TPC-H Q1?</summary>
-TPC-H Q1 is compute-heavy with multiple chained arithmetic expressions over a tiny 4-group aggregate. Compilation fuses the entire pipeline into register-resident instructions, avoiding intermediate vector writes and retiring significantly fewer CPU instructions.
+<summary>Why does compiled code win on TPC-H query 1's arithmetic?</summary>
+
+It keeps every intermediate, such as `price * (1 - disc)`, in a register and adds it to running sums in one loop. The
+vectorized version writes each intermediate to a buffer and reads it back in the next primitive: more instructions
+and more memory traffic for the same arithmetic.
 </details>
 
 <details>
-<summary>2. Why can vectorized execution match or even slightly beat pure tuple-at-a-time compiled code on huge DRAM-bound hash joins?</summary>
-When probing a hash table larger than L3 cache, DRAM miss latency dominates. Vectorized loops process a batch of independent keys at once, exposing high Memory-Level Parallelism (MLP) and allowing explicit software prefetching across the vector.
+<summary>With open addressing, the compiled probe was faster even on a 256 MiB table. Why didn't vectorization's
+memory parallelism help?</summary>
+
+Each lookup is one memory access, and lookups of different rows are independent, so the processor already overlaps
+several misses in the fused loop. The vectorized version's extra pass over a buffer of slot numbers only added work.
 </details>
 
 <details>
-<summary>3. What is the main practical disadvantage of LLVM-based query compilation for short BI or point queries?</summary>
-Compilation latency (tens of milliseconds to emit and optimize LLVM IR) can exceed the actual execution time of a 1–5 ms query unless mitigated by an adaptive interpreter/baseline compiler.
+<summary>What changed with chaining that let the vectorized version win on the large table?</summary>
+
+A chained lookup has two dependent misses: the bucket head, then the entry it points to. In the fused loop each row's
+two misses come in sequence. The vectorized version issues the first miss for all rows of a vector in one simple loop,
+so many are in flight at once, before walking any chain.
 </details>
 
 <details>
-<summary>4. What is "Relaxed Operator Fusion" (ROF)?</summary>
-A hybrid technique that breaks a fully fused compiled pipeline at strategic points (such as before a hash probe) using tiny L1-resident staging vectors so the compiled code can batch SIMD operations and hide DRAM latency with prefetching.
+<summary>Prefetching 16 rows ahead helped both styles, but prefetching a whole vector of 1,024 first helped less.
+Why?</summary>
+
+A fixed short distance asks for each line shortly before it is needed. Prefetching 1,024 lines at once asks for 64 KiB,
+more than the 48 KiB L1 cache holds, so many lines are likely evicted again before their turn comes.
 </details>
 
 <details>
-<summary>5. Why do DuckDB, Velox, and Apache DataFusion all choose vectorized execution as their primary model?</summary>
-Vectorized execution offers near-compiled throughput, sub-millisecond startup, straightforward SIMD/dictionary support, and dramatically simpler debugging, profiling, and maintenance without embedding LLVM.
+<summary>Photon replaced code generation with vectorization. Which reasons did its authors give besides speed?</summary>
+
+Ease of development, debugging and profiling, natural per-operator metrics, and the ability to adapt to the data at
+run time, batch by batch, for example by choosing faster code paths when strings turn out to be ASCII.
 </details>
 
 ## Further reading
 
-- Timo Kersten et al., *Everything You Always Wanted to Know About Compiled and Vectorized Queries But Were Afraid to Ask* (VLDB 2018) — the definitive empirical comparison.
-- Prashanth Menon, Todd C. Mowry, Andrew Pavlo, *Relaxed Operator Fusion for In-Memory Databases* (VLDB 2017) — blending compilation with vectorized prefetching.
+- Timo Kersten, Viktor Leis, Alfons Kemper, Thomas Neumann, Andrew Pavlo, Peter Boncz, "Everything You Always Wanted to
+  Know About Compiled and Vectorized Queries But Were Afraid to Ask", PVLDB 11(13), 2018.
+- Prashanth Menon, Todd Mowry, Andrew Pavlo, "Relaxed Operator Fusion for In-Memory Databases: Making Compilation,
+  Vectorization, and Prefetching Work Together At Last", PVLDB 11(1), 2017.
+- Harald Lang et al., "Data Blocks: Hybrid OLTP and OLAP on Compressed Storage using both Vectorization and
+  Compilation", SIGMOD 2016.
+- Alexander Behm et al., "Photon: A Fast Query Engine for Lakehouse Systems", SIGMOD 2022.
