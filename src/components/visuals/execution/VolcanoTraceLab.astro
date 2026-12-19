@@ -1,0 +1,155 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import { volcanoCases } from './volcano-data.mjs';
+
+type Ev = { depth: number; op: string; what: string };
+type Case = { title: string; sql: string; ops: { name: string; depth: number }[]; events: Ev[]; result: string[] };
+const uid = uniqueId(Astro.locals, 'qe-volcano');
+const cases = volcanoCases as Case[];
+const first = cases[0];
+---
+<qe-volcano class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="Iterator calls, step by step">
+    <p class="qe-lab-h">Pulling rows through an iterator plan</p>
+    <p class="qe-lab-cap">Every call and every returned row, recorded from <code>volcano.rs</code> on a six-row orders table. The highlighted operator is the one running; the others in the call chain are waiting for it.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Query">
+      {cases.map((c, i) => (
+        <button type="button" data-case={i} aria-pressed={i === 0 ? 'true' : 'false'}>{c.title}</button>
+      ))}
+    </div>
+    <p class="vt-sql"><code data-sql>{first.sql}</code></p>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Previous</button>
+      <button type="button" class="qe-lab-btn" data-next>Next call</button>
+      <button type="button" class="qe-lab-btn quiet" data-row>Next row out</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
+    </div>
+    <p class="vt-step" data-step role="status" aria-live="polite">Step 1 of {first.events.length}: {first.events[0].op} {first.events[0].what}</p>
+    <div class="vt-grid">
+      <ol class="vt-tree" data-tree aria-label="Plan operators and their next() calls so far">
+        {first.ops.map((o) => (
+          <li class="vt-op" style={`--d:${o.depth}`}><span class="vt-name">{o.name}</span> <span class="vt-count">next() × 0</span></li>
+        ))}
+      </ol>
+      <div class="vt-out">
+        <p class="vt-out-h">Rows out of the plan</p>
+        <ol class="vt-rows" data-rows></ol>
+      </div>
+    </div>
+    <noscript><p class="static-example">JavaScript is disabled. The first query's result is (1, 60), (3, 100), (5, 50), (6, 80); the article lists the call counts.</p></noscript>
+  </section>
+</qe-volcano>
+
+<script>
+  import { volcanoCases } from './volcano-data.mjs';
+  import { enhanceLab } from '../../../lib/lab-enhance';
+
+  type Ev = { depth: number; op: string; what: string };
+  type Case = { title: string; sql: string; ops: { name: string; depth: number }[]; events: Ev[]; result: string[] };
+
+  class QeVolcano extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const cases = volcanoCases as Case[];
+      let idx = 0;
+      let step = 0;
+      const caseBtns = [...this.querySelectorAll<HTMLButtonElement>('[data-case]')];
+      const tree = this.querySelector<HTMLElement>('[data-tree]')!;
+      const rows = this.querySelector<HTMLElement>('[data-rows]')!;
+      const prev = this.querySelector<HTMLButtonElement>('[data-prev]')!;
+      const next = this.querySelector<HTMLButtonElement>('[data-next]')!;
+      const rowBtn = this.querySelector<HTMLButtonElement>('[data-row]')!;
+      const describe = (e: Ev) => {
+        if (e.what.endsWith('()')) return `${e.op} is called: ${e.what}`;
+        if (e.what === 'returns end') return `${e.op} returns: no more rows`;
+        if (e.what.startsWith('returns ')) return `${e.op} returns ${e.what.slice(8)}`;
+        return `${e.op} has ${e.what}`;
+      };
+      const buildTree = () => {
+        tree.replaceChildren(
+          ...cases[idx].ops.map((o) => {
+            const li = document.createElement('li');
+            li.className = 'vt-op';
+            li.style.setProperty('--d', String(o.depth));
+            const name = document.createElement('span');
+            name.className = 'vt-name';
+            name.textContent = o.name;
+            const count = document.createElement('span');
+            count.className = 'vt-count';
+            li.append(name, ' ', count);
+            return li;
+          }),
+        );
+      };
+      const render = () => {
+        const c = cases[idx];
+        const events = c.events;
+        caseBtns.forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.case) === idx)));
+        this.querySelector<HTMLElement>('[data-sql]')!.textContent = c.sql;
+        // Replay events up to and including the current step.
+        const counts = new Map<string, number>();
+        const stack: string[] = [];
+        const out: string[] = [];
+        for (let i = 0; i <= step; i++) {
+          const e = events[i];
+          if (e.what.endsWith('()')) {
+            stack.push(e.op);
+            if (e.what === 'next()') counts.set(e.op, (counts.get(e.op) ?? 0) + 1);
+          } else {
+            stack.pop();
+            if (e.depth === 0 && e.what.startsWith('returns (')) out.push(e.what.slice(8));
+          }
+        }
+        const current = events[step];
+        this.querySelector<HTMLElement>('[data-step]')!.textContent =
+          `Step ${step + 1} of ${events.length}: ${describe(current)}`;
+        [...tree.children].forEach((li, i) => {
+          const op = c.ops[i].name;
+          li.classList.toggle('vt-active', op === current.op);
+          li.classList.toggle('vt-waiting', op !== current.op && stack.includes(op));
+          li.querySelector('.vt-count')!.textContent = `next() × ${counts.get(op) ?? 0}`;
+        });
+        rows.replaceChildren(...out.map((r) => {
+          const li = document.createElement('li');
+          li.textContent = r;
+          return li;
+        }));
+        prev.disabled = step === 0;
+        next.disabled = step === events.length - 1;
+        rowBtn.disabled = step === events.length - 1;
+      };
+      const go = (to: number) => { step = Math.max(0, Math.min(cases[idx].events.length - 1, to)); render(); };
+      caseBtns.forEach((b) => b.addEventListener('click', () => { idx = Number(b.dataset.case); step = 0; buildTree(); render(); }));
+      prev.addEventListener('click', () => go(step - 1));
+      next.addEventListener('click', () => go(step + 1));
+      this.querySelector<HTMLButtonElement>('[data-reset]')!.addEventListener('click', () => go(0));
+      rowBtn.addEventListener('click', () => {
+        const events = cases[idx].events;
+        let i = step + 1;
+        while (i < events.length - 1 && !(events[i].depth === 0 && events[i].what.startsWith('returns'))) i++;
+        go(i);
+      });
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
+      buildTree();
+      render();
+      enhanceLab(this);
+    }
+  }
+  if (!customElements.get('qe-volcano')) customElements.define('qe-volcano', QeVolcano);
+</script>
+
+<style is:global>
+  .vt-sql { font-size: 0.8rem; margin: 0.6rem 0; overflow-wrap: anywhere; }
+  .vt-step { font-size: 0.84rem; font-weight: 600; margin: 0.6rem 0 0; min-height: 2.6em; }
+  .vt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 0.8rem; margin-top: 0.5rem; }
+  .vt-tree { list-style: none; margin: 0; padding: 0; }
+  .vt-op { margin: 0 0 0.35rem calc(var(--d) * 1.1rem); padding: 0.35rem 0.55rem; border: 1px solid var(--sl-color-gray-5); border-radius: 6px; font-size: 0.8rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.2rem 0.6rem; }
+  .vt-op .vt-name { font-family: var(--sl-font-mono); font-size: 0.74rem; }
+  .vt-op .vt-count { font-family: var(--sl-font-mono); font-size: 0.72rem; }
+  .vt-op.vt-waiting { border-color: var(--sl-color-accent); border-style: dashed; }
+  .vt-op.vt-active { background: var(--sl-color-accent-low); color: var(--sl-color-white); border-color: var(--sl-color-accent); }
+  .vt-out { border: 1px solid var(--sl-color-gray-5); border-radius: 6px; padding: 0.45rem 0.6rem; }
+  .vt-out-h { font-size: 0.76rem; font-weight: 600; margin: 0; }
+  .vt-rows { font-family: var(--sl-font-mono); font-size: 0.76rem; margin: 0.3rem 0 0; padding-left: 1.4rem; }
+</style>

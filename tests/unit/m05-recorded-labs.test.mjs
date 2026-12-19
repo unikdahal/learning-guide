@@ -60,3 +60,43 @@ test('physical optimizer passes: each step changes the plan and EnsureRequiremen
   assert.match(physicalPasses[before].plan, /RepartitionExec: partitioning=Hash\(\[region@0\], 4\)/);
   assert.match(physicalPasses[before].plan, /SortPreservingMergeExec/);
 });
+
+import { volcanoCases, volcanoPostgres } from '../../src/components/visuals/execution/volcano-data.mjs';
+
+const nextCalls = (c, op) => c.events.filter((e) => e.op === op && e.what === 'next()').length;
+
+test('volcano traces: calls nest, counts match the summary, and results are complete', () => {
+  assert.equal(volcanoCases.length, 4);
+  for (const c of volcanoCases) {
+    let depth = 0;
+    for (const e of c.events) {
+      if (e.what.endsWith('()')) { assert.equal(e.depth, depth, c.title); depth++; }
+      else { depth--; assert.equal(e.depth, depth, c.title); }
+    }
+    assert.equal(depth, 0, c.title);
+    for (const k of c.calls) assert.equal(nextCalls(c, k.op), k.next, `${c.title}: ${k.op}`);
+    const out = c.events.filter((e) => e.depth === 0 && e.what.startsWith('returns (')).map((e) => e.what.slice(8));
+    assert.deepEqual(out, c.result, c.title);
+    assert.equal(c.ops[0].depth, 0);
+  }
+});
+
+test('volcano traces show laziness and blocking', () => {
+  const [plain, limit, agg, join] = volcanoCases;
+  assert.equal(nextCalls(plain, 'Scan orders'), 7);
+  assert.equal(nextCalls(limit, 'Scan orders'), 3);
+  // The aggregate's first call drains the scan before anything is returned.
+  const firstOut = agg.events.findIndex((e) => e.depth === 0 && e.what.startsWith('returns ('));
+  assert.equal(agg.events.slice(0, firstOut).filter((e) => e.op === 'Scan orders' && e.what === 'next()').length, 7);
+  // The join reads its whole build side during open().
+  const opened = join.events.findIndex((e) => e.op.startsWith('HashJoin') && e.what === 'opened');
+  assert.equal(join.events.slice(0, opened).filter((e) => e.op === 'Scan customers' && e.what === 'next()').length, 4);
+});
+
+test('PostgreSQL recordings: LIMIT stops the scan, sort and aggregate do not', () => {
+  const [lim, sort, agg] = volcanoPostgres;
+  assert.equal(lim.scanRows, 2);
+  assert.equal(sort.scanRows, 1600000);
+  assert.equal(agg.scanRows, 2000000);
+  assert.ok(lim.ms < 1 && agg.ms > 100 * lim.ms);
+});

@@ -97,6 +97,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Reading EXPLAIN output | `pip install duckdb datafusion`, then `python3 crates/m04-frontend/python/explain_compare.py /tmp/explain` (add `--spark`, `--pg`) |
 | Lab: a SQL-to-logical-plan frontend | `cargo run -p m04-frontend --example mini_frontend` and `cargo test -p m04-frontend --example mini_frontend` |
 | From logical to physical plans | `cargo run --release -p m05-execution --example physical_plans`, then `python3 crates/m05-execution/python/physical_alternatives.py /tmp/m05 --pg --spark` |
+| The iterator (Volcano) model | `cargo run -p m05-execution --example volcano` and `cargo test -p m05-execution --example volcano`, then `python3 crates/m05-execution/python/volcano_postgres.py /tmp/volcano` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 

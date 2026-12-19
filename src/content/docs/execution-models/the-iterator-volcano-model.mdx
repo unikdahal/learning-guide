@@ -9,232 +9,309 @@ sidebar:
   order: 2
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import VolcanoTrace from '@components/visuals/VolcanoTrace.astro';
+import VolcanoTraceLab from '@components/visuals/execution/VolcanoTraceLab.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="05" slug="the-iterator-volcano-model" minutes={14} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="the-iterator-volcano-model" minutes={16} lab="m05-execution/examples/volcano.rs" />
+
+The [previous article](../from-logical-to-physical-plans/) ended with a physical plan: a tree of operators, each with
+its algorithm chosen. Something still has to make the tree run. Who reads the first row? When does the filter look
+at it? How does a row get from the scan at the bottom to the client at the top, and how does a `LIMIT 2` stop a scan
+of two million rows after the second match? The oldest and most widely taught answer is the **iterator model**, also
+called the **Volcano model** after the research system that made it standard. Every operator offers the same three
+calls, `open`, `next` and `close`, and each call to `next` returns one row. This article builds a small iterator
+engine from scratch, traces every call it makes, and checks the same behaviour in PostgreSQL, whose executor works
+this way.
 
 ## The question
 
-A physical plan is a tree of algorithms, not a result. Who decides when a scan reads its next row, when a filter checks it, and when a projection returns it? If each operator built a complete temporary table before invoking the next operator, even a query requesting one row could consume enormous memory and do unnecessary work.
+How does the iterator model execute a plan, what does each operator do inside `next`, and which properties of real
+query execution follow directly from that design?
 
-The iterator model answers this with a uniform interface: each parent asks its child for the next tuple only when it needs one. The child can itself ask another child. In the classic Volcano system, operators use the same three-operation protocol even when their internal algorithms differ.
+## Three calls, one row at a time
 
-**Prerequisites:** selection and projection, bag semantics, and SQL's three-valued predicates. See [selection and projection](../../relational-model-and-sql/relational-algebra-selection-projection-rename/) and [NULL and three-valued logic](../../relational-model-and-sql/null-and-three-valued-logic/). A tuple is one row with a known schema; a physical operator is an executable implementation of a relational operation.
+In the iterator model, every operator implements the same interface:
 
-## The idea: the parent pulls, the child returns
-
-Think of a restaurant order: the diner requests one dish, the server requests it from the kitchen, and the dish travels back. The customer does not need to know the kitchen's equipment. Similarly, a parent knows its child's output schema and interface, but need not know whether that child reads a file, looks up an index or calculates a join.
-
-| Operation | Meaning | Typical state change |
+| Call | What it does | Example |
 | --- | --- | --- |
-| `open()` | Prepare a fresh execution | Open children; initialize cursors and state |
-| `next()` | Produce one tuple or signal end of stream (EOF) | Advance cursor, evaluate predicates, update state |
-| `close()` | Release resources even if not exhausted | Close children, release pins, files and buffers |
+| `open()` | prepare to produce rows: open the children, set up state | a scan moves to the start of the table; a hash join builds its hash table |
+| `next()` | produce the next output row, or report that there are no more | a filter keeps asking its child until a row passes |
+| `close()` | release state and close the children | free the hash table, release file handles |
 
-A real interface must also represent errors separately from EOF. An error is not an empty result. An EOF is not a NULL value. The model here is synchronous and forward-only: after EOF the iterator stays exhausted until a new execution is initialized. Production interfaces can additionally support rescans, backward scans, cancellation, instrumentation and parameterized children.
+Two rules make it work. First, an operator only ever talks to its children through these calls, and it doesn't know
+what kind of operator a child is. A filter's child could be a scan, a join or another filter. Second, control flows
+**down** and data flows **up**: a parent calls `next` on its child, and the child returns a row. That is why the
+model is also called **pull-based**. Nothing happens until the top of the plan asks for a row.
 
-A physical plan node describes the operation; its execution state belongs to an invocation or partition. A scan may retain a page and offset, a filter a predicate and child handle, and a projection an expression list and child handle. A parent must not retain a borrowed tuple after the child reuses its buffer unless the lifetime contract explicitly permits that or the tuple is copied. Open initializes state; it need not read every row. Close is required even after a limit stops the query early.
+To run a query, the engine calls `open` on the root, then `next` until it reports the end, then `close`. Each call
+travels down the tree as far as it needs to and comes back with one row.
 
-## Worked example: one call, potentially many input rows
+## Worked example: watching the calls
 
-Consider this query, assuming a sequential scan in the displayed physical order, with no predicate pushdown or fusion:
+The lab program `volcano.rs` implements scan, filter, project, limit, hash aggregate and hash join with this
+interface, in about 200 lines of Rust. A tracing wrapper sits around every operator and records each call and each
+row it returns, without the operators knowing. The data is six orders:
 
-```sql
-SELECT amount
-FROM orders
-WHERE amount > 50;
+| id | customer_id | amount |
+| --- | --- | --- |
+| 1 | 1 | 30 |
+| 2 | 2 | 10 |
+| 3 | 1 | 50 |
+| 4 | 3 | 5 |
+| 5 | 2 | 25 |
+| 6 | 3 | 40 |
+
+Step through the first query call by call. The highlighted operator is the one running; operators with a dashed
+outline are waiting for a child to return.
+
+<VolcanoTraceLab />
+
+Follow the first row. The project asks the filter for a row, the filter asks the scan, the scan returns order 1,
+which passes `amount > 20`, and the project turns it into `(1, 60)`. Three calls down, three returns up, one row out.
+The second row takes longer: the scan returns order 2, the filter rejects it (amount 10) and asks again *without
+returning to its parent*, and only order 3 goes up. The filter's `next` is a loop, and that loop is where rows
+disappear.
+
+The call counts for the whole query, recorded by the program:
+
+| Operator | `next()` calls | Rows returned |
+| --- | --- | --- |
+| Project id, amount * 2 | 5 | 4 |
+| Filter amount > 20 | 5 | 4 |
+| Scan orders | 7 | 6 |
+
+Every operator is called once more than it has rows: the last call is how it learns, and tells its parent, that
+there are no more. Seventeen calls to `next` produced four rows. With six rows that is nothing, but it is the
+iterator model's basic cost: at least one function call per operator per row, and each call goes through an
+interface the compiler can't see through. The [next article](../the-cost-of-tuple-at-a-time-execution/) measures what
+that costs.
+
+## Laziness: a LIMIT stops everything below it
+
+Because nothing happens until a row is asked for, an operator that stops asking stops all the work below it. In the
+second query, `Limit 2` returns two rows and then reports the end without calling its child again:
+
+| Operator | `next()` calls |
+| --- | --- |
+| Limit 2 | 3 |
+| Project | 2 |
+| Filter amount > 20 | 2 |
+| Scan orders | 3 |
+
+The scan read orders 1, 2 and 3 and never touched the other three. PostgreSQL behaves exactly like this. Its
+executor documentation describes the plan as a demand-pull pipeline in which each node, when called, produces the next
+tuple. On the 2,000,000-row orders table from the previous article, with parallelism off so one process does all the
+work:
+
+```text
+SELECT id, amount * 2 FROM orders WHERE amount > 20 LIMIT 2
+
+Limit  (cost=0.00..0.05 rows=2 width=16) (actual rows=2 loops=1)
+  Buffers: shared hit=1
+  ->  Seq Scan on orders  (cost=0.00..41794.50 rows=1604200 width=16) (actual rows=2 loops=1)
+        Filter: (amount > 20)
+        Rows Removed by Filter: 1
+        Buffers: shared hit=1
+Execution Time: 0.194 ms
 ```
 
-| Scan row ID | amount |
-| --- | ---: |
-| A | 20 |
-| B | 80 |
-| C | NULL |
-| D | 80 |
+The scan produced 2 rows and rejected 1: it read three rows and one 8 kB page of a two-million-row table. That is the
+same three reads as the toy engine, because it is the same mechanism.
 
-IDs are labels for the trace, not output columns. The schema is a nullable integer amount. The comparison is false on A, true on B, unknown on C and true on D. The two 80s are distinct input tuples; projection without DISTINCT retains both. The displayed order is an implementation trace, not a SQL ordering guarantee.
+## Blocking operators: when the first row needs all the input
 
-The root is Project, its child is Filter, and the leaf is Scan. Control flows down the tree; data and exhaustion flow up. No intermediate result relation is materialized.
+Some operators can't return anything until they have seen all of their input. A `GROUP BY` can't report the sum for
+customer 1 until it knows no more orders for customer 1 are coming, and on unsorted input that means the end. In the
+third query, the aggregate's *first* call to `next` calls the scan seven times, reading every row and the end marker,
+before it returns the first group. Its later calls don't touch the scan at all; they hand out groups from the hash
+table it built.
 
-<VolcanoTrace />
+The hash join in the fourth query does the same work at a different moment. Its `open` reads the whole build side
+(customers) into a hash table, so the build side is finished before the first `next`. Its `next` then streams the
+probe side: each call pulls orders until one finds a match. Operators like these are called **blocking**, or
+**pipeline breakers**; the [article on pipelines](../pipelines-and-pipeline-breakers/) shows how they split a plan
+into stages.
 
-Read the trace from the start. At first, all three operators are opened and the scan cursor is zero. The consumer requests one tuple from Project, which requests one from Filter. Filter asks Scan, which returns A and moves the cursor to one. Filter cannot return A because 20 is not greater than 50. It also cannot return EOF: B and subsequent rows remain unread. Instead it asks Scan again **within the same Filter.next invocation**. B passes. Project extracts amount, and the consumer receives 80 with the scan cursor at two.
+Blocking operators also cancel the laziness above them. Put a `LIMIT` on top of a sort or an aggregate, and the limit
+can only stop the work above the blocking operator, not below it:
 
-The second root request follows exactly the same route. C is rejected because WHERE keeps only TRUE, not UNKNOWN. D passes, so the consumer receives another 80. The third root request reaches Scan at cursor four; it returns EOF. Filter and Project propagate EOF unchanged. Close then releases the execution resources.
+| PostgreSQL query (one process) | Rows read by the scan | Time |
+| --- | --- | --- |
+| `... WHERE amount > 20 LIMIT 2` | 2 (+1 rejected) | 0.2 ms |
+| `... WHERE amount > 20 ORDER BY amount LIMIT 2` | 1,600,000 (+400,000 rejected) | 230.4 ms |
+| `SELECT customer_id, sum(amount) ... GROUP BY customer_id LIMIT 2` | 2,000,000 | 450.3 ms |
 
-| Root next call | Scan results observed during this call | Cursor after call | Root result |
-| --- | --- | ---: | --- |
-| 1 | A:20 rejected, B:80 accepted | 2 | 80 |
-| 2 | C:NULL rejected, D:80 accepted | 4 | 80 |
-| 3 | EOF | 4 | EOF |
-
-There are three root requests, three Filter requests from Project, and five Scan requests including the terminal EOF. Four actual rows are examined, two are projected, and two output rows are delivered. These are exact counts for this simplified plan, not measured timings.
-
-### Early termination is a consequence of pull
-
-If the consumer needs just one tuple, as with a LIMIT 1 above the projection, it can close after the first successful request. It has examined A and B; C and D have not been fetched by this logical scan. Actual storage might read ahead or decode a whole page even though those rows were never requested through the iterator.
-
-<details>
-<summary>Step through the early-stop execution</summary>
-<VolcanoTrace earlyStop />
-</details>
-
-LIMIT 0 can return without calling the child's next at all; depending on the engine it may still initialize and close resources. If the query also requires an unsupported order, a sort may first need to inspect every input row. Pull does not guarantee that LIMIT makes all upstream work cheap.
+The sort used a top-N heap and kept only 2 rows in memory, but it still had to read every candidate: any later row
+could be smaller. The aggregate needed all 2,000,000 rows before it could finish any group, and with 100,000 groups it
+spilled to disk on the way. Same `LIMIT`, three orders of magnitude apart.
 
 ## Why the interface composes
 
-To the consumer, a Scan, Filter, Project or join is just a producer of rows. We can replace a table scan with an index scan that yields the required schema, without rewriting the projection. We can insert a limit above a filter, or another filter above a join. Composition requires compatible schemas, ordering and other physical properties, as well as the iterator contract; identical method signatures alone are not enough.
+The iterator model has lasted because it composes. An operator needs no knowledge of the rest of the plan, so:
 
-A streaming filter needs one input row at a time. A nested-loop join can hold its current outer tuple while iterating over matches from the inner child. It needs a way to rewind or reinitialize the inner side for each new outer tuple (unless materialized), and it may return several joined rows across consecutive next calls. A sort is different: its first next may need to consume all child tuples, buffer or spill runs, and then begin yielding ordered rows. A hash aggregate typically builds group state before returning results, although partial or ordered aggregation can behave differently.
+- **Any tree works.** The same filter code serves above a scan, a join or another filter. The engine builds whatever
+  tree the planner produced, with no special cases for combinations.
+- **New operators are cheap.** Adding one means implementing three calls. Nothing else in the engine changes.
+- **State is local.** A scan's position, a limit's counter and a join's hash table live inside the operator. Between
+  calls, each operator is a small state machine waiting to be asked for its next row.
+- **Wrapping is free.** The tracer in the lab is itself an operator: it forwards each call to the operator inside it
+  and records what happened. Real engines insert instrumentation the same way, which is how `EXPLAIN ANALYZE` counts
+  rows and loops per node.
+- **Memory follows demand.** A pipeline of non-blocking operators holds about one row per operator, no matter how big
+  the table is.
 
-| Operator | State between requests | First result can appear |
-| --- | --- | --- |
-| Scan | File/page cursor | After first available tuple |
-| Filter | Child and predicate | After first TRUE |
-| Project | Child and expressions | After first input tuple |
-| Nested-loop join | Current outer tuple and inner progress | After first match |
-| Full sort | Buffered tuples or external runs | After input exhaustion |
+## Details that matter for correctness
 
-These operators can share an interface without sharing a memory bound or time to first row. The interface describes *how demand is expressed*, not *how much work is necessary to satisfy it*.
+**After the end, stay at the end.** A parent may call `next` again after receiving the end marker; an operator must
+keep reporting the end, not wrap around or fail. The lab's scan returns `None` for every call past its last row.
 
-<Aside type="caution" title="Three things not to conflate">
-A pull plan can be parallel; an exchange operator can coordinate independently executing producers and consumers. A tuple-at-a-time plan can also have blocking operators. Finally, a physical output order is not a SQL guarantee without ORDER BY. The model specifies control flow, not ordering, parallelism or SQL semantics.
-</Aside>
+**Close what you opened, even if you stopped early.** The limit never drains its child, but the engine still calls
+`close` on the whole tree, so every operator can release its state. In the lab, `close` runs from the top down and
+every operator logs `closed`.
 
-## Correctness invariants and edge cases
-
-At the boundary of each successful Filter.next, every returned tuple has a TRUE predicate and no qualifying tuple earlier in the consumed prefix has been lost. The scan cursor advances exactly once per delivered input tuple. Filtering never changes the order of that scan's surviving rows; projection does not deduplicate. EOF is distinct from a valid tuple containing NULL.
-
-- **Empty input:** the first scan call yields EOF, so the whole pipeline yields EOF.
-- **All rejected:** one Filter.next can consume all input and the EOF sentinel before returning EOF.
-- **Duplicate values:** both copies survive unless a separate distinct operation removes them.
-- **NULL:** a nullable field is part of the tuple, not an EOF marker. A comparison with NULL yields UNKNOWN, which WHERE rejects.
-- **Errors and cancellation:** propagate errors distinctly and close initialized resources even if execution is interrupted. Do not convert failure into EOF.
-- **Overflow and memory:** production expression operators must preserve the engine's numeric error or overflow semantics; this projection only copies an integer. A streaming pipeline can retain bounded working state, but a sort or hash table can exceed a memory budget and require spill or an explicit error.
+**Opening again means starting over.** A nested-loop join calls its inner side once per outer row, so the inner side
+must be able to start again from the beginning. PostgreSQL has a separate rescan call for this; the lab's operators
+reset their state in `open`.
 
 ## In real engines
 
-**Original Volcano (1994).** Graefe's [paper](https://doi.org/10.1109/69.273032), particularly its iterator and exchange sections, describes the uniform open/next/close interface. An exchange can preserve that interface while introducing parallel execution; the operators on either side need not implement parallel scheduling themselves.
+**Volcano** (Goetz Graefe, early 1990s) defined the model as it is taught today: operators as iterators with open,
+next and close, combined freely into trees, with parallelism added by a separate *exchange* operator rather than
+built into each operator. The [exchange article](../exchange-based-parallelism/) returns to that idea.
 
-**PostgreSQL 17.** The [executor README](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/executor/README) describes recursive initialization through ExecInitNode, row production through ExecProcNode, and cleanup through ExecEndNode. A [sequential scan](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/executor/nodeSeqscan.c) returns tuple table slots. PostgreSQL's executor can combine qualification and projection inside scan machinery rather than requiring independent Filter and Project nodes in every plan. The resemblance is the recursive pull boundary, not an exact three-method API.
+**PostgreSQL**'s executor is an iterator engine. `ExecInitNode` sets up the tree, each call to `ExecProcNode` on a node
+returns its next tuple or an empty result when there are no more, and `ExecEndNode` releases resources. The
+`EXPLAIN ANALYZE` plans above are those calls, counted.
 
-**Spark 3.5.8.** In [basicPhysicalOperators.scala](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/basicPhysicalOperators.scala), ProjectExec and FilterExec implement doExecute for row RDDs and also support whole-stage code generation. In the non-fused row path, partition iterators provide a pull-like boundary. Whole-stage code generation can fuse neighboring operators into generated code, so a virtual next call per logical node per tuple is not inevitable. Spark partitions and shuffle stages add distributed scheduling beyond this single-thread model.
+**Spark** builds each partition's work from iterators over rows (`Iterator[InternalRow]`) when it doesn't generate
+code. Its whole-stage code generation exists to remove exactly the per-row calls this article counted; the
+[compilation article](../query-compilation-with-produce-consume/) explains how.
 
-**DataFusion.** The [execution model description in the core crate](https://github.com/apache/datafusion/blob/main/datafusion/core/src/lib.rs) describes polling SendableRecordBatchStreams from physical plan nodes. A stream yields a result containing an Arrow RecordBatch, not one tuple. Polling can return Pending while waiting, and partitions may run concurrently. This is still demand-driven at a boundary, but it changes the unit of work and the scheduling protocol. The linked DataFusion source follows main and may evolve.
+**DataFusion** keeps the pull shape but changes the unit: a parent polls its child's stream, and each poll returns a
+batch of thousands of rows instead of one. That is the subject of the [vectorized execution](../vectorized-execution/)
+article.
+
+**DuckDB** turns the control flow around: operators *push* batches to their parents inside pipelines. The
+[push vs pull](../push-vs-pull-execution/) article compares the two.
 
 ## Costs and trade-offs
 
-For a scan of N rows and K passing rows with full consumption, the example performs N+1 scan calls, K+1 filter calls and K+1 project calls. It performs N predicate evaluations and K projections. For fixed-width tuples and constant-cost predicates, the time is O(N), and the extra working state of this particular streaming tree is O(1), excluding input storage and collected output. With variable-width values or complex expressions, costs also depend on tuple sizes and expression work.
+**The cost per row.** Each operator costs at least one call per row, usually through an indirect (virtual) call, plus
+the work of copying or passing a row. For a plan with five operators and a billion rows, that is billions of calls
+doing little useful work each. This is the main reason modern analytical engines moved to batches or generated code.
 
-The demand-driven pipeline does not allocate an intermediate table of N rows or K rows merely to connect the operators. It can return the first result as soon as its dependencies are available, and naturally avoids requesting more tuples once the consumer stops. But each row may cross several function-call boundaries; dynamic dispatch, branches, expression interpretation, pointer chasing and repeated tuple decoding can become expensive. Whether calls are actually indirect depends on the implementation and compiler. The per-row loop can also be harder to vectorize across independent rows.
+**Laziness is the main strength.** `LIMIT`, `EXISTS` and cursors that fetch a few rows at a time cost only what they
+consume. Engines built for transactions and interactive queries keep the iterator model largely for this reason.
 
-A batch-at-a-time interface amortizes these calls across many rows and can operate on contiguous typed arrays. For a hypothetical batch size B, a complete scan has roughly ceil(N/B) nonempty batch deliveries instead of N individual deliveries, assuming full batches except the last. This is an operation-count model, not a speedup prediction: filter selectivity, buffering, allocation and I/O all matter.
+**Blocking operators need memory.** A hash aggregate or a sort holds its whole input, or its whole result, before it
+can return anything. The iterator model doesn't change that; it only decides when the work happens.
 
-A row iterator remains attractive when first-row latency and early exit dominate, when the working set is small, or when operators naturally produce irregular results. Batch or fused execution often reduces CPU overhead on large analytical scans; it can do extra work within a batch before a limit stops. Actual performance needs measurement on the same query, data, implementation and hardware.
+**Parallelism isn't part of the model.** One call chain runs on one thread. Using several cores needs something
+added to the model, such as exchange operators or morsel-driven scheduling, covered later in this module.
 
-## In Rust: a small pull pipeline
+<Aside type="note" title="A tuple is a row">
+"Tuple" is the relational-theory word for a row, and "tuple-at-a-time" means one row per `next` call. The phrase you
+will meet in papers, "tuple-at-a-time processing", describes exactly the counts in the table above.
+</Aside>
 
-Rust's standard Iterator provides the next part of the protocol. Here construction plays the role of open for an in-memory slice; dropping the composed iterator plays the role of closing its borrowed resources. The nested Option distinguishes a row containing NULL from exhaustion. This deliberately models an infallible, forward-only, single-threaded scan; a storage engine would use a fallible result type and resource-owning state.
+## In Rust
 
-```rust title="volcano.rs"
-#[derive(Clone, Copy, Debug)]
-struct Row {
-    amount: Option<i32>,
+The interface, and two of the operators, from `volcano.rs`:
+
+```rust title="volcano.rs (excerpt)"
+pub trait Operator {
+    fn open(&mut self);
+    fn next(&mut self) -> Option<Row>;
+    fn close(&mut self);
 }
 
-struct Scan<'a> {
-    rows: &'a [Row],
-    cursor: usize,
-}
-
-impl Iterator for Scan<'_> {
-    type Item = Row;
+impl Operator for Filter {
+    fn open(&mut self) { self.child.open(); }
     fn next(&mut self) -> Option<Row> {
-        let row = self.rows.get(self.cursor).copied()?;
-        self.cursor += 1;
+        // Keep pulling until a row passes, or the input ends.
+        while let Some(row) = self.child.next() {
+            if (self.predicate)(&row) { return Some(row); }
+        }
+        None
+    }
+    fn close(&mut self) { self.child.close(); }
+}
+
+impl Operator for Limit {
+    fn next(&mut self) -> Option<Row> {
+        // Once the limit is reached, stop asking: the child is never called again.
+        if self.produced == self.limit { return None; }
+        let row = self.child.next()?;
+        self.produced += 1;
         Some(row)
     }
+    // open and close as in Filter
 }
 
-fn open(rows: &[Row]) -> impl Iterator<Item = i32> + '_ {
-    let scan = Scan { rows, cursor: 0 };
-    // Filter keeps pulling until a matching tuple or EOF.
-    scan.filter_map(|r| r.amount.filter(|a| *a > 50))
-}
-
-fn main() {
-    let rows = [
-        Row { amount: Some(20) },
-        Row { amount: Some(80) },
-        Row { amount: None },
-        Row { amount: Some(80) },
-    ];
-    assert_eq!(open(&rows).collect::<Vec<_>>(), vec![80, 80]);
-    assert_eq!(open(&rows).take(1).collect::<Vec<_>>(), vec![80]);
-    assert_eq!(open(&[]).next(), None);
-    assert_eq!(open(&rows[..1]).next(), None);
-    assert_eq!(open(&rows[2..3]).next(), None);
-
-    // Observe demand directly: take(1) stops after A and B.
-    let mut scan = Scan { rows: &rows, cursor: 0 };
-    let first = scan.by_ref()
-        .filter_map(|r| r.amount.filter(|a| *a > 50))
-        .take(1)
-        .collect::<Vec<_>>();
-    assert_eq!(first, vec![80]);
-    assert_eq!(scan.cursor, 2);
-    assert_eq!(scan.next().unwrap().amount, None); // C, not EOF
-    assert_eq!(scan.next().unwrap().amount, Some(80));
-    assert!(scan.next().is_none());
-    assert!(scan.next().is_none());
+/// The engine's top level: open, pull until the end, close.
+pub fn run(plan: &mut Box<dyn Operator>) -> Vec<Row> {
+    plan.open();
+    let mut out = Vec::new();
+    while let Some(row) = plan.next() { out.push(row); }
+    plan.close();
+    out
 }
 ```
 
-Save the example as volcano.rs and run `rustc --edition=2021 volcano.rs && ./volcano`. No output means all assertions passed. The assertions specify expected results; the example has not been compiled as part of this article. The compact filter_map combines filtering and projection in one adapter; to inspect separate boundaries use the three-node trace above.
+Children are `Box<dyn Operator>`, so every `next` is a call through a vtable, as in a C++ engine's virtual method.
+The tests check the counts in this article, for example that the scan under `Limit 2` is called exactly three times:
+
+```sh
+cargo run -p m05-execution --example volcano     # prints every trace
+cargo test -p m05-execution --example volcano    # checks the counts
+python3 crates/m05-execution/python/volcano_postgres.py /tmp/volcano   # the PostgreSQL plans
+```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does the first call to Project.next read two tuples?</summary>
+<summary>The filter returned 4 rows but called its child 7 times. Where did the other 3 calls go?</summary>
 
-Filter cannot return the rejected A and cannot signal EOF while more input exists. It pulls again, finds B, and returns that row within the same call.
-
+Two calls returned rows the filter rejected (orders 2 and 4, with amounts 10 and 5), so it asked again without
+returning; the last call returned the end marker. Four passing rows, two rejected rows and one end: seven calls.
 </details>
 
 <details>
-<summary>2. If only A and C exist, how many Scan.next calls occur before the root returns EOF?</summary>
+<summary>Why does the project make 5 calls to produce 4 rows?</summary>
 
-Three: one for A, one for C, and one for EOF. Neither row satisfies WHERE. A single root request may consume the entire input.
-
+The fifth call is how the end of the data travels upward. The project only learns there are no more rows when its
+child returns the end marker, and it then returns the end marker to its own parent.
 </details>
 
 <details>
-<summary>3. Why are there two output rows with amount 80?</summary>
+<summary>Under <code>Limit 2</code>, the scan was called 3 times. In PostgreSQL, the scan returned 2 rows and
+removed 1. Why is it 3, not 2?</summary>
 
-Projection and filtering preserve duplicates under SQL bag semantics. The input has two qualifying tuples; neither operator implements DISTINCT.
-
+The second row to pass the filter is the third row in the table: order 2 fails `amount > 20`. The scan has to read
+it to know that. In PostgreSQL's case, one of the first three rows also failed its filter.
 </details>
 
 <details>
-<summary>4. Does putting LIMIT 1 above a full sort mean the scan can read only one row?</summary>
+<summary>A <code>LIMIT 2</code> took 0.2 ms, but <code>GROUP BY ... LIMIT 2</code> took 450 ms. Why can't the limit
+help the second query?</summary>
 
-No. Without a known suitable input ordering, the sort must determine which row comes first; a full sort consumes all input. A bounded top-k algorithm can reduce memory but generally still examines all unsorted input.
-
+The hash aggregate is blocking: it must read all of its input before it can be sure any group is complete. The
+limit sits above it and can only stop the calls above the aggregate. All 2,000,000 rows are read either way.
 </details>
 
 <details>
-<summary>5. Can DataFusion be pull-based while delivering batches rather than tuples?</summary>
+<summary>The lab's tracer was added without changing any operator. Which property of the iterator model makes that
+possible?</summary>
 
-Yes. Demand direction and delivery granularity are independent. A parent polls a child stream for the next batch; the child may internally process many rows or wait for I/O.
-
+Operators only know their children through the `open`, `next` and `close` interface. A wrapper that implements the
+same interface can be put between any parent and child; neither side can tell.
 </details>
 
 ## Further reading
 
-- Goetz Graefe, [Volcano—An Extensible and Parallel Query Evaluation System](https://doi.org/10.1109/69.273032), IEEE TKDE 6(1), 1994, pp. 120–135.
-- PostgreSQL 17, [executor README](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/executor/README) and [scan executor](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/executor/execScan.c).
-- Apache Spark 3.5.8, [row operators](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/basicPhysicalOperators.scala) and [whole-stage code generation](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/WholeStageCodegenExec.scala).
-- Apache DataFusion, [physical execution model](https://github.com/apache/datafusion/blob/main/datafusion/core/src/lib.rs).
-
-The lasting idea is the boundary: an operator provides a result on demand, keeps the state necessary for the next demand, and hides its algorithm behind the interface. The next article, [the cost of tuple-at-a-time execution](../the-cost-of-tuple-at-a-time-execution/), examines why analytical engines often change the unit of that interface.
+- Goetz Graefe, "Volcano: An Extensible and Parallel Query Evaluation System", IEEE Transactions on Knowledge and
+  Data Engineering 6(1), 1994.
+- Goetz Graefe, "Query Evaluation Techniques for Large Databases", ACM Computing Surveys 25(2), 1993: section 2 on
+  iterators.
+- PostgreSQL, [executor README](https://github.com/postgres/postgres/blob/master/src/backend/executor/README): the
+  demand-pull plan tree, `ExecInitNode`, `ExecProcNode` and `ExecEndNode`.
