@@ -11,99 +11,229 @@ sidebar:
 
 import ArticleMeta from '@components/ArticleMeta.astro';
 import HashFunctionsLab from '@components/visuals/joins/HashFunctionsLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="08" slug="hash-functions-for-query-engines" minutes={11} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="hash-functions-for-query-engines" minutes={20} lab="m08-joins/examples/hash_functions.rs" />
 
-Every hash join, hash aggregation, and hash shuffle begins by turning an arbitrary tuple of SQL values into a 64-bit integer. Choose a cryptographic hash (like Rust's default `SipHash-1-3` or SHA-256) and hashing alone can consume **30–50% of total query CPU time**. Choose a sloppy hash (like identity hashing `h(x) = x` or unmixed `FNV-1a` on sequential keys) and your power-of-two hash table collapses into catastrophic bucket collisions.
+A hash table is only as good as the function that picks the bucket. The previous two articles assumed that function
+spread keys evenly, so that chains stayed short and probes stayed fast. Real join keys are rarely random: ids are
+sequential, timestamps land on round numbers, codes share prefixes. A hash function's job is to turn that structure
+into something that looks random, and to do it in about a nanosecond, because a join hashes every row on both sides.
 
-Analytical query engines need a very specific point on the design spectrum: **non-cryptographic, 64-bit, SIMD-friendly, full-avalanche hashes** that run at memory bandwidth (15–30 GB/s per core) while distributing sequential integers, timestamps, and short strings uniformly across both low bits (bucket index) and high bits (hash tags and partition IDs).
+This article measures what happens to bucket occupancy when it doesn't, how much hashing costs, and how engines hash
+keys made of several columns.
 
-## Speed vs. avalanche quality
+## The question
 
-A hash function for a query engine is judged by three criteria:
+What does a join need from a hash function, how badly do structured keys break a weak one, and what do real engines
+use?
 
-1. **Throughput on short fixed keys (4–16 bytes)**: Most join keys are `INT32`, `INT64`, `DATE`, `UUID`, or short dictionary codes. Algorithms like `wyhash`, `ahash`, and `XXH3` hash an 8-byte integer in **3–6 CPU cycles** using a single 128-bit widening multiply (`u64::widening_mul` / `mulx`) and XOR-fold.
-2. **Avalanche across all 64 bits**: Flipping any single input bit must flip each output bit with ~50% probability. Why do *all* 64 bits matter? Because modern engines slice one 64-bit hash into three independent fields:
-   - Top 8–16 bits → **radix partition ID** or **SIMD control tag**
-   - Bottom `log2(cap)` bits → **bucket index** (`hash & mask`)
-   - Remaining bits → **secondary hash** for recursive spilling
-3. **Resilience to structured inputs**: Auto-increment IDs (`1, 2, 3, ...`), aligned pointers, and timestamps with zeroed sub-second bits (`ts % 1000 == 0`) expose weak multiplicative hashes immediately. Hardware `CRC32C` is blazingly fast (~0.18 cycles/byte) but only produces 32 bits and is linear over GF(2) — engines like DuckDB and ClickHouse mix CRC32C with a fast 64-bit finalizer (like MurmurHash3's `fmix64` or `wyhash` mix).
+**Prerequisites:** [hash join: build and probe](../hash-join-build-and-probe/) and
+[hash tables for joins](../hash-tables-for-joins-chaining-vs-open-addressing/).
 
-## Interactive lab: benchmark hash functions across key widths
+## What a join needs from a hash
 
-Compare throughput, cycles per key, and avalanche quality across five hash families commonly found in systems code.
+- **Spread.** Keys that differ should land in different buckets as if at random. For a table of 2^b buckets indexed by
+  some b bits of the hash, those bits must depend on *all* the bits of the key. If they depend only on the key's low
+  bits, every key that differs only in its high bits collides.
+- **Speed.** A join hashes every build row once and every probe row once. At a few billion rows, a nanosecond per
+  hash is seconds.
+- **Determinism, within a query.** Both sides must hash equal keys to equal values, and parallel workers that
+  partition data by hash must agree. Seeds can be random per process, but not per thread or per side.
+- **Not cryptographic strength.** A query engine hashes its own data; a function designed to resist attackers who
+  choose keys to cause collisions (SipHash, Rust's default) pays for a guarantee the join doesn't need.
+
+### The classic failure: low bits of structured keys
+
+Using the key itself as the hash, and its low bits as the bucket (`key mod 2^b`), is perfect for keys 0, 1, 2, 3, …:
+each lands in its own bucket. It fails for keys that share their low bits. Multiples of 1024 all end in ten zero bits,
+so with 65,536 buckets they can only reach 64 of them. Timestamps at midnight in seconds are multiples of 86,400 =
+2^7 × 675, so their low seven bits are always zero and they reach at most one bucket in 128.
+
+Multiplicative hashing, `key × C` for a large odd constant C, fixes this only if the table takes the product's *high*
+bits. The low bits of a product depend only on the low bits of its inputs, so taking those reproduces the failure
+exactly.
+
+## Worked example: four key shapes
+
+`hash_functions.rs` puts 65,536 keys into 65,536 buckets by b = 16 bits of each function's output, for four shapes of
+key, and counts how many buckets get 0, 1, 2, … keys. `hash_functions_engines.py` does the same with PostgreSQL's and
+DuckDB's own hash functions, called from SQL. A perfectly random function gives about 37% empty buckets, 37% with one
+key, 18% with two, and a fullest bucket of 7 or 8; a lookup of a present key, walking its whole chain, then compares 2
+keys on average.
 
 <HashFunctionsLab />
 
-## Hashing multiple columns without cancellation bugs
+| Keys | Identity (low bits) | Multiplicative, low bits | Multiplicative, high bits | foldhash fast | DuckDB | PostgreSQL |
+| --- | --- | --- | --- | --- | --- | --- |
+| sequential | 0% empty, 1.00 | 0%, 1.00 | 10.8%, 1.22 | 41.6%, 2.26 | 36.8%, 2.00 | 36.9%, 2.01 |
+| multiples of 1024 | 99.9% empty, 1024 | 99.9%, 1024 | 43.2%, 1.88 | 29.7%, 1.69 | 36.8%, 2.01 | 36.8%, 2.00 |
+| midnight timestamps | 99.2% empty, 128 | 99.2%, 128 | 28.7%, 1.57 | 36.9%, 2.01 | 36.7%, 2.00 | 36.9%, 2.01 |
+| random | 36.8%, 2.00 | 36.8%, 2.00 | 36.7%, 2.00 | 36.6%, 1.99 | 36.7%, 2.00 | not run |
 
-A classic bug when hashing composite keys `(a, b)` is combining column hashes with plain XOR: `h(a) ^ h(b)`. That fails catastrophically in two ways:
-- **Order insensitivity**: `(10, 20)` and `(20, 10)` produce the exact same hash.
-- **Self-cancellation**: Whenever `a == b` (e.g. self-joins or `src_id == dst_id`), `h(a) ^ h(a) == 0` for **every** row, dumping all matching pairs into bucket `0`!
+Each cell gives the share of empty buckets and the average number of keys compared per successful lookup. Three
+things stand out:
 
-Instead, vectorized engines (DataFusion, DuckDB, Velox) hash column-by-column into a contiguous `hashes: [u64; BATCH_SIZE]` array and combine each subsequent column with an **asymmetric, non-commutative mixer**:
+- **Identity and low-bit multiplication are perfect or catastrophic.** On sequential keys they beat any random
+  function (one key per bucket). On multiples of 1024 they put 1,024 keys in each of 64 buckets, and on timestamps 128
+  keys in each of 512.
+- **Multiplicative hashing with the high bits handles all four shapes.** Fibonacci hashing (C = 2^64 / φ) spreads
+  arithmetic sequences *more* evenly than random.
+- **foldhash's fast variant is slightly clumpy on sequential keys** (41.6% empty, a fullest bucket of 11), a known
+  trade: it mixes less to run faster, and DataFusion's documentation says so. On the other shapes it matches a random
+  function. DuckDB's `MurmurHash64` and PostgreSQL's `hashint8` are indistinguishable from random on all three
+  structured shapes.
 
-```rust
-// Combine existing row hash `seed` with next column's hash `val`
-#[inline]
-pub fn combine_hashes(seed: u64, val: u64) -> u64 {
-    seed ^ val
-        .wrapping_add(0x9e37_79b9_7f4a_7c15)
-        .wrapping_add(seed << 6)
-        .wrapping_add(seed >> 2)
+## What a bad hash does to a join
+
+Pick **In a join** in the lab's second panel. The chained hash join from the hash join article, with 1,048,576 buckets,
+builds on 262,144 keys that are multiples of 1024 and probes 1,048,576 times:
+
+| Bucket from | Buckets used | Keys compared per probe | Probe time |
+| --- | --- | --- | --- |
+| Low bits of the key | 1,024 | 256 | 4.7 s |
+| Multiplicative, high bits | 262,144 | 1.00 | 19 ms |
+| foldhash fast | 237,602 | 1.20 | 20 ms |
+
+The same join, the same keys, 250 times slower. The low-bits table had a million buckets and used a thousand of them,
+so every probe walked a chain of 256 rows. Nothing about the data was unusual: ids allocated in blocks, prices in
+cents rounded to dollars, and timestamps truncated to the day all have this shape.
+
+## What hashing costs
+
+Pick **Speed**. Each function hashed 64-bit keys a batch of 8,192 at a time, with the batch in cache, the way a
+vectorized engine hashes one column of one batch:
+
+| Function | ns per 64-bit key | ns per 8 to 24 byte string |
+| --- | --- | --- |
+| Identity | 0.17 | |
+| Multiplicative | 0.34 | |
+| foldhash fast | 0.53 | 4.1 |
+| DataFusion 56 `create_hashes` (foldhash on an Arrow array) | 0.53 | 4.0 |
+| DuckDB's MurmurHash64 | 0.95 | |
+| SipHash-1-3 (Rust's default) | 4.8 | 13.0 |
+| FNV-1a, one byte at a time | | 10.3 |
+
+A good integer hash costs half a nanosecond to a nanosecond: two multiplications and a few shifts and XORs, and the
+CPU overlaps the work for consecutive keys in a loop. SipHash costs nine times as much for the protection against
+chosen-key attacks. For strings the cost grows with length; FNV-1a, which processes one byte per step with a dependent
+multiplication, is two and a half times slower than foldhash, which consumes 8 or 16 bytes at a time.
+
+Compared with the rest of a probe, about 20 ns per lookup in a table that doesn't fit in cache (articles 5 and 6), a
+fast hash is a small part of the cost. A slow one is not, and a weak one, as the join above shows, can be the whole
+cost.
+
+## Hashing several columns
+
+A key of several columns needs one hash from several values. The tempting way, hashing each column and combining the
+hashes with XOR, has two flaws. XOR is symmetric, so (a, b) and (b, a) collide. And x XOR x = 0, so every key whose two
+columns are equal hashes to the same value.
+
+Pick **Two columns**. With 65,536 keys whose two columns are equal, XOR-combining gave exactly *one* distinct hash
+value: every key collided. With 32,768 pairs (a, b) and their swaps (b, a), it gave 32,767 values for 65,536 keys.
+DataFusion's `create_hashes` gave 65,536 distinct values in every case.
+
+DataFusion avoids both flaws by making the combination order-dependent and non-linear:
+[`hash_utils.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/common/src/hash_utils.rs) hashes the
+first column, then hashes each following column with a fresh hasher *seeded by the hash so far*, so each column's
+contribution is scrambled by everything before it. Mixing the running hash through a multiplication before folding in
+the next one (DuckDB's `CombineHashScalar` multiplies before XOR) achieves the same.
+
+NULLs need a rule too. A NULL key never matches in a join, but it still has to be hashed when, for example, rows are
+partitioned by hash. Engines give a NULL a fixed contribution to the hash, so all NULLs of a column land together, and
+the join's NULL check filters them out.
+
+## In real engines
+
+- **DataFusion 56** hashes with `foldhash::fast::FixedState`, a fixed-seed version of the fast foldhash variant, for
+  join and aggregation hash tables and for hash repartitioning; `foldhash::quality` is reserved for HyperLogLog
+  sketches, where statistical quality matters more than speed. The hashes are computed a column and a batch at a time
+  into a `Vec<u64>`, which the hash table then consumes.
+- **DuckDB** hashes 64-bit integers with `MurmurHash64` in
+  [`hash.hpp`](https://github.com/duckdb/duckdb/blob/main/src/include/duckdb/common/types/hash.hpp): two rounds of
+  shift-XOR and multiplication by `0xd6e8feb86659fd93`, a function found by searching for good integer mixers (it cites
+  Chris Wellons's 2018 "Prospecting for Hash Functions").
+- **PostgreSQL** hashes `bigint` with `hashint8`, which folds the 64-bit value to 32 bits and hashes that word with
+  Bob Jenkins's lookup3 (`hash_bytes_uint32` in
+  [`hashfn.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/common/hashfn.c)).
+- **Spark** uses Murmur3 (seed 42) for its `hash()` function and for hash partitioning, and xxHash64 for `xxhash64()`.
+
+All of them choose speed over resistance to chosen keys, and all of them mix every bit of the key into the bits the
+table uses.
+
+## Costs and trade-offs
+
+| Choice | Gains | Risks |
+| --- | --- | --- |
+| Identity or low bits of the key | Fastest; perfect for dense sequential keys | Catastrophic for keys with common low bits |
+| Multiplicative, high bits | Very fast; excellent on arithmetic sequences | Only the high bits are good: the table must use them |
+| Fast mixers (foldhash fast, MurmurHash64 finalizers) | About half a nanosecond per integer; random-looking | Slightly weaker mixing on some inputs |
+| Keyed, attack-resistant (SipHash) | Protection against chosen-key collisions | Several times slower; rarely needed inside an engine |
+
+Two more decisions come with the hash function:
+
+- **Which bits the table uses.** A hash table that takes the low bits needs a hash whose low bits are good; Fibonacci
+  hashing needs a table that takes the high bits. Partitioning (article 13) and the table can use *different* bits of
+  the same hash, so that rows in one partition don't all crowd into a few buckets.
+- **Store the hash or recompute it.** Storing each build row's 64-bit hash costs 8 bytes per row but lets a probe
+  compare hashes before keys, and lets a table grow or a partition split without rehashing.
+
+## In Rust
+
+The four integer functions of the measurement are one or two lines each:
+
+```rust title="lab/crates/m08-joins/examples/hash_functions.rs (excerpt)"
+const FIB: u64 = 0x9E37_79B9_7F4A_7C15; // 2^64 / golden ratio, rounded to odd
+
+fn identity(k: u64) -> u64 { k }                            // the table takes the low bits
+fn fibonacci_high(k: u64) -> u64 { k.wrapping_mul(FIB) }   // the table must take the HIGH bits
+
+fn duckdb_murmur64(mut x: u64) -> u64 {                   // DuckDB's MurmurHash64
+    x ^= x >> 32;
+    x = x.wrapping_mul(0xd6e8_feb8_6659_fd93);
+    x ^= x >> 32;
+    x = x.wrapping_mul(0xd6e8_feb8_6659_fd93);
+    x ^= x >> 32;
+    x
 }
+
+fn foldhash_fast(k: u64) -> u64 {                         // what DataFusion 56 uses
+    DfRandomState::default().hash_one(k)                  // datafusion::common::hash_utils::RandomState
+}
+
+// The bucket of k in a table of 2^bits buckets:
+let low_bits = (identity(k) as usize) & ((1 << bits) - 1);
+let high_bits = (fibonacci_high(k) >> (64 - bits)) as usize;
 ```
 
-Vectorizing column-at-a-time keeps the inner loop branchless and avoids materializing a row-oriented tuple just to hash it.
+The example also times DataFusion's `create_hashes` on Arrow arrays (and checks that, for one `Int64` column, it equals
+foldhash of each value), runs the join of the table above, and hashes the two-column keys. From `lab/`:
 
-## Hashing strings and `NULL` values
+```bash
+cargo run --release -p m08-joins --example hash_functions
+python3 crates/m08-joins/python/hash_functions_engines.py    # PostgreSQL and DuckDB
+```
 
-Variable-length strings (`Utf8` / `Utf8View`) are tricky because most analytical strings are **short** (4–24 bytes: country codes, URLs, UUIDs, SKUs). Branching per byte (as in FNV-1a) stalls the CPU pipeline. Modern string hashes (`XXH3`, `wyhash`, `ahash`) dispatch by length tier:
-- `0..=3` bytes: load 1–3 bytes into a `u64` with zero loops.
-- `4..=16` bytes: two overlapping 4-byte or 8-byte unaligned loads (`read_unaligned`) from start and end of the slice — zero loops, one multiply-XOR.
-- `>16` bytes: vectorized 32-byte or 64-byte lanes (AVX2/NEON).
+## Check yourself
 
-For **`NULL` keys** in `GROUP BY` (where all `NULL`s belong to the same group), engines mix a fixed constant sentinel (such as `0x517cc1b727220a95`) rather than leaving the hash unchanged, ensuring `(NULL, 5)` and `(5, NULL)` hash to distinct buckets. For **floats**, `-0.0` must be canonicalized to `+0.0` before hashing (and `NaN` bit patterns canonicalized if grouped) so equal SQL values always hash identically.
+<details><summary>1. With 65,536 buckets indexed by the key's low 16 bits, how many buckets can keys that are multiples of 1024 reach?</summary>64. Multiples of 1024 have their low 10 bits zero, so only the 6 bits above them vary: 2^6 = 64 buckets, each holding 1,024 of the 65,536 keys.</details>
 
-## Check your understanding
+<details><summary>2. Why does multiplicative hashing need the table to use the high bits of the product?</summary>Bit i of a product depends only on bits 0 to i of the two inputs. The low bits of key × C therefore depend only on the low bits of the key, and keys that share their low bits share the product's low bits too. The high bits depend on every bit of the key.</details>
 
-<details>
-<summary>1. Why do analytical query engines avoid `SipHash` (Rust's default `HashMap` hasher) inside hash joins?</summary>
+<details><summary>3. The bad-hash join was 250 times slower although every probe still found its one match. Where did the time go?</summary>Walking chains: each probe compared 256 keys instead of about one, each a dependent memory read, because the 262,144 build keys occupied only 1,024 of the 1,048,576 buckets.</details>
 
-`SipHash` is designed to resist adversarial HashDoS attacks on public web servers, costing ~3–4 cycles per byte (~30–60 cycles for a short key). Internal query operators hash trusted columnar batches millions of times per second where a fast non-cryptographic hash like `ahash`, `wyhash`, or `XXH3` runs 5–10× faster.
+<details><summary>4. Why is XOR a poor way to combine two columns' hashes?</summary>It is symmetric, so (a, b) and (b, a) collide, and h XOR h = 0, so every key with two equal columns hashes to the same value. In the lab, 65,536 keys with equal columns all got one hash.</details>
 
-</details>
+<details><summary>5. Why don't query engines use SipHash for join keys?</summary>It is several times slower (4.8 ns against about 0.5 ns per integer here) to protect against attackers choosing keys to cause collisions, a threat that matters for a hash map fed by network input more than for an engine hashing its own columns.</details>
 
-<details>
-<summary>2. What goes wrong if you combine two column hashes with `h(a) ^ h(b)`?</summary>
-
-Plain XOR is commutative and self-canceling: `(x, y)` collides with `(y, x)`, and every row where `a == b` hashes to `0`, causing severe bucket clustering on self-joins or symmetric columns.
-
-</details>
-
-<details>
-<summary>3. Why must `-0.0` be normalized to `+0.0` before hashing floating-point join keys?</summary>
-
-In IEEE 754, `+0.0` (`0x0000...0000`) and `-0.0` (`0x8000...0000`) have different bit patterns, yet SQL equality treats `-0.0 = +0.0` as `TRUE`. Hashing raw float bytes would route them to different hash buckets and silently drop valid join matches.
-
-</details>
-
-<details>
-<summary>4. Why do modern query engines care about avalanche in the *upper* bits of a 64-bit hash, not just the lower bits?</summary>
-
-Engines reuse a single 64-bit hash for multiple purposes simultaneously: low bits index the local hash table (`hash & mask`), while high bits drive radix partitioning, distributed shuffle routing, and 7-bit/16-bit SIMD hash tags. Weak upper bits cause uneven partitions or poor tag filtering.
-
-</details>
-
-<details>
-<summary>5. How do `wyhash` and `XXH3` hash short strings (4–16 bytes) without a byte-by-byte loop?</summary>
-
-They perform two overlapping fixed-width unaligned loads — one from the start of the string and one from the end (`len - 4` or `len - 8`) — covering every byte in at most two instructions before feeding both words into a 128-bit multiply-XOR mixer.
-
-</details>
+<details><summary>6. Identity hashing gave a perfect spread for sequential keys. Why not use it whenever keys are ids?</summary>Because the engine can't know the keys stay that way: ids allocated in blocks, sharded ids that encode a shard number in their low bits, or a filter that keeps every 1,024th id all break it, and the failure is catastrophic, not gradual. A mixing hash costs half a nanosecond and has no such cliff.</details>
 
 ## Further reading
 
-- [Yann Collet, *XXH3 Algorithm Design*](https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md)
-- [SMHasher3: Hash Function Quality and Speed Benchmarks](https://gitlab.com/fwojcik/smhasher3)
-- [Apache DataFusion `create_hashes` Vectorized Hasher](https://docs.rs/datafusion-common/latest/datafusion_common/hash_utils/fn.create_hashes.html)
+- Donald Knuth, *The Art of Computer Programming*, volume 3, section 6.4: multiplicative hashing and the golden-ratio
+  constant.
+- Chris Wellons, "Prospecting for Hash Functions" (2018): the search for integer mixers behind DuckDB's
+  `MurmurHash64`.
+- foldhash: the [crate documentation](https://docs.rs/foldhash), which explains the fast and quality variants.
+- DataFusion: [`hash_utils.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/common/src/hash_utils.rs).
+- Jean-Philippe Aumasson and Daniel J. Bernstein, "SipHash: a fast short-input PRF", INDOCRYPT 2012.

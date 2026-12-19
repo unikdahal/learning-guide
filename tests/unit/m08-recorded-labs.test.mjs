@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { hashSpread, hashSpeed, hashJoinEffect, hashMulti } from '../../src/components/visuals/joins/hash-functions-data.mjs';
 import { tableTrace, tableLoad, tableHashbrown } from '../../src/components/visuals/joins/hash-tables-data.mjs';
 import {
   hashTrace, hashRust, hashDataFusion, hashDataFusionChoices, hashPostgres, hashDuckdb,
@@ -258,4 +259,39 @@ test('hash tables: measured counts follow Knuth, and linear probing misses blow 
   assert.ok(at(95, 'linear').missNs > 10 * at(25, 'linear').missNs);
   assert.ok(at(95, 'chained').missNs < 4 * at(25, 'chained').missNs);
   assert.ok(tableHashbrown.n / tableHashbrown.capacity <= 0.875);
+});
+
+test('hash functions: low bits of structured keys collapse, mixing hashes look random', () => {
+  const get = (shape, fn) => hashSpread.find((s) => s.shape === shape && s.fn.startsWith(fn));
+  for (const s of hashSpread) assert.equal(s.hist.reduce((a, b) => a + b, 0), 65536);
+  assert.equal(get('multiples of 1024', 'identity').fullest, 1024);
+  assert.equal(get('multiples of 1024', 'multiplicative, low').fullest, 1024);
+  assert.equal(get('midnight timestamps', 'identity').fullest, 128);
+  assert.equal(get('sequential', 'identity').compared, 1);
+  assert.ok(get('multiples of 1024', 'multiplicative, high').compared < 2);
+  for (const fn of ['DuckDB MurmurHash64', 'PostgreSQL hashint8', 'DuckDB hash()', 'SipHash']) {
+    for (const shape of ['sequential', 'multiples of 1024', 'midnight timestamps']) {
+      const r = get(shape, fn);
+      assert.ok(Math.abs(r.emptyPct - 36.8) < 1, `${fn} ${shape}`);
+    }
+  }
+  // DuckDB's SQL hash() and our port of its MurmurHash64 agree on the distribution.
+  for (const shape of ['sequential', 'multiples of 1024', 'midnight timestamps']) {
+    assert.deepEqual(get(shape, 'DuckDB hash()').hist, get(shape, 'DuckDB MurmurHash64').hist);
+  }
+});
+
+test('hash functions: speed, the join, and two-column keys', () => {
+  const ns = (kind, fn) => hashSpeed.find((s) => s.kind === kind && s.fn.startsWith(fn)).ns;
+  assert.ok(ns('int', 'SipHash') > 5 * ns('int', 'foldhash'));
+  assert.ok(ns('string', 'FNV-1a') > 2 * ns('string', 'foldhash'));
+  const [bad, fib, fold] = hashJoinEffect;
+  assert.equal(bad.bucketsUsed, 1024);
+  assert.equal(bad.compared, 256);
+  assert.ok(bad.ms > 100 * fold.ms);
+  assert.equal(fib.compared, 1);
+  const m = Object.fromEntries(hashMulti.map((x) => [x.shape.split(':')[0], x]));
+  assert.equal(m['(a, a)'].xor, 1);
+  assert.ok(m['(a, b) and (b, a)'].xor <= 32768);
+  for (const x of hashMulti) assert.equal(x.datafusion, 65536);
 });
