@@ -9,144 +9,323 @@ sidebar:
   order: 1
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import LogicalToPhysicalLab from '@components/visuals/execution/LogicalToPhysicalLab.astro';
+import PhysicalPlanLab from '@components/visuals/execution/PhysicalPlanLab.astro';
+import PhysicalPassesLab from '@components/visuals/execution/PhysicalPassesLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import PipelinePushPullSvgLab from '@components/visuals/execution/PipelinePushPullSvgLab.astro';
 
-<ArticleMeta module="05" slug="from-logical-to-physical-plans" minutes={12} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="from-logical-to-physical-plans" minutes={18} lab="m05-execution/examples/physical_plans.rs" />
 
-A **Logical Plan** specifies *what* relational result to compute (`Join(orders, customers, o.cust_id = c.id)`), not *how* to compute it. It says nothing about whether to build a hash table or run a sort-merge join, which side is the build side, how many worker threads execute it, or where data must be repartitioned.
-
-The **physical planner** bridges algebra and hardware: it maps every logical operator to a concrete executable algorithm and enforces required **physical properties** (sort order and data partitioning).
+Module 04 ended with a [logical plan](../../query-frontend/logical-plan-operators/): a tree that says *what* to
+compute. `Join` means "pair the rows whose keys match", and says nothing about how. A computer can't run that. Someone
+has to decide whether the join builds a hash table or sorts both inputs, which input goes into memory, how many
+threads share the work, and how their results come back together. Those decisions turn a logical plan into a
+**physical plan**: a tree of concrete algorithms that can actually be executed. This article watches four engines
+make those decisions for the same queries, and shows that the choices matter. The answer never changes, but the time
+does: by 3 times for a join query in DataFusion, and by more than 500 times for a grouping query in PostgreSQL.
 
 ## The question
 
-How does a physical planner turn a logical operator tree into an executable physical plan, and what are physical property enforcers?
+How does an engine turn a logical plan into an executable one: which algorithm it picks for each operator, what
+"physical properties" are, and why the planner inserts operators the query never asked for?
 
-## One logical operator → many physical algorithms
+## One logical operator, several algorithms
 
-| Logical operator | Common physical implementations | When each wins |
+Each logical operator has several physical implementations. They compute the same result, but they need different
+things from their inputs and cost different amounts:
+
+| Logical operator | Physical algorithms | What each needs |
 | --- | --- | --- |
-| `TableScan(T)` | `ParquetExec`, `IndexScanExec`, `MemoryExec` | Point lookup → IndexScan; analytical scan → ParquetExec |
-| `Join(R, S)` | `HashJoinExec`, `SortMergeJoinExec`, `NestedLoopJoinExec`, `BroadcastHashJoinExec` | Unsorted equi-join → HashJoin; pre-sorted inputs → SortMergeJoin; non-equi (`<`) → NestedLoopJoin |
-| `Aggregate(G, A)` | `HashAggregateExec`, `StreamAggregateExec` | Unsorted input → HashAggregate; input already sorted by `G` → O(1)-memory StreamAggregate |
-| `Sort(k)` + `Limit(n)` | `SortExec` vs `TopKExec` (bounded heap) | `Sort + Limit 10` collapses into `O(N log 10)` `TopKExec` instead of `O(N log N)` full sort |
+| Join (equality on keys) | hash join, sort-merge join, nested loop with index lookups | hash: memory for one side; sort-merge: both sides sorted on the key; index nested loop: an index on the inner side |
+| Aggregate | hash aggregate, sort-based (streaming) aggregate, perfect-hash aggregate | hash: memory for all groups; streaming: input sorted on the group keys; perfect hash: keys in a small known range |
+| Sort | full sort, top-K with a heap, nothing at all | a full sort reads everything; top-K only needs a `LIMIT`; nothing, if the input is already in order |
+| Scan | full scan, index scan, scan of a byte range of a file | an index scan needs an index; ranges let several threads read one file |
 
-## Physical properties and enforcers
+The planner's job is to pick one per operator. Some choices are made from rules ("a join with no equality condition
+must be a nested loop"), some from estimates ("customers is small, so build the hash table from it"), and some from
+settings the user can change. The choices are not independent: a sort-merge join produces output sorted on its key,
+which a later aggregate on that key could use without a sort of its own.
 
-Physical operators do not just declare their algorithm—they declare **required input properties** and **output properties**:
+## Physical properties: what flows between operators
 
-1. **Ordering (`SortOrder`)**: `SortMergeJoinExec` and `StreamAggregateExec` require inputs sorted on the join/group key. If a child does not already provide that ordering, the planner inserts a **`SortExec` enforcer**. If the child is *already* sorted (e.g., from a clustered Parquet file or upstream sort), zero `SortExec` is inserted!
-2. **Partitioning (`Distribution`)**: a partitioned `HashJoinExec` requires both inputs to be hash-partitioned on the exact same join key (or one side broadcast to every partition). If not satisfied, the planner inserts a **`RepartitionExec` / `Exchange` enforcer**.
+A physical operator doesn't only compute something. It also makes promises about its output and has requirements
+for its input. Two of these **physical properties** come up constantly:
 
-## Interactive lab: Logical join → physical algorithm & property enforcer
+- **Ordering**: is the output sorted, and on what? A table scan of a file written in order, an index scan and a sort
+  all produce sorted output. A streaming aggregate and a merge join *require* sorted input.
+- **Partitioning** (also called distribution): how are the rows divided among the parallel streams or machines that
+  process them? Round-robin, hashed on a key, or all in one place. A partitioned hash join requires both inputs
+  hashed on the join key, so that matching rows end up in the same partition. A final aggregate requires every row of
+  a group in one partition.
 
-Adjust left/right row counts and toggle whether inputs are pre-sorted to see how the physical planner picks `HashJoinExec` (selecting the smaller build side) vs. zero-sort streaming `SortMergeJoinExec`.
+When a child's output doesn't satisfy its parent's requirement, the planner inserts an operator whose only job is to
+fix the property: a sort, a repartition (a "shuffle" or "exchange"), or a merge. These are called **enforcers**. They
+are the operators in a physical plan that have no counterpart in the SQL. Reading a physical plan well means asking,
+for every operator, "is this part of the query, or is it here to satisfy a requirement?"
 
-<LogicalToPhysicalLab />
+## Worked example: one query, many physical plans
 
-<Aside type="note" title="Physical plans are executable trees with runtime state">
-Unlike immutable logical plans, physical plan nodes hold concrete Arrow schemas, compiled physical expressions, memory-pool handles, metrics counters (`output_rows`, `elapsed_compute`), and partition counts—ready to spawn streams or tasks immediately.
-</Aside>
+The lab program writes two Parquet files, 2,000,000 orders and 100,000 customers spread over 5 regions, and plans one
+query in DataFusion 56 under different settings. PostgreSQL 16, DuckDB 2.0.1 and Spark 4.3 plan the same query over
+the same data.
 
-## Worked example
-
-Consider a logical plan for a star-schema aggregation joining a 100M-row `orders` table (800 MB of needed columns) with a 1M-row `customers` dimension table (16 MB), then aggregating by `region`:
-
-```text
-Aggregate(group=[region], sum(amount))
-└── InnerJoin(orders.cust_id = customers.id)
-    ├── TableScan(orders)
-    └── TableScan(customers)
+```sql
+SELECT c.region, count(*) AS n, sum(o.amount) AS total
+FROM orders o JOIN customers c ON o.customer_id = c.id
+GROUP BY c.region ORDER BY c.region
 ```
 
-A logical plan states *what* to compute, but the physical planner must pick concrete algorithms, input orderings, and distribution properties:
+Every variant of this query returns the same five rows (central, east, north, south, west, each with n = 400,000). Choose an
+engine, then a variant.
 
-1. **Join algorithm & build side**: Choosing `HashJoin(build=customers, probe=orders)` allocates a ~24 MB hash table (1M entries at 24 bytes/entry) that fits comfortably in L3 cache or local DRAM, streaming `orders` once in $O(|R| + |S|)$. Flipping the build side to `orders` would allocate a 2.4 GB hash table and spill to disk.
-2. **Physical property enforcement**: If `customers` is not already hash-partitioned by `id` across 8 worker threads, the physical planner either inserts a `BroadcastExchange` (copying 16 MB to 8 threads = 128 MB total) or a `HashRepartition` on both sides (shuffling 816 MB). Broadcast wins by **6.4x** less memory traffic.
-3. **Aggregation strategy**: Because `orders` is unordered on `region`, `HashAggregate(partial)` followed by `HashAggregate(final)` runs in $O(N)$ without inserting a `SortExec` enforcer, whereas `SortBasedAggregate` would add an $O(N \log N)$ sort (~2.6 billion comparisons for 100M rows).
+<PhysicalPlanLab />
 
-<PipelinePushPullSvgLab />
+The timings, all for the same answer:
+
+| Engine | Plan | Time |
+| --- | --- | --- |
+| DataFusion 56 | CollectLeft hash join (default) | 27.2 ms |
+| DataFusion 56 | Partitioned hash join | 32.8 ms |
+| DataFusion 56 | One partition | 39.7 ms |
+| DataFusion 56 | Sort-merge join | 85.6 ms |
+| PostgreSQL 16 | Hash join (default) | 386.8 ms |
+| PostgreSQL 16 | Hash aggregate off: sort-based aggregate | 485.3 ms |
+| PostgreSQL 16 | Merge join | 488.2 ms |
+| PostgreSQL 16 | Hash join off: nested loop with index lookups | 1,174.7 ms |
+
+DataFusion's times are medians of 7 runs on 2 CPU cores with 4 partitions; PostgreSQL's are single
+`EXPLAIN ANALYZE` runs with 2 parallel workers. Compare plans within an engine, not engines with each other: the
+setups differ.
+
+Three things stand out.
+
+**The default was the best plan in both engines.** Both planners estimated that customers is small and built the
+hash table from it. In DataFusion, `CollectLeft` means one hash table built once and shared by all four partitions of
+orders. Forcing a partitioned join, where each partition builds its own smaller table, adds two repartitions and costs
+20% more here. That trade-off reverses when both sides are large: one shared table would then be too big, and
+splitting the work would be the only option.
+
+**Forcing a different join costs the enforcers it needs.** DataFusion's sort-merge join itself is not the problem.
+Its requirement is: both inputs sorted on the join key, and hash-partitioned on it. The planner satisfied that with a
+repartition and a sort of all 2,000,000 orders, work the default plan doesn't do; the query took 58 ms longer. The customers side got no sort, because the file is already in `id`
+order and the plan knows it (`output_ordering=[id@0 ASC NULLS LAST]`).
+
+**Turning off one algorithm doesn't select "the other one".** With hash joins disabled, PostgreSQL did not choose a
+merge join. It chose a nested loop that looks up each order's customer in the primary-key index, with a cache
+(`Memoize`) in front of it. It still needed 696,304 index lookups, and it was the slowest plan of all. A planner
+picks the cheapest plan *it can find* under its cost model, and a setting only removes options.
+
+## Ordering is worth more than any algorithm
+
+The two "group by" variants make the case for physical properties. The query groups orders by `customer_id`, which
+has 100,000 distinct values, and asks for the first five:
+
+```sql
+SELECT customer_id, sum(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id LIMIT 5
+```
+
+On the unsorted file, DataFusion hash-aggregates all 2,000,000 rows, then keeps the five smallest keys with a top-K
+(30.1 ms). On a copy of the file sorted by `customer_id`, the aggregate runs in **streaming** mode
+(`group_clustering_mode=Full`): a group is finished as soon as the key changes, so groups flow out in order, no sort
+is needed, and the query stopped after reading 737,300 rows (11.2 ms). PostgreSQL shows the same effect more
+sharply. Without an index, its hash aggregate spilled to disk and then sorted 100,000 groups (289.7 ms). With an index
+on `customer_id`, the index scan produced rows in key order, a sort-based aggregate needed no sort, and the limit
+stopped everything after 101 rows: **0.5 ms**.
+
+The algorithm didn't get better. The input arrived with a property that made the expensive steps unnecessary. That
+is why physical planners track ordering so carefully, and why a file that records its own sort order is worth more
+than one that doesn't. (The Parquet files written by DataFusion 56 store their sort order in the file's metadata,
+and DataFusion reads it back: that is how the plan knew that customers was sorted by `id` without being told.)
+
+## How DataFusion builds the plan
+
+DataFusion builds a physical plan in two steps. First, the physical planner translates each logical node into a
+physical one, choosing what it can decide locally. Then a list of **physical optimizer** rules rewrites that plan.
+`EXPLAIN VERBOSE` prints the plan after each rule. The lab shows only the rules that changed something:
+
+<PhysicalPassesLab />
+
+Two of these passes do the work described above. **Join selection** chose the join mode and the build side: the
+first plan has orders on the left; afterwards customers is on the left, the side `CollectLeft` collects. And
+**EnsureRequirements** inserted every enforcer: it split the orders file into four byte ranges, added the hash
+repartition before the final aggregate, and turned the single sort into per-partition sorts followed by an
+order-preserving merge.
+
+`EnsureRequirements` is new in DataFusion 56. Earlier versions ran two separate rules, `EnforceDistribution` and then
+`EnforceSorting`, and the source explains why they were merged: the sorting rule could undo partitioning decisions the
+first rule had made. The module documentation describes the rule's role plainly: it turns a physical plan that does
+not satisfy its distribution and ordering requirements, and so cannot be executed, into one that can.
+
+Each node can report its properties. The lab program walks the final plan and prints them:
+
+| Operator | Output partitioning | Output ordering | Requires of its inputs |
+| --- | --- | --- | --- |
+| SortPreservingMergeExec | 1 partition | region | each input partition sorted on region |
+| SortExec | hash on region, 4 | region | nothing |
+| AggregateExec, FinalPartitioned | hash on region, 4 | none | partitioned on region |
+| RepartitionExec | hash on region, 4 | none | nothing |
+| AggregateExec, Partial | 4 partitions | none | nothing |
+| HashJoinExec, CollectLeft | 4 partitions | none | build side in a single partition |
+| DataSourceExec, customers | 1 partition | id | (leaf) |
+| DataSourceExec, orders | 4 partitions | none | (leaf) |
+
+Read it from the bottom. The final aggregate needs every row of a region in one partition, the Partial aggregate's
+output doesn't promise that, so a repartition sits between them. The merge needs sorted partitions, the aggregate
+doesn't produce them, so a sort sits between them. Every enforcer in the plan answers a mismatch in this table.
+
+## The physical plan is a program
+
+A logical plan is a description. A physical plan is something you execute. In DataFusion every node implements the
+`ExecutionPlan` trait, and its central method is `execute(partition, context)`, which starts computing one partition
+of that node's output and returns a stream of Arrow record batches. Running a query means calling `execute` on the
+root for each output partition and reading the streams; each node, when executed, executes its children. The node also
+reports its `properties()`, its ordering requirements (`required_input_ordering`) and its distribution requirements
+(`input_distribution_requirements`, which replaced `required_input_distribution` in DataFusion 55).
+
+That makes a physical plan an artifact in its own right. It holds concrete expressions bound to column positions
+(`region@0`), a fixed number of partitions, and specific files and byte ranges to read. It can be inspected,
+rewritten by rules, serialized and sent to another process, as distributed engines do. The articles that follow are
+about what happens inside `execute`: how operators pass data to each other, one row or one batch at a time.
 
 ## In real engines
 
-- **Apache DataFusion** separates `LogicalPlan` (in `datafusion-expr`) from `ExecutionPlan` (in `datafusion-physical-plan`). The `DefaultPhysicalPlanner` translates logical nodes into physical operators, and `PhysicalOptimizerRule` passes (`EnforceDistribution`, `EnforceSorting`, `CoalesceBatches`) inject `RepartitionExec` and `SortExec` only when required physical properties are unmet.
-- **DuckDB** compiles its `LogicalOperator` tree into a `PhysicalOperator` graph via `PhysicalPlanGenerator`, immediately decomposing the physical tree into `Pipeline` objects separated by pipeline breakers (`PhysicalHashJoin` build, `PhysicalHashAggregate` sink) for morsel-driven execution.
-- **PostgreSQL** generates multiple `Path` candidates (e.g., `IndexPath`, `HashPath`, `MergePath`) during cost-based planning, picks the cheapest `Path` per relation, and materializes only the winning tree into `Plan` / `PlanState` execution nodes.
-- **Cascades-based engines (SQL Server, CockroachDB, Orca)** search logical equivalences and physical implementations in a unified memo structure, enforcing required physical properties (sort order, partitioning) via enforcer rules on demand.
+**DataFusion** separates `LogicalPlan` from `ExecutionPlan`. `DefaultPhysicalPlanner` performs the translation, and
+the physical optimizer then applies rules such as `JoinSelection`, `EnsureRequirements`, `ProjectionPushdown`,
+`LimitPushdown` and `FilterPushdown`. Its join modes are `CollectLeft` (one shared build side) and `Partitioned`
+(build sides split by key); whether a side is small enough to collect is set by
+`hash_join_single_partition_threshold` (4 MiB) and `hash_join_single_partition_threshold_rows` (131,072 rows) in
+DataFusion 56.
+
+**PostgreSQL** enumerates alternatives as **paths**: for each relation and join, the planner builds candidate paths
+(sequential scan, index scan, hash join, merge join, nested loop, with or without sorts), keeps the cheapest ones,
+including the cheapest path for each useful sort order, and finally converts the winning path into a `Plan` tree that
+the executor runs. Tracking cheapest-per-ordering is how it found the index plan above: a path that is more expensive
+in itself can win when its order saves a sort later. The `enable_*` settings don't forbid a method outright; they make
+it look very expensive, which is why they are useful for experiments like these.
+
+**Spark** turns its optimized logical plan into physical plans with planning *strategies*; `JoinSelection` picks a
+broadcast hash join when one side is under `spark.sql.autoBroadcastJoinThreshold` (10 MB by default) and a sort-merge
+join otherwise. A rule also called `EnsureRequirements` then inserts `Exchange` and `Sort` operators where a child's
+partitioning or ordering doesn't satisfy its parent. In the lab's "Broadcast off" plan, every `Exchange` and every
+`Sort` under the join comes from that rule. Adaptive query execution can revise these choices after stages run.
+
+**DuckDB** translates its logical operators in `PhysicalPlanGenerator`, and picks specialized operators from what it
+knows about the data. Grouping by `amount`, whose values its statistics say lie between 1 and 100, produced a
+`Perfect Hash Group By`: each key maps directly to a slot in an array, with no hashing at all. Grouping by
+`customer_id`, with 100,000 possible values, produced an ordinary `Hash Group By`.
 
 ## Costs and trade-offs
 
-| Decision | Benefit | Hidden cost / risk |
-| :--- | :--- | :--- |
-| **Strict logical/physical split** | Rewrites (predicate pushdown, decorrelation) stay algorithm-agnostic and easy to prove correct. | Physical costs (skew, memory pressure, SIMD width) are invisible during logical rewrites unless feedback passes exist. |
-| **Static physical plan selection** | Zero runtime planning overhead; predictable `EXPLAIN` plans. | Bad cardinality estimates can pick a catastrophic build side or broadcast a 10 GB table. |
-| **Adaptive Query Execution (Spark AQE / DuckDB)** | Re-optimizes join strategies and partition counts mid-flight using actual row counts at pipeline breakers. | Requires materializing shuffle/breaker boundaries and adds runtime coordination complexity. |
+**Every choice rests on estimates.** "customers is small" is an estimate of size; "the hash table fits in memory" is
+an estimate of the number of groups. When an estimate is wrong, the chosen algorithm can be badly wrong: a hash join
+whose build side is larger than memory, or a broadcast of a table that turned out to be huge. This is why some engines
+re-plan during execution, the subject of Module 14.
+
+**Enforcers are where hidden cost lives.** A sort-merge join or a streaming aggregate is cheap *if* its input is
+already sorted. If not, the sort the planner inserts usually costs more than the operator it serves. In distributed
+engines the same holds for exchanges: shuffling data across the network is often the most expensive step of a query.
+When a plan is slow, look first at the operators the query didn't ask for.
+
+**Parallelism is a property too.** Splitting the work into partitions requires repartitions and merges to bring it
+back together. On this machine, four partitions on two cores were 1.5 times faster than one partition. On a tiny
+table, the extra operators could cost more than they save.
+
+**Settings are blunt.** Planner switches are excellent for understanding a planner, as here, and risky in production:
+they apply to every query in a session, including ones the setting makes worse.
+
+<Aside type="tip" title="Reading a physical plan">
+For each operator, ask what it needs from its input and what it promises about its output. When the two don't match,
+there should be a sort, a repartition or a merge between them. If there is one you didn't expect, find out which
+requirement put it there.
+</Aside>
 
 ## In Rust
 
-A minimal physical planner maps logical joins into concrete `PhysicalPlan` nodes and tracks required ordering/partitioning properties:
+`physical_plans.rs` plans each variant with its settings, prints the plan, checks the answer and times it. The part
+that prints each node's properties walks the `ExecutionPlan` tree:
 
-```rust
-#[derive(Debug, Clone, PartialEq)]
-pub enum Distribution { Any, Broadcast, Hash(Vec<String>) }
+```rust title="physical_plans.rs (excerpt)"
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
 
-#[derive(Debug, Clone)]
-pub enum PhysicalPlan {
-    SeqScan { table: String, est_rows: usize },
-    HashJoin {
-        build: Box<PhysicalPlan>,
-        probe: Box<PhysicalPlan>,
-        build_dist: Distribution,
-    },
-    MergeJoin { left: Box<PhysicalPlan>, right: Box<PhysicalPlan> },
+fn properties(plan: &Arc<dyn ExecutionPlan>, depth: usize) {
+    let ordering = plan.output_ordering().map(|o| o.to_string()).unwrap_or_else(|| "none".into());
+    let needs: Vec<String> = plan
+        .input_distribution_requirements()
+        .per_child_distributions()
+        .map(|d| d.to_string())
+        .collect();
+    println!("{}{} | out: {} | order: {ordering} | needs: [{}]",
+             "  ".repeat(depth), plan.name(), plan.output_partitioning(), needs.join(", "));
+    for child in plan.children() {
+        properties(child, depth + 1);
+    }
 }
 
-pub fn plan_join(left: PhysicalPlan, right: PhysicalPlan, left_rows: usize, right_rows: usize) -> PhysicalPlan {
-    // Pick the smaller side as the HashJoin build side; broadcast if under 1M rows.
-    let (build, probe, build_rows) = if left_rows <= right_rows {
-        (left, right, left_rows)
-    } else {
-        (right, left, right_rows)
-    };
-    let build_dist = if build_rows <= 1_000_000 {
-        Distribution::Broadcast
-    } else {
-        Distribution::Hash(vec!["join_key".into()])
-    };
-    PhysicalPlan::HashJoin { build: Box::new(build), probe: Box::new(probe), build_dist }
-}
+let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+ctx.sql("SET datafusion.optimizer.prefer_hash_join = false").await?;   // one variant's setting
+let plan = ctx.sql(QUERY).await?.create_physical_plan().await?;
+println!("{}", displayable(plan.as_ref()).indent(true));
+properties(&plan, 0);
+```
+
+```sh
+cargo run --release -p m05-execution --example physical_plans
+python3 crates/m05-execution/python/physical_alternatives.py /tmp/m05 --pg --spark   # PostgreSQL, DuckDB, Spark
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. Why does a single logical <code>Join</code> node map to multiple distinct physical operators?</summary>
-Because no single join algorithm is optimal for every input: hash join excels on unsorted equi-joins, sort-merge join avoids hash-table memory when inputs are already sorted, and nested-loop join handles arbitrary non-equi predicates.
+<summary>The SQL has one <code>ORDER BY</code>, but DataFusion's plan has a <code>SortExec</code> and a
+<code>SortPreservingMergeExec</code>. Why two operators?</summary>
+
+The plan runs in four partitions. Each partition sorts its own rows (`SortExec` with `preserve_partitioning=true`),
+and the merge combines four sorted streams into one sorted stream. Sorting in parallel and merging is cheaper than
+gathering everything and sorting once.
 </details>
 
 <details>
-<summary>2. What is a physical property enforcer?</summary>
-An operator (like <code>SortExec</code> or <code>RepartitionExec</code>) inserted automatically by the physical planner when a parent operator requires an input ordering or partitioning that its child does not naturally produce.
+<summary>The sort-merge join plan sorts orders but not customers. What property makes the difference?</summary>
+
+Ordering. The customers file is sorted by `id`, its sort order is recorded in the file, and the repartition keeps
+that order (`maintains_sort_order=true`), so the join's requirement is already met on that side. Orders arrive in no
+useful order and must be sorted.
 </details>
 
 <details>
-<summary>3. Why should the physical planner place the smaller input on the build side of a <code>HashJoinExec</code>?</summary>
-The build side must be materialized in an in-memory hash table before probing begins. Building on the smaller input minimizes RAM usage, avoids spilling to disk, and keeps the hash table inside L2/L3 CPU cache.
+<summary>With an index on <code>customer_id</code>, PostgreSQL's "first five customers" query read 101 rows. Without
+it, all 2,000,000. Which operators made the difference?</summary>
+
+The index scan produces rows in `customer_id` order, so the sort-based `GroupAggregate` needs no sort, each group is
+complete when the key changes, and the `Limit` stops the whole plan after the fifth group. Without the order, a hash
+aggregate must read everything before any group is known to be complete.
 </details>
 
 <details>
-<summary>4. When can <code>Aggregate(group=[region])</code> execute with <code>O(1)</code> memory instead of a hash table?</summary>
-When its input is already sorted (or clustered) on <code>region</code>, allowing a streaming <code>StreamAggregateExec</code> to emit each group as soon as the key changes.
+<summary>Turning off hash joins in PostgreSQL produced a nested loop, not a merge join. Why?</summary>
+
+The planner chooses the cheapest plan among those still allowed by its cost model. With an index on `customers.id`
+and a cache in front of it, it estimated a nested loop of index lookups as cheaper than sorting both inputs for a
+merge join. A setting removes an option; it doesn't choose the replacement.
 </details>
 
 <details>
-<summary>5. Why do engines fuse <code>Sort(k) + Limit(10)</code> into a single physical <code>TopKExec</code> operator?</summary>
-Maintaining a 10-element priority heap takes <code>O(N log 10)</code> time and <code>O(10)</code> memory, whereas materializing and sorting all <code>N</code> rows first takes <code>O(N log N)</code> time and <code>O(N)</code> memory.
+<summary>What is an enforcer, and how do you recognize one in a plan?</summary>
+
+An operator inserted to give a child's output a property its parent requires: a sort for ordering, a repartition or
+exchange for partitioning, a merge or gather to bring partitions together. It corresponds to nothing in the SQL, and
+it sits exactly where a child's promised properties don't match the parent's requirements.
 </details>
 
 ## Further reading
 
-- Goetz Graefe, *The Cascades Framework for Query Optimization* (IEEE Data Engineering Bulletin, 1995) — formalizes physical properties and enforcers.
-- Apache DataFusion `datafusion/physical-optimizer/src/enforce_sorting.rs` and `enforce_distribution.rs` — real-world Rust property enforcers.
-- `lab/crates/m05-execution/src/lib.rs` — executable physical operator models in Rust.
+- DataFusion, [`ExecutionPlan`](https://docs.rs/datafusion/56.0.0/datafusion/physical_plan/trait.ExecutionPlan.html),
+  the trait every physical operator implements.
+- DataFusion, [issue #21973](https://github.com/apache/datafusion/issues/21973), the problem that led to merging
+  `EnforceDistribution` and `EnforceSorting` into `EnsureRequirements`.
+- PostgreSQL, [Planner/Optimizer](https://www.postgresql.org/docs/current/planner-optimizer.html): paths, and how
+  the cheapest plan is chosen.
+- PostgreSQL, [Planner method configuration](https://www.postgresql.org/docs/current/runtime-config-query.html), the
+  `enable_*` settings used in the lab.
+- Spark, [Join strategy hints and `autoBroadcastJoinThreshold`](https://spark.apache.org/docs/latest/sql-performance-tuning.html).
+- Goetz Graefe, "Query Evaluation Techniques for Large Databases", ACM Computing Surveys 25(2), 1993: the classic
+  survey of physical operators and their properties.
