@@ -27,6 +27,7 @@ version of DataFusion (55.2) for every crate, so plans and outputs match the art
 | `m02-hardware` | Module 02: kernels that expose the machine: pointer chasing, scans, strides, gathers, branchy and branch-free filters, huge pages, direct disk reads, loopback TCP, perf_event_open, a roofline sweep |
 | `m03-representation` | Module 03: row and column layouts of the same table, Arrow buffers and IPC, nested types, dictionary and run-end encoding, string views, selection vectors, lightweight encodings (`src/encodings.rs`), codecs, Parquet internals, and a pyarrow reader in `python/` |
 | `m04-frontend` | Module 04: parsing, binding, coercion, the catalog, logical plans, subqueries and DataFrames compared across engines; `examples/mini_frontend.rs`, a complete SQL-to-logical-plan front end with tests; Substrait and EXPLAIN scripts in `python/` |
+| `m12-logical-opt` | Module 12: logical optimization, recorded plans and cross-engine comparisons |
 
 Each article's code is an example in its module crate's `examples/` folder. Shared code lives in the crate's
 `src/`. Benchmarks use Criterion and live in `benches/`.
@@ -94,6 +95,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Plan serialization with Substrait | `pip install datafusion pyarrow substrait`, then `python3 crates/m04-frontend/python/substrait_roundtrip.py` |
 | Reading EXPLAIN output | `pip install duckdb datafusion`, then `python3 crates/m04-frontend/python/explain_compare.py /tmp/explain` (add `--spark`, `--pg`) |
 | Lab: a SQL-to-logical-plan frontend | `cargo run -p m04-frontend --example mini_frontend` and `cargo test -p m04-frontend --example mini_frontend` |
+| What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 
 The Module 02 examples measure the hardware, so run them one at a time on an otherwise idle machine; `storage` writes a 1 GiB file under `data/`. Timings depend on your machine. The articles say what hardware produced theirs; compare shapes and
 ratios, not absolute numbers.

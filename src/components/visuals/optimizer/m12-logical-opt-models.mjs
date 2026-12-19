@@ -1,44 +1,4 @@
-// Pure deterministic simulation models for Module 12 (Logical optimization, articles 1–10).
-
-export function optimizerPlanGap({
-  tableAMRows = 10,
-  tableBMRows = 5,
-  selectivityPct = 2,
-  planChoice = 'optimized',
-} = {}) {
-  const sel = selectivityPct / 100;
-  if (planChoice === 'naive') {
-    const joinBuildM = tableBMRows;
-    const joinProbeM = tableAMRows;
-    const postJoinRowsM = Number((tableAMRows * 0.5).toFixed(2));
-    const finalRowsM = Number((postJoinRowsM * sel).toFixed(3));
-    const workUnits = Math.round((joinBuildM + joinProbeM + postJoinRowsM) * 100);
-    return {
-      plan: 'Naive (Join → Filter)',
-      joinBuildM,
-      joinProbeM,
-      finalRowsM,
-      workUnits,
-      speedup: 1,
-      note: `Joins all ${tableAMRows}M × ${tableBMRows}M rows before discarding ${100 - selectivityPct}% in a late Filter.`,
-    };
-  }
-  const joinBuildM = Number((tableBMRows * sel).toFixed(2));
-  const joinProbeM = Number((tableAMRows * sel).toFixed(2));
-  const finalRowsM = Number((tableAMRows * 0.5 * sel).toFixed(3));
-  const naiveWork = Math.round((tableBMRows + tableAMRows + tableAMRows * 0.5) * 100);
-  const workUnits = Math.max(1, Math.round((joinBuildM + joinProbeM + finalRowsM) * 100));
-  const speedup = Number((naiveWork / workUnits).toFixed(1));
-  return {
-    plan: 'Optimized (Filter Pushdown → Join)',
-    joinBuildM,
-    joinProbeM,
-    finalRowsM,
-    workUnits,
-    speedup,
-    note: `Pushes ${selectivityPct}% filter below the join — ~${speedup}× less join work and build-side RAM.`,
-  };
-}
+// Pure deterministic simulation models for Module 12 (Logical optimization, articles 2–10).
 
 export function ruleRewritePass({
   order = 'bottom-up',

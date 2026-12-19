@@ -1,6 +1,6 @@
 ---
 title: "What an optimizer is for"
-description: "Search over equivalent plans, why the gap between a good and bad plan can be enormous, and the parts of an optimizer."
+description: "When can an optimizer remove a scan? Compare equivalent logical plans, empty aggregates and actual rows read by DuckDB."
 level: B
 module: "12"
 status: published
@@ -8,61 +8,338 @@ pagefind: true
 sidebar:
   order: 1
 ---
-
 import ArticleMeta from '@components/ArticleMeta.astro';
-import OptimizerPlanGapLab from '@components/visuals/optimizer/OptimizerPlanGapLab.astro';
+import EmptyInputLab from '@components/visuals/optimizer/EmptyInputLab.astro';
 
-<ArticleMeta module="12" slug="what-an-optimizer-is-for" minutes={11} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="what-an-optimizer-is-for" minutes={12} lab="m12-logical-opt/examples/empty_input.rs" />
 
-SQL is **declarative**: you tell the engine *what* result you want, not *how* to compute it. That separation is the superpower of relational databases, because the exact same SQL query can be executed by dozens—or for a 10-way join, **millions**—of algebraically equivalent execution plans.
+A report asks for the count and total of orders above 25. The largest order is exactly 25.
+In one run DuckDB passed a million rows to a filter. In another it removed the table from the plan.
+Both runs returned one row.
 
-The difference between a naive plan and an optimized plan is rarely 10% or 20%. It is routinely **100× to 100,000×**—the difference between a query finishing in 40 milliseconds or timing out after 30 minutes and OOMing the cluster.
+There are two puzzles here. How can the engine know the answer without reading the orders?
+And if it knows that no order qualifies, why does it have to produce a row at all?
 
-## Why the performance gap is enormous
+## The question
 
-Consider a two-table join between `orders` (10M rows) and `customers` (5M rows) filtered down to 2% of rows (`country = 'IN' AND order_date >= '2026-12-01'`):
-- **Naive plan (`Join → Filter`)**: Builds a 5M-row hash table in RAM, probes 10M rows, materializes 5M joined rows, and then throws away 98% of them in a late `Filter`.
-- **Optimized plan (`Filter → Join`)**: Pushes the selective filters right down into the Parquet scans (where zone maps skip 95% of row groups!), builds a tiny 100k-row hash table in L3 cache, and probes 200k rows.
+Which parts of a [logical plan](../../query-frontend/logical-plan-operators/) can an optimizer replace,
+what evidence makes the replacement safe, and how can you tell whether it saved any work?
 
-Both plans produce the **exact same multiset of rows**, yet the optimized plan does ~60× less work and uses ~50× less memory.
+## What has to stay the same
 
-<OptimizerPlanGapLab />
+Start with four orders. The integer column `amount` contains 8, 25, 25 and NULL.
+The two orders for 25 are separate sales. One order still lacks an amount.
 
-## The three parts of a modern query optimizer
+```sql
+SELECT count(*) AS n, sum(amount) AS total
+FROM orders
+WHERE amount > 25
+```
 
-1. **Logical Optimizer (Rule-Based Rewriting — Module 12)**: Applies unconditionally beneficial algebraic equivalences (`Filter` pushdown, column pruning, constant folding, outer-join simplification, subquery unnesting) that almost always shrink intermediate data regardless of table sizes.
-2. **Cost-Based Optimizer (CBO — Module 13)**: Uses table statistics, histograms, and a cost model to choose among trade-offs that *depend* on data distributions—most notably **join ordering**, **broadcast vs. shuffle vs. sort-merge join**, and **index vs. table scan**.
-3. **Physical Optimizer**: Enforces physical properties required by operators (partitioning, sort order, distribution) by inserting `RepartitionExec`, `SortExec`, or `CoalescePartitionsExec` only where needed.
+Module 04 left us with a tree. A scan supplies rows, a filter keeps the qualifying ones,
+and an aggregate summarizes them. The output columns have names and types.
+The tree says enough to compute the report. It leaves open whether we can get the same report with less work.
 
-## Check your understanding
+An **optimizer** takes a plan and looks for a cheaper way to implement the query.
+A **rewrite** replaces part of the tree. A **logical** rewrite changes the operations that describe the answer.
+A **physical** choice settles how to carry out an operation, such as which access path to use for a scan.
+
+The first test of a replacement is **equivalence**. For every input allowed by the facts we rely on,
+the consumer of that subtree must get the same observable result. Here the filter owes the aggregate
+the same values, including NULLs, with the same number of copies. The aggregate owes the client the
+same columns in the same positions, with the same names, types and values.
+
+Try changing the comparison to `>=`. Both copies of 25 now qualify. A shortcut that keeps only distinct
+amounts loses a sale. The boundary case in the lab returns a count of 2 and a total of 50.
+A test containing just one order for each amount would miss this mistake entirely.
+
+The order in which the two sales reach this integer sum makes no difference. A query asking for rows
+in a particular order places another obligation on the plan. Always start with what the consumer can observe.
+
+## Three reasons to return no orders
+
+A **predicate** is an expression used as a condition. In SQL it can be true, false or unknown.
+A filter keeps only true. This gives an optimizer several ways to prove that the filter can never pass a row.
+
+| Condition | Evidence needed to replace the filtered table with an empty input |
+| --- | --- |
+| `FALSE` | The condition itself |
+| `amount > 25 AND amount <= 25` | Both comparisons refer to the same integer value |
+| `amount > 25` | A trustworthy upper bound of 25 on the non-NULL amounts visible to this query |
+
+Take the middle row. For any known amount, one comparison fails. For a missing amount,
+both comparisons give unknown. Neither case passes. The proof works for every table of integer amounts.
+It depends on testing the same value twice. Two separate draws from a random number generator
+could land on opposite sides of the boundary.
+
+For the last row the proof expires when the data changes. The Python program inserts an order for 26
+into DuckDB and asks again. The simple comparison now returns a count of 1 and a total of 26.
+The contradictory comparison still returns a count of 0 and a NULL total.
+
+This distinction matters when an engine keeps **statistics**, summaries of the data.
+An upper bound can rule out every match. An estimate that very few rows will match can help choose
+a cheap way to find them. Even an estimate displayed as zero cannot justify discarding a possible sale.
+
+There is a subtler proof for `amount NOT IN (8, NULL)`. To pass, the amount must be unequal to 8
+**and** unequal to NULL. The second test can never be true. An amount of 8 makes the whole condition
+false. An amount of 25 makes it unknown. The filter can reject both.
+
+That shortcut belongs to the filter. A report displaying the condition as a column must still distinguish
+false from unknown. Even inside a filter, replacing unknown by false underneath `NOT` would turn it
+into true. Before applying a rule, ask where the value goes next.
+
+## How far can emptiness travel?
+
+An empty input still has a schema, the list of columns and their types. That lets the optimizer
+remove the scan and filter while leaving a meaningful argument for `sum(amount)`.
+Now consider the parent of the replacement.
+
+Without `GROUP BY`, the aggregate treats the entire input as a single group. The count starts at zero
+and sees no rows. The sum sees no known amount and returns NULL. The group still contributes its row.
+Replacing the whole query with an empty table would lose the report.
+
+Add `GROUP BY amount` and each distinct grouping key present in the input gets a row.
+With no orders there are no keys. Even the group for a NULL key needs an input row.
+This time emptiness can travel through the aggregate.
+
+Here are the results recorded with PostgreSQL 16.2. The last case keeps just the order with a missing amount.
+
+| Clause | Result rows | n | total |
+| --- | ---: | ---: | ---: |
+| `WHERE FALSE` | 1 | 0 | NULL |
+| `WHERE FALSE GROUP BY amount` | 0 | — | — |
+| `WHERE amount IS NULL` | 1 | 1 | NULL |
+
+The two NULL totals hide different histories. The count separates them because `count(*)` counts
+every qualifying row, even one whose only field is NULL. This is also why comparing totals alone
+makes a poor test of a rewrite.
+
+## Worked example: where did the scan go?
+
+<EmptyInputLab />
+
+Start with **False**. Switch from **Before** to **After** and find the lowest surviving operation.
+Then choose **Grouped**. Look at the output row count before looking at the plan.
+Predict which operation can disappear now.
+
+Next compare **Above maximum** and **Contradiction** across engines. They produce identical answers
+on the four orders. The plans reveal which facts each optimizer used well enough to remove a scan.
+A surviving scan alone tells you little about how much it read. The second panel shows why.
+
+## In real engines
+
+**DataFusion 55.2.0** gives us a particularly short trace. Here is the bottom of the original
+`WHERE FALSE` plan (abridged).
+
+```text
+    Filter: Boolean(false)
+      TableScan: orders
+```
+
+Here is the optimized logical plan.
+
+```text
+Projection: count(Int64(1)) AS count(*) AS n, sum(orders.amount) AS total
+  Aggregate: groupBy=[[]], aggr=[[count(Int64(1)), sum(CAST(orders.amount AS Int64))]]
+    EmptyRelation: rows=0
+```
+
+Read upward. The `eliminate_filter` rule can replace a filter on literal false with an
+`EmptyRelation`. Its source copies the input schema and sets `produce_one_row` to false.
+The aggregate has no grouping keys. It survives, and the projection labels its outputs.
+The two printed plans also span type analysis, which is why the sum has acquired a cast.
+
+The other rule to look up is `propagate_empty_relation`. It asks whether a parent with an empty
+child can itself become empty. With `GROUP BY amount` the entire optimized plan reads
+
+```text
+EmptyRelation: rows=0
+```
+
+There is a qualification even here. SQL can request several groupings together. An empty grouping
+set `()` asks for a grand total. The rule checks for that case before removing a grouped aggregate.
+A check for the presence of grouping expressions alone would lose the grand total.
+
+**DataFusion 56.0.0** adds a useful comparison. In 55.2.0 the optimized plan for
+`NOT IN (8, NULL)` still ends like this (abridged).
+
+```text
+    Filter: orders.amount != Int32(8) AND Boolean(NULL)
+      TableScan: orders projection=[amount]
+```
+
+In 56.0.0 the filter and scan became `EmptyRelation: rows=0`. The newer
+`eliminate_filter` source has a helper called `simplify_filter_predicate`. It reasons about
+which parts of an AND or OR can ever pass a filter. It also handles NULL members of IN lists.
+The same run revealed another change. Version 56 removed the contradictory range where 55.2.0
+retained both comparisons. Both versions kept a scan for the simple upper bound on this table.
+All eight query results agreed across versions.
+
+**PostgreSQL 16.2** shows the difference between rejecting every row and avoiding the table.
+The program ran `ANALYZE orders` first to collect statistics. Here is the contradictory range
+under `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)`.
+
+```text
+Aggregate (actual rows=1 loops=1)
+  ->  Seq Scan on orders (actual rows=0 loops=1)
+        Filter: ((amount > 25) AND (amount <= 25))
+        Rows Removed by Filter: 4
+```
+
+Zero rows came **out** of the scan. Four reached its filter. For `WHERE FALSE`,
+PostgreSQL used a one-time test instead.
+
+```text
+Aggregate (actual rows=1 loops=1)
+  ->  Result (actual rows=0 loops=1)
+        One-Time Filter: false
+```
+
+**Spark 4.3.0** eliminated the contradictory range over a DataFrame created from the four rows.
+Here is the optimized logical section of `explain("extended")` (abridged).
+
+```text
+Aggregate [count(1) AS n#19L, sum(amount#0) AS total#20L]
++- LocalRelation <empty>, [amount#0]
+```
+
+Spark's `PruneFilters` rule uses this empty local relation for literal false or NULL filters
+on batch data. Its `PropagateEmptyRelation` code makes the same distinction between grouped
+and global aggregates as DataFusion. The final plan above establishes the outcome.
+It doesn't identify which step first recognized the contradiction.
+
+**DuckDB 2.0.1** removed the scan for both ranges. Its `FilterCombiner` can detect incompatible
+comparisons. A separate pass, `statistics_propagation`, brings information about the data into
+the plan. DuckDB kept a scan for the `NOT IN` case. Spark removed it. A single ranking of
+optimizers would miss how much depends on the expression you give them.
+
+**Polars 2.2.0** exposes a different contract. The Python example uses `LazyFrame.filter`,
+then selects `pl.len()` and `pl.col("amount").sum()`. For the contradiction,
+`explain(optimized=False)` showed two filters. The optimized display showed neither.
+The result was `[(0, 0)]`. Polars defines this sum as zero when there are no non-NULL inputs.
+Before diagnosing an optimizer error across APIs, check what each API promises on empty input.
+
+## Costs and trade-offs
+
+A **rule** encodes a transformation and the conditions under which it is legal.
+An optimizer also needs a search strategy, a way to decide which alternatives to consider.
+DataFusion's logical optimizer runs an ordered list of rules over the tree in passes.
+The empty-input replacement needs no estimate of the price of reading an order.
+
+Other choices have no obvious winner. Consider two ways to find a qualifying sale,
+a lookup through an index or a scan of the table. Repeating a lookup for many matches
+may cost more than reading the table once. A **cost model** estimates the work of each candidate.
+PostgreSQL represents candidates as compact structures called paths, then builds a plan
+from the selected path. Considering more candidates spends more time planning.
+
+To see the difference between a plan choice and work actually done, the DuckDB program
+built another table.
+
+```sql
+CREATE TABLE many AS SELECT i % 26 AS amount FROM range(1000000) t(i)
+```
+
+The remainders run from 0 through 25. The report asks for `amount > 25`.
+Here are three `EXPLAIN ANALYZE` recordings from the second panel.
+A **row group** is a block of rows that the storage engine can skip as a unit.
+
+| Disabled passes | Lowest operation | Row groups scanned | Rows emitted there |
+| --- | --- | --- | ---: |
+| None | Empty Result | No scan | 0 |
+| `statistics_propagation` | Table Scan with filter | 0 of 9 | 0 |
+| Also `filter_pushdown` | Table Scan feeding a separate filter | 9 of 9 | 1,000,000 |
+
+The middle plan still delivers the condition to the scan. DuckDB keeps minimum and maximum
+values for blocks of data, called **zonemaps**. Each block can be ruled out independently.
+In the last plan the comparison sits above the scan. By the time the filter rejects the rows,
+the scan has already emitted them all.
+
+The first two plans skip every row group.
+The last two both say Table Scan yet differ by a million rows at that node.
+These counts measure rows crossing an operator boundary. They tell us neither bytes read from disk
+nor a speedup. Use [EXPLAIN ANALYZE](../../query-frontend/reading-explain-output/) to check
+the particular work a rewrite was meant to save.
+
+## In Rust
+
+The example creates the four orders once. For each query it prints the front end's plan,
+asks for an optimized copy, then collects the answer.
+
+```rust title="empty_input.rs (excerpt)"
+        let df = ctx.sql(&sql).await?;
+        println!("-- before\n{}", df.logical_plan().display_indent());
+        let plan = df.clone().into_optimized_plan()?;
+        println!("-- after\n{}", plan.display_indent());
+        let batches = df.collect().await?;
+```
+
+The first tree is for inspection. Calling `collect` on the original DataFrame still runs
+the normal query pipeline. The example records one result per query.
+The separate DuckDB experiment changes which passes can run and records each result.
+
+Run from `lab/`. The workspace uses DataFusion 55.2.0. To reproduce the second recording,
+run the same file as `src/main.rs` in a standalone Rust 2024 package with `datafusion = "=56.0.0"`
+and Tokio 1.54 with the `macros` and `rt-multi-thread` features.
+
+```sh
+cargo run -p m12-logical-opt --example empty_input
+python3 crates/m12-logical-opt/python/empty_input.py
+```
+
+The Python program uses Java 21, PySpark 4.3.0, DuckDB 2.0.1, Polars 2.2.0,
+`pgserver` 0.1.4 and `psycopg[binary]` 3.3.10. It starts a temporary PostgreSQL server.
+
+## Check yourself
 
 <details>
-<summary>1. What mathematical property must every optimizer transformation preserve?</summary>
-**Semantic equivalence**: for every possible database state (including NULLs, duplicates, and empty tables), the rewritten plan must produce the exact same result as the original query.
+<summary>Which proof breaks when an order for 26 arrives?</summary>
+
+The upper bound of 25 no longer holds. The simple comparison now passes a row.
+No integer can satisfy both halves of the contradictory range, even after the insert.
 </details>
 
 <details>
-<summary>2. Why can't a query engine just use a single fixed execution strategy instead of an optimizer?</summary>
-Because plan cost varies by orders of magnitude depending on filter selectivity, join order, column width, and physical layout. A naive execution of the literal SQL AST routinely processes 100×–10,000× more rows than necessary.
+<summary>Why test the boundary with duplicate sales?</summary>
+
+Both copies of 25 must reach the aggregate for the inclusive comparison.
+Removing duplicates would change both the count and the sum.
 </details>
 
 <details>
-<summary>3. What distinguishes a logical (rule-based) optimization from a cost-based optimization?</summary>
-Logical rules apply algebraic rewrites that are almost universally beneficial (like pruning unused columns or folding constants) without needing row-count estimates. Cost-based optimization compares alternatives whose winner depends on data statistics (like join order or hash vs. broadcast join).
+<summary>Can the optimizer replace a global sum and count over no rows with an empty table?</summary>
+
+No. It owes the client one row with a NULL sum and a count of zero.
+Grouping by amount instead produces no groups and allows the replacement.
 </details>
 
 <details>
-<summary>4. Why does pushing a filter below a join save both CPU and memory?</summary>
-It reduces the number of rows entering the hash-join build side (shrinking the hash table so it fits in L2/L3 cache or RAM without spilling) and reduces the number of probe rows and output materializations.
+<summary>Can a filter reject every row for NOT IN (8, NULL) even though the expression isn't always false?</summary>
+
+Yes. For 8 it is false and for 25 it is unknown. Neither passes.
+A projection displaying the expression would have to preserve the distinction.
 </details>
 
 <details>
-<summary>5. What does the physical optimizer add that the logical optimizer does not?</summary>
-It translates logical operators into concrete physical algorithms (`HashJoinExec`, `SortMergeJoinExec`) and enforces physical data properties like required hash partitioning and sort orders across pipeline boundaries.
+<summary>Does a scan reporting zero output rows prove that the engine skipped the table?</summary>
+
+No. PostgreSQL removed all four rows in its scan. DuckDB's middle profile also emitted zero rows
+but scanned zero of nine row groups. Look for evidence about the input.
 </details>
 
 ## Further reading
 
-- Surajit Chaudhuri, *An Overview of Query Optimization in Relational Systems* (PODS, 1998).
-- Goetz Graefe, *The Cascades Framework for Query Optimization* (IEEE Data Engineering Bulletin, 1995).
-- Apache DataFusion Architecture Guide, *Logical Optimizer vs. Physical Optimizer*.
+- PostgreSQL 16 on [filtering and grouping sets](https://www.postgresql.org/docs/16/queries-table-expressions.html),
+  [empty aggregates](https://www.postgresql.org/docs/16/functions-aggregate.html) and
+  [NOT IN](https://www.postgresql.org/docs/16/functions-comparisons.html).
+- PostgreSQL's [planner paths](https://www.postgresql.org/docs/16/planner-optimizer.html) and
+  [rows removed by filters](https://www.postgresql.org/docs/16/using-explain.html).
+- DataFusion's [55.2.0 filter rule](https://github.com/apache/datafusion/blob/55.2.0/datafusion/optimizer/src/eliminate_filter.rs),
+  [56.0.0 filter rule](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/eliminate_filter.rs),
+  [empty inputs](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/propagate_empty_relation.rs)
+  and [rule order](https://github.com/apache/datafusion/blob/55.2.0/datafusion/optimizer/src/optimizer.rs).
+- DuckDB's [filter combiner](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/filter_combiner.cpp),
+  [optimizer passes](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/optimizer.cpp)
+  and [zonemaps](https://duckdb.org/docs/2.0/guides/performance/indexing.html).
+- Spark's [PruneFilters](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/Optimizer.scala)
+  and [PropagateEmptyRelation](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/PropagateEmptyRelation.scala).
+- Polars [Expr.sum](https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.sum.html) on empty input.

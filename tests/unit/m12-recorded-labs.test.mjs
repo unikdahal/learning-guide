@@ -1,0 +1,56 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { engines, profiles } from '../../src/components/visuals/optimizer/empty-data.mjs';
+
+test('Empty inputs: every engine has the same eight queries, both stages and results', () => {
+  assert.deepEqual(Object.keys(engines), ['DataFusion 56.0.0', 'DataFusion 55.2.0', 'DuckDB 2.0.1']);
+  const queries = engines['DuckDB 2.0.1'].map(c => c.sql);
+  assert.equal(new Set(queries).size, 8);
+  for (const [engine, cases] of Object.entries(engines)) {
+    assert.deepEqual(cases.map(c => c.sql), queries);
+    for (const c of cases) {
+      assert.match(c.before, /Scan/);
+      assert.match(c.before, /Filter/);
+      assert.match(c.after, /Empty|Scan/);
+      assert.ok(c.result.trim());
+      if (engine.startsWith('DataFusion')) {
+        const expected = { Boundary: '| 2 | 50    |', Grouped: '0 row(s)', 'Missing amount': '| 1 |       |' };
+        assert.ok(c.result.includes(expected[c.name] ?? '| 0 |       |'));
+      } else {
+        const expected = { Boundary: '[(2, 50)]', Grouped: '[]', 'Missing amount': '[(1, None)]' };
+        assert.equal(c.result, expected[c.name] ?? '[(0, None)]');
+      }
+    }
+    const plan = name => cases.find(c => c.name === name).after;
+    assert.match(plan('False'), /Aggregate[\s\S]+Empty/);
+    assert.doesNotMatch(plan('False'), /Scan/);
+    assert.match(plan('Boundary'), /Scan/);
+    if (engine.startsWith('DataFusion')) {
+      assert.equal(plan('Grouped'), 'EmptyRelation: rows=0');
+    } else {
+      assert.match(plan('Above maximum'), /Empty Result/);
+      assert.match(plan('Contradiction'), /Empty Result/);
+      assert.match(plan('NOT IN'), /Seq Scan/);
+    }
+  }
+});
+
+test('DuckDB: storage pruning and logical elimination avoid different operations', () => {
+  assert.deepEqual(profiles.map(p => p.disabled), ['', 'statistics_propagation', 'statistics_propagation,filter_pushdown']);
+  for (const p of profiles) assert.equal(p.result, '[(0, None)]');
+  assert.match(profiles[0].plan, /Empty Result/);
+  assert.doesNotMatch(profiles[0].plan, /Table Scan/);
+  assert.match(profiles[1].plan, /Filters: amount > 25[\s\S]+Row Groups Scanned: 0 \/ 9/);
+  assert.match(profiles[2].plan, /Filter[\s\S]+Table Scan[\s\S]+Row Groups Scanned: 9 \/ 9[\s\S]+1,000,000 rows/);
+});
+
+test('DataFusion 56 eliminates two additional scans without changing answers', () => {
+  const earlier = engines['DataFusion 55.2.0'];
+  const later = engines['DataFusion 56.0.0'];
+  assert.deepEqual(later.map(c => c.result), earlier.map(c => c.result));
+  for (const name of ['Contradiction', 'NOT IN']) {
+    assert.match(earlier.find(c => c.name === name).after, /Filter:[\s\S]+TableScan/);
+    assert.match(later.find(c => c.name === name).after, /EmptyRelation: rows=0/);
+  }
+  for (const cases of [earlier, later]) assert.match(cases[1].after, /TableScan/);
+});

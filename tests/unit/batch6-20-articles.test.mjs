@@ -15,7 +15,6 @@ import {
 } from '../../src/components/visuals/memory/m11-memory-models-ext.mjs';
 
 import {
-  optimizerPlanGap,
   ruleRewritePass,
   predicatePushdownJoin,
   projectionPruningImpact,
@@ -73,10 +72,7 @@ test('Module 11 extended models (10 articles)', () => {
   assert.ok(hj.spilledPartitions > 0);
 });
 
-test('Module 12 logical optimization models (10 articles)', () => {
-  const opt = optimizerPlanGap({ tableAMRows: 10, tableBMRows: 5, selectivityPct: 2, planChoice: 'optimized' });
-  assert.ok(opt.speedup > 20);
-
+test('Module 12 logical optimization models (9 articles)', () => {
   const rw = ruleRewritePass({ order: 'bottom-up', enableConstFold: true, enablePredPush: true, enableProjPrune: true });
   assert.equal(rw.remainingOps, 4);
 
