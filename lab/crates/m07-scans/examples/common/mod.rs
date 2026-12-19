@@ -84,7 +84,18 @@ pub fn orders() -> RecordBatch {
     .unwrap()
 }
 
+// Each standalone example compiles this module separately.
+#[allow(dead_code)]
 pub async fn record(ctx: &SessionContext, name: &str, sql: &str) -> Result<Vec<RecordBatch>> {
+    observe(ctx, name, sql, |_| {}).await
+}
+
+pub async fn observe(
+    ctx: &SessionContext,
+    name: &str,
+    sql: &str,
+    inspect: impl FnOnce(&dyn datafusion::physical_plan::ExecutionPlan),
+) -> Result<Vec<RecordBatch>> {
     let df = ctx.sql(sql).await?;
     let plan = df.create_physical_plan().await?;
     println!(
@@ -93,7 +104,8 @@ pub async fn record(ctx: &SessionContext, name: &str, sql: &str) -> Result<Vec<R
     );
     println!("-- after\n{}", df.into_optimized_plan()?.display_indent());
     println!("-- physical\n{}", displayable(plan.as_ref()).indent(false));
-    let batches = collect(plan, ctx.task_ctx()).await?;
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
     println!("-- result\n{}\n-- full", pretty_format_batches(&batches)?);
+    inspect(plan.as_ref());
     Ok(batches)
 }

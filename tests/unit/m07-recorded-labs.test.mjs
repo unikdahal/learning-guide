@@ -29,3 +29,24 @@ test('Scan boundaries vary while all ten rows and the Parquet layout survive', (
   assert.match(path[2].full, /PyArrow \[6, 4\]/);
   assert.match(path[3].full, /DuckDB relation \[4, 4, 2\]\n16 rows DuckDB DB-API \[10\]/);
 });
+
+import { cases as columns } from '../../src/components/visuals/scans/columns-data.mjs';
+
+test('Projection bytes follow distinct inputs, including filter-only columns', () => {
+  complete(columns, 7);
+  const [all, id, twice, hidden, rows, present, constant] = columns;
+  const bytes = c => Number(c.full.match(/bytes_scanned: (\d+)/)[1]);
+  assert.equal(bytes(all), 184 + 177 + 168);
+  assert.equal(bytes(id), 184);
+  assert.equal(bytes(twice), 184 + 168);
+  assert.match(twice.result, /city \| id \| destination/);
+  assert.match(twice.after, /projection=\[id, city\]/);
+  assert.equal(bytes(hidden), 184 + 177);
+  assert.match(hidden.after, /projection=\[id, units\]/);
+  assert.match(hidden.full, /Result rows: 6/);
+  assert.match(rows.physical, /10 as n.*\n +PlaceholderRowExec/);
+  assert.match(present.physical, /8 as n.*\n +PlaceholderRowExec/);
+  assert.match(present.after, /projection=\[units\]/);
+  assert.equal(bytes(constant), 0);
+  assert.match(constant.full, /Result rows: 10/);
+});

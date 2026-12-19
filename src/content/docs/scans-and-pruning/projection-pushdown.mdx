@@ -8,198 +8,244 @@ pagefind: true
 sidebar:
   order: 2
 ---
-import ArticleMeta from '@components/ArticleMeta.astro';
-import ProjectionLab from '@components/visuals/ProjectionLab.astro';
-import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="07" slug="projection-pushdown" minutes={17} lab="m07-scans/src/lib.rs" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ScanColumnsLab from '@components/visuals/scans/ScanColumnsLab.astro';
+
+<ArticleMeta module="07" slug="projection-pushdown" minutes={10} lab="m07-scans/examples/columns.rs" />
+
+An analyst asks for one column and the scanner reads two. A second report prints three columns and the scanner still needs only two. A third query mentions a column by name, yet the final plan has no file scan at all.
+
+The output header is a poor guide to the bytes a query needs. Start with the result, then work backward through every decision that can change it.
 
 ## The question
 
-Imagine a table of orders with a hundred columns. A dashboard asks for one amount column and filters by status. Why should the storage reader fetch customer addresses, comments and other unrelated values? Discarding those columns after decoding them gives the right answer but has already paid much of the cost.
+How can a Parquet reader avoid fetching a column without losing a row, changing a filter decision or returning the right values in the wrong order?
 
-**Projection pushdown** moves the requirement for columns down the plan until the scan itself can avoid reading unused data. Columnar storage makes this particularly powerful: a single file can contain separate byte ranges for each column, so we can skip a wide string column without skipping its rows.
+## Work backward from the output
 
-Prerequisites: SQL SELECT and WHERE (including NULL), [Parquet row groups and column chunks](../../data-representation/parquet-row-groups-pages-and-statistics/), and the idea of a physical scan producing batches. We use a flat schema, nullable integers and strings, ordinary SQL bag semantics, and no deletes, ordering requirement or schema evolution in the main model.
+A **projection** describes the expressions that produce the output fields of an operator. It can retain a column, change its name, reorder fields or compute a value. **Projection pushdown** passes the demand for input fields down the plan until a source can use it to avoid work.
 
-## The idea
+Start with the ten orders from [Reading a file end to end](../reading-a-file-end-to-end/). Each has an ID, a nullable unit count and a city. Suppose the report contains just the ID.
 
-A logical projection describes which values an operator must produce, possibly including expressions and aliases. A scan projection describes which stored fields it needs to return. They are related but not interchangeable.
+```sql
+SELECT id FROM orders
+```
 
-For a query such as:
+Consider changing every city in the file and leaving every ID in place. Nothing in the answer would change. The same argument holds for quantities. There is no filter, grouping or ordering expression that could observe either change.
 
-~~~sql
-SELECT amount FROM orders WHERE status = 'paid';
-~~~
+This gives the reader permission to skip those values. A columnar file makes that permission useful. The footer identifies the byte ranges for the ID chunks independently of the other chunks. A reader can request those ranges and decode just the IDs.
 
-the top projection needs amount, but the filter also needs status. Walking down the plan, collect the input dependencies of each operation. A filter adds its predicate references; a computed expression adds its referenced inputs rather than the alias; a join adds join keys and residual predicate dependencies on each side; an aggregate adds grouping keys and aggregate inputs. A sort may need a key that is not displayed. Do not propagate unused output names as though they were storage column names.
+Compare that with reading a whole record into memory and dropping two fields afterward. Both approaches deliver the same narrow result. Only the first can avoid fetching the unwanted value ranges in the first place. This is where [logical projection pruning](../../logical-optimization/projection-pruning/) meets a storage format that can exploit it.
 
-Walking up the plan, the scan returns amount and status in this example, the filter rejects rows where the comparison is not TRUE, and the top projection drops status. If the scan can enforce the predicate exactly, its output may contain only amount; internally it still needs sufficient information to evaluate status. A metadata-only test that merely finds candidate groups is not exact filtering.
+## Keep an input until its last use
 
-| Stage | Columns required |
-| --- | --- |
-| SQL result | amount |
-| Filter input | amount, status |
-| Scan output (residual filter above scan) | amount, status |
-| Physical Parquet leaf reads in our model | amount, status |
+Add a condition to the ID report.
 
-A scan contract may carry a list of schema indices and a separate predicate. The decoder maps logical fields to physical leaf columns; the reader finds relevant chunk locations from the footer, fetches the selected ranges, decompresses and decodes their pages, and reconstructs arrays with matching row counts. The scan does not evaluate SELECT expressions merely by reading their input columns. A parent expression operator still computes them unless an engine explicitly supports that additional pushdown.
+```sql
+SELECT id FROM orders WHERE units >= 2
+```
 
-<Aside type="note" title="Two independent axes">
-Projection reduces columns; predicate and row-group pruning reduce rows or candidate regions. They compose, but neither implies the other. Reading two columns from every row group is already useful even when every row group must be scanned.
-</Aside>
+Now the thought experiment gives a different answer. Changing a quantity can move an order into or out of the report. The scanner or a later filter needs enough information to decide whether each row passes. In this run that requires the units column.
 
-## Worked example
+A **predicate** is an expression that decides whether a row qualifies. SQL `WHERE` retains rows for which the predicate is true. For order 2 the quantity is NULL. Comparing it with two produces unknown, so the order does not qualify. Order 4 has a known zero and fails the test for a different reason.
 
-Consider four orders in two row groups of two rows. Row labels r1 through r4 are teaching annotations, not a stored column.
+Once the decision is complete, the quantity has served its purpose. The filter can emit only IDs. A column can therefore be essential at the scan boundary and absent at the result boundary.
 
-| Row | id | amount | status | note |
-| --- | ---: | ---: | --- | --- |
-| r1 | 11 | 90 | paid | alpha |
-| r2 | 12 | 90 | NULL | beta |
-| r3 | 13 | NULL | paid | gamma |
-| r4 | 14 | 90 | paid | delta |
+The same reasoning applies to other operators. A sort might need a timestamp that the report hides. A join might need a key that neither side displays. For each operator, combine the fields required by its parent with the fields it needs for its own decisions. Map those requirements back to its inputs.
 
-For the byte model, each row group has id (8 bytes), amount (8), status (4), note (40), totaling 60 bytes. These are **invented chunk sizes for arithmetic**, not a claim about Parquet encodings or the actual string lengths. Start the data region at offset 4, after the magic bytes. No page index, dictionary overhead outside these sizes, footer cost, coalescing, cache, or row pruning is modeled. Actual chunk sizes come from metadata, not from counting fields.
+There is a subtle limit to the word *field*. A derived output may need several source columns. An expression that adds a fee to a product depends on both factors even when the result has one name. Resolve references through the expression tree before deciding what to read.
 
-| Chunk | Group 1 byte range | Group 2 byte range | Decision |
-| --- | --- | --- | --- |
-| id | [4, 12) | [64, 72) | skip |
-| amount | [12, 20) | [72, 80) | read |
-| status | [20, 24) | [80, 84) | read |
-| note | [24, 64) | [84, 124) | skip |
+## Distinguish an input set from an output list
 
-The half-open ranges describe the simplified contiguous data layout; real readers must use actual metadata offsets and lengths. A full read touches 120 data bytes. The projected reader touches 24: two groups times (8 + 4). It avoids 96 bytes, or 80% of modeled data bytes.
+Now give the city two roles in the report.
 
-<ProjectionLab />
+```sql
+SELECT city, id, city AS destination FROM orders
+```
 
-Start with the filtered query. Predict the required chunks before pressing Next. Step through both groups; compare output with pushdown disabled. Change the query to reorder two fields, or try COUNT(*) with an empty column requirement. Changing the query or toggle resets the steps. The visual displays stored values only once a group has been read; row identities are teaching annotations.
+The **input set** needs two different fields. Their physical order in the file is ID followed later by city. The **output list** has three positions with the city first and last. The final position has a different name.
 
-Group 1 decodes amount = [90, 90] and status = [paid, NULL]. SQL comparison yields [TRUE, UNKNOWN], so only r1 reaches the projection. Group 2 decodes amount = [NULL, 90] and status = [paid, paid]; both r3 and r4 survive. The output is a single nullable column with values 90, NULL, 90. The duplicate 90 is retained. This is physical scan order in the model, not an SQL ordering guarantee.
+An implementation can decode the city once and direct both output positions to those values. It must preserve the names and positions requested by SQL. Treating the output list as a set would silently remove the destination field.
 
-The output is identical to reading all four columns first. It is not enough to request amount alone while retaining a filter above the scan: the status value is absent and the filter cannot be evaluated correctly.
+There is a second kind of duplication. Orders 8 and 9 both have nine units and both go to Lima. Keeping only their cities would produce two copies of Lima. A projection can discard the distinguishing IDs without discarding either occurrence. Removing duplicate rows requires a separate instruction such as `DISTINCT`.
 
-## Correctness and edge cases
+### What if the set is empty?
 
-- **NULL and duplicate rows:** project the original values, including validity, without deduplicating. WHERE retains TRUE, not UNKNOWN. SELECT DISTINCT introduces an additional operator; it is not ordinary column pruning.
-- **Reordering and repetition:** a query selecting amount, id, amount has three output positions but only two distinct physical input fields. Reconstruct output order and aliases after decoding, not by sorting the output schema.
-- **Empty projection:** SELECT COUNT(*) without a predicate may require no stored value columns. A batch with zero columns can still have a nonzero row count. In the simple file model, trusted group row counts suffice. COUNT(amount) differs: it needs non-null counts or amount values. With deletes, row security, filters, or unsupported metadata, the reader must account for visible rows rather than blindly summing physical rows.
-- **Empty input:** a projection emits no rows, while an ungrouped COUNT(*) emits one row with 0. Do not infer row count from the number of arrays when there are none.
-- **Nested data:** a logical struct may map to multiple Parquet leaves. Selecting one nested field can omit siblings when the reader supports it, but repetition and definition levels must still reconstruct null parents and repeated element boundaries. Some readers fall back to the entire top-level field.
-- **Schema evolution:** the scan must bind to the appropriate logical identity and file schema, including field IDs where supported. Missing fields may require typed NULLs or defaults under the table-format rules. Never reuse an ordinal from a different file schema blindly.
-- **Hidden dependencies:** delete keys or positions, partition values, row-level filters, join/sort keys and metadata columns may be required even when absent from SELECT. Partition columns can sometimes be synthesized from metadata rather than read from a data chunk.
+Consider this query.
 
-Projection must preserve row multiplicity, nullability and field meaning. A wider scan is a safe fallback if a source cannot implement pruning; a narrower scan that loses a required dependency is incorrect.
+```sql
+SELECT 1 AS marker FROM orders
+```
+
+No input value affects the literal. The number of input rows still determines how many copies to emit. This property is called **cardinality**, the number of rows in a relation or operator result. An empty list of required fields leaves cardinality intact.
+
+A file reader with trustworthy row counts can supply that information without decoding a value column. This is a useful test for scan code. An implementation that derives the batch length solely from the first array has a problem when the array list is empty.
+
+## Worked example: reconcile the scan counter
+
+The Rust program writes ten orders in three row groups. It reads each column chunk's stored length from the footer and sums the lengths by column. Independently, it runs the SQL and reads the `bytes_scanned` counter from the executed DataFusion 56.0.0 scan.
+
+Here are the three inventories. Each list follows the row groups in file order (abridged).
+
+```text
+id: [67, 67, 50] = 184 bytes
+units: [56, 65, 56] = 177 bytes
+city: [59, 59, 50] = 168 bytes
+```
+
+Start with **All** and **ID**. Compare the counter with the inventories. Next select **Twice** and predict whether the city total should be added once or twice. The inventory stays visible even for columns the query skips.
+
+<ScanColumnsLab />
+
+The following table pairs the observed counter with the chunks that account for it on this file.
+
+| Case | Value chunks accounting for the counter | Scan bytes | Result rows |
+| --- | --- | ---: | ---: |
+| All | ID, units, city | 529 | 10 |
+| ID | ID | 184 | 10 |
+| Twice | ID, city | 352 | 10 |
+| Hidden | ID, units | 361 | 6 |
+| Constant | None | 0 | 10 |
+
+For **Twice**, 184 bytes of IDs plus 168 bytes of cities account for the entire counter. The optimized plan shows both the three output positions and the two source fields.
+
+```text
+Projection: orders.city, orders.id, orders.city AS destination
+  TableScan: orders projection=[id, city]
+```
+
+For **Hidden**, look at the scan and the operator immediately above it. The physical plan begins with this line (abridged).
+
+```text
+FilterExec: units@1 >= 2, projection=[id@0]
+```
+
+The filter reads the second input position, numbered one, and retains the ID at position zero. The scan reported ten output rows. The filter left six IDs, namely 1, 3, 5, 6, 8 and 9. Reading fewer columns and keeping fewer rows are independent achievements. The next article examines [predicate pushdown](../predicate-pushdown/) directly.
+
+### Find the missing counter
+
+Switch to **Rows** and **Present**. The first counts every order. The second counts only orders with a known quantity.
+
+```sql
+SELECT COUNT(units) AS n FROM orders
+```
+
+Orders 2 and 7 have missing quantities. Order 4's zero contributes to the count because it is present. The optimized logical plan still requests the column.
+
+```text
+Projection: count(orders.units) AS n
+  Aggregate: groupBy=[[]], aggr=[[count(orders.units)]]
+    TableScan: orders projection=[units]
+```
+
+The physical plan for that same query is much shorter.
+
+```text
+ProjectionExec: expr=[8 as n]
+  PlaceholderRowExec
+```
+
+The projection already knows the answer. Its input supplies a single placeholder row on which to evaluate the literal. The file scan disappeared. There is no scan counter to report.
+
+Contrast **Constant**. That query still had a `DataSourceExec`, and the instrument reported zero scanned bytes. It produced ten rows. An absent measurement and an observed zero tell different stories about the plan.
 
 ## In real engines
 
-**Apache Parquet.** The file format specification organizes data into row groups, each containing a contiguous chunk per leaf column; chunks consist of pages. The footer records locations and sizes, allowing a reader to locate just the desired chunks. Actual fetching can include adjacent bytes, dictionary pages and metadata; a chunk is not necessarily one object-store request.
+### DataFusion 56.0.0
 
-**Apache DataFusion 46.0.0.** The TableProvider::scan contract in [catalog/src/table.rs](https://github.com/apache/datafusion/blob/46.0.0/datafusion/catalog/src/table.rs#L95-L173) accepts an optional ordered vector of field indices, filter expressions and a limit. The documentation explicitly illustrates SELECT t.a WHERE t.b > 5: if the filter is fully pushed down, b can be absent from the returned projection but still be needed internally. For an inexact filter the residual must be evaluated above the scan. The Arrow batches returned by a provider must conform to the projected schema; the scan is free to read additional internal inputs when required.
+`OptimizeProjections` maps the required positions through an existing scan projection before constructing a new one. That mapping matters when a prior operator has changed column order. Position zero in a narrowed input need not refer to the first field of the file.
 
-**Apache Spark 3.5.8.** The V1 file planning path in [FileSourceStrategy.scala](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/FileSourceStrategy.scala#L190-L219) collects references from post-scan filters and projects, intersects them with file data columns, and passes the required data schema to FileSourceScanExec. Partition columns are handled separately. For a Parquet file scan, inspect ReadSchema in EXPLAIN FORMATTED alongside PushedFilters and residual Filter nodes. The V2 connector interface [SupportsPushDownRequiredColumns](https://spark.apache.org/docs/3.5.8/api/java/org/apache/spark/sql/connector/read/SupportsPushDownRequiredColumns.html) allows a source to prune its read schema, including partial pruning if needed.
+A separate physical optimization, `AggregateStatistics`, asks whether available statistics can determine the aggregate. The implementation of `COUNT` can subtract an exact column NULL count from an exact row count. Counting a non-null literal needs only the row count. The two physical plans here supplied 8 and 10 respectively.
 
-**DuckDB.** Its [Parquet reader documentation](https://duckdb.org/docs/stable/data/parquet/overview) explicitly supports projection pushdown into the file. EXPLAIN or EXPLAIN ANALYZE can show the scan's projections and filters. Do not infer the exact bytes read from the plan alone; use runtime instrumentation.
+An estimate would be insufficient. A planner might tolerate a row estimate that is off by one when choosing an algorithm. Returning that estimate as the answer to a count query would give the user a wrong result. A filter that removes an unknown subset also prevents direct use of the whole file's count.
+
+### DuckDB 2.0.1 and Spark 4.3.0
+
+The Python program opens a fresh copy of the same fixture, records DuckDB's logical and physical plans and runs Spark's extended explanation. All three engines returned the same two counts. Their scan descriptions differed.
+
+| Query | DataFusion physical plan | DuckDB physical plan | Spark Parquet read schema |
+| --- | --- | --- | --- |
+| Count all rows | Literal 10 | Column Data Scan | `struct<>` |
+| Count present units | Literal 8 | Parquet Scan projecting units | `struct<units:bigint>` |
+| Return a constant per row | Scan projecting the literal | Parquet Scan | `struct<>` |
+
+Spark's empty read schema says that no value fields were requested from Parquet. The count and constant queries have different output cardinalities despite that identical input schema. Read the operators above the scan to find the difference.
+
+For the repeated city query Spark's read schema contains only ID and city. For the hidden filter it contains ID and units. These agree with the source dependencies we derived earlier. The companion records plans and rows. It makes no claim that Spark or DuckDB issued the same byte requests as DataFusion.
 
 ## Costs and trade-offs
 
-Let G be the number of scanned row groups, C the number of physical leaf columns and S the set of leaves needed by the scan. If b(g,c) is the compressed size of chunk c in group g, the ideal selected data-byte count is the sum of b(g,c) over the scanned groups and selected leaves. The full data-byte count sums over all leaves. This ignores footer, extra ranges, caching and other overheads.
+The DataFusion Parquet reader increments `bytes_scanned` using the lengths of requested ranges. The counter in these runs matches the selected chunk sizes. It does not measure every byte involved in opening the file, obtaining metadata or serving the query from an operating system cache.
 
-For equal-size chunks the selected fraction is approximately |S| / C. For unequal widths it is weighted by chunk bytes: skipping a single large variable-width payload can save more than skipping dozens of tiny integer columns. The model above reads half the columns but only one fifth of the data bytes.
+A remote reader might combine requests across a gap, transferring some unused bytes to save a round trip. A cached file might require no new disk access. A smaller set of column ranges is useful evidence about the scan even when those other costs dominate elapsed time.
 
-Fewer chunks can mean less network transfer, fewer decompression and decode operations, less memory bandwidth and smaller intermediate batches. Arrow arrays for unused columns need not be allocated. Batch projection of already decoded arrays may be cheap (shared buffers), but cannot undo storage or decode cost.
-
-The reader still pays fixed costs for listing, opening files and parsing metadata. Remote I/O depends on request latency, concurrency and range coalescing; skipping a few bytes between selected chunks may not justify another request. When most columns are needed, the reduction may be negligible. For CSV or row-oriented formats, pruning may avoid conversion and allocation but generally cannot skip arbitrary field byte ranges without parsing the records. A full-row indexed point lookup may favor row storage.
-
-Projection usually combines well with parallel scans: each worker decodes fewer bytes, and narrower rows may reduce later shuffle or spill sizes if those rows would otherwise be carried. These are conditional performance expectations, not measured speedups. The optimization itself does not change which rows qualify.
-
-To verify on a real engine, write the four rows to Parquet (with an explicit nullable schema), compare the result multiset of the query against a full-read reference, and inspect the scan projection. For a meaningful performance experiment, use a larger fixture with a wide payload column, identical predicates and output across variants, and separately measure actual storage bytes, requests, decode time and elapsed time under the same cache conditions. The visual reports only deterministic modeled chunk bytes, not benchmark timings.
+Column widths also matter. Dropping one long text field can save more work than dropping several short numeric fields. On this particular file the ID chunks actually occupy more bytes than the city chunks. The column names alone would have been a poor basis for predicting the savings.
 
 ## In Rust
 
-This dependency-free teaching model separates physical input selection from output semantics. A two-row group holds independent arrays, and the reader visits only required arrays when pushdown is enabled. The byte counters represent the artificial chunk sizes above. The input values are already in memory; a real reader would fetch the selected byte ranges before decoding.
+Run from `lab/`. The companion uses DuckDB and PySpark.
 
-~~~rust
-struct Group {
-    id: [i32; 2],
-    amount: [Option<i32>; 2],
-    status: [Option<&'static str>; 2],
-    note: [&'static str; 2],
-}
+```bash
+cargo run -p m07-scans --example columns
+python3 crates/m07-scans/python/columns.py
+```
 
-fn scan(groups: &[Group], push: bool) -> (usize, Vec<Option<i32>>) {
-    let mut bytes = 0;
-    let mut out = Vec::new();
-    for g in groups {
-        // amount and status are required by SELECT and WHERE.
-        bytes += 8 + 4;
-        if !push {
-            // Full-read baseline: touch the other two arrays too.
-            let _unused = (&g.id, &g.note);
-            bytes += 8 + 40;
-        }
-        for (amount, status) in g.amount.iter().zip(g.status.iter()) {
-            if *status == Some("paid") {
-                out.push(*amount);
-            }
-        }
-    }
-    (bytes, out)
-}
+The program obtains the stored ranges independently of the query (abridged).
 
-fn main() {
-    let groups = [
-        Group { id: [11,12], amount: [Some(90),Some(90)],
-            status: [Some("paid"),None], note: ["alpha","beta"] },
-        Group { id: [13,14], amount: [None,Some(90)],
-            status: [Some("paid"),Some("paid")], note: ["gamma","delta"] },
-    ];
-    let expected = vec![Some(90), None, Some(90)];
-    assert_eq!(scan(&groups, true), (24, expected.clone()));
-    assert_eq!(scan(&groups, false), (120, expected));
-    assert_eq!(scan(&[], true), (0, vec![]));
-}
-~~~
+```rust
+            let chunks = reader
+                .metadata()
+                .row_groups()
+                .iter()
+                .map(|g| g.column(i).byte_range().1)
+                .collect::<Vec<_>>();
+```
 
-The references in the baseline do not force hardware loads; this is a correctness and byte-accounting model, not a microbenchmark. A production Parquet reader would use metadata-derived sizes, validity and repetition/definition decoding, and an explicit scan schema. The assertions can be reproduced with a standalone Rust compiler.
+The second member of each range tuple is its length. The recorder retains the physical plan while collecting its output, then visits that same plan for its metrics. Building another plan afterward would give you a different set of counters.
 
 ## Check yourself
 
 <details>
-<summary>SELECT amount FROM orders WHERE status = 'paid': why not read only amount?</summary>
+<summary>Why does Hidden read units even though the output contains only IDs?</summary>
 
-The status predicate needs status unless some other exact mechanism proves which rows qualify. Even if status is not returned by the scan, it may be read internally.
+The quantity determines membership. The filter can discard it after deciding which IDs qualify.
+
 </details>
 
 <details>
-<summary>SELECT amount, id, amount: how many physical fields and output positions?</summary>
+<summary>Why do three output positions require only 352 scanned bytes in Twice?</summary>
 
-Two physical fields, three ordered output positions. The projection can reuse an amount array; it must not remove a requested repeated expression.
+The ID and city chunks account for 184 and 168 bytes. Both city positions can use the same decoded input.
+
 </details>
 
 <details>
-<summary>Can an empty projection produce four rows?</summary>
+<summary>Can projection remove orders 8 and 9 if their remaining values are identical?</summary>
 
-Yes. A record batch can carry its row count separately from its columns. COUNT(*) may use trusted row counts when all physical rows are visible and no filters apply.
+No. The projection preserves row occurrences. Removing duplicates requires a separate operation.
+
 </details>
 
 <details>
-<summary>Does reading two of four columns guarantee a 50% byte reduction?</summary>
+<summary>Why did counting units produce eight without a physical scan?</summary>
 
-No. Chunk sizes differ. In the worked model, 24 of 120 bytes are read because the unused note chunks dominate the layout.
+The exact row count was ten and the exact NULL count was two. The physical optimizer could supply their difference directly.
+
 </details>
 
 <details>
-<summary>Why is a filter on status not equivalent to projection pushdown?</summary>
+<summary>Does zero scanned bytes imply an empty result?</summary>
 
-Filtering selects qualifying rows; projection selects or computes columns. The two optimizations have different correctness contracts and can be used together.
+The constant projection produced ten rows without needing any stored value column. The source still supplied cardinality.
+
 </details>
-
-**Takeaway:** propagate every required dependency down to the storage reader, skip only genuinely unused physical data, and reconstruct the original query's schema and row semantics above the scan.
 
 ## Further reading
 
-- Apache Parquet, [file format specification](https://github.com/apache/parquet-format/blob/master/README.md) and [metadata Thrift definitions](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift).
-- Apache DataFusion 46.0.0, [TableProvider scan contract](https://github.com/apache/datafusion/blob/46.0.0/datafusion/catalog/src/table.rs).
-- Apache Spark 3.5.8, [FileSourceStrategy](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/FileSourceStrategy.scala) and [required-column pushdown interface](https://spark.apache.org/docs/3.5.8/api/java/org/apache/spark/sql/connector/read/SupportsPushDownRequiredColumns.html).
-- DuckDB, [Parquet reading and pushdown](https://duckdb.org/docs/stable/data/parquet/overview).
+- [DataFusion 56.0.0, OptimizeProjections](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/optimize_projections/mod.rs)
+- [DataFusion 56.0.0, aggregate statistics](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-optimizer/src/aggregate_statistics.rs) and [COUNT from exact statistics](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate/src/count.rs)
+- [DataFusion 56.0.0, Parquet range counters](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/reader.rs)
+- [Arrow Rust 60.2.0, column chunk byte ranges](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/file/metadata/mod.rs)
+- [DuckDB 2.0, Parquet projection pushdown](https://duckdb.org/docs/2.0/data/parquet/overview.html)
+- [Spark 4.3.0, Parquet data source](https://spark.apache.org/docs/4.3.0/sql-data-sources-parquet.html)
