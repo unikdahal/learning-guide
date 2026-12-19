@@ -327,3 +327,21 @@ test('Rule schedules expose the same final plan after different visit counts', (
   assert.match(groups.result, /^0 row/);
   assert.equal(stable.before, stable.end);
 });
+
+import { cases as selfFilter } from '../../src/components/visuals/optimizer/self-filter-data.mjs';
+
+test('The Int32 filter rule keeps NULL observable outside WHERE', () => {
+  checkRecords(selfFilter, 8);
+  const [match, target, projected, distinct, arithmetic, and, duplicates, empty] = selfFilter;
+  assert.match(match.before, /Filter: tickets.fee = tickets.fee/);
+  assert.equal(match.after, target.before);
+  assert.equal(match.result, target.result);
+  assert.match(match.result, /^3 row/);
+  for (const c of [target, projected, distinct, arithmetic, and]) assert.equal(c.before, c.after);
+  assert.match(projected.full, /IS NOT NULL OR Boolean\(NULL\)/);
+  assert.match(projected.result, /\| 3 +\| +\|/);
+  assert.match(distinct.result, /\| 4 +\|/);
+  assert.equal(duplicates.result.match(/\| 7 +\|/g).length, 2);
+  assert.match(empty.after, /t.fee IS NOT NULL/);
+  assert.match(empty.result, /^0 row/);
+});

@@ -10,99 +10,251 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import DataFusionRuleLab from '@components/visuals/optimizer/DataFusionRuleLab.astro';
+import IntegerFilterLab from '@components/visuals/optimizer/IntegerFilterLab.astro';
 
-<ArticleMeta module="12" slug="lab-writing-optimizer-rules-in-datafusion" minutes={16} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="lab-writing-optimizer-rules-in-datafusion" minutes={11} lab="m12-logical-opt/examples/self_filter.rs" />
 
-In this Module 12 lab, you put every logical optimization concept into practice by writing, registering, and testing custom `OptimizerRule` implementations against Apache DataFusion's `LogicalPlan` (and our standalone Rust IR in `lab/crates/m12-logical-opt/src/lib.rs`).
+A ticket report contains `WHERE fee = fee`. Deleting that condition admits a ticket the report excluded. Replacing it with `fee IS NOT NULL` keeps the right rows. Try the same substitution in the SELECT list and you change a visible answer.
 
-## Implementing a DataFusion `OptimizerRule`
+Build a DataFusion 56.0.0 optimizer rule that knows exactly where the substitution works. The example includes the rule, a driver that runs it without competing logical rewrites, and tests that exercise its boundaries.
 
-In Apache DataFusion, custom rules implement `OptimizerRule` and specify whether they want the framework to drive recursion (`ApplyOrder::BottomUp` or `ApplyOrder::TopDown`):
+## The question
+
+How do we turn a proof about one SQL condition into a tree transformation that preserves rows, column types and names? How can we tell whether our rule actually did the work?
+
+Start with the smallest useful contract. Match an entire filter predicate consisting of ordinary equality between two references to the same signed 32-bit integer column. Replace the predicate with a test that the column is present. Leave every other node unchanged.
+
+## Prove the filter contract
+
+The example creates four tickets. IDs 1 and 2 both have fee 7. Ticket 3 has a missing fee. Ticket 4 has fee 4.
+
+```sql
+SELECT id, fee FROM tickets WHERE fee = fee ORDER BY id
+```
+
+Fix one row. Both column references read the same stored value. Every known integer equals itself. If the value is NULL, ordinary SQL equality returns unknown. A filter keeps a row only when its predicate is true.
+
+| Fee | Equality with itself | IS NOT NULL | Kept by either filter |
+| --- | --- | --- | --- |
+| Known integer | True | True | Yes |
+| NULL | Unknown | False | No |
+
+The last column supplies the proof. Every input occurrence has the same fate under either predicate. No surviving column changes. Two separate tickets with the same fee must still produce two copies if the output contains only fee.
+
+The middle columns also expose the limit of the proof. Unknown and false are different values. A caller selecting the comparison can see that difference. A caller negating the comparison before filtering can see it too. Negation turns false into true and leaves unknown unchanged.
+
+This is the same distinction that [unnesting subqueries](../unnesting-subqueries-in-the-optimizer/) exposed for membership tests. A rewrite can preserve row selection while changing the result of an expression. Put that distinction into the shape of the matcher.
+
+## Match a bound column
+
+Look at the original analyzed DataFusion plan.
+
+```text
+Sort: tickets.id ASC NULLS LAST
+  Projection: tickets.id, tickets.fee
+    Filter: tickets.fee = tickets.fee
+      TableScan: tickets
+```
+
+[Module 04's plan reading guide](../../query-frontend/reading-explain-output/) explains how to follow the operators from their inputs. The match belongs on Filter. A general expression visitor replacing every equality it encounters would also reach SELECT expressions and comparisons under negation.
+
+Within that node, inspect the root of the predicate. A binary expression has two operands and an operator. Require equality. Checking only the operands would also catch inequalities and comparisons such as greater-than.
+
+Next require a column reference on the left and structural equality of the operands. Structural equality compares the expression objects. It doesn't evaluate them on any row. Once the left is a column, the equality check also establishes that the right is the same column.
+
+Why use the column object? A self join can expose a fee from each side. The final name `fee` is the same. The qualified references `a.fee` and `b.fee` identify different inputs. Testing just the last part of the name would give the rule a false match.
+
+Finally, check the type against the filter input schema. The example accepts only Int32. This deliberately limits what we have to prove. It also gives us a useful negative test with a wider integer column. A conservative refusal leaves a valid query for another rule or for execution.
+
+## Keep the evaluation count out of the proof
+
+Equal expression trees alone are insufficient. Two occurrences of a volatile function can produce different values. Even if both return known integers, equality between the two calls can fail. A presence test on just one evaluation would then keep a row the original condition rejected.
+
+A computed expression also introduces questions about errors and conversions. In **Arithmetic** the SQL adds 1 on both sides. The analyzed tree includes casts and addition. We have no need to reason about those operations for a rule restricted to reading a stored column.
+
+A conjunction presents a different choice. The equality inside an AND may admit a safe rewrite, but the root operator is now AND. The small rule declines the whole predicate. Supporting nested expressions would require tracking which differences in truth values the enclosing context can observe.
+
+These are useful refusals to put in tests. An optimizer extension should have a clear answer for a query that looks almost right. Otherwise a later change to the matcher can silently widen its scope.
+
+## Worked example: predict the changed node
+
+<IntegerFilterLab />
+
+Choose **Same column** and switch to **SelfFilter only**. The projection and sort stay put. The entire isolated output is below.
+
+```text
+Sort: tickets.id ASC NULLS LAST
+  Projection: tickets.id, tickets.fee
+    Filter: tickets.fee IS NOT NULL
+      TableScan: tickets
+```
+
+Compare **Explicit test** at the analyzed stage. It starts with that exact plan. Applying the rule again leaves the predicate alone because its root is now a null test. This is [idempotence](../rule-ordering-and-fixpoints/) for the matched shape.
+
+Try **Two columns**. Ticket 4 is the only row where fee equals ID. A rule that just checked for two integer columns could admit tickets 1 and 2 as well. Then try **Duplicates**. The answer must contain both occurrences of 7.
+
+In **All missing**, the inner query selects the ticket with a missing fee. The outer comparison rejects it. A zero-row answer alone is weak evidence for the rewrite. Inspect the outer filter in the isolated stage to check that the matcher recognized the alias.
+
+Finally select **Show truth**. The isolated rule leaves the projection unchanged. This is the DataFusion result table, with NULL displayed as a blank cell.
+
+```text
++----+----------+
+| id | same_fee |
++----+----------+
+| 1  | true     |
+| 2  | true     |
+| 3  |          |
+| 4  | true     |
++----+----------+
+```
+
+A test that checked only the row count would miss an incorrect false in the third row.
+
+## In real engines
+
+The custom rule is an exercise in implementing and checking a narrow contract. DataFusion's default optimizer already handles this case. The comparison program runs the SQL on the same four tickets in three more engines.
+
+| Engine | Same column predicate in the recorded plan | Ticket 3 in Show truth |
+| --- | --- | --- |
+| DataFusion 56.0.0, default logical plan | `tickets.fee IS NOT NULL` | NULL |
+| PostgreSQL 16.2, scan filter | `(fee IS NOT NULL)` | NULL |
+| Spark 4.3.0, optimized logical plan | `isnotnull(fee#1)` | NULL |
+| DuckDB 2.0.1, scan filter | `fee = fee` | NULL |
+
+All four returned tickets 1, 2 and 4 for the filter. DuckDB retained the equality in its printed scan. That spelling alone tells us little about the cost of executing the comparison.
+
+DataFusion's `expr_simplifier.rs` checks equal operands and volatility when simplifying equality. For a nullable operand it has a way to preserve the entire truth value. Here is the default optimized projection in Show truth (abridged).
+
+```text
+  Projection: tickets.id, tickets.fee IS NOT NULL OR Boolean(NULL) AS same_fee
+```
+
+For a known fee the first arm is true and the OR is true. For a missing fee the first arm is false. False OR unknown gives unknown. The added NULL is doing essential work.
+
+Spark's `SimplifyBinaryComparison` checks semantic equality and whether the operands are known to be non-NULL before simplifying an equality to true. Look at **Arithmetic** in the companion recording. Spark retains the arithmetic equality alongside a null check. PostgreSQL shows a null check on the computed expression. These are different choices about how much of the predicate to simplify.
+
+## Costs and trade-offs
+
+Changing equality to a presence test may expose a form another operator understands. The benefit depends on later rules and the reader of the data. A logical filter alone proves nothing about bytes skipped. These four-row runs measure correctness and plan shape.
+
+An extra rule also visits nodes during planning. Adding a second implementation of a rewrite the engine already handles can mean more visits with no change. Isolating the rule here makes its decisions inspectable. Before enabling any extension in a default pipeline, compare the complete plans and measure the workload that motivated it.
+
+## In Rust
+
+Run the example and its tests from `lab/`. The Python comparison reads the recorded SQL and uses DuckDB, pgserver with psycopg, and PySpark.
+
+```bash
+cargo run -p m12-logical-opt --example self_filter
+cargo test -p m12-logical-opt --example self_filter --locked
+python3 crates/m12-logical-opt/python/self_filter.py
+```
+
+Open `crates/m12-logical-opt/examples/self_filter.rs`. The exercise has three parts.
+
+### 1. Let the optimizer walk the tree
+
+The struct implements `OptimizerRule`. Its name identifies it to the driver. The traversal method requests a visit to children before their parent.
 
 ```rust
-use datafusion::common::tree_node::Transformed;
-use datafusion::common::Result;
-use datafusion::logical_expr::{Expr, LogicalPlan, ScalarValue};
-use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-
-#[derive(Debug, Default)]
-pub struct EliminateRedundantFilter;
-
-impl OptimizerRule for EliminateRedundantFilter {
-    fn name(&self) -> &str {
-        "eliminate_redundant_filter"
-    }
-
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::BottomUp)
     }
+```
 
+The optimizer handles recursion for this choice. The method below only needs to examine the node it receives. DataFusion's trait documentation assigns recursion to the rule itself if it returns no traversal order.
+
+### 2. Return a replacement or the original plan
+
+Read the guard from top to bottom. Each condition narrows the match before any replacement is allocated.
+
+```rust
     fn rewrite(
         &self,
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        match plan {
-            LogicalPlan::Filter(filter)
-                if matches!(filter.predicate, Expr::Literal(ScalarValue::Boolean(Some(true)), _)) =>
-            {
-                Ok(Transformed::yes((*filter.input).clone()))
-            }
-            other => Ok(Transformed::no(other)),
+        if let LogicalPlan::Filter(filter) = &plan
+            && let Expr::BinaryExpr(eq) = &filter.predicate
+            && eq.op == Operator::Eq
+            && let Expr::Column(column) = eq.left.as_ref()
+            && eq.left == eq.right
+            && eq.left.get_type(filter.input.schema())? == DataType::Int32
+        {
+            let predicate = Expr::Column(column.clone()).is_not_null();
+            let input = Arc::clone(&filter.input);
+            let replacement = Filter::try_new(predicate, input)?;
+            return Ok(Transformed::yes(LogicalPlan::Filter(replacement)));
         }
+        Ok(Transformed::no(plan))
     }
-}
 ```
 
-Notice the two golden rules of writing production DataFusion rules:
-1. **Return `Transformed::no(other)` when unchanged**: Returning `Transformed::yes` on an unchanged node tricks the fixpoint loop into running until `max_passes`!
-2. **Register via `SessionStateBuilder::with_optimizer_rule`**: DataFusion automatically runs built-in schema-invariant checks after your rule executes.
+Borrowing the plan for inspection leaves the original available on every declined match. The successful branch shares the input subtree by cloning its reference. The checked Filter constructor validates the replacement. A type lookup or construction error propagates through the question mark.
 
-<DataFusionRuleLab />
+The return value pairs the plan with a change flag. Reporting a change on an unchanged node would give the driver misleading information. The test checks the flag directly on the second visit.
 
-## Running and extending the standalone Rust lab
+### 3. Separate the rewrite from execution
 
-Our zero-dependency Rust crate in `lab/crates/m12-logical-opt/src/lib.rs` implements `simplify_expr`, `is_null_rejecting`, `simplify_outer_join`, and `infer_transitive_gt`:
+A common testing mistake is to send both plans through the default logical optimizer and then credit the custom rule for their agreement. The driver creates a separate session state for execution.
 
-```bash
-cd lab && cargo test -p m12-logical-opt --locked
+```rust
+    let isolated = SessionStateBuilder::new_from_existing(ctx.state())
+        .with_optimizer_rules(vec![])
+        .build();
+    assert!(isolated.optimizers().is_empty());
+    let optimizer = Optimizer::with_rules(vec![Arc::new(SelfFilter)]);
+    let config = OptimizerContext::new().with_max_passes(1);
 ```
 
-### Lab exercises
-1. **Write `RewriteOrToInList`**: Match chains of `col = lit1 OR col = lit2 OR col = lit3` referencing the same column and rewrite them into a compact `InList(col, [lit1, lit2, lit3])`.
-2. **Test schema preservation**: Verify that your rewritten plan preserves the exact output `DFSchema` (column names, data types, and nullability) on both positive matches and non-matching subtrees.
-3. **Verify fixpoint convergence**: Chain `SimplifyExpressions` → `EliminateOuterJoin` → `EliminateRedundantFilter` on a query with `LEFT JOIN ... WHERE r.amt > (50 + 50) AND (1 = 1)` and assert the final `EXPLAIN` plan has an `INNER JOIN` and zero `Filter(true)` nodes.
+The one-rule optimizer runs on an analyzed plan. The driver checks its schema against the original. It executes both trees using the isolated state. Physical planning still runs. The default optimized plan displayed in the lab comes from a separate path.
 
-## Check your understanding
+The example target has `test = true` in the crate manifest. The three tests check the changed shape and repeat application, declined shapes, and actual Arrow values. The last compares the ordered fees against 4, 7 and 7 for both executions. This independent expected result catches errors that two identical execution paths could share.
+
+For a small extension, try admitting Int64 columns. First find the negative test that deliberately supplies a BIGINT alias. Replace that expectation with a positive case and prove the same two-row truth table for the wider type. Keep the refusals for arbitrary expressions and projections.
+
+## Check yourself
 
 <details>
-<summary>1. What happens in DataFusion's optimizer loop if your custom rule returns `Transformed::yes(plan)` even when it made no change?</summary>
-The fixpoint driver believes the plan is still changing and repeatedly invokes the batch until `max_passes` is hit, wasting compile time or triggering a max-passes warning.
+<summary>Why not simply delete the filter?</summary>
+
+Ticket 3 would survive. Equality with a missing fee is unknown, which fails WHERE.
+
 </details>
 
 <details>
-<summary>2. What does `apply_order() -> Some(ApplyOrder::BottomUp)` tell DataFusion's optimizer driver?</summary>
-It tells DataFusion to automatically recurse into child nodes first and call `rewrite()` on each node on the way back up, so the rule author only has to write local single-node pattern matching.
+<summary>What protects the projection from this rule?</summary>
+
+The first pattern requires a Filter plan node. The rule never searches arbitrary projection expressions.
+
 </details>
 
 <details>
-<summary>3. Why should a unit test for a custom `OptimizerRule` check BOTH plan structure (`EXPLAIN` snapshot) AND execution results on edge-case data (including NULLs)?</summary>
-Plan snapshots confirm the rewrite actually fired as intended, while differential execution tests (comparing results with the rule enabled vs. disabled on NULL-heavy data) catch subtle semantic equivalence bugs.
+<summary>Why check a column reference before comparing operands?</summary>
+
+Structurally identical expressions can contain separate volatile calls. A column reference reads the stored value for the row.
+
 </details>
 
 <details>
-<summary>4. When should a rule return `apply_order() -> None` instead of `BottomUp` or `TopDown`?</summary>
-When the rule needs custom stateful traversal across the tree—such as carrying a `required_columns` set downward during projection pruning or collecting equivalence classes across joins.
+<summary>Why does the second visit return unchanged?</summary>
+
+The new predicate is a null test. It no longer matches the binary equality pattern.
+
 </details>
 
 <details>
-<summary>5. Why does DataFusion run schema-invariant validation after each optimizer rule?</summary>
-To catch bugs immediately if a rewrite accidentally drops a column, renames a qualifier, or changes a column's data type—failing fast during optimization instead of panicking later during physical execution.
+<summary>What does disabling the default logical rules establish?</summary>
+
+The value comparison no longer relies on those rules rewriting both trees to the same form. The independent expected fees still matter because the executions share other machinery.
+
 </details>
 
 ## Further reading
 
-- Apache DataFusion Documentation, *Writing Custom Optimizer Rules (`OptimizerRule` trait)*.
-- `datafusion-examples/examples/optimizer_rule.rs` in the Apache DataFusion repository.
-- `lab/crates/m12-logical-opt/src/lib.rs` in this course's Rust workspace.
+- [DataFusion 56.0.0, OptimizerRule and traversal](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/optimizer.rs)
+- [DataFusion 56.0.0, Filter construction](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr/src/logical_plan/plan.rs)
+- [DataFusion 56.0.0, session optimizer configuration](https://github.com/apache/datafusion/blob/56.0.0/datafusion/core/src/execution/session_state.rs)
+- [DataFusion 56.0.0, expression simplification](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs)
+- [Spark 4.3.0, SimplifyBinaryComparison](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/expressions.scala)
+- [PostgreSQL 16, comparison predicates](https://www.postgresql.org/docs/16/functions-comparison.html)
+- [DuckDB 2.0, NULL values](https://duckdb.org/docs/2.0/sql/data_types/nulls.html)

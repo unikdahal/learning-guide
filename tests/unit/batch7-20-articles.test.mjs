@@ -2,10 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  datafusionRuleSim,
-} from '../../src/components/visuals/optimizer/m12-logical-opt-models-ext.mjs';
-
-import {
   whyCostsMatterSim,
   statsHistogramSim,
   filterSelectivitySim,
@@ -23,11 +19,6 @@ import {
   feedbackOptSim,
   dpJoinRustLabSim,
 } from '../../src/components/visuals/cbo/m13-cbo-models.mjs';
-
-test('Module 12 extended models (1 article)', () => {
-  const df = datafusionRuleSim({ rule: 'eliminate-redundant-filter' });
-  assert.equal(df.transformed, true);
-});
 
 test('Module 13 CBO models (all 16 articles)', () => {
   const cSmall = whyCostsMatterSim({ plan: 'hash-small-build' });
