@@ -119,6 +119,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Constant folding and simplification | `cargo run -p m06-expressions --example constants` and `python3 crates/m06-expressions/python/constants.py` |
 | Common subexpression elimination | `cargo run -p m06-expressions --example reuse` and `python3 crates/m06-expressions/python/reuse.py` |
 | Casts and type conversion | `cargo run -p m06-expressions --example casts` and `python3 crates/m06-expressions/python/casts.py` |
+| String functions at speed | `cargo run -p m06-expressions --example strings` and `python3 crates/m06-expressions/python/strings.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

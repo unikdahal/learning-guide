@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  stringAccelPath,
   timestampArithmetic,
   jitBreakeven,
   udfBoundaryCost,
@@ -24,8 +23,7 @@ import {
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
 
-test('M06 models: strings, timestamps, JIT, UDF', () => {
-  assert.ok(stringAccelPath('foo%').fastPath.includes('Prefix'));
+test('M06 models: timestamps, JIT, UDF', () => {
   assert.equal(timestampArithmetic({ epochSecs: 1767225600, addDays: 1 }).added, 1767225600 + 86400);
   assert.equal(jitBreakeven({ rows: 10_000_000 }).winner, 'JIT Compiled');
   assert.ok(udfBoundaryCost({ mode: 'arrow_vec' }).ms < udfBoundaryCost({ mode: 'python_row' }).ms);

@@ -137,3 +137,20 @@ test('Parsing depends on the target type and the path to it', () => {
   assert.match(fallback.after, /CAST\(TRY_CAST\(incoming.raw AS Int32\) AS Int64\)/);
   assert.match(fallback.result, /2147483648 +\| 0 +\|/);
 });
+
+import { cases as strings } from '../../src/components/visuals/expressions/strings-data.mjs';
+
+test('UTF-8 input bytes distinguish labels and anchored regex reduces to LIKE', () => {
+  complete(strings, 8);
+  const [lengths, slice, lower, prefix, single, ends, inside, regex] = strings;
+  assert.match(lengths.full, /c3, a9\]\n5 .*65, cc, 81/);
+  assert.match(lengths.result, /café \| 4 +\| 5/);
+  assert.match(slice.result, /cafe\u0301 \| cafe +\|/);
+  assert.match(lower.result, /CAB +\| cab /);
+  assert.match(single.result, /café \| true.*\n.*cafe\u0301 \| false/);
+  assert.match(ends.result, / a +\| false.*\n.* aa +\| true/);
+  assert.match(inside.result, /abc +\| true/);
+  assert.match(regex.before, /regexp_like/);
+  assert.match(regex.after, /LIKE Utf8View\("ca%"\)/);
+  assert.equal(regex.result, prefix.result);
+});

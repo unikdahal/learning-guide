@@ -8,79 +8,216 @@ pagefind: true
 sidebar:
   order: 8
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import StringAccelLab from '@components/visuals/expressions/StringAccelLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import TextPatternsLab from '@components/visuals/expressions/TextPatternsLab.astro';
 
-<ArticleMeta module="06" slug="string-functions-at-speed" minutes={13} lab="m06-expressions/src/lib.rs" />
+<ArticleMeta module="06" slug="string-functions-at-speed" minutes={10} lab="m06-expressions/examples/strings.rs" />
 
-In real-world enterprise warehouses, **string columns dominate both storage and CPU time**: URLs, user agents, log lines, JSON blobs, and SKU codes. Running a naive UTF-8 regex engine or per-character `SUBSTR` over millions of strings easily burns 10–50× more CPU than numeric predicates.
+A search for labels beginning with `ca` finds two entries that both look like “café”. Change the search to `caf` followed by exactly one character and one entry disappears. Taking the first four characters removes the accent from that same entry.
 
-Modern engines (DuckDB, Umbra, Velox, DataFusion) deploy four hardware-aware tricks to run string operations at gigabytes per second.
+Before making string operations faster, decide what they must count. A byte, a Unicode code point and a symbol a reader sees can have different boundaries.
 
 ## The question
 
-How do fast analytical engines accelerate `LIKE`, `SUBSTR`, `LOWER`, and regexes over columnar string arrays without paying per-character UTF-8 or NFA overhead?
+When can a string kernel answer a question by inspecting bytes? When must it find character boundaries, and how can a planner recognize a pattern that needs less work?
 
-## Four speed tricks in modern string kernels
+## Read the bytes behind a label
 
-### 1. Specializing `LIKE` out of regex engines
-Compiling `col LIKE 'order_%'` into a general NFA regex engine is a classic rookie mistake. Fast engines inspect the constant pattern at plan time and dispatch to specialized byte kernels:
-- No wildcards (`'completed'`) → exact length + `memcmp` (or 4-byte German-string prefix check).
-- Prefix (`'order_%'`) → `starts_with` (single `memcmp` on the first `k` bytes).
-- Suffix (`'%_v2'`) → `ends_with`.
-- Substring (`'%error%'`) → SIMD `memmem` (AVX2/NEON two-byte needle filter scanning 32 bytes per cycle).
-- Complex (`'a%b_c%'`) → compiled linear-time DFA (`regex-automata` / RE2, never catastrophic-backtracking PCRE).
+The lab loads nine labels. Rows 4 and 5 have different sequences of Unicode **code points**, the numbers assigned to elements of Unicode text. In the first spelling the final letter is a single accented e. In the second it is an ordinary e followed by a combining acute accent.
 
-### 2. ASCII fast paths (`is_ascii()`)
-UTF-8 variable-width decoding makes `LENGTH(s)`, `SUBSTR(s, 3, 5)`, and `LOWER(s)` slow because byte offset ≠ character offset. Fast engines check **once per batch** (via SIMD bitmask `(byte & 0x80) == 0` across 32 bytes at a time) whether the entire string buffer is pure ASCII:
-- If pure ASCII: `LENGTH` is `O(1)` (`offset[i+1] - offset[i]`), `SUBSTR` is an `O(1)` byte slice (zero copy on `StringView`!), and `LOWER` is a branchless SIMD vector add (`+ 32` for bytes in `'A'..='Z'`).
-- If any non-ASCII byte is present: fall back to full Unicode UTF-8 decoding.
+UTF-8 encodes each of these code points as a sequence of bytes. The first three letters occupy one byte each in both labels. Here are the two input rows printed by the Rust program, with byte values in hexadecimal (abridged).
 
-### 3. German-style `StringView` 4-byte inline prefix
-In Umbra / DuckDB / Arrow `StringView`, every 16-byte string header stores the **length and first 4 bytes inline**. A predicate `url LIKE 'https://%'` checks the inline 4-byte prefix (`"http"`) **without dereferencing the out-of-line string buffer**—rejecting 99% of non-matching strings with zero pointer chasing!
+```text
+4 "café" [63, 61, 66, c3, a9]
+5 "cafe\u{301}" [63, 61, 66, 65, cc, 81]
+```
 
-### 4. Operating directly on dictionary values
-If a `country` or `user_agent` column is dictionary-encoded, running `LOWER(col)` or `col LIKE '%Chrome%'` evaluates the kernel **only on the unique dictionary entries** instead of millions of repeated rows.
+The final two bytes in row 4 encode one code point. The final three in row 5 encode two. In the quoted text, Rust has made the combining mark visible as an escape. That sequence of punctuation and digits is absent from the stored label.
 
-## Interactive lab: `LIKE` & string kernel fast-path dispatcher
+A **grapheme cluster** groups code points into a unit that approximates what a reader perceives as one character. The e and combining accent belong together under the usual Unicode grapheme rules. A function that counts code points can give a different answer from a cursor moving over grapheme clusters.
 
-Click different SQL `LIKE` patterns to see which specialized fast path a modern engine selects—and the typical speedup over a general regex automaton.
+This matters even when the query never compares strings for equality. If a label field has a byte limit, counting displayed letters can underestimate the required storage. If a display clips a name, a cut at a valid code point boundary can still separate the base letter from its accent.
 
-<StringAccelLab />
+## Choose the cheapest correct unit
 
-<Aside type="tip" title="Zero-copy SUBSTR with StringView">
-On Arrow `Utf8` (offset arrays), `SUBSTR(s, 5, 10)` must copy the sliced bytes into a brand-new output data buffer. On Arrow **`Utf8View` (StringView)**, `SUBSTR` simply emits a new 16-byte view pointing at `(buf_idx, old_offset + 5, 10)`—**zero string bytes copied**!
-</Aside>
+For a string with known start and end byte positions, subtraction gives its byte length. If all bytes are ASCII, every byte represents one code point. That lets a character-counting kernel reuse the byte length once it knows the input is ASCII.
+
+That qualification is the expensive part. How can the evaluator know? It can inspect the entire array once and choose a simple loop when every string qualifies. A single non-ASCII value can defeat that whole-array test. The evaluator can still check individual strings in the mixed array.
+
+A substring needs more information. To return the first four code points, a kernel must find the byte boundary following the fourth. In row 4 a cut after four bytes would land inside the accented letter. In row 5 the same byte cut produces valid text but leaves the combining accent behind. The correct answer depends on the unit requested.
+
+Case conversion is a different operation again. **Lower** maps the uppercase label `CAB` to `cab`. It leaves the two spellings of the accented word distinct in this run. **Normalization** is a separate operation that can bring equivalent Unicode sequences into a chosen common form. A lowercase search key alone does not settle the normalization policy.
+
+## Reduce a pattern to a simpler question
+
+A SQL `LIKE` pattern covers the whole string. An unescaped underscore consumes one character. A percent sign consumes any sequence of characters, including an empty one. Consider the case-sensitive comparisons in this run, with literal patterns and no escapes.
+
+| Pattern | Necessary and sufficient test |
+| --- | --- |
+| `ca%` | The string starts with `ca`. |
+| `%ab%` | The string contains consecutive `ab` somewhere. |
+| `caf_` | The prefix is `caf` and exactly one character remains. |
+| `a%a` | The string starts and ends with `a` and has at least two characters. |
+
+The last condition is easy to miss. A single `a` starts and ends with the right letter. But the first literal already consumed that letter. The second needs its own position. The percent sign may consume nothing, yet the two literals cannot overlap.
+
+A prefix test can reject a mismatching first byte immediately under these comparison rules. A search for an interior fragment may need to inspect the whole string to establish its absence. An underscore requires deciding how much input constitutes one character. Treating it as one byte would fail on row 4.
+
+A **regular expression** has another pattern language. The caret in `^ca` anchors a match at the start of the string in this example. The pattern imposes no condition on the remaining suffix. That gives the same test as `LIKE 'ca%'` here. Changing the anchor, flags or meaning of a literal can invalidate the translation.
+
+## Worked example: follow the accent
+
+Select **Lengths** and check rows 4 through 6. Row 6 holds a single Chinese character. Its byte count gives a second counterexample to treating every character as one byte. Rows 8 and 9 distinguish an empty string from a missing value.
+
+<TextPatternsLab />
+
+DataFusion 56.0.0 returned these lengths. The input byte panel is the same across queries so you can keep the original encoding in view as the result changes.
+
+| Label ID | Code points | UTF-8 bytes |
+| --- | ---: | ---: |
+| 4 | 4 | 5 |
+| 5 | 5 | 6 |
+| 6 | 1 | 3 |
+| 8 | 0 | 0 |
+| 9 | NULL | NULL |
+
+Try **Slice**. The first four characters of row 4 include the entire accented letter. Row 5 ends the slice on the plain e. Now compare **Prefix** and **One more**. The prefix finishes before either spelling differs. The underscore has to account for the entire remaining suffix after `caf`.
+
+Switch to **Both ends** and inspect the first two rows. The single letter fails and the pair succeeds. These short strings make a useful regression test for a rule that replaces a general pattern with several simpler conditions.
+
+Finally choose **Regex** and compare **Logical** and **Optimized**. DataFusion first displayed this expression (abridged).
+
+```text
+  Projection: labels.id, labels.tag, regexp_like(labels.tag, Utf8("^ca")) AS matched
+```
+
+After optimization the expression had changed (abridged).
+
+```text
+  Projection: labels.id, labels.tag, labels.tag LIKE Utf8View("ca%") AS matched
+```
+
+The result agrees with **Prefix**, including the unknown result for the NULL label. This last check matters. Replacing an unknown match with false would change the projected Boolean even if a filter discarded the row either way.
+
+## In real engines
+
+The companion program ran the same label set in DuckDB 2.0.1, PostgreSQL 16.2 and Spark 4.3.0. It uses `octet_length(encode(tag))` for DuckDB's byte count and `regexp_matches` for its regular expression test. The four runs agreed that `caf_` matches row 4 and misses row 5.
+
+### The plan can expose the shortcut
+
+Spark's `LikeSimplification` recognizes literal shapes and skips patterns containing the escape character. The optimized projections for **Prefix** and **Inside** show the specialized operations (abridged).
+
+```text
++- Project [id#0L, tag#1, StartsWith(tag#1, ca) AS matched#6]
+```
+
+```text
++- Project [id#0L, tag#1, Contains(tag#1, ab) AS matched#9]
+```
+
+For **Both ends**, the length guard appears alongside the two comparisons (abridged).
+
+```text
++- Project [id#0L, tag#1, ((length(tag#1) >= 2) AND (StartsWith(tag#1, a) AND EndsWith(tag#1, a))) AS matched#8]
+```
+
+Spark kept `LIKE` for **One more**. Its optimized expression for **Regex** also differs from DataFusion's (abridged).
+
+```text
++- Project [id#0L, tag#1, RLIKE(tag#1, ^ca) AS matched#10]
+```
+
+DuckDB's `like_optimizations.cpp` has separate rules for equality, prefix, suffix and containment. PostgreSQL's verbose plan used its pattern operator for the prefix test (abridged).
+
+```text
+  Output: id, tag, (((tag)::text ~~ 'ca%'::text))
+```
+
+An operator name in a plan says little about the inner loop. Two engines can display different names yet both recognize that a prefix comparison suffices.
+
+### The kernel can also choose
+
+In DataFusion's `character_length.rs` the kernel checks `array.is_ascii()`. The all-ASCII path takes each byte length and carries the original validity information into the output. The mixed path handles NULL and empty inputs and tests individual strings before falling back to `chars().count()`. The substring implementation separately decides whether its ASCII shortcut is worthwhile.
+
+There is another decision below the plan display. Arrow Rust 60.2.0's `Predicate::like` distinguishes equality, prefix, suffix and containment. Its containment implementation builds a finder over the literal bytes. More general patterns can fall through to a regular expression. With a scalar pattern the Arrow code can choose a predicate before applying it to the array.
+
+These are different opportunities. DataFusion turned the anchored regex into a `LIKE` expression during planning. Arrow has machinery to specialize a `LIKE` pattern during evaluation. The lab records plans and outputs. It does not trace entry into individual Arrow branches.
+
+## Costs and trade-offs
+
+An ASCII check has a cost of its own. It can repay that work if many subsequent operations become simple byte calculations. For a short slice near the beginning of a long string, inspecting the entire input first may be wasteful. The distribution of string lengths matters as much as the number of rows.
+
+A constant pattern can share preparation work across a batch. A column of patterns may require different matchers for different rows. When investigating performance, preserve the pattern distribution and the mix of scripts in the real workload. A benchmark with one short ASCII label repeated throughout would miss most of the decisions above.
+
+Normalization at ingestion can simplify later comparisons, but it changes the stored representation. Keep original labels when exact spelling or byte offsets must survive. None of the recorded plans establishes a speedup factor.
+
+## In Rust
+
+Run from `lab/`.
+
+```bash
+cargo run -p m06-expressions --example strings
+python3 crates/m06-expressions/python/strings.py
+```
+
+The query keeps the original tag beside each computed result. The program reads that column from the returned Arrow batch.
+
+```rust
+        for i in 0..tag.len() {
+            let s = datafusion::arrow::util::display::array_value_to_string(tag, i)?;
+            if tag.is_null(i) {
+                println!("{} NULL", i + 1);
+            } else {
+                println!("{} {s:?} {:02x?}", i + 1, s.as_bytes());
+            }
+        }
+```
+
+The byte list describes the UTF-8 text obtained from each valid value. It does not dump the layout of the Arrow view or its backing buffers. Testing validity separately keeps the empty string visible as a present value.
 
 ## Check yourself
 
 <details>
-<summary>1. Why does checking <code>is_ascii()</code> with SIMD once per batch dramatically accelerate <code>SUBSTR</code> and <code>LENGTH</code>?</summary>
-In pure ASCII, 1 byte equals 1 character—so <code>LENGTH</code> is an <code>O(1)</code> byte-length lookup and <code>SUBSTR</code> slices directly by byte offsets without scanning UTF-8 continuation bytes.
+<summary>Why does the underscore match the two-byte accented letter?</summary>
+
+The letter in row 4 occupies one code point. The wildcard consumes one character under the tested semantics. Row 5 needs two positions for its final e and accent.
+
 </details>
 
 <details>
-<summary>2. How does a 4-byte inline prefix in <code>StringView</code> speed up <code>WHERE code LIKE 'ERR_%'</code>?</summary>
-The kernel compares the inline 4-byte prefix against <code>"ERR_"</code> directly inside the 16-byte header array, rejecting non-matching rows without chasing pointers into the out-of-line string heap buffer.
+<summary>Can the substring be valid UTF-8 and still lose an accent?</summary>
+
+Yes. In row 5 the fourth code point ends immediately before the combining mark. The slice is valid and ends in plain e.
+
 </details>
 
 <details>
-<summary>3. Why should query engines use DFA/RE2-style regex engines instead of backtracking regex engines (like PCRE)?</summary>
-Backtracking engines can exhibit exponential <code>O(2^n)</code> blowup on adversarial inputs ("ReDoS"), stalling worker threads; finite-automaton engines like RE2 or Rust's <code>regex</code> crate guarantee <code>O(n)</code> linear time.
+<summary>Which input catches an incorrect rewrite of the two-ended pattern?</summary>
+
+The single a satisfies both endpoint checks. It fails the required minimum length, which Spark includes explicitly.
+
 </details>
 
 <details>
-<summary>4. How does dictionary encoding accelerate <code>WHERE user_agent LIKE '%Mobile%'</code>?</summary>
-By running the substring search once per unique entry in the small dictionary (producing a tiny boolean array) and looking up each row's boolean via its dictionary index, avoiding redundant scans of identical strings.
+<summary>Does a physical plan containing LIKE prove that a general matcher runs?</summary>
+
+No. The evaluator can select a prefix or containment check after inspecting the pattern.
+
 </details>
 
 <details>
-<summary>5. Why is <code>SUBSTR</code> zero-copy on Arrow <code>Utf8View</code> but not on classic Arrow <code>Utf8</code>?</summary>
-Classic <code>Utf8</code> requires all output strings to sit contiguously in a single offsets-indexed buffer, forcing a copy. <code>Utf8View</code> lets each view hold an independent <code>(buffer_index, offset, len)</code> pointer into the original buffer.
+<summary>Does one non-ASCII label force every label through a code point count?</summary>
+
+DataFusion's mixed path still checks individual strings. ASCII values can use their byte lengths.
+
 </details>
 
 ## Further reading
 
-- Thomas Neumann & Michael J. Freitag, *Umbra: A Disk-Based System with In-Memory Performance* (CIDR 2020) — German strings (16-byte inline/prefix views).
-- Apache Arrow `arrow-string` (`like.rs`) & `memchr::memmem` — real-world Rust SIMD string-matching fast paths.
+- [Unicode Standard Annex 29, grapheme cluster boundaries](https://www.unicode.org/reports/tr29/)
+- [PostgreSQL 16, pattern matching](https://www.postgresql.org/docs/16/functions-matching.html)
+- [DataFusion 56.0.0, character length](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions/src/unicode/character_length.rs), [substring](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions/src/unicode/substr.rs) and [regexp_like](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions/src/regex/regexplike.rs)
+- [Arrow Rust 60.2.0, pattern selection](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-string/src/predicate.rs) and [array evaluation](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-string/src/like.rs)
+- [DuckDB 2.0.1, LIKE rewrites](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/rule/like_optimizations.cpp)
+- [Spark 4.3.0, LikeSimplification](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/expressions.scala)

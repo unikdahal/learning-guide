@@ -1,17 +1,4 @@
-// Pure simulation models for Module 06 (4 remaining expression-evaluation articles).
-
-export function stringAccelPath(pattern = 'foo%') {
-  if (!pattern.includes('%') && !pattern.includes('_')) {
-    return { fastPath: 'Exact Equality (memcmp / prefix-4B check)', speedup: '15–30× vs NFA regex', note: 'No wildcards → compile LIKE into exact byte comparison.' };
-  }
-  if (/^[^%_]+%$/.test(pattern)) {
-    return { fastPath: 'Prefix Match (starts_with / German-string 4B prefix)', speedup: '10–20× vs regex', note: 'Leading literal prefix avoids full string scan and regex engine.' };
-  }
-  if (/^%[^%_]+%$/.test(pattern)) {
-    return { fastPath: 'SIMD Substring Search (memmem / AVX2 two-byte filter)', speedup: '6–12× vs regex', note: 'Vectorized substring scan skips regex automaton completely.' };
-  }
-  return { fastPath: 'Compiled DFA / NFA Regex Engine (RE2 / regex-automata)', speedup: '1× baseline', note: 'Complex multi-wildcard pattern falls back to compiled automaton.' };
-}
+// Pure simulation models for Module 06 (3 remaining expression-evaluation articles).
 
 export function timestampArithmetic({ epochSecs = 1767225600, addDays = 30, tzOffsetHours = 5.5 } = {}) {
   // 1767225600 = 2026-01-01T00:00:00Z
