@@ -116,3 +116,27 @@ test('tuple cost: each step removes overhead, and the vectorized engines beat Po
   assert.ok(by['PostgreSQL 16, JIT off'].ns > by['PostgreSQL 16, JIT on'].ns);
   assert.ok(by['PostgreSQL 16, JIT on'].ns > 10 * by['DataFusion 56'].ns);
 });
+
+import { materializeRust, materializeMonet, materializeNumpy } from '../../src/components/visuals/execution/materialize-data.mjs';
+
+test('materialization: column at a time needs memory that grows with the data, the others do not', () => {
+  const sizes = materializeRust.filter((r) => r.kind === 'size');
+  const col = sizes.filter((r) => r.strategy === 'column at a time');
+  for (let i = 1; i < col.length; i++) assert.ok(col[i].peakBytes > col[i - 1].peakBytes);
+  for (const r of sizes.filter((r) => r.strategy !== 'column at a time')) assert.ok(r.peakBytes <= 16 * 1024, r.strategy);
+  // Slower per row on the largest input than on the smallest.
+  assert.ok(col[col.length - 1].ns > 5 * col[0].ns);
+  const sel = materializeRust.filter((r) => r.kind === 'selectivity' && r.strategy === 'column at a time');
+  assert.ok(sel[0].peakBytes < sel[sel.length - 1].peakBytes / 50, '1% selectivity needs little memory');
+});
+
+test('MonetDB trace: four column operations whose outputs scale with selectivity', () => {
+  assert.match(materializeMonet.version, /MonetDBe/);
+  const t20 = materializeMonet.runs.find((r) => r.threshold === 20);
+  assert.deepEqual(t20.steps.map((s) => s.op), ['algebra.thetaselect', 'algebra.projection', 'batcalc.*', 'aggr.sum']);
+  assert.equal(t20.steps[0].rows, 8000000);
+  assert.equal(t20.steps[2].type, 'hge');
+  const all = materializeMonet.runs.find((r) => r.threshold === 0);
+  assert.ok(all.steps[1].us < 100, 'projection of a dense candidate list copies nothing');
+  assert.ok(materializeNumpy.some((l) => l.startsWith('peak extra memory')));
+});

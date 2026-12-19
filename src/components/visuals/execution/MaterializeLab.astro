@@ -1,0 +1,151 @@
+---
+import { uniqueId } from '../../../lib/ids';
+import { materializeMonet, materializeRust } from './materialize-data.mjs';
+
+type Step = { op: string; us: number; rows: number; type: string; bytes: number; stmt: string; view: boolean };
+type MRun = { threshold: number; ms: number; peakMB: number; steps: Step[] };
+type RRow = { kind: string; rows: number; threshold: number; strategy: string; ns: number; peakBytes: number };
+
+const uid = uniqueId(Astro.locals, 'qe-materialize');
+const monet = materializeMonet as { version: string; runs: MRun[] };
+const rust = materializeRust as RRow[];
+const sizes = [...new Set(rust.filter((r) => r.kind === 'size').map((r) => r.rows))];
+const thresholds = [...new Set(rust.filter((r) => r.kind === 'selectivity').map((r) => r.threshold))];
+const initialRun = monet.runs.findIndex((r) => r.threshold === 20);
+const rowsFmt = (n: number) => n.toLocaleString('en-US');
+const pass = (t: number) => `${100 - t}% of rows pass`;
+---
+<qe-materialize class="qe-lab not-content" data-uid={uid} data-run={initialRun}>
+  <section class="qe-lab-part" aria-label="MonetDB's trace of the query">
+    <p class="qe-lab-h">MonetDB runs the query one whole column at a time</p>
+    <p class="qe-lab-cap">MonetDBe 2.0.2 on one thread, 10,000,000 rows. <code>TRACE SELECT sum(amount * 2) FROM orders WHERE amount &gt; T</code>: each statement of the MAL program, the column it produced and how long it took. Bar length is the size of that column.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Filter threshold">
+      {monet.runs.map((r, i) => (
+        <button type="button" data-monet={i} aria-pressed={i === initialRun ? 'true' : 'false'}>amount &gt; {r.threshold}</button>
+      ))}
+    </div>
+    <p class="mz-sum" data-msum aria-live="polite"></p>
+    <ol class="mz-steps" data-steps></ol>
+  </section>
+  <section class="qe-lab-part" aria-label="Cost per row in the lab program">
+    <p class="qe-lab-h">Three ways to run the same query, in Rust</p>
+    <p class="qe-lab-cap">materialize.rs, one thread, median of 3 runs. "Peak extra" is the most memory each way had allocated at once beyond its input, counted by the allocator.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Rows">
+      {sizes.map((n, i) => (
+        <button type="button" data-size={n} aria-pressed={i === sizes.length - 2 ? 'true' : 'false'}>{rowsFmt(n)} rows</button>
+      ))}
+    </div>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Selectivity at 10,000,000 rows">
+      {thresholds.map((t) => (
+        <button type="button" data-thr={t} aria-pressed="false">{pass(t)}</button>
+      ))}
+    </div>
+    <p class="mz-sum" data-rsum aria-live="polite"></p>
+    <div class="mz-bars" data-rbars></div>
+    <noscript><p class="static-example">JavaScript is disabled. The article's tables give every measurement.</p></noscript>
+  </section>
+</qe-materialize>
+
+<script>
+  import { materializeMonet, materializeRust } from './materialize-data.mjs';
+  import { enhanceLab } from '../../../lib/lab-enhance';
+
+  type Step = { op: string; us: number; rows: number; type: string; bytes: number; stmt: string; view: boolean };
+  type MRun = { threshold: number; ms: number; peakMB: number; steps: Step[] };
+  type RRow = { kind: string; rows: number; threshold: number; strategy: string; ns: number; peakBytes: number };
+
+  const mib = (b: number) => (b >= 1 << 20 ? `${(b / 2 ** 20).toFixed(1)} MiB` : `${(b / 1024).toFixed(1)} KiB`);
+  const el = (tag: string, cls: string, text = '') => {
+    const e = document.createElement(tag);
+    e.className = cls;
+    e.textContent = text;
+    return e;
+  };
+
+  class QeMaterialize extends HTMLElement {
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const monet = materializeMonet as { version: string; runs: MRun[] };
+      const rust = materializeRust as RRow[];
+      let run = Number(this.dataset.run ?? 0);
+      const sizeBtns = [...this.querySelectorAll<HTMLButtonElement>('[data-size]')];
+      const thrBtns = [...this.querySelectorAll<HTMLButtonElement>('[data-thr]')];
+      let pick: { kind: string; value: number } = { kind: 'size', value: Number(sizeBtns[sizeBtns.length - 2].dataset.size) };
+      const maxBytes = Math.max(...monet.runs.flatMap((r) => r.steps.map((s) => s.bytes)));
+
+      const renderMonet = () => {
+        const r = monet.runs[run];
+        this.querySelectorAll<HTMLButtonElement>('[data-monet]').forEach((b) =>
+          b.setAttribute('aria-pressed', String(Number(b.dataset.monet) === run)));
+        const peak = r.peakMB < 1 ? 'under 1 MB' : `${r.peakMB.toFixed(1)} MB`;
+        this.querySelector<HTMLElement>('[data-msum]')!.textContent =
+          `${r.ms.toFixed(1)} ms (median of 7). The process's peak memory rose by ${peak} while the query ran.`;
+        this.querySelector<HTMLElement>('[data-steps]')!.replaceChildren(...r.steps.map((s) => {
+          const li = el('li', 'mz-step');
+          const head = el('div', 'mz-head');
+          const t = s.us < 100 ? `${s.us} µs` : `${(s.us / 1000).toFixed(1)} ms`;
+          head.append(el('span', 'mz-op', s.op), el('span', 'mz-us', t));
+          const bar = el('div', 'mz-bar');
+          const fill = el('span', 'mz-fill');
+          fill.style.width = `${Math.max(0.5, (s.bytes / maxBytes) * 100).toFixed(1)}%`;
+          bar.append(fill);
+          let out = s.rows === 1
+            ? 'one value'
+            : `${s.rows.toLocaleString('en-US')} × ${s.type} = ${mib(s.bytes)}`;
+          if (s.view) {
+            out += ' (every row passed: the original column is reused, nothing is copied)';
+            fill.classList.add('mz-view');
+          }
+          li.append(head, bar, el('span', 'mz-out', out));
+          return li;
+        }));
+      };
+
+      const renderRust = () => {
+        sizeBtns.forEach((b) => b.setAttribute('aria-pressed', String(pick.kind === 'size' && Number(b.dataset.size) === pick.value)));
+        thrBtns.forEach((b) => b.setAttribute('aria-pressed', String(pick.kind === 'selectivity' && Number(b.dataset.thr) === pick.value)));
+        const rows = rust.filter((r) => r.kind === pick.kind && (pick.kind === 'size' ? r.rows === pick.value : r.threshold === pick.value));
+        const max = Math.max(...rows.map((r) => r.ns));
+        const r0 = rows[0];
+        this.querySelector<HTMLElement>('[data-rsum]')!.textContent =
+          `${r0.rows.toLocaleString('en-US')} rows, ${100 - r0.threshold}% passing the filter. Nanoseconds per row:`;
+        this.querySelector<HTMLElement>('[data-rbars]')!.replaceChildren(...rows.map((r) => {
+          const row = el('div', 'mz-rrow');
+          const head = el('div', 'mz-head');
+          head.append(el('span', 'mz-op', r.strategy), el('span', 'mz-us', `${r.ns.toFixed(2)} ns · peak extra ${r.peakBytes ? mib(r.peakBytes) : '0'}`));
+          const bar = el('div', 'mz-bar');
+          const fill = el('span', 'mz-fill');
+          fill.style.width = `${Math.max(1, (r.ns / max) * 100).toFixed(1)}%`;
+          bar.append(fill);
+          row.append(head, bar);
+          return row;
+        }));
+      };
+
+      this.querySelectorAll<HTMLButtonElement>('[data-monet]').forEach((b) =>
+        b.addEventListener('click', () => { run = Number(b.dataset.monet); renderMonet(); }));
+      sizeBtns.forEach((b) => b.addEventListener('click', () => { pick = { kind: 'size', value: Number(b.dataset.size) }; renderRust(); }));
+      thrBtns.forEach((b) => b.addEventListener('click', () => { pick = { kind: 'selectivity', value: Number(b.dataset.thr) }; renderRust(); }));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
+      renderMonet();
+      renderRust();
+      enhanceLab(this);
+    }
+  }
+  if (!customElements.get('qe-materialize')) customElements.define('qe-materialize', QeMaterialize);
+</script>
+
+<style is:global>
+  .mz-sum { font-size: 0.84rem; margin: 0.6rem 0 0.4rem; }
+  .mz-steps { list-style: decimal; margin: 0; padding-left: 1.4rem; display: grid; gap: 0.5rem; }
+  .mz-step, .mz-rrow { font-size: 0.78rem; }
+  .mz-bars { display: grid; gap: 0.5rem; }
+  .mz-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.2rem 0.6rem; }
+  .mz-op { font-family: var(--sl-font-mono); font-size: 0.74rem; }
+  .mz-us { font-family: var(--sl-font-mono); font-size: 0.72rem; }
+  .mz-bar { height: 0.55rem; margin-top: 0.2rem; border-radius: 3px; background: var(--sl-color-gray-6); overflow: hidden; }
+  .mz-fill { display: block; height: 100%; background: var(--sl-color-accent); }
+  .mz-fill.mz-view { background: repeating-linear-gradient(90deg, var(--sl-color-accent) 0 6px, transparent 6px 12px); }
+  .mz-out { display: block; font-family: var(--sl-font-mono); font-size: 0.72rem; margin-top: 0.15rem; }
+</style>
