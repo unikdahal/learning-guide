@@ -1,37 +1,4 @@
-// Pure deterministic simulation models for Module 12 (Logical optimization, articles 2–10).
-
-export function ruleRewritePass({
-  order = 'bottom-up',
-  enableConstFold = true,
-  enablePredPush = true,
-  enableProjPrune = true,
-} = {}) {
-  let ops = 7; // Scan -> Filter -> Project -> Join -> Filter -> Project -> Limit
-  const applied = [];
-  if (enableConstFold) {
-    applied.push('ConstantFolding');
-    ops -= 1;
-  }
-  if (enablePredPush) {
-    applied.push('PushDownFilter');
-    ops -= 1;
-  }
-  if (enableProjPrune) {
-    applied.push('PruneColumns');
-    ops -= 1;
-  }
-  const passes = applied.length === 0 ? 1 : order === 'bottom-up' ? 2 : 3;
-  return {
-    order,
-    applied,
-    remainingOps: ops,
-    passes,
-    note:
-      applied.length === 0
-        ? 'No rules enabled; raw logical plan executes unchanged (7 operators).'
-        : `${order} traversal applies [${applied.join(' → ')}] in ${passes} fixpoint passes, shrinking plan to ${ops} operators.`,
-  };
-}
+// Pure deterministic simulation models for Module 12 (Logical optimization, articles 3–10).
 
 export function predicatePushdownJoin({
   joinType = 'LEFT',

@@ -54,3 +54,31 @@ test('DataFusion 56 eliminates two additional scans without changing answers', (
   }
   for (const cases of [earlier, later]) assert.match(cases[1].after, /TableScan/);
 });
+
+import { cases as limits } from '../../src/components/visuals/optimizer/one-rule-data.mjs';
+
+test('EliminateLimit distinguishes a missing bound, a zero and a computed expression', () => {
+  assert.equal(limits.length, 8);
+  for (const c of limits) {
+    for (const key of ['name', 'sql', 'before', 'after', 'full', 'result']) assert.ok(c[key].trim());
+    assert.match(c.before, /Limit:/);
+  }
+  const [none, all, skip, outer, inner, one, two, computed] = limits;
+  assert.equal(none.after, 'EmptyRelation: rows=0');
+  assert.match(all.after, /^Sort:/);
+  assert.match(all.result, /^3 row/);
+  assert.equal(skip.before, skip.after);
+  assert.match(skip.result, /^2 row/);
+  assert.match(outer.after, /Aggregate:[\s\S]+SubqueryAlias: t\n +EmptyRelation/);
+  assert.match(outer.result, /\| 0 \|/);
+  assert.equal(inner.after, none.after);
+  assert.match(inner.result, /^0 row/);
+  for (const c of [one, two]) {
+    assert.equal(c.before, c.after);
+    assert.match(c.full, /Limit:[\s\S]+Aggregate:/);
+    assert.match(c.result, /\| 3 \|/);
+  }
+  assert.equal(computed.before, computed.after);
+  assert.match(computed.after, /Int64\(2\) - Int64\(2\)/);
+  assert.equal(computed.full, none.after);
+});

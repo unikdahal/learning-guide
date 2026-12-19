@@ -8,69 +8,340 @@ pagefind: true
 sidebar:
   order: 2
 ---
-
 import ArticleMeta from '@components/ArticleMeta.astro';
-import RuleRewriteLab from '@components/visuals/optimizer/RuleRewriteLab.astro';
+import OneRuleLab from '@components/visuals/optimizer/OneRuleLab.astro';
 
-<ArticleMeta module="12" slug="rule-based-rewriting" minutes={12} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="rule-based-rewriting" minutes={11} lab="m12-logical-opt/examples/one_rule.rs" />
 
-A rule-based logical optimizer is essentially a **compiler middle-end** operating on relational algebra trees (`LogicalPlan`). Instead of one monolithic function full of nested `if` statements, modern engines (Apache Spark Catalyst, Apache Calcite, Apache DataFusion, DuckDB) decompose logical optimization into dozens of small, composable **`OptimizerRule`** passes.
+Give DataFusion a request for zero tickets and it can throw away the entire sort.
+Ask it to skip zero tickets and it must keep the sort. Both queries have a `Limit` at
+the root of the plan. Both have a zero in it.
 
-## Anatomy of a tree-rewriting rule
+That small difference is enough to study a complete optimizer rule. We can run the rule
+by itself, find exactly where it stops, and compare its work with the plan the engine normally builds.
 
-Every rule matches a local subtree pattern and returns either `Transformed::no(plan)` (unchanged) or `Transformed::yes(new_plan)`:
+## The question
 
-```rust
-pub trait OptimizerRule {
-    fn name(&self) -> &str;
-    fn rewrite(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>>;
-}
+How does a rule recognize a piece of a plan, prove it can replace that piece and leave the rest
+of the query intact? How can we tell which changes belong to that rule?
+
+## Two zeros with opposite meanings
+
+Here are the tickets from the lab. Two have the same fee and one has no fee recorded yet.
+The rows below come from DataFusion 56.0.0 with `ORDER BY id OFFSET 0`.
+
+```text
++----+-----+
+| id | fee |
++----+-----+
+| 1  | 7   |
+| 2  | 7   |
+| 3  |     |
++----+-----+
 ```
 
-Using a generic tree-walker (`TreeNode::transform_up` or `TreeNode::transform_down` in DataFusion; `transformUp` / `transformDown` in Spark Catalyst), each rule only specifies the **local rewrite**—for example, matching `Filter(Filter(input, p1), p2)` and collapsing it into `Filter(input, p1 AND p2)`—while the framework handles recursive traversal, rebuilding modified parent nodes, and tracking whether any change occurred.
+Think of the sorted rows as a sequence. An offset discards a prefix, the rows at the start.
+A limit takes at most the requested number from what remains. The ticket IDs are distinct here,
+so sorting by ID determines exactly which ticket comes first.
 
-## Top-down vs. bottom-up traversal
+```sql
+SELECT id, fee FROM tickets ORDER BY id LIMIT 0
+```
 
-The traversal direction matters enormously:
-- **Bottom-up (`transform_up`)**: Rewrites children before their parents. Ideal for **constant folding**, **expression simplification**, and **eliminating `EmptyRelation`** (once a child becomes empty, the parent `Filter` or `InnerJoin` immediately sees the empty child on the way back up in a single pass!).
-- **Top-down (`transform_down`)**: Rewrites parents before their children. Ideal for **predicate pushdown** and **projection pruning**, where information (required columns or filter predicates) flows from the root of the query *down* toward the leaf table scans.
+Taking zero rows gives the empty sequence for any input. We can replace this entire operation
+and everything beneath it with an empty relation. The replacement must still advertise `id` and
+`fee` with their original types. A client can ask for the column descriptions even when there
+are no rows.
 
-<RuleRewriteLab />
+```sql
+SELECT id, fee FROM tickets ORDER BY id OFFSET 0
+```
 
-## Immutability, structural sharing, and invariants
+Skipping zero rows without a limit gives back the original sequence. We can remove the operation
+by returning its **child**, the plan that supplies its input. That child still owes us the rows
+in order. Returning the underlying table directly would lose the ordering requirement.
+Even if a scan happens to produce the tickets in ID order today, the query asks for that order every time.
 
-- **Immutable/persistent trees (or move-based `Transformed<T>` in Rust)**: Avoids aliasing bugs and makes debugging trivial—you can print `before` and `after` plan diffs for every single rule that fired (`EXPLAIN VERBOSE`).
-- **Schema preservation invariant**: Every rule must preserve the exact output column names, types, and nullability of the subtree it replaces. Production optimizers run a `check_plan_invariants()` assertion after every rule in debug/test builds to catch schema-breaking rewrites immediately.
+These are two different **equivalences**, statements that two expressions mean the same thing for
+every permitted input. Both work for an empty table, repeated rows and NULL fees. Neither requires
+knowing how many tickets exist. Both assume valid bounds and an ordinary read like the one above.
 
-## Check your understanding
+## A pattern, a guard and a replacement
+
+A **pattern** identifies candidate nodes. A **guard** is a condition that must hold before the
+transformation is safe. A **replacement** is the plan that takes the matched node's place.
+The pattern for DataFusion's `EliminateLimit` is simply a `LogicalPlan::Limit`.
+Matching one node lets the rule work above a sort, a join or an aggregate.
+
+Here are the analyzed plans from DataFusion 56.0.0, starting with the request to take zero rows.
+
+```text
+Limit: skip=0, fetch=0
+  Sort: tickets.id ASC NULLS LAST
+    Projection: tickets.id, tickets.fee
+      TableScan: tickets
+```
+
+The request to skip zero rows starts with this line (abridged).
+
+```text
+Limit: skip=0, fetch=None
+```
+
+The field `fetch` is optional. An absent bound means the consumer can take every remaining row.
+A present bound of zero means the consumer can take none. A rule that filled in a missing bound
+with zero would quietly lose the entire second result.
+
+The source implements this decision in a Rust `match`. Read these branches in order.
+
+| Test at the current node | What the rule returns |
+| --- | --- |
+| The node is another kind of operation | The same node |
+| The fetch expression cannot yet be read as a literal bound | The same limit |
+| The fetch bound is zero | An empty relation with the child's schema |
+| Fetch is unbounded and the skip is a known zero | The child |
+| Any remaining valid case | The same limit |
+
+A **literal** is a value represented directly in the expression tree. The expression `2 - 2` has
+a subtraction at its root. A person can see that the answer is zero. The rule's helper,
+`get_fetch_type`, looks for a literal integer. Doing arithmetic is outside its job.
+
+That last branch matters just as much as the successful replacements. Change `OFFSET 0` to
+`OFFSET 1`. Fetch is still unbounded. Removing the limit would bring back ticket 1.
+The recorded result starts with ticket 2 and retains the NULL fee on ticket 3.
+
+## Who walks the tree?
+
+Suppose the limit is buried in a subquery.
+
+```sql
+SELECT count(*) AS n FROM (SELECT id FROM tickets LIMIT 0) t
+```
+
+At the root the rule finds a projection. Testing that node alone would miss the opportunity.
+A **traversal** is the order in which the optimizer visits the nodes.
+In a **top-down** traversal a parent gets its turn before its children.
+In a **bottom-up** traversal the children go first, so the parent can see their replacements.
+
+Here is the analyzed plan.
+
+```text
+Projection: count(Int64(1)) AS count(*) AS n
+  Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+    SubqueryAlias: t
+      Limit: skip=0, fetch=0
+        Projection: tickets.id
+          TableScan: tickets
+```
+
+DataFusion's rule requests `ApplyOrder::BottomUp`. Start at the scan. Neither it nor the
+projection of `tickets.id` matches. At the limit the first successful guard applies.
+The new empty input replaces the entire branch, including the two nodes we just visited.
+The walk continues upward through the alias, aggregate and outer projection.
+
+```text
+Projection: count(Int64(1)) AS count(*) AS n
+  Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+    SubqueryAlias: t
+      EmptyRelation: rows=0
+```
+
+Notice the alias `t`. It is still there. This rule has no branch for removing an alias.
+The full optimizer removes it. Showing only the initial and final plans would make it easy
+to give one rule credit for both changes.
+
+The count returns one row containing zero, by the [empty-input rule](../what-an-optimizer-is-for/).
+Now move the limit outside the count.
+
+```sql
+SELECT count(*) AS n FROM tickets LIMIT 0
+```
+
+The limit now discards the aggregate's output row. Its replacement covers the entire tree.
+The two queries contain the same operations of interest and produce different answers.
+Their parent-child relationship is part of the meaning of the query.
+
+## Worked example: run one rule in isolation
+
+<OneRuleLab />
+
+Choose **Skip none**. Switch from the analyzed tree to **EliminateLimit only**.
+The sort is now the root. Switch to **Full optimizer** and look at the projection.
+The scan lists the two required columns and the separate projection has gone.
+
+Next choose **Computed zero**. The isolated rule leaves this line unchanged (abridged).
+
+```text
+Limit: skip=0, fetch=Int64(2) - Int64(2)
+```
+
+The full optimizer produces the same empty relation as **Take none**.
+Evaluating an expression made of constants during planning is called **constant folding**.
+DataFusion's default rule list places `SimplifyExpressions` before `EliminateLimit`.
+The experiment establishes that the isolated rule needs help. Identifying every intermediate
+change would require observing the intervening rule calls.
+
+Finally, try **At most one**. The input to the limit is a global count.
+It returns exactly one row even when the table is empty. Taking at most one row cannot change
+the answer. Here is a valid replacement that needs a fact about the child.
+Does the optimizer use it?
+
+## In real engines
+
+The lab ran the same two counts with `LIMIT 1` and `LIMIT 2`. Each returned one row with
+`n = 3`. The table tracks whether a limit survived. For PostgreSQL the evidence is the
+execution plan. For the other engines it is the optimized logical plan.
+
+| Engine | LIMIT 1 | LIMIT 2 |
+| --- | --- | --- |
+| DataFusion 56.0.0 | Kept | Kept |
+| Spark 4.3.0 | Removed | Removed |
+| DuckDB 2.0.1 | Kept | Removed |
+| PostgreSQL 16.2 | Kept | Kept |
+
+**DataFusion** moved the limit below the projection in both full plans. Here is the first.
+
+```text
+Projection: count(Int64(1)) AS count(*) AS n
+  Limit: skip=0, fetch=1
+    Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+      TableScan: tickets projection=[]
+```
+
+The limit still sits above the aggregate. Pushing it through the count to its input would
+change how many tickets get counted. Eliminating a redundant limit and moving it past an
+operation require separate proofs.
+
+**Spark** has a stronger guard for this case. In Catalyst, Spark's optimizer framework,
+`EliminateLimits` checks whether the bound can be evaluated during planning.
+It then asks for the child's `maxRows`, an upper bound on how many rows the child can produce.
+If that bound is at most the requested limit, the child can replace the limit.
+Equality is enough. The optimized section of `explain("extended")` for the first count reads (abridged)
+
+```text
+Aggregate [count(1) AS n#8L]
++- Project
+   +- LogicalRDD [id#0, fee#1], false
+```
+
+**DuckDB** has a revealing boundary in `propagate_limit.cpp`. With no offset, the statistics
+pass can remove a constant limit when the child's known maximum row count is **strictly smaller**
+than the limit. For a maximum of one, the test succeeds at two and fails at one.
+The recorded plans follow that boundary. This is a conservative choice.
+Keeping a redundant operator still produces the correct answer.
+
+**PostgreSQL** illustrates another way to save work. Look at the execution of **Take none**
+with `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)`.
+
+```text
+Limit (actual rows=0 loops=1)
+  ->  Sort (never executed)
+        Sort Key: id
+        ->  Seq Scan on tickets (never executed)
+```
+
+In `ExecLimit`, the executor checks for an empty window before requesting a tuple from its child.
+It returns immediately here. DuckDB's optimized logical plan for the same query already consists
+of an empty result.
+
+```text
+╭─ Empty Result ─╮
+│ ~0 rows        │
+╰────────────────╯
+```
+
+One engine avoided the sort while executing a limit. Another removed it during planning.
+Counting operators in a printed plan would miss that distinction.
+
+## Costs and trade-offs
+
+The rule pays for a tree walk even when it rewrites nothing. In the nested count,
+a top-down walk could recognize the zero limit before visiting its input and skip that branch.
+A bottom-up walk visits the branch first. For a rule that depends on information exposed by
+rewriting the children, visiting them first can save another walk.
+
+There is also a cost to broadening the guard. Checking for a literal needs only the local
+expression. Removing a positive limit needs reliable information about the child.
+A row estimate would be dangerous here. A grouped count could produce more groups than expected.
+Discarding its limit on the strength of an estimate could return extra rows.
+
+A rule also reports whether it changed anything. DataFusion uses `Transformed::yes` for a replacement
+and `Transformed::no` for an unchanged node. A driver that repeats rules until nothing changes
+needs an honest signal. Rebuilding the same limit and reporting a change makes that signal useless.
+The next diagnostic after a surprising rewrite is often to run the same rule again on its own output.
+
+## In Rust
+
+The program constructs a second optimizer with exactly one rule and allows one pass.
+
+```rust title="one_rule.rs (excerpt)"
+    let optimizer = Optimizer::with_rules(vec![Arc::new(EliminateLimit::new())]);
+    let config = OptimizerContext::new().with_max_passes(1);
+```
+
+It runs the session's analyzer first so the rule receives a checked logical plan.
+Then it compares the output schemas, including the empty cases.
+
+```rust title="one_rule.rs (excerpt)"
+        let after = optimizer.optimize(before.clone(), &config, |_, _| {})?;
+        assert_eq!(before.schema(), after.schema());
+```
+
+The closure is an observer. It ignores the callbacks because this run needs only the final tree.
+The program executes both the original query and the rewritten plan through the normal session.
+It checks the printed rows for equality. Later optimizations still run on both paths.
+The isolated evidence comes from inspecting the tree before execution.
+
+Run from `lab/`. The workspace command uses the repository's pinned engine.
+For the recorded DataFusion 56.0.0 build, use the [standalone Rust setup](../what-an-optimizer-is-for/#in-rust)
+with `one_rule.rs` as the main file. The Python comparison reads the SQL from the saved recording.
+
+```sh
+cargo run -p m12-logical-opt --example one_rule
+python3 crates/m12-logical-opt/python/one_rule.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why do modern engines split logical optimization into many small `OptimizerRule` passes instead of one big function?</summary>
-Modularity: each rule can be reasoned about, unit-tested, debugged with before/after plan diffs, and enabled or disabled independently without tangling unrelated algebraic rewrites together.
+<summary>Why is testing skip for zero insufficient to remove a limit?</summary>
+
+Both LIMIT 0 and OFFSET 0 have a zero skip. Only the latter has unbounded fetch here.
+Returning the child for LIMIT 0 would return all the tickets.
 </details>
 
 <details>
-<summary>2. Why is bottom-up traversal natural for constant folding and empty-relation elimination?</summary>
-Because simplifying a child expression or collapsing a child subtree to `EmptyRelation` first lets the parent node immediately simplify on the way back up in a single pass.
+<summary>Why does the alias survive above the empty relation in the isolated run?</summary>
+
+The traversal visits the alias, but the rule matches only limits. The full optimizer can apply other rules.
 </details>
 
 <details>
-<summary>3. Why do predicate pushdown and projection pruning prefer top-down traversal?</summary>
-Because filter predicates and required column sets originate near the top of the plan (`WHERE`, `SELECT`) and propagate downward toward the leaf scans.
+<summary>Why does the isolated rule miss the subtraction?</summary>
+
+The fetch expression is a subtraction node. The helper needs a literal bound.
+The complete optimizer can simplify expressions first.
 </details>
 
 <details>
-<summary>4. What invariant must every logical rewrite rule preserve on the subtree it replaces?</summary>
-Both semantic equivalence (identical output multiset) and schema compatibility (output column identifiers, data types, and compatible nullability so parent operators remain valid).
+<summary>When is a positive limit redundant without an offset?</summary>
+
+When the input cannot produce more rows than the limit allows.
+The global count has that guarantee for any positive integer limit.
 </details>
 
 <details>
-<summary>5. Why does a rule-based optimizer run rules in a loop (until fixpoint) rather than once each?</summary>
-Because one rule often unlocks another—for example, simplifying an outer join into an inner join unlocks predicate pushdown, which in turn unlocks column pruning and filter merging.
+<summary>Did PostgreSQL sort the tickets for LIMIT 0?</summary>
+
+No. The sort remained in the plan, but the executor never requested a row from it.
 </details>
 
 ## Further reading
 
-- Michael Armbrust et al., *Spark SQL: Relational Data Processing in Spark* (SIGMOD, 2015) — Section 4 (Catalyst Tree Rewriting).
-- Apache DataFusion, `datafusion-common/src/tree_node.rs` (`TreeNode`, `transform_up`, `transform_down`).
-- Apache Calcite, `HepPlanner` (Heuristic Execution Plan Rewriter).
+- DataFusion 56.0.0 [EliminateLimit](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/eliminate_limit.rs),
+  [bound inspection](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr/src/logical_plan/plan.rs)
+  and [the rule driver](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/optimizer.rs).
+- Spark 4.3.0 [EliminateLimits and EliminateOffsets](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/Optimizer.scala).
+- DuckDB 2.0.1 [statistics propagation for limits](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/statistics/operator/propagate_limit.cpp).
+- PostgreSQL 16 [LIMIT and OFFSET](https://www.postgresql.org/docs/16/queries-limit.html)
+  and [ExecLimit](https://github.com/postgres/postgres/blob/REL_16_2/src/backend/executor/nodeLimit.c).

@@ -15,7 +15,6 @@ import {
 } from '../../src/components/visuals/memory/m11-memory-models-ext.mjs';
 
 import {
-  ruleRewritePass,
   predicatePushdownJoin,
   projectionPruningImpact,
   expressionSimplifier,
@@ -72,10 +71,7 @@ test('Module 11 extended models (10 articles)', () => {
   assert.ok(hj.spilledPartitions > 0);
 });
 
-test('Module 12 logical optimization models (9 articles)', () => {
-  const rw = ruleRewritePass({ order: 'bottom-up', enableConstFold: true, enablePredPush: true, enableProjPrune: true });
-  assert.equal(rw.remainingOps, 4);
-
+test('Module 12 logical optimization models (8 articles)', () => {
   const pdBad = predicatePushdownJoin({ joinType: 'LEFT', predicateSide: 'right', predicateLocation: 'WHERE' });
   assert.equal(pdBad.canPush, false);
   const pdOk = predicatePushdownJoin({ joinType: 'LEFT', predicateSide: 'left', predicateLocation: 'WHERE' });
