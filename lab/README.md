@@ -101,6 +101,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | The cost of tuple-at-a-time execution | `cargo run --release -p m05-execution --example tuple_cost`, then `python3 crates/m05-execution/python/tuple_cost_engines.py /tmp/tuple_cost.txt` |
 | The materialization model | `cargo run --release -p m05-execution --example materialize`, then `python3 crates/m05-execution/python/materialization_numpy.py /tmp/numpy.txt`; MonetDB: see the header of `python/materialization_monetdb.py` |
 | Vectorized execution | `cargo run --release -p m05-execution --example vectorized` |
+| Choosing a batch size | `cargo run --release -p m05-execution --example batch_size` (run `physical_plans` first: it writes the Parquet file) |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

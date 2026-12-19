@@ -166,3 +166,19 @@ test('vectorized whole query: calls fall with batch size and so does time per ro
   assert.ok(p['compute all, mask: AVX2|random order'] < p['compute all, mask: SSE2 (default target)|random order']);
   assert.match(vectorDataFusionFilter, /selectivity=80%/);
 });
+
+import { batchLab, batchDataFusion } from '../../src/components/visuals/execution/batch-size-data.mjs';
+
+test('batch size curves: steep at the small end, a flat valley, rising at the large end', () => {
+  const best = (xs) => xs.reduce((a, b) => (b.ns < a.ns ? b : a));
+  const lab = best(batchLab);
+  assert.ok(lab.batch >= 256 && lab.batch <= 16384, `lab best at ${lab.batch}`);
+  assert.ok(batchLab[0].ns > 3 * lab.ns);
+  assert.ok(batchLab[batchLab.length - 1].ns > 1.5 * lab.ns);
+  for (const r of batchLab) assert.equal(r.bytes, r.batch * 20);
+  const df = best(batchDataFusion);
+  assert.ok(df.batch >= 4096 && df.batch <= 131072, `DataFusion best at ${df.batch}`);
+  assert.ok(batchDataFusion[0].ns > 5 * df.ns);
+  assert.ok(batchDataFusion[batchDataFusion.length - 1].ns > 1.3 * df.ns);
+  assert.equal(batchDataFusion[batchDataFusion.length - 1].batches, '1');
+});

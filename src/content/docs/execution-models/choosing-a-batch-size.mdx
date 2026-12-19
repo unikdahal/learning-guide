@@ -8,215 +8,239 @@ pagefind: true
 sidebar:
   order: 6
 ---
-import BatchSizeExplorer from '@components/visuals/BatchSizeExplorer.astro';
-import Figure from '@components/Figure.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import BatchSizeChart from '@components/visuals/execution/BatchSizeChart.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<ArticleMeta module="05" slug="choosing-a-batch-size" minutes={13} lab="m05-execution/examples/batch_size.rs" />
+
+[Vectorized execution](../vectorized-execution/) replaces one row per call with one batch per call. That raises an
+obvious question: how big should a batch be? Make it too small and the per-call overhead the batch was supposed to
+spread out comes back. Make it too large and the batch no longer fits in the processor's cache, which is the
+[materialization model](../the-materialization-model/)'s problem again. Between the two there is a wide, flat valley,
+and almost every analytical engine picks a default inside it: DuckDB uses 2,048 rows, DataFusion 8,192. This article
+measures the whole curve, from 1 row per batch to 10,000,000, in a hand-written pipeline and in DataFusion.
 
 ## The question
 
-A vectorized engine might call a filter kernel once for every thousand rows, rather than once per row. Why not pass a million rows to that kernel? The fixed cost of starting the kernel would almost disappear, but its temporary arrays might no longer fit in the CPU cache. Batch size controls both effects.
+How does the time per row depend on the batch size, what causes each end of the curve, and why do engines choose a
+few thousand rows?
 
-**Prerequisites:** understand column buffers, CPU cache levels, and the idea of a physical operator consuming and emitting batches. Here a batch is a group of rows with equally long columns; it is neither a SIMD register nor a Parquet row group.
+## Two costs pulling in opposite directions
 
-## The idea
+The time to process one row in a vectorized engine has two parts.
 
-Consider a scan, a projection and a filter feeding a sum. The scan exposes two 64-bit integer columns, the projection produces a temporary 64-bit amount, and the filter writes indices into a 32-bit selection vector. Assume another four bytes per input row for miscellaneous scratch. In this deliberately simple model the live working set is 32 bytes per row, or $W = 32B$ for batch capacity $B$.
+**A share of the per-batch cost.** Every batch pays a fixed amount no matter how many rows it holds: calls through
+pointers, the interpreter choosing which loop to run, setting up and finishing each loop, and bookkeeping such as
+allocating or resetting buffers. Divided over a batch of *b* rows, that fixed cost per row shrinks like 1 / *b*.
 
-<Figure caption="One batch passes through the pipeline; the live input, output and scratch buffers compete for cache space. The accumulator survives between batches.">
-  <svg class="qe-diagram" width="340" viewBox="0 0 340 244" role="img" aria-label="Scan produces two input columns, projection and filter produce temporary arrays, selected values feed a persistent sum">
-    <g class="build"><rect class="qe-batch" x="12" y="10" width="150" height="31" rx="4"/><rect class="qe-batch" x="178" y="10" width="150" height="31" rx="4"/></g>
-    <text x="87" y="30" text-anchor="middle">price: 8 B/row</text><text x="253" y="30" text-anchor="middle">fee: 8 B/row</text>
-    <path class="qe-edge" d="M87 41 V51 H170 V62 M253 41 V51 H170"/>
-    <rect class="qe-node" x="85" y="62" width="170" height="30" rx="4"/><text x="170" y="81" text-anchor="middle">Project + filter</text>
-    <path class="qe-edge probe" d="M170 92 V106 H87 V117 M170 106 H253 V117"/>
-    <g class="probe"><rect class="qe-batch" x="12" y="117" width="150" height="31" rx="4"/><rect class="qe-batch" x="178" y="117" width="150" height="31" rx="4"/></g>
-    <text x="87" y="137" text-anchor="middle">amount: 8 B/row</text><text x="253" y="137" text-anchor="middle">indices: 4 B/row</text>
-    <text class="qe-muted" x="170" y="164" text-anchor="middle">+ 4 B/row assumed scratch</text>
-    <path class="qe-edge probe" d="M87 148 V174 H170 V184 M253 148 V174 H170"/>
-    <g class="emit"><rect class="qe-batch" x="85" y="184" width="170" height="35" rx="4"/></g>
-    <text x="170" y="206" text-anchor="middle">Persistent sum state</text>
-    <text class="qe-muted" x="170" y="237" text-anchor="middle">next batch reuses buffers</text>
-  </svg>
-</Figure>
+**The cost of the work itself**, which depends on where the data is. While one batch's data, its input columns, its
+selection vector and the columns operators compute, fits in the cache, each operator reads what the previous one just
+wrote, from cache. Once the batch's **working set** outgrows the cache, every operator writes its output to main
+memory and the next one reads it back.
 
-Fixed work per batch includes dispatch, schema and buffer bookkeeping, iterator or stream polling and output construction. If that costs $h$ nanoseconds and the hot loop costs $c$ nanoseconds per row, the ideal per-row cost approaches $c$ as $B$ increases: $c+h/B$. A small batch wastes CPU on repeated setup. A bigger one exposes longer contiguous loops, giving prefetching, unrolling and SIMD kernels more useful work.
+So the curve has a shape before it is measured: steep at the small end where the fixed cost dominates, flat in the
+middle, and rising again when the working set stops fitting in the cache.
 
-But cache capacity is finite. The working set includes the buffers that must remain live together, not just the width of the stored row. A 32 KiB L1 cache cannot necessarily hold 32 KiB of our arrays: stack, other state, associativity and sibling activity matter. A wider working set may target L2 instead. Choose a usable cache budget, not the advertised capacity of an entire socket.
+The lab pipeline's working set is easy to count: each row in a batch occupies 8 bytes of input (`amount`), 4 bytes of
+selection vector and 8 bytes of computed `amount * 2`, 20 bytes in all. The test machine has 48 KiB of L1 data cache and
+2 MiB of L2 cache per core, so one batch fits in L1 up to about 2,450 rows and in L2 up to about 105,000 rows.
 
-## Worked example
+## Worked example: the whole curve
 
-Use this query on non-null signed integers, with a bounded range so all arithmetic fits:
+`batch_size.rs` runs `SELECT sum(amount * 2) FROM orders WHERE amount > 20` over 10,000,000 rows as a vectorized
+pipeline: a branch-free filter into a selection vector, a projection into a computed column, and a sum, called through
+a pointer once per batch. Its buffers are allocated once and reused, so the timings measure the batch size, not the
+operating system handing out fresh memory. The second curve is DataFusion 56 reading the same query's data from a
+2,000,000-row Parquet file on one partition, with `datafusion.execution.batch_size` set before each run.
 
-```sql
-SELECT SUM(price + fee) FROM orders WHERE price + fee >= 10;
-```
+<BatchSizeChart />
 
-Start with five rows. A batch of two illustrates the mechanics; the real size selection model below uses thousands of rows.
+| Rows per batch | Working set per batch | Lab pipeline | DataFusion 56 | DataFusion's filter batches |
+| --- | --- | --- | --- | --- |
+| 1 | 20 B | 4.66 ns per row | | |
+| 16 | 320 B | 1.69 | | |
+| 64 | 1.3 KB | 1.42 | 32.35 | 31,250 |
+| 256 | 5.1 KB | 1.21 | 11.55 | 7,810 |
+| 1,024 | 20 KB | **1.15** | 5.23 | 1,950 |
+| 4,096 | 82 KB | 1.27 | 3.71 | 489 |
+| 8,192 | 164 KB | 1.29 | 3.45 (default) | 245 |
+| 32,768 | | | **3.23** | 62 |
+| 65,536 | 1.3 MB | 1.51 | | |
+| 131,072 | | | 3.84 | 16 |
+| 262,144 | 5.2 MB | 1.88 | | |
+| 1,048,576 | 21 MB | 2.01 | | |
+| 2,000,000 (one batch) | | | 5.84 | 1 |
+| 10,000,000 (one batch) | 200 MB | 2.80 | | |
 
-| Row ID | price | fee | amount |
-| --- | ---: | ---: | ---: |
-| 0 | 8 | 2 | 10 |
-| 1 | 3 | 1 | 4 |
-| 2 | 12 | 0 | 12 |
-| 3 | 5 | 1 | 6 |
-| 4 | 9 | 2 | 11 |
+All figures are medians of three runs on one thread; the working set is the lab pipeline's.
 
-| Batch | Input IDs | Amount vector | Selected local indices | Running sum |
-| --- | --- | --- | --- | ---: |
-| 1 | 0, 1 | 10, 4 | 0 | 10 |
-| 2 | 2, 3 | 12, 6 | 0 | 22 |
-| 3 | 4 | 11 | 0 | 33 |
+**The small end is about the fixed cost per batch.** The lab pipeline took 4.66 ns per row with one row per batch
+and 1.15 ns at 1,024: one batch costs roughly 3.5 ns more than its rows. DataFusion's per-batch cost is far higher. Its
+Parquet reader, its operators and Arrow's array building all do work per batch, so at 64 rows per batch it spent
+32.35 ns per row, ten times its best. Working backwards from the table, each DataFusion batch costs on the order of 2
+microseconds beyond its rows, about the cost of handling 600 rows at its best rate. The bigger an engine's per-batch
+cost, the bigger its batches need to be.
 
-The last batch has length one, even though capacity is two. Local index zero means a different input row in each batch. Reset the temporary vectors but never reset the accumulator at a batch boundary. With capacity five the selection is instead [0, 2, 4]; the result is still 33. Duplicate qualifying rows contribute separately.
+**The bottom of the valley is wide and flat.** The lab pipeline was within 12% of its best anywhere from 256 to 8,192
+rows per batch, and DataFusion within 7% from 8,192 to 32,768. There is no sharp optimum to find. Anywhere in the valley
+is good, which is why defaults chosen years ago still work.
 
-### Scale to 65,536 rows
+**The large end is about the cache.** The lab pipeline's cost per row rose from 1.51 ns at 65,536 rows, a 1.3 MB
+working set that still fits in L2, to 1.88 ns at 262,144, a 5.2 MB working set that doesn't. From there it kept
+climbing to 2.80 ns when the whole table was one batch. Nothing about the work changed; the data stopped staying close.
+DataFusion's curve turns up later and more steeply. At 524,288 rows its batches hold megabytes per column, and with one
+batch for the whole file it was 81% slower than at its best.
 
-For sizing, assume a larger input of 65,536 rows with the same schema and live buffer layout, an effective cache budget of 128 KiB, a fixed cost of 2,048 ns per batch and a base cost of 4 ns per row. These are **invented parameters for an analytical teaching model**, not hardware measurements. No claim about the values of the larger input or its aggregate is needed to calculate batch counts.
+## Choosing in practice
 
-At 1,024 rows, 64 calls process 32 KiB of live buffers each; fixed cost is 2 ns per row. At 4,096 rows, 16 calls process 128 KiB each; fixed cost falls to 0.5 ns. At 8,192 rows, eight calls process 256 KiB each: half the modeled working set is beyond the cache budget.
+The measured curves explain the defaults most engines use:
 
-For full batches, define an illustrative penalty of 4 ns per row times the fraction of the working set beyond budget:
+| Engine | Default batch | Notes |
+| --- | --- | --- |
+| DuckDB | 2,048 rows | `STANDARD_VECTOR_SIZE`, fixed when DuckDB is compiled |
+| Spark (vectorized Parquet reader) | 4,096 rows | `spark.sql.parquet.columnarReaderBatchSize` |
+| DataFusion | 8,192 rows | `datafusion.execution.batch_size` |
+| ClickHouse | about 65,000 rows | `max_block_size`; blocks are also split by byte size |
 
-$$
-t(B)=4+2048/B+4\max(0,1-C/(Bw))
-$$
+They differ by a factor of 30, and all sit in or near the flat part of a curve like the one above. Three things move
+the right choice within that range.
 
-Here $C$ is the cache budget in bytes, and $w$ is the live bytes per row. Throughput in million rows per second is $1000/t(B)$. This continuous penalty is a pedagogical choice, not a physical cache-miss equation. Streaming kernels may have little reuse, and real curves can have multiple knees.
+**Bytes matter more than rows.** The cache holds bytes. The lab's working set is 20 bytes per row; a query that
+carries 40 columns, or strings, might hold kilobytes per row, and 8,192 such rows no longer fit in L2. Engines that
+handle wide rows well measure batches in bytes as well as rows, or shrink batches after a projection widens them.
 
-<BatchSizeExplorer />
+**Per-batch cost sets the lower bound.** An engine whose operators do a lot per batch, such as polling an async
+stream, checking memory limits or building output arrays, needs larger batches to amortize it. DataFusion's 8,192 is
+larger than DuckDB's 2,048 partly for that reason.
 
-| Rows per batch | Calls | Live KiB | ns/row | Model M rows/s |
-| ---: | ---: | ---: | ---: | ---: |
-| 1,024 | 64 | 32 | 6.000 | 166.7 |
-| 2,048 | 32 | 64 | 5.000 | 200.0 |
-| 4,096 | 16 | 128 | 4.500 | 222.2 |
-| 8,192 | 8 | 256 | 6.250 | 160.0 |
-| 16,384 | 4 | 512 | 7.125 | 140.4 |
+**Batches shrink as they flow.** A filter that keeps 1% of rows turns batches of 8,192 into batches of about 80, deep
+in the expensive part of the curve. Engines respond by **coalescing**: gathering small batches back into full ones
+before an expensive operator. DataFusion has a dedicated `CoalesceBatchesExec` operator for this, and in version 56 its
+filter also coalesces its own output with a built-in batch coalescer; DuckDB keeps a selection vector so the batch keeps its size, only with
+fewer live rows.
 
-Try doubling the live width to 64 bytes. The cache-fit boundary moves to 2,048 rows; fewer calls alone no longer justify a bigger batch in this model. Try reducing fixed overhead to 512 ns: the value of large batches decreases.
-
-### Correctness at batch boundaries
-
-Batch size changes scheduling and temporary memory, not the meaning of SQL. A filter must use the actual row count, never the reserved capacity. A vectorized comparison with NULL yields UNKNOWN, which the WHERE clause discards; validity bitmaps take additional bytes. A SUM with no qualifying non-null values returns NULL, not zero. A real engine must track this even if the entire last batch is empty after filtering.
-
-Stateful operators retain state across batches: a hash table persists; a sorted group or window partition can cross a boundary; a join must emit every match even if the output spans multiple batches. Overflow and numeric types must follow the engine's semantics. Floating-point reduction order may affect rounding, and without ORDER BY SQL does not promise output order. Batch sizing must not silently change any required ordering.
-
-A variable-length string column requires offsets, validity and payload buffers; dictionary encoding changes the live footprint again. A row-count limit is therefore not a reliable byte limit. A tiny filtered output may be coalesced into a new batch, but the engine must flush partial output at end of input (and consider latency on streaming input).
+<Aside type="note" title="The same trade-off, elsewhere">
+Batch size reappears at every level of a query engine: rows per Parquet page and row group, rows per network
+message in a shuffle, morsels in parallel scheduling. Each time, a fixed cost per unit is traded against a resource
+that runs out when units get too big, and each time the answer is a wide range rather than a single number.
+</Aside>
 
 ## In real engines
 
-The 1K–8K range is a useful starting point, not a universal law. Three documented defaults illustrate distinct boundaries:
+**MonetDB/X100** introduced vectorized execution and showed the same U-shaped curve for TPC-H query 1 when varying
+the vector size: very small vectors behave like a tuple-at-a-time engine, very large ones like MonetDB's full
+materialization, with the best results for vectors of around a thousand values.
 
-| Engine | Rows | Meaning |
-| --- | ---: | --- |
-| DuckDB | 2,048 | Standard execution vector size |
-| Spark 3.5.7 | 4,096 | Parquet vectorized reader batch capacity |
-| DataFusion 56.0.0 | 8,192 | Default target for newly created execution batches |
+**DuckDB** compiles its vector size into the engine, so every operator can allocate fixed-size buffers and rely on the
+size; changing it means recompiling.
 
-DuckDB uses DataChunks containing vectors, including flat, constant and dictionary representations; compressed or referenced vectors do not all require a fresh full payload. See [execution format](https://duckdb.org/docs/current/internals/vector) and [vector size source](https://github.com/duckdb/duckdb/blob/main/src/include/duckdb/common/vector_size.hpp).
+**DataFusion** reads `batch_size` at run time. Scans produce batches of that many rows, joins and aggregates emit
+output in batches of that size, and a few operators produce larger or smaller batches when it suits them.
 
-Spark's setting is specific to the vectorized Parquet reader, not a limit on every physical operator. Its reader decodes into reusable column vectors, then exposes the valid row count on a ColumnarBatch. Generated row pipelines and native plugins may use different boundaries. See [Spark 3.5.7 Parquet configuration](https://spark.apache.org/docs/3.5.7/sql-data-sources-parquet.html) and [VectorizedParquetRecordReader](https://github.com/apache/spark/blob/v3.5.7/sql/core/src/main/java/org/apache/spark/sql/execution/datasources/parquet/VectorizedParquetRecordReader.java).
-
-DataFusion uses Arrow RecordBatches in physical execution streams. A target does not mean every emitted batch has that exact size: filters, limits, end-of-stream and operator implementations can produce smaller batches. Coalescing reduces the cost of tiny batches but may allocate or retain memory and delay output. See [DataFusion 56 configuration](https://datafusion.apache.org/versions/56.0.0/user-guide/configs.html) and [DataFusion execution plan source](https://github.com/apache/datafusion/blob/main/datafusion/physical-plan/src/execution_plan.rs).
+**Spark** uses columnar batches in its vectorized Parquet and ORC readers and in cached tables, while its whole-stage
+generated code processes those batches row by row inside one loop; the batch size matters for the reader, not for
+per-operator calls.
 
 ## Costs and trade-offs
 
-For $N$ rows and positive batch size $B$, a simple pipeline makes $\lceil N/B\rceil$ nonempty batch calls. Its work is $O(N)$ plus fixed per-batch overhead; live scratch is $O(Bw)$ bytes, excluding persistent state. SIMD lane width is determined by instruction and type; increasing $B$ does not increase the width of a hardware register.
+**Small batches cost overhead; big batches cost cache and memory.** The curve's ends are two different resources: CPU
+time spent per batch, and cache capacity per batch. Making one cheaper doesn't help the other.
 
-- With eight workers each retaining two 128 KiB batches, transient buffers alone occupy 2 MiB. Queues and hash tables add to that; shared last-level cache is contested.
-- Large batches can increase time to first output when a producer waits to fill one, and lengthen the time between cancellation or scheduling checks.
-- Small batches increase allocations, reference counting, stream messages and task scheduling pressure. Repartitioning may scatter a batch into many small outputs.
-- A memory-bound scan, a selective filter and a random-access hash join have different locality. A hash table much bigger than cache will not suddenly fit just because input batches shrink.
-- A fused projection/filter may keep intermediate values in registers and need less scratch than our model; wide strings may need much more.
+**Big batches also cost latency and memory.** A batch must be complete before an operator passes it on, so the first
+row of a result waits for a full batch, and every operator holds at least one batch in memory. In a plan with dozens
+of operators and many threads, that is dozens of batches per thread.
 
-To tune, sweep supported sizes using identical data, plans, worker counts and memory limits. Record output counts and exact-result checks (or documented floating-point tolerance), elapsed time, throughput, time to first batch, peak memory and spill. If hardware counters are available, inspect cache misses and cycles per row. Warm and cold data are distinct experiments; repeat trials and report variability. Change network message sizing separately where possible. The chart above is not a substitute for this experiment.
+**One size doesn't fit every query.** Narrow numeric queries can use large batches; wide or string-heavy ones need
+smaller ones. Engines with a fixed size choose a compromise; engines with a configurable size let users tune it, which
+is rarely worth doing unless a query is known to be unusual.
 
 ## In Rust
 
-This standalone example deliberately uses a temporary amount vector and selection indices to make batch boundaries visible. It is a nullable integer subset of the SQL example: absent values are skipped, addition and sum overflow return errors, and all-null/empty results are None. It accepts an arbitrary positive capacity, and asserts exact results across batch sizes. It does not claim SIMD or measured speed.
+The pipeline stage in `batch_size.rs`, called once per batch through a trait object, with buffers reused between
+batches:
 
-```rust
-fn revenue(rows: &[(Option<i64>, Option<i64>)], batch: usize)
-    -> Result<Option<i64>, &'static str>
-{
-    if batch == 0 { return Err("zero batch size"); }
-    let mut total: Option<i64> = None;
-    let mut amounts = Vec::new();
-    let mut selected = Vec::new();
-    for chunk in rows.chunks(batch) {
-        amounts.clear();
-        selected.clear();
-        for (i, &(price, fee)) in chunk.iter().enumerate() {
-            let amount = match (price, fee) {
-                (Some(p), Some(f)) => Some(p.checked_add(f).ok_or("overflow")?),
-                _ => None,
-            };
-            amounts.push(amount);
-            if matches!(amount, Some(v) if v >= 10) {
-                selected.push(i);
-            }
+```rust title="batch_size.rs (excerpt)"
+impl Stage for Pipeline {
+    fn run(&mut self, input: &[i64]) -> i64 {
+        // Filter: branch-free selection vector.
+        self.sel.resize(input.len(), 0);
+        let mut n = 0;
+        for (i, &x) in input.iter().enumerate() {
+            self.sel[n] = i as u32;
+            n += (x > 20) as usize;
         }
-        for &i in &selected {
-            let value = amounts[i].expect("selected values are valid");
-            total = Some(total.unwrap_or(0).checked_add(value).ok_or("overflow")?);
-        }
+        // Project: gather the selected values and double them.
+        self.doubled.clear();
+        self.doubled.extend(self.sel[..n].iter().map(|&i| input[i as usize] * 2));
+        // Sum.
+        self.doubled.iter().sum()
     }
-    Ok(total)
 }
 
-fn main() {
-    let rows = [(8, 2), (3, 1), (12, 0), (5, 1), (9, 2)]
-        .map(|(p, f)| (Some(p), Some(f)));
-    for batch in [1, 2, 3, 5, 8192] {
-        assert_eq!(revenue(&rows, batch), Ok(Some(33)));
-    }
-    assert_eq!(revenue(&[], 2), Ok(None));
-    assert_eq!(revenue(&[(None, Some(20)), (Some(3), Some(1))], 1), Ok(None));
-    assert_eq!(revenue(&[rows[0], rows[0]], 1), Ok(Some(20)));
-    assert_eq!(revenue(&[(Some(i64::MAX), Some(1))], 1), Err("overflow"));
-    assert_eq!(revenue(&[(Some(i64::MAX), Some(0)), rows[0]], 2), Err("overflow"));
-    assert_eq!(revenue(&rows, 0), Err("zero batch size"));
+fn run(stage: &mut Box<dyn Stage>, amount: &[i64], batch: usize) -> i64 {
+    amount.chunks(batch).map(|chunk| stage.run(chunk)).sum()
 }
 ```
 
-The Rust layout differs from the 32-byte-per-row sizing illustration (Option and usize have their own representations). Its assertions test logical invariance, not the model's cache cost. Run the snippet with a Rust compiler to reproduce the assertions; no execution result is claimed here.
+The DataFusion half sets the batch size through the session configuration:
+
+```rust
+let config = SessionConfig::new().with_target_partitions(1).with_batch_size(32_768);
+```
+
+```sh
+cargo run --release -p m05-execution --example physical_plans   # writes the Parquet file
+cargo run --release -p m05-execution --example batch_size
+```
 
 ## Check yourself
 
 <details>
-<summary>What is the live set for 2,048 rows at 64 bytes per row?</summary>
+<summary>The lab pipeline's time per row fell from 4.66 ns at batch size 1 to 1.15 ns at 1,024. What is left over at
+batch size 1, and why does it disappear?</summary>
 
-128 KiB. It fits the illustrative budget exactly.
+The fixed cost of each batch: the call through a pointer, setting up the loops and resizing the buffers, about 3.5 ns.
+At batch size 1 every row pays all of it; at 1,024 each row pays a thousandth of it.
 </details>
 
 <details>
-<summary>Why not choose the largest batch that RAM permits?</summary>
+<summary>Why did DataFusion need much larger batches than the lab pipeline to reach its best speed?</summary>
 
-Cache reuse, scratch and queue memory, latency and scheduling responsiveness may suffer well before RAM is exhausted.
+Its per-batch cost is several hundred times larger, on the order of 2 microseconds, because the Parquet reader,
+the operators and Arrow's array building all do work per batch. A larger fixed cost needs more rows to spread it over.
 </details>
 
 <details>
-<summary>A filter returns only 5 rows from a batch of 8,192. Must its next operator receive 8,192?</summary>
+<summary>Between 65,536 and 262,144 rows per batch, the lab pipeline got about 25% slower per row. What
+changed?</summary>
 
-No. It can consume the five, or an intermediate coalescer may combine them with later results.
+The working set of one batch grew from 1.3 MB, which fits in the 2 MiB L2 cache, to 5.2 MB, which doesn't. Each
+operator's output then goes to main memory and is read back by the next, instead of staying in cache.
 </details>
 
 <details>
-<summary>Why might reducing batch size fail to fix hash-join cache misses?</summary>
+<summary>A query keeps 1% of rows after its first filter. What happens to batch sizes, and how do engines
+respond?</summary>
 
-The persistent build-side hash table can dominate the random-access working set independently of input batch buffers.
+Batches of 8,192 shrink to about 80 live rows, so later operators run in the expensive, small-batch part of the curve.
+Engines either coalesce small batches into full ones before expensive operators, or keep the batch size and track the
+live rows with a selection vector.
 </details>
 
 <details>
-<summary>The final batch contains one valid row. Can the kernel use the full capacity?</summary>
+<summary>Why do engines choose defaults as different as 2,048 and 65,000 rows, and still all perform well?</summary>
 
-Only for bounded safe padding if it masks every invalid lane and side effect; logically only the valid row may contribute.
+The best region is wide and flat, and its position depends on per-batch cost and bytes per row, which differ between
+engines. Each default sits where that engine's own fixed costs are amortized and its typical batches still fit in
+cache.
 </details>
-
-**Takeaway:** choose a batch large enough to amortize fixed costs, small enough to keep useful intermediates local and bounded, and test the actual workload. Batch size is a physical knob, not SQL semantics.
 
 ## Further reading
 
-- Boncz, Zukowski and Nes, [MonetDB/X100: Hyper-Pipelining Query Execution](https://www.cidrdb.org/cidr2005/papers/P19.pdf), CIDR 2005.
-- [MonetDB/X100 — A DBMS in the CPU cache](https://ir.cwi.nl/pub/11098), original authors' cache-focused follow-up.
-- Apache Arrow [columnar format](https://arrow.apache.org/docs/format/Columnar.html), especially validity and variable-length layouts.
-- The engine documentation and implementation links in the preceding section.
+- Peter Boncz, Marcin Zukowski, Niels Nes,
+  ["MonetDB/X100: Hyper-Pipelining Query Execution"](https://www.cidrdb.org/cidr2005/papers/P19.pdf), CIDR 2005: the
+  vector size experiment.
+- DataFusion, [configuration settings](https://datafusion.apache.org/user-guide/configs.html), including `batch_size`.
+- Marcin Zukowski, "Balancing Vectorized Query Execution with Bandwidth-Optimized Storage", PhD thesis, University of
+  Amsterdam, 2009: chapter on choosing vector sizes.
