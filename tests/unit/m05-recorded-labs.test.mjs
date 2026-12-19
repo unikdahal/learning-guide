@@ -182,3 +182,28 @@ test('batch size curves: steep at the small end, a flat valley, rising at the la
   assert.ok(batchDataFusion[batchDataFusion.length - 1].ns > 1.3 * df.ns);
   assert.equal(batchDataFusion[batchDataFusion.length - 1].batches, '1');
 });
+
+import { codegenQueries, codegenTimings, codegenSpark } from '../../src/components/visuals/execution/codegen-data.mjs';
+
+test('codegen: the traced code pieces assemble into the program, one loop per pipeline', () => {
+  const loops = (code) => (code.match(/^\s*for \(/gm) ?? []).length;
+  const [sum, join] = codegenQueries;
+  for (const q of codegenQueries) {
+    assert.equal(q.steps.filter((s) => s.code).map((s) => s.code).join('\n'), q.code);
+    assert.ok(q.steps.every((s) => s.depth >= 1));
+  }
+  assert.equal(loops(sum.code), 1);
+  assert.match(sum.code, /long sum = 0;/);
+  assert.equal(loops(join.code), 3);
+  const build = join.code.indexOf('ht_put'), probe = join.code.indexOf('ht_get');
+  assert.ok(build > 0 && probe > build, 'the build loop comes before the probe loop');
+});
+
+test('codegen timings: optimized generated code beats DataFusion, unoptimized does not on the join', () => {
+  const t = codegenTimings;
+  assert.ok(t.sumO2 < t.sumDF && t.joinO2 < t.joinDF);
+  assert.ok(t.joinO0 > t.joinDF);
+  assert.ok(t.compileO2 > t.compileO0);
+  const spark = Object.fromEntries(codegenSpark.map((r) => [`${r.mode}|${r.query}`, r.ms]));
+  assert.ok(spark['whole-stage codegen on|q_join'] < spark['whole-stage codegen off|q_join']);
+});

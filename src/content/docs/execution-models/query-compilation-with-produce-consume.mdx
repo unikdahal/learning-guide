@@ -9,159 +9,282 @@ sidebar:
   order: 7
 ---
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ProduceConsumeLab from '@components/visuals/execution/ProduceConsumeLab.astro';
+import CodegenLab from '@components/visuals/execution/CodegenLab.astro';
 import { Aside } from '@astrojs/starlight/components';
-import ProduceConsumeSvgLab from '@components/visuals/execution/ProduceConsumeSvgLab.astro';
 
-<ArticleMeta module="05" slug="query-compilation-with-produce-consume" minutes={14} lab="m05-execution/src/lib.rs" />
+<ArticleMeta module="05" slug="query-compilation-with-produce-consume" minutes={18} lab="m05-execution/examples/codegen.rs" />
 
-Vectorized execution keeps intermediate vectors inside L2 cache, which is fast—but it still writes and reads temporary arrays between operators (`Filter` writes a selection vector, `Project` writes `a * b`, `HashAgg` reads it). Can an engine go even further and **keep every tuple inside CPU registers from scan all the way to the hash table**?
-
-In 2011, Thomas Neumann introduced **data-centric query compilation (`produce` / `consume`)** in **HyPer**: instead of interpreting operators at runtime, the engine compiles each pipeline into a single fused native machine-code loop (via LLVM or a custom bytecode/C++ backend) with **zero intermediate buffers and zero virtual calls**.
+The [cost of tuple-at-a-time execution](../the-cost-of-tuple-at-a-time-execution/) ended with a striking result: the
+iterator engine with statically known operator types ran almost as fast as a hand-written loop, because the compiler
+could inline every `next` call and merge the operators into one loop. A database can't know the query when it is
+compiled, but it can do the next best thing: generate code for each query when the query arrives, and compile that.
+**Query compilation** does exactly this. The technique that made it practical, **produce/consume** code generation,
+came from Thomas Neumann's HyPer system in 2011, and Spark's whole-stage code generation is built on it. This article
+writes a small query compiler that emits C, compiles it, runs it, and compares it with DataFusion, then reads the code
+Spark generates for a real query.
 
 ## The question
 
-How does the two-method `produce()` / `consume()` protocol turn an arbitrary tree of relational operators into tight, register-resident fused loops?
+How does a query compiler turn an operator tree into one tight loop per pipeline, what do produce and consume do,
+and what does compilation gain and cost compared with an interpreted engine?
 
-## Inverting control: operator-centric vs. data-centric
+## From operators to loops
 
-In Volcano, **operators drive control flow**: the root calls `next()` down the tree, and data is passed back up across function boundaries.
+Look at what an iterator plan for `SELECT sum(amount * 2) FROM orders WHERE amount > 20` actually computes. Written
+by hand, it is one loop:
 
-In Neumann's data-centric model, **data drives control flow**: once a tuple is loaded from a scan into CPU registers, the generated code pushes that tuple through *every* streaming operator in the pipeline until it hits a **pipeline breaker** (like a hash table build or sort buffer).
+```c
+long sum = 0;
+for (long i = 0; i < orders_rows; i++) {
+    long amount = orders_amount[i];
+    if (amount > 20) {
+        sum += amount * 2;
+    }
+}
+```
 
-Every operator implements just two code-generation methods (called at **compile time**, not per row!):
+The scan became the loop, the filter an `if`, the projection an assignment, and the aggregate an addition into a
+variable. Every row stays in a processor register from the moment it is loaded until it reaches the sum. No row is
+copied, nothing is called through a pointer, and the compiler sees the whole computation at once.
 
-1. **`produce()`**: tells the operator *"generate code that produces your output tuples and passes them to `parent.consume()`"*. Usually, a streaming operator simply calls `child.produce()`.
-2. **`consume(tuple_vars, source)`**: tells the operator *"given these LLVM/C++ variables currently sitting in CPU registers, emit the instructions for your logic and call `parent.consume()`"*.
+Neumann's observation was that this shape follows from the plan in a fixed way. Operators that pass rows on without
+storing them (scans, filters, projections, the probe side of a join) become nested statements inside one loop. Operators
+that must store their input before producing output (the build side of a hash join, an aggregate, a sort) end that loop
+and start a new one over what they stored. Each loop is a **pipeline**: a chain of operators that rows travel through
+without being written to memory. The [pipelines article](../pipelines-and-pipeline-breakers/) looks at them in
+detail; here they are simply the unit of code generation. Because the code is organized around the path of the data
+through the plan rather than around operators, Neumann called this **data-centric** execution.
 
-## Interactive lab: HyPer `produce()` / `consume()` fused loop generator
+## produce and consume
 
-Step through all 4 compilation phases on `SELECT region, SUM(amount) FROM orders WHERE amount > 100 GROUP BY region` to watch `produce()` walk down and `consume()` emit one fused loop.
+The generator walks the plan with two functions per operator. Neither processes a row; both write code.
 
-<ProduceConsumeLab />
+- **`produce()`** asks an operator to *generate the code that produces its rows*. A scan answers by emitting a loop
+  over its table. Most other operators answer by asking their child to produce.
+- **`consume()`** is called by a child, inside the code it is generating, to say *a row is available here; emit the
+  code that handles it*. A filter emits an `if` and calls its parent's consume inside it. An aggregate emits an
+  update of its hash table and calls nobody: the pipeline ends there.
 
-## Why pipeline breakers split compilation into separate loops
+So produce travels down the tree to the scans, and consume travels back up, each call nesting its code inside the
+code its child just opened. The result is the hand-written loop above, produced mechanically from any plan.
 
-Consider `Scan(orders) → Filter(amount > 100) → HashAgg(region, SUM(amount)) → Filter(sum > 500) → Print`:
+## Worked example: a query compiler in 400 lines
 
-- **Pipeline 1** (ends at `HashAgg` build): `Scan` loops over `orders`, `Filter` emits an inline `if (amt > 100)`, and `HashAgg::consume()` probes/updates `agg_table[reg] += amt` directly in registers.
-- **Pipeline 2** (starts at `HashAgg::produce()`): once Pipeline 1's loop finishes, `HashAgg::produce()` emits a *second* `for (entry : agg_table)` loop, calls `Filter(sum > 500)::consume()`, and calls `Print::consume()`.
+`codegen.rs` implements produce and consume for scan, filter, projection, hash join, aggregate and output, emitting C.
+It records every call and the code it emitted. Step through the join query: three pipelines, one for the customers
+scan that builds the join's hash table, one for the orders scan that filters, probes and aggregates, and one that loops
+over the aggregate's groups.
 
-Notice the magic: **every operator boundary inside a pipeline completely vanishes** in the compiled binary. There are zero `next()` calls, zero temporary arrays, and zero type-dispatch switches!
+<CodegenLab />
 
-<Aside type="caution" title="The hidden cost: compilation latency">
-Generating LLVM IR and running `-O2` optimization passes can take 20–150 milliseconds—longer than the entire runtime of a 2 ms query! Modern compiling engines (Umbra, Spark WholeStageCodegen, DuckDB's hybrid ideas) solve this with **adaptive execution**: start immediately in an interpreter or fast unoptimized bytecode (Flying Start), and only trigger LLVM compilation if the query actually processes enough rows to amortize compile time.
-</Aside>
+Follow the join query from the top. `produce Output` asks the aggregate; the aggregate emits `ht_clear(&agg_ht)` and
+asks the join; the join clears its hash table and asks its **build side** first. The customers scan emits a loop and
+calls `consume` on the join, which, because the row came from the build side, emits `ht_put` and stops: that pipeline
+ends in the hash table. Then the join asks its **probe side**. The filter passes produce down to the orders scan, which
+emits the second loop; consume comes back up through the filter (`if (amount > 20)`), the join
+(`ht_get` and a check for a match), and the aggregate (`ht_add`), where the second pipeline ends. Finally the
+aggregate emits the third loop, over its groups, which consumes into the output.
 
-## Worked example
+One design choice in the generator matters for speed. An aggregate with no `GROUP BY` has exactly one group, so its
+produce declares a local variable, `long sum = 0;`, and its consume emits `sum += doubled;`. A generic engine would use
+its hash table with a single key. Specializing code to the query's actual shape, at no cost to anyone else, is the
+reason compilation exists.
 
-Trace Neumann's `produce()` / `consume()` code generator on:
-`SELECT c.region, SUM(o.amount) FROM orders o JOIN customers c ON o.cid = c.id WHERE o.amount > 100 GROUP BY c.region`
+## The measurements
 
-1. The root `HashAgg.produce()` calls `HashJoin.produce()`.
-2. `HashJoin.produce()` first calls `Scan(customers).produce()`, which emits **Pipeline 1**: a tight loop scanning `customers` and calling `HashJoin.consume(from_left)` to insert `(c.id, c.region)` into the join hash table (Pipeline Breaker 1).
-3. Next, `HashJoin.produce()` calls `Filter.produce()` -> `Scan(orders).produce()`, emitting **Pipeline 2**:
-   ```c
-   for (size_t i = 0; i < orders.len; ++i) {
-       double amt = orders.amount[i];        // kept in xmm0 register
-       if (amt <= 100.0) continue;           // inlined Filter.consume
-       int64_t cid = orders.cid[i];          // kept in rdx register
-       Row* hit = ht_probe(join_ht, cid);    // inlined HashJoin.consume(right)
-       if (!hit) continue;
-       agg_update(agg_ht, hit->region, amt); // inlined HashAgg.consume (Breaker 2)
-   }
-   ```
-4. Finally, `HashAgg.produce()` emits **Pipeline 3**: iterating over `agg_ht` buckets and writing final `(region, sum)` rows to the result buffer.
+The program writes both queries into one C file with a small hash-table library, compiles it with the system's C
+compiler (GCC 13.3) at two optimization levels, and runs each query on 10,000,000 orders and 100,000 customers, one
+thread. DataFusion 56 runs the same queries on one partition over the same data in memory:
 
-Zero virtual calls, zero intermediate tuple buffers, and `amt` never leaves `xmm0` between `Scan`, `Filter`, and `HashAgg`!
+| | Filter and sum | Join and group by |
+| --- | --- | --- |
+| Generated C, `-O2` | **2.64 ns per row** | **9.14 ns per row** |
+| Generated C, `-O0` (no optimization) | 4.03 | 27.66 |
+| DataFusion 56 (vectorized, interpreted) | 3.26 | 13.11 |
 
-<ProduceConsumeSvgLab />
+Times per order row are medians of 3 runs, each the median of 9. Compiling the program took 43 ms at `-O0` and 79 ms
+at `-O2`.
+
+**The compiled code was fastest on both queries**, by 1.2 times on the simple one and 1.4 times on the join, against
+a well-engineered vectorized engine. The join shows where compilation helps most: the probe, the hash lookup and the
+aggregate update for one row happen in one loop iteration with the row in registers, instead of in three operators
+passing batches through memory.
+
+**Optimization matters more than compilation.** Unoptimized, the generated join code was more than twice as slow as
+DataFusion. Generating code only removes the interpreter; the speed comes from the compiler then optimizing across the
+operators it can now see, and that optimization is the slow part of compiling.
+
+**Compiling costs milliseconds.** 79 ms is longer than the filter-and-sum query takes to *run* on 10 million rows.
+For short queries, compiling can take longer than interpreting. That is the central trade-off of the approach, and
+the reason production compilers work hard to compile quickly.
 
 ## In real engines
 
-- **HyPer (TUM)** introduced data-centric `produce()` / `consume()` LLVM IR compilation (VLDB 2011), proving that compiling SQL plans into register-resident machine code matches hand-written C++ performance.
-- **Umbra** (HyPer's successor) solved LLVM's slow compilation latency (~50–200 ms) by introducing **Flying Start**: queries begin executing immediately via a fast custom bytecode/x86 backend (`Umbra IR`) in under 1 ms, and asynchronously switch to optimized LLVM `-O3` machine code only if the query runs long enough to amortize compilation.
-- **Apache Spark (Catalyst Whole-Stage Code Generation)** uses the exact `produce()` / `consume()` pattern to emit Java source code, compiled on the fly by **Janino** into JVM bytecode—eliminating JVM virtual dispatch and boxing across `Scan -> Filter -> Project -> HashAgg` stages.
-- **SingleStore (MemSQL)** and **Amazon Redshift** compile query plans into native machine code and cache compiled binaries by parameterized plan fingerprint so repeated OLAP/HTAP queries pay zero compile latency.
+**HyPer** introduced produce/consume code generation in 2011, emitting LLVM's intermediate representation instead of
+C so that compiling would take milliseconds rather than the much longer time a C or C++ compiler needs for large
+queries. Complex operator logic, such as hash table internals, stays in precompiled C++ that the generated code calls.
+
+**Adaptive compilation** answers the compile-time problem above. Later versions of HyPer start running a query
+immediately by interpreting the generated code, and compile to optimized machine code only the parts that run long
+enough to pay for it; its successor **Umbra** uses a very fast compiler backend for the same purpose.
+
+**Spark** adopted the approach as **whole-stage code generation** in version 2.0. Its physical operators implement a
+`CodegenSupport` interface with `produce`, `doProduce`, `consume` and `doConsume` methods, generate Java source for each
+pipeline ("stage"), and compile it with the Janino compiler. `EXPLAIN CODEGEN` prints the code. For
+`SELECT sum(amount * 2) FROM orders WHERE amount > 20` over a Parquet file, Spark 4.3 generated this loop (abridged):
+
+```java
+while (columnartorow_mutableStateArray_1[0] != null) {
+  int columnartorow_numRows_0 = columnartorow_mutableStateArray_1[0].numRows();
+  for (int columnartorow_localIdx_0 = 0; ...; columnartorow_localIdx_0++) {
+    int columnartorow_rowIdx_0 = columnartorow_batchIdx_0 + columnartorow_localIdx_0;
+    do {
+      boolean columnartorow_isNull_0 = columnartorow_mutableStateArray_2[0].isNullAt(columnartorow_rowIdx_0);
+      long columnartorow_value_0 = columnartorow_isNull_0 ? -1L : (... .getLong(columnartorow_rowIdx_0));
+      boolean filter_value_2 = !columnartorow_isNull_0;
+      if (!filter_value_2) continue;
+      boolean filter_value_3 = false;
+      filter_value_3 = columnartorow_value_0 > 20L;
+      if (!filter_value_3) continue;
+      hashAgg_doConsume_0(columnartorow_value_0);
+    } while (false);
+  }
+  columnartorow_nextBatch_0();
+}
+```
+
+It is the same structure as the lab's C: a loop over the scan's rows, the filter as a `continue`, and the aggregate's
+consume as the innermost statement; the method is literally named `hashAgg_doConsume_0`. Two details are Spark's own:
+the outer loop walks the columnar batches the Parquet reader returns, and the generated aggregate uses
+`MathUtils.multiplyExact` and `addExact`, because Spark 4's ANSI mode raises an error on overflow instead of wrapping.
+
+The effect shows up even in a small test. On one core and 2,000,000 orders, Spark ran the join-and-group-by query in
+557 ms with whole-stage code generation and 932 ms without it (median of 7). The filter-and-sum query took about 200 ms
+either way (211 ms with, 186 ms without): Spark's fixed cost per query, scheduling a job and planning, is larger than
+the work, so there is nothing for compilation to save.
+
+**PostgreSQL** compiles only expressions and tuple deforming with LLVM, not whole pipelines; the
+[tuple-at-a-time article](../the-cost-of-tuple-at-a-time-execution/) measured what that buys.
 
 ## Costs and trade-offs
 
-| Dimension | `produce()` / `consume()` Compilation | Interpretation (Volcano / Vectorized) |
-| :--- | :--- | :--- |
-| **Per-tuple register residency** | Optimal: scalars stay in CPU registers across all pipelined ops. | Vectorized writes intermediate columns to L1/L2 cache between ops. |
-| **Compile latency** | LLVM `-O2/-O3` takes 20–300 ms — catastrophic for 2 ms queries without caching/tiering. | Zero startup latency (~0.1 ms plan instantiation). |
-| **Debugging & profiling** | Stack traces point into JIT memory; hard to profile per-operator time. | Clear per-operator counters (`EXPLAIN ANALYZE` shows exact time per node). |
-| **Code bloat** | Wide tables (200+ columns) or huge `CASE` trees can blow up LLVM compile time and I-cache. | Constant binary size regardless of query width. |
+**Compile time is paid on every new query.** The lab's 79 ms is typical for a C compiler and too slow for interactive
+queries; LLVM-based systems reach a few milliseconds, and still need caching of compiled plans or adaptive schemes for
+short queries.
+
+**Generated code is hard to debug and profile.** A crash or a slow loop is in code that exists only at run time.
+Engines need tooling to show the generated code (as `EXPLAIN CODEGEN` does), map it back to operators, and attribute
+profiles.
+
+**Engineering is harder.** Every operator must be written twice in a sense: once as the code that generates code, and
+once as the logic that code expresses. Spark falls back to non-generated operators when a stage's code is too large,
+because the JVM refuses to compile very large methods.
+
+**Data-centric loops process one row at a time.** Inside the generated loop, each row is handled separately. That is
+ideal for registers, but it leaves SIMD to the compiler and gives the processor no chance to overlap the cache misses of
+different rows' hash lookups. The [next article](../vectorization-vs-compilation/) compares that with vectorized
+execution directly.
+
+<Aside type="note" title="Pipelines end at materialization points">
+In the generated code, a pipeline ends wherever an operator stores rows instead of passing them on: `ht_put` in the
+join's build side, `ht_add` in the aggregate. Those are exactly the pipeline breakers of the iterator model, now
+visible as the places where one loop ends and another begins.
+</Aside>
 
 ## In Rust
 
-A tiny Rust code generator using `produce()` / `consume()` emits fused source code for a `Scan -> Filter -> Sum` pipeline:
+The heart of `codegen.rs`: produce for a scan opens a loop and consumes into the parent; consume for a filter wraps
+its parent's code in an `if`; consume for a join depends on which side the row came from.
 
-```rust
-pub enum Op {
-    Scan { col: String },
-    FilterGt { threshold: f64, child: Box<Op> },
-    Sum { child: Box<Op> },
-}
-
-pub fn produce(op: &Op, parent: Option<&Op>, out: &mut String) {
-    match op {
-        Op::Sum { child } => {
-            out.push_str("let mut acc = 0.0_f64;\n");
-            produce(child, Some(op), out);
-            out.push_str("acc\n");
-        }
-        Op::FilterGt { child, .. } => produce(child, Some(op), out),
-        Op::Scan { col } => {
-            out.push_str(&format!("for &v in {} {{\n", col));
-            if let Some(p) = parent {
-                consume(p, "v", out);
+```rust title="codegen.rs (excerpt)"
+fn produce(&mut self, op: usize) {
+    match &self.plan.ops[op].node {
+        Node::Scan { table, cols } => {
+            self.line(&format!("for (long i = 0; i < {table}_rows; i++) {{"));
+            self.indent += 1;
+            for c in cols {
+                self.line(&format!("long {c} = {table}_{c}[i];"));
             }
-            out.push_str("}\n");
+            self.consume(parent, op);       // the parent's code goes inside the loop
+            self.indent -= 1;
+            self.line("}");
         }
+        Node::HashJoin { .. } => {
+            self.produce(build_side);        // first pipeline: ends in the hash table
+            self.produce(probe_side);        // second pipeline: continues to the parent
+        }
+        // ...
     }
 }
 
-pub fn consume(op: &Op, var: &str, out: &mut String) {
-    match op {
-        Op::FilterGt { threshold, .. } => {
-            out.push_str(&format!("  if {} > {:.1} {{\n    acc += {};\n  }}\n", var, threshold, var));
+fn consume(&mut self, op: usize, from: usize) {
+    match &self.plan.ops[op].node {
+        Node::Filter { pred } => {
+            self.line(&format!("if ({pred}) {{"));
+            self.consume(parent, op);
+            self.line("}");
         }
-        Op::Sum { .. } => out.push_str(&format!("  acc += {};\n", var)),
-        Op::Scan { .. } => {}
+        Node::HashJoin { build_key, probe_key, payload } if from == build_side => {
+            self.line(&format!("ht_put(&join_ht, {build_key}, {payload});"));   // pipeline ends
+        }
+        // ...
     }
 }
+```
+
+```sh
+cargo run --release -p m05-execution --example codegen      # writes and compiles /tmp/m05-codegen/query.c
+python3 crates/m05-execution/python/codegen_spark.py /tmp/spark_codegen   # Spark's generated code and timings
 ```
 
 ## Check yourself
 
 <details>
-<summary>1. In Neumann's compilation model, when are <code>produce()</code> and <code>consume()</code> called—once per row, or once per query?</summary>
-Once per query at <strong>compile time</strong>! They are code-generation methods that emit native loops (LLVM IR / C++ / machine code); at runtime, only the generated fused loops execute.
+<summary>In the join query, why does the join's produce call produce on its build side before its probe
+side?</summary>
+
+The probe side's code looks rows up in the hash table, so the table must be complete before the probe loop runs. The
+build side's pipeline fills it, and its loop must therefore come first in the generated program.
 </details>
 
 <details>
-<summary>2. Why is data-centric compilation able to keep intermediate column values inside CPU registers?</summary>
-Because all streaming operators between two pipeline breakers are fused into a single <code>for</code> loop body. A value loaded from the scan stays in an SSA register through filters, arithmetic, and hash computation without ever being written to an intermediate buffer.
+<summary>Which operators end a pipeline in the generated code, and how can you tell?</summary>
+
+The build side of the hash join and the aggregate: their consume stores the row (`ht_put`, `ht_add`) and calls no
+parent. The code for the next operator up is generated later, in a new loop over what they stored.
 </details>
 
 <details>
-<summary>3. What happens when <code>consume()</code> reaches a pipeline breaker like <code>HashAggregate</code> or the build side of a <code>HashJoin</code>?</summary>
-It stops pushing upward and emits code to materialize the tuple into the breaker's hash table or buffer. Later, the breaker's own <code>produce()</code> method emits a new loop over that materialized structure to drive the next pipeline.
+<summary>Unoptimized generated code was more than twice as slow as DataFusion on the join. What does that say about
+where compilation's speed comes from?</summary>
+
+Removing the interpreter isn't enough. The gain comes from the compiler optimizing the whole pipeline once it can
+see it: keeping values in registers, removing redundant loads, scheduling instructions. Without optimization, the
+generated code pays its own overheads.
 </details>
 
 <details>
-<summary>4. How does Umbra avoid paying 50 ms of LLVM compilation latency on a 1 ms query?</summary>
-With <strong>adaptive execution ("Flying Start")</strong>: it starts running immediately with a fast interpreter or zero-optimization baseline compiler, and dynamically upgrades to optimized LLVM machine code only if the pipeline runs long enough to pay back compilation time.
+<summary>Spark ran the filter-and-sum query in about 200 ms with and without code generation. Why no
+difference?</summary>
+
+On 2,000,000 rows the actual computation takes a few milliseconds. Spark's fixed cost per query, planning and
+scheduling a job, dominates the time, so making the computation faster changes almost nothing.
 </details>
 
 <details>
-<summary>5. How does Apache Spark's <code>WholeStageCodegen</code> relate to HyPer's produce/consume?</summary>
-Spark's <code>WholeStageCodegen</code> uses the exact same <code>produce()</code> / <code>consume()</code> architecture, emitting fused Java bytecode via Janino (marked with <code>&#42;(1)</code> stages in Spark <code>EXPLAIN</code>) to eliminate Volcano virtual calls on the JVM.
+<summary>Why does the generator emit a local variable, not a hash table, for <code>sum(...)</code> without
+<code>GROUP BY</code>?</summary>
+
+There is only one group, so a hash table would add a lookup per row for nothing. Generating code per query lets the
+engine specialize for the query's actual shape, which an interpreter has to handle with a general mechanism.
 </details>
 
 ## Further reading
 
-- Thomas Neumann, *Efficiently Compiling Efficient Query Plans for Modern Hardware* (VLDB 2011) — the foundational `produce`/`consume` paper.
-- André Kohn, Viktor Leis, Thomas Neumann, *Adaptive Execution of Compiled Queries* (ICDE 2018) — solving LLVM compile-time latency in HyPer/Umbra.
-- Apache Spark `WholeStageCodegenExec.scala` — production JVM implementation of `produce`/`consume`.
+- Thomas Neumann, "Efficiently Compiling Efficient Query Plans for Modern Hardware", VLDB 2011: produce/consume and
+  data-centric code generation.
+- André Kohn, Viktor Leis, Thomas Neumann, "Adaptive Execution of Compiled Queries", ICDE 2018: starting with an
+  interpreter and compiling hot code later.
+- Sameer Agarwal, Davies Liu, Reynold Xin, "Apache Spark as a Compiler: Joining a Billion Rows per Second on a Laptop",
+  Databricks blog, 2016: whole-stage code generation.
+- Spark, [EXPLAIN](https://spark.apache.org/docs/latest/sql-ref-syntax-qry-explain.html), including `CODEGEN` mode.
