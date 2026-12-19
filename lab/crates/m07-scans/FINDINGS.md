@@ -30,3 +30,14 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - For equality to 6, DataFusion 56.0.0 prints a pruning predicate for both columns. With statistics it retains one group. With statistics disabled it retains all four. PyArrow 26.0.1 returns the same candidate counts. DuckDB 2.0.1 returns the same value in both cases.
 - A planned test alone cannot demonstrate successful skipping. This conservative fallback is correct. Tracker not checked.
 - [Rust trace](recordings/bounds-56.txt) · [Companion runs](recordings/bounds-other.txt)
+
+## 5. Wrong result with signed zero and Parquet Bloom pruning
+
+**DataFusion 56.0.0, Arrow Rust 60.2.0.** Reproduced on a single local file and a single row group. Upstream tracker not checked. No issue filed.
+
+- Run `cargo run -p m07-scans --example bloom -- --zero`. The writer creates one DOUBLE column named amount containing `[-0.0, 1.0]`, disables dictionary encoding and enables Bloom filters.
+- Execute `SELECT amount FROM orders WHERE amount = CAST(0 AS DOUBLE)` twice. Change only `datafusion.execution.parquet.bloom_filter_on_read`.
+- Expected the same row in both executions. With false the filter returns -0.0. With true the statistics retain the group, then the Bloom check discards it and the query returns zero rows.
+- In the larger `cargo run -p m07-scans --example bloom` run all three raw filters answer true for -0.0 and false for +0.0. DataFusion returns SKUs 0, 1 and 2 with Bloom reads off and none with them on. `python3 crates/m07-scans/python/bloom.py` returns all three in DuckDB 2.0.1 and PyArrow 26.0.1.
+- Inspect [BloomFilterStatistics::check_scalar](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/bloom_filter.rs) and [Sbbf::check](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/bloom_filter/mod.rs). The floating-point arm passes a scalar to a byte-based probe. This is a likely explanation. The integer false positive for SKU 3 is expected and does not lose rows.
+- [Two-row reproduction](recordings/bloom-zero.txt) · [Rust trace](recordings/bloom-56.txt) · [Companion runs](recordings/bloom-other.txt)

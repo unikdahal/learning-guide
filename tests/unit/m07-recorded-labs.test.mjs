@@ -93,3 +93,21 @@ test('Missing bounds, missing values and inclusive endpoints have distinct conse
   assert.match(bounds[2].physical, /pruning_predicate=blind/);
   assert.match(bounds[4].full, /2 matched -> 1 fully matched/);
 });
+
+import { cases as bloom } from '../../src/components/visuals/scans/bloom-data.mjs';
+
+test('Distinguish ordinary Bloom false positives from the recorded 56.0.0 signed-zero discrepancy', () => {
+  complete(bloom, 6);
+  const [off, absent, collision, present, zeroOff, zeroOn] = bloom;
+  assert.equal(off.result, absent.result);
+  assert.match(off.full, /output_rows: 96/);
+  assert.match(absent.full, /row_groups_pruned_bloom_filter: 3 total → 0 matched/);
+  assert.match(absent.full, /3007 keys, 346 positives in 9021 checks/);
+  assert.match(collision.full, /SKU maybes: \[true, false, false\]\nStored copies: 0/);
+  assert.match(present.result, /1501/);
+  for (const c of [collision, present]) assert.match(c.full, /bytes_scanned: 416/);
+  assert.equal(zeroOff.sql, zeroOn.sql);
+  assert.match(zeroOff.full, /Result rows: 3/);
+  assert.match(zeroOn.full, /Result rows: 0/);
+  assert.equal(zeroOn.full.match(/-0.0=true \+0.0=false/g).length, 3);
+});

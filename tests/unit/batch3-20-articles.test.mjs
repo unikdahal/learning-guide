@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  bloomFalsePositiveRate,
   partitionPruningSim,
   scanLateMatSim,
   asyncIoPrefetchSim,
@@ -16,8 +15,7 @@ import {
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
 
-test('M07 models: Bloom FPR, partitions, late mat, async IO, coalescing, scanner', () => {
-  assert.ok(bloomFalsePositiveRate({ bitsPerKey: 10, hashes: 7 }).fprPct < 1.0);
+test('M07 models: partitions, late mat, async IO, coalescing, scanner', () => {
   assert.ok(partitionPruningSim({ overPartitioned: true }).warning.includes('OVER-PARTITIONING'));
   assert.ok(scanLateMatSim({ selectivityPct: 2 }).savedPct > 90);
   assert.equal(asyncIoPrefetchSim({ requests: 32, rttMs: 40, concurrency: 8 }).speedup, 8);

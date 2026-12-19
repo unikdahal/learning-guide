@@ -8,76 +8,277 @@ pagefind: true
 sidebar:
   order: 5
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import BloomFprLab from '@components/visuals/scans/BloomFprLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import ScanBloomLab from '@components/visuals/scans/ScanBloomLab.astro';
 
-<ArticleMeta module="07" slug="bloom-filters-for-pruning" minutes={12} lab="m07-scans/src/lib.rs" />
+<ArticleMeta module="07" slug="bloom-filters-for-pruning" minutes={10} lab="m07-scans/examples/bloom.rs" />
 
-Min/max zone maps are unbeatable for sorted columns like `event_timestamp`—but completely useless on unsorted high-cardinality columns like `user_uuid` or `trace_id`. In every 1,000,000-row group, the minimum UUID starts with `0000...` and the maximum starts with `ffff...`, so `WHERE trace_id = '7f3a...'` overlaps **100% of row groups**.
+Two product codes, 3 and 4, are both absent from a Parquet file.
+DataFusion 56.0.0 reads a group of 32 codes to settle the first lookup. It skips every group for the second.
+Both results are correct.
 
-**Parquet Bloom filters** solve that exact blind spot: a tiny bitset per column chunk (~10 bits per distinct value) that answers *"is key `x` definitely absent from this row group?"* with **0% false negatives** and ~1% false positives.
+A third lookup, for a floating-point amount of zero, also skips every group.
+This time turning off Bloom reads brings back three matching orders.
+The distinction between these outcomes is the most important part of using a Bloom filter.
 
 ## The question
 
-How do Bloom filters trade bits per key against false-positive rate, why does Parquet use a **Split-Block Bloom Filter**, and which queries benefit (or don't)?
+How can a reader prove that a key is absent even when it falls between the minimum and maximum?
+What has to agree between the writer and the reader for that proof to hold?
 
-## Classic vs. Split-Block Bloom Filter (Parquet SBBF)
+## Ask a narrower question than a lookup
 
-In a classic Bloom filter with `m` bits, `n` distinct keys, and `k` hash functions, the false-positive probability is:
+An order line has a product code, or **SKU**, and an amount.
+The example writes 96 lines in three row groups. In group 0 the codes start at zero and increase by 100 through 3100.
+Group 1 adds one to each of those codes. Group 2 adds two.
 
-$$p \approx \left(1 - e^{-k / (m/n)}\right)^k$$
+A lookup for code 4 lands inside all three ranges.
+[Zone maps](../zone-maps-and-min-max-statistics/) can rule out a key beyond a group's endpoints.
+They cannot tell us which integers the writer skipped on the way from one endpoint to the other.
 
-At `m/n = 10` bits/key and `k = 7` hashes, `p ≈ 0.82%`—meaning **>99% of non-matching row groups are pruned** for just ~122 KB per 100,000 distinct keys!
+We could keep a list of distinct codes for each group. Looking through that list would answer the membership question exactly.
+But if the column has many distinct values, the list itself could become expensive to store and read.
 
-However, setting 7 random bits across a 128 KB bitset causes **7 separate L2/L3 cache misses** per lookup. Parquet therefore uses a **Split-Block Bloom Filter (Putze et al., 2007)**:
-1. Hash the key once with `xxHash64`.
-2. Use the upper 32 bits to pick **one 256-bit (32-byte) block** (fits inside a single 64-byte CPU cache line!).
-3. Use the lower 32 bits to check **8 bits inside that single 256-bit block** in parallel with one AVX2 instruction—**guaranteed 1 cache line touch per probe**.
+A **Bloom filter** is a compact record of membership with two possible answers.
+A negative says the probed representation was absent. A positive says it might have been present.
+It gives neither a row position nor a count. For an equality search, the negative answer is the one that saves work.
 
-## Interactive lab: Split-Block Bloom filter sizing & FPR calculator
+Think about what a reader needs to discard a group for `sku IN (3, 4)`.
+It needs a negative for both keys. A single possible match keeps the group alive.
+For `sku <> 4` a negative for four points in the opposite direction. Every non-NULL code in that group would qualify.
 
-Tune bits per distinct key (`m/n`) and hash count (`k`) to see the false-positive rate and memory footprint per 100,000 distinct values.
+## How a few bits can prove absence
 
-<BloomFprLab />
+A bit holds zero or one. Start with all bits clear.
+A **hash** maps the bytes of a value to a number, reproducibly, so the writer and reader can choose the same locations.
+In Parquet's split block Bloom filter the hash picks a block of 256 bits.
+Each block consists of eight words of 32 bits each. The algorithm chooses one position in each word.
 
-## When Bloom filters help—and when they don't
+The writer sets those eight positions to one. Inserting another value may set some of the same positions.
+Nothing in this insertion procedure clears a bit. Repeating a value has the same effect on the bits as inserting it once.
 
-- **Big wins**: point equality (`WHERE trace_id = '...'`), small `IN (...)` lists, and selective join pushdown on **unsorted high-cardinality columns**.
-- **Zero help**: range predicates (`WHERE amount > 500`), `LIKE '%foo%'`, or low-cardinality columns (`country` with 50 values—dictionary pages already answer membership with **0% false positives**!).
+The reader repeats the calculation for the sought value.
+If any required bit is still zero, the writer could never have inserted that byte sequence.
+An insertion would have set the bit and every later insertion would have left it set.
 
-<Aside type="note" title="Watch out for Bloom filter I/O overhead">
-Bloom filters live in their own byte range in Parquet (not inside the tiny footer). On S3, if a query has no equality predicate on `trace_id`, the reader **must not fetch** the Bloom filter bytes; only fetch a row group's Bloom filter when an equality/`IN` predicate targets that column and survives zone-map pruning.
-</Aside>
+The converse fails. Even when all eight bits are set, different inserted keys could have supplied them.
+The absent value then gets a positive answer, a **false positive**.
+No pair of keys needs to share an entire hash for this to happen.
+
+A reader handles a positive by checking actual rows.
+That explains why a false positive can raise the scan cost without changing the query result.
+It also explains why a Bloom filter alone cannot implement `COUNT(*)` for a particular SKU.
+Even if we knew a code occurred, we would still need its multiplicity.
+
+## Match the representation to the comparison
+
+The bit argument concerns a sequence of bytes. SQL asks a question about values.
+For pruning to be correct, every value that can satisfy SQL equality must be covered by the reader's probes.
+
+Start with the integer column in this example. It stores signed 64-bit values.
+The Rust program uses the same type for its probes. It checks all 96 inserted codes against their own groups before searching for absent keys.
+Passing a narrower integer with the same printed digits would change the probe's input bytes.
+
+Floating-point zero poses a subtler problem.
+Positive and negative zero have different bit patterns. A comparison can accept both even if the file contains only the negative representation.
+A negative answer for the positive representation alone then proves too little.
+
+One safe strategy for such an equality is to consider both representations and discard a group only when both probes are negative.
+Another is to leave that comparison out of Bloom pruning.
+The row filter remains responsible for the engine's comparison semantics.
+
+This is a different failure mode from an ordinary false positive.
+An extra candidate reaches a later check. A missing candidate never does.
+
+## Worked example: find a real false positive
+
+Start with **Off** and **Absent**. They issue the same query.
+
+```sql
+SELECT sku FROM orders WHERE sku = 4
+```
+
+The program reads the filters directly as well as running the SQL.
+The `SKU maybes` line comes from those independent probes, even in Off.
+The `row_groups_pruned_bloom_filter` counter tells you which checks the DataFusion scan actually made.
+
+<ScanBloomLab />
+
+The program finds the first absent code with no positive probes and the first with exactly one.
+Switch to **Collision** to see the latter. Here are its direct probe results (abridged).
+
+```text
+SKU maybes: [true, false, false]
+Stored copies: 0
+```
+
+Group 0 must be checked. Its first two codes are zero and 100.
+The reader checks the group and returns no rows.
+Now try **Present**. Code 1501 occurs in group 1. The probe retains a different group, but the amount of scan work looks remarkably similar.
+
+| DataFusion 56.0.0 case | Groups surviving statistics | Rows emitted by scan | Final rows | `bytes_scanned` |
+| --- | ---: | ---: | ---: | ---: |
+| Off, SKU 4 | 3 | 96 | 0 | 825 bytes |
+| Absent, SKU 4 | 3 | 0 | 0 | 141 bytes |
+| Collision, SKU 3 | 3 | 32 | 0 | 416 bytes |
+| Present, SKU 1501 | 3 | 32 | 1 | 416 bytes |
+
+How often does the maybe answer cost an unnecessary read?
+For this file we can measure a **false positive rate** by probing keys known to be absent.
+Use the number of positive answers divided by the number of absent probes.
+Counting successful lookups of real keys in the denominator would answer a different question.
+
+The Rust program enumerates the integers from 3 through 3099, removes every stored code and checks each remaining key against all three filters.
+Every probe falls within its group's bounds. The recording gives the exact counts (abridged).
+
+```text
+Blocks per filter: [1, 1, 1]
+Absent probes: 3007 keys, 346 positives in 9021 checks
+```
+
+The observed fraction is 346 out of 9021 **group probes**.
+A query can produce several positive probes. Dividing 346 by 3007 would give the average number of retained groups per absent key.
+It would not give the fraction of queries that read at least one group.
+
+## In real engines
+
+### DuckDB 2.0.1 and PyArrow 26.0.1
+
+DuckDB's `parquet_bloom_probe` reports whether a group can be excluded.
+Its boolean has the opposite sense to the Rust program's `SKU maybes`.
+For code 3 the Python companion prints the query results and exclusion decisions together (abridged).
+
+```text
+DuckDB []
+PyArrow {'sku': []}
+Excluded [(0, False), (1, True), (2, True)]
+```
+
+The first pair means that group 0 cannot be excluded.
+DuckDB and the Rust probes agree about the false positive. PyArrow's filtered `read_table` supplies a separate result check.
+The PyArrow result alone says nothing about which pruning tests ran.
+
+### DataFusion 56.0.0 and signed zero
+
+Compare **ZeroOff** and **ZeroOn**.
+Each group contains one amount of negative zero, one negative one and thirty positive ones.
+The range test retains all three groups for this query.
+
+```sql
+SELECT sku FROM orders WHERE amount = CAST(0 AS DOUBLE)
+```
+
+| Execution on the 96 rows | Returned SKUs |
+| --- | --- |
+| DataFusion 56.0.0, Bloom reads off | 0, 1, 2 |
+| DataFusion 56.0.0, Bloom reads on | None |
+| DuckDB 2.0.1 | 0, 1, 2 |
+| PyArrow 26.0.1 | 0, 1, 2 |
+
+The expected result is the same with either read setting. The setting changes which groups DataFusion considers worth reading.
+It should preserve every match accepted by the row comparison.
+
+The direct probes show a difference between the two encodings (abridged).
+
+```text
+Group 0: -0.0=true +0.0=false
+Group 1: -0.0=true +0.0=false
+Group 2: -0.0=true +0.0=false
+```
+
+In DataFusion's `BloomFilterStatistics::check_scalar` the `Float64` arm passes the scalar to `Sbbf::check`.
+Arrow Rust 60.2.0 hashes the bytes of that argument.
+The probes and the group's rejection are consistent with checking just the positive representation.
+The observed loss of rows is a correctness discrepancy in this run. The ordinary false positive rate cannot explain it.
+
+## Costs and trade-offs
+
+The writer requests a false positive probability of 0.05 and sets the maximum distinct count to 32 per filter.
+The resulting SKU filters each occupy one block of bits, plus storage for their headers.
+A requested probability guides allocation. It cannot prescribe an exact outcome on a particular set of probes.
+
+As more distinct keys share the same space, insertions can only set additional bits.
+For a fixed absent probe, a positive answer can never turn negative through more insertions.
+Allocating more space carries its own storage and read cost.
+
+Even Absent counts 141 bytes with zero rows emitted.
+For a small group, checking the filter can cost more bytes than reading the column.
+In the reduced example below the scan counts 33 bytes with Bloom reads off and 47 bytes with them on.
+The latter execution also loses the answer, so these counts are diagnostic evidence only.
+
+## In Rust
+
+Run these commands from `lab/`. The Python comparison uses DuckDB 2.0.1 and PyArrow 26.0.1.
+
+```sh
+cargo run -p m07-scans --example bloom
+python3 crates/m07-scans/python/bloom.py
+cargo run -p m07-scans --example bloom -- --zero
+```
+
+The last command reduces the discrepancy to one DOUBLE column in one row group.
+The writer stores `[-0.0, 1.0]` with dictionary encoding disabled and a Bloom filter enabled.
+Both sessions open the same file.
+
+```rust
+        let mut config = SessionConfig::new();
+        config.options_mut().execution.parquet.bloom_filter_on_read = enabled;
+        let ctx = file.session(config).await?;
+        let sql = "SELECT amount FROM orders WHERE amount = CAST(0 AS DOUBLE)";
+```
+
+With reads disabled, the result contains `-0.0`.
+With reads enabled, statistics retain the group and the next counter records its rejection (abridged).
+
+```text
+row_groups_pruned_bloom_filter: 1 total → 0 matched
+```
+
+This small case isolates the discrepancy from the search for SKU collisions.
+It also gives a direct check for another engine version. Compare the two results before interpreting the byte counters.
 
 ## Check yourself
 
 <details>
-<summary>1. Why are min/max zone maps ineffective for <code>WHERE user_uuid = '...'</code>, and how does a Bloom filter fix it?</summary>
-Random UUIDs span nearly the full min-to-max range in every row group, so zone maps prune 0% of row groups. A Bloom filter tests set membership directly, pruning ~99% of row groups that do not contain that specific UUID.
+<summary>Why can a negative probe skip a group containing duplicates?</summary>
+
+Every insertion of the same representation sets the same required bits. Even one insertion would have set them all.
+
 </details>
 
 <details>
-<summary>2. Why can a Bloom filter safely skip a row group when it returns <code>false</code>, but must read the row group when it returns <code>true</code>?</summary>
-Bloom filters have <strong>zero false negatives</strong> (if any required bit is 0, the key was definitely never inserted) but a small <strong>false positive</strong> rate (~1%, when other keys happened to set the same bits).
+<summary>Does a positive probe for code 3 imply a duplicate hash?</summary>
+
+Different codes can collectively set every required bit. The probe cannot identify which insertions supplied them.
+
 </details>
 
 <details>
-<summary>3. Why does Parquet use a <em>Split-Block</em> Bloom Filter instead of a classic Bloom filter?</summary>
-All 8 probe bits live inside one 256-bit (32-byte) block, guaranteeing at most 1 CPU cache-line access per lookup and allowing single-instruction AVX2 SIMD probing.
+<summary>Why use 9021 as the denominator?</summary>
+
+Each of 3007 absent codes was tested against three filters. Each filter gave a separate membership answer.
+
 </details>
 
 <details>
-<summary>4. Can a Bloom filter prune row groups for <code>WHERE amount &gt; 500</code>?</summary>
-No. Hash functions destroy sort order, so Bloom filters only answer exact membership (<code>=</code> and <code>IN</code>), never range inequalities.
+<summary>Can group 0 be discarded for an IN list containing just 3 and 4?</summary>
+
+The probe for 3 is positive there. Even though both values are absent, the probes alone leave that group eligible.
+
 </details>
 
 <details>
-<summary>5. Why is a Bloom filter redundant on a dictionary-encoded column with 20 distinct values?</summary>
-A dictionary page already lists all 20 exact distinct values in a few hundred bytes, answering equality membership with <strong>0% false positives</strong>.
+<summary>Would a lower false positive rate fix the signed-zero discrepancy?</summary>
+
+The reader already gets a negative for positive zero. It needs to cover the negative representation too, or keep the group for a row check.
+
 </details>
 
 ## Further reading
 
-- Apache Parquet Format Specification, *Split-Block Bloom Filter (`xxHash64` + 256-bit blocks)*.
-- Felix Putze, Peter Sanders, Johannes Singler, *Cache-, Hash-, and Space-Efficient Bloom Filters* (ACM JEA, 2009).
+- [Parquet, split block Bloom filter specification](https://parquet.apache.org/docs/file-format/bloomfilter/)
+- [Arrow Rust 60.2.0, Sbbf implementation](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/bloom_filter/mod.rs) and [writer properties](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/file/properties.rs)
+- [DataFusion 56.0.0, BloomFilterStatistics](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/bloom_filter.rs) and [Parquet read stages](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/opener/mod.rs)
+- [DuckDB 2.0, parquet_bloom_probe](https://duckdb.org/docs/2.0/data/parquet/metadata)
+- [PyArrow, read_table filters](https://arrow.apache.org/docs/python/generated/pyarrow.parquet.read_table.html)

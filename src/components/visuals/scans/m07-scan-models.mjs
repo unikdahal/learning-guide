@@ -1,16 +1,6 @@
-// Pure simulation models for Module 07 (6 remaining scans & pruning articles).
+// Pure simulation models for Module 07 (5 remaining scans & pruning articles).
 
 
-export function bloomFalsePositiveRate({ bitsPerKey = 10, hashes = 7 } = {}) {
-  // Standard formula: (1 - e^(-k / (m/n)))^k
-  const p = Math.pow(1 - Math.exp(-hashes / bitsPerKey), hashes);
-  return {
-    bitsPerKey,
-    hashes,
-    fprPct: Number((p * 100).toFixed(3)),
-    bytesFor100k: Math.round((100_000 * bitsPerKey) / 8),
-  };
-}
 
 export function partitionPruningSim({ totalDays = 365, queriedDays = 7, filesPerPartition = 2, overPartitioned = false } = {}) {
   const partitions = overPartitioned ? totalDays * 24 : totalDays; // hourly vs daily
