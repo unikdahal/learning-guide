@@ -154,3 +154,20 @@ test('UTF-8 input bytes distinguish labels and anchored regex reduces to LIKE', 
   assert.match(regex.after, /LIKE Utf8View\("ca%"\)/);
   assert.equal(regex.result, prefix.result);
 });
+
+import { cases as money } from '../../src/components/visuals/expressions/money-data.mjs';
+
+test('Decimal payloads depend on scale, coercion and rounding location', () => {
+  complete(money, 8);
+  const [add, multiply, cast, round, divide, wide, perLine, end] = money;
+  assert.match(add.result, /1000000\.005/);
+  assert.match(multiply.full, /Decimal128\(14, 5\)\nRow 1 integer: 500\n/);
+  assert.equal(cast.result, round.result);
+  assert.match(cast.full, /Decimal128\(12, 2\)/);
+  assert.match(round.full, /Decimal128\(14, 2\)/);
+  assert.match(divide.result, /3\.333333 /);
+  assert.equal(wide.after.match(/Decimal256\(43, 3\)/g).length, 2);
+  assert.match(wide.full, /Decimal256\(76, 6\)\nRow 1 integer: 5000/);
+  assert.match(perLine.result, /0\.02/);
+  assert.match(end.result, /0\.01/);
+});

@@ -8,228 +8,207 @@ pagefind: true
 sidebar:
   order: 9
 ---
-import ArticleMeta from '@components/ArticleMeta.astro';
-import DecimalArithmeticLab from '@components/visuals/expression/DecimalArithmeticLab.astro';
-import Figure from '@components/Figure.astro';
-import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="06" slug="decimal-arithmetic" minutes={23} lab="m06-expressions/src/lib.rs" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ScaledMoneyLab from '@components/visuals/expressions/ScaledMoneyLab.astro';
+
+<ArticleMeta module="06" slug="decimal-arithmetic" minutes={10} lab="m06-expressions/examples/money.rs" />
+
+Two invoice lines each cost five cents. The fee on each is ten percent. Should the customer pay one cent in fees or two? DataFusion, DuckDB, PostgreSQL and Spark all returned both answers, depending on where the query rounded.
+
+Exact decimal inputs settle the value of each product. They leave the billing policy to the query. Even before the final rounding, the choice of expression can change how many digits survive.
 
 ## The question
 
-An invoice has a price of 12.34 and an adjustment of 0.567. Their mathematical sum is 12.907. A financial report stores only two fractional digits. When should the engine produce 12.91, and when should it refuse to produce a result? Why can a value fit into a 128-bit integer yet overflow a decimal column?
+How does a decimal kernel turn integer arithmetic into a result with a decimal point? Where do its rules for precision, scale and rounding become visible in a query?
 
-Binary floating point approximates many finite base-ten fractions, including 0.1. Decimal arithmetic instead represents finite base-ten quantities exactly until an operation requires rounding or exceeds the chosen domain. It is essential for financial calculations, tax rates, fixed-point measurements and reproducible comparisons. It is not arbitrary precision or a guarantee that every division is exact.
+## Read the integer and its scale together
 
-Prerequisites: [vectorized expression kernels](../vectorized-expression-kernels/), [null handling in kernels](../null-handling-in-kernels/), and [casts and type conversion](../casts-and-type-conversion/). This article uses signed integers, nonnegative scales no larger than precision, and strict binary arithmetic. Some Arrow types support negative scales; those are outside the interactive model.
+A **fixed-point decimal** stores an integer and associates it with a scale. A positive **scale** says how many places to move the decimal point to the left. A **precision** limits the number of digits in the stored integer. The sign takes no decimal digit.
 
-## The idea: an integer and a unit
+The lab uses `DECIMAL(8,2)` for prices in dollars. The stored unit is a cent. A price of `0.05` uses five units. The largest positive price that fits has six whole digits and two fractional digits. The rate has type `DECIMAL(5,3)`. Its unit is a thousandth, so `0.100` represents one hundred thousandths.
 
-A decimal type DECIMAL(p,s) declares precision p (total decimal digits) and scale s (fractional digits). A value has an unscaled signed integer n and denotes n × 10 to the power −s. The decimal point is not stored in each value. For nonnegative s, the range is symmetric: from −(10^p − 1) to +(10^p − 1) in units of 10 to the power −s.
+An array can share the type across its rows. The kernel needs the scale once to interpret the column, then it can operate on the integer values. A separate [validity bit](../null-handling-in-kernels/) distinguishes a missing amount from a known zero.
 
-For example DECIMAL(5,2) has three integer digit positions and two fractional positions, so its largest value is 999.99, not 99999. The sign and decimal point do not consume digit positions. Zero is valid, and 1.20 has unscaled integer 120 at scale two even though it is mathematically equal to 1.2 at scale one.
+There are two limits to keep separate. **Storage width** describes how many bits hold an integer. **Declared precision** describes how many decimal digits the expression permits. A value may fit comfortably in a machine integer and still violate a decimal column's declared range. The [cast](../casts-and-type-conversion/) that writes that column has to enforce its contract.
 
-<Figure caption="In an Arrow-like fixed-width column the type owns precision and scale; each present row contributes a signed integer payload. A separate validity bitmap determines whether that payload is visible.">
-  <svg class="qe-diagram" width="340" viewBox="0 0 340 220" role="img" aria-label="Decimal128 precision five scale two, three rows with integer payloads 1234, negative 125, and unspecified null payload. Logical outputs 12.34, negative 1.25, NULL.">
-    <rect class="qe-node" x="12" y="8" width="316" height="35" rx="5" />
-    <text x="170" y="30" text-anchor="middle">Decimal128(5,2) · schema</text>
-    <text x="12" y="65">row</text><text x="65" y="65">valid</text><text x="116" y="65">16-byte slot</text><text x="248" y="65">logical</text>
-    <g class="build">
-      <rect class="qe-batch" x="108" y="76" width="118" height="32" rx="4" />
-      <rect class="qe-batch" x="108" y="116" width="118" height="32" rx="4" />
-      <rect class="qe-batch" x="108" y="156" width="118" height="32" rx="4" />
-    </g>
-    <text x="24" y="97">0</text><text x="78" y="97">1</text><text x="167" y="97" text-anchor="middle">1234</text>
-    <text x="24" y="137">1</text><text x="78" y="137">1</text><text x="167" y="137" text-anchor="middle">-125</text>
-    <text x="24" y="177">2</text><text x="78" y="177">0</text><text x="167" y="177" text-anchor="middle">unspecified</text>
-    <text x="232" y="97">→</text><text x="250" y="97">12.34</text>
-    <text x="232" y="137">→</text><text x="250" y="137">-1.25</text>
-    <text x="232" y="177">→</text><text x="250" y="177">NULL</text>
-    <text class="qe-muted" x="170" y="211" text-anchor="middle">scale 2 means units of 0.01</text>
-  </svg>
-</Figure>
+## Derive the units of the result
 
-A decimal column has a type contract shared by all rows. In Arrow, Decimal128 and Decimal256 use fixed-width signed integer slots of 16 and 32 bytes, respectively, and optional validity bits. The conventional portable capacities are 38 and 76 decimal digits: 10^38 − 1 fits in signed 128 bits, and 10^76 − 1 fits in signed 256 bits. Some larger individual magnitudes fit, but not every number of the next precision. For example 10^38 fits in i128 but is invalid in DECIMAL(38,0). A machine-width check and a declared-precision check are separate.
+Start with addition. For this arithmetic test only, treat the second column as an adjustment in dollars. Adding the raw integers for cents and thousandths would mix units. Align them by expressing the first amount in thousandths too. On the first row, five cents become fifty thousandths. Adding the other hundred gives a stored integer of 150 at scale three.
 
-## The mechanism: bind, compute, quantize, validate
+Why reserve more whole digits? The larger input has room for six whole digits. Adding another positive amount can carry into a seventh. With three places to the right, ten digits accommodate that result. The fifth row deliberately crosses this boundary.
 
-The planner resolves operand and result types before processing rows. The physical kernel reads unscaled integers, scales as needed, computes an intermediate, reduces to the declared output scale if necessary, and checks the resulting precision. An engine may fuse these steps; it must still preserve the relevant semantics and error policy.
+Multiplication works differently. Restore the second column's meaning as a dimensionless fee rate. Each unit of the price is a hundredth of a dollar and each unit of the rate is a thousandth. Their product is measured in hundred-thousandths of a dollar. The scales add.
 
-Let the two types be (p1,s1) and (p2,s2), and integer payloads a and b. For a convenient uncapped result type, let I1 = p1 − s1 and I2 = p2 − s2.
+On the first row, multiplying the stored five by one hundred gives 500. At scale five that means `0.00500` dollars, exactly half a cent. The number of places needed for this product follows from the operands. The total precision the engine reserves for the output is a separate type decision.
 
-| Operation | Exact integer construction | Example type rule before width limits |
-| --- | --- | --- |
-| Add or subtract | t = max(s1,s2); align a and b by powers of ten, then add/subtract | scale t; precision max(I1,I2) + t + 1 |
-| Multiply | n = a × b; scale s1 + s2 | precision p1 + p2 suffices; some engines reserve one extra digit |
-| Divide | ratio a × 10^s2 over b × 10^s1 | choose output scale using engine policy, then compute quotient/remainder |
+Division introduces another problem. The fourth row divides `1.00` by `0.300`. The quotient is ten thirds. No finite decimal scale can represent that value exactly. A decimal implementation must choose where to stop. An engine can also change the result to a floating-point type. Inspect the result schema before assuming the next operation is decimal arithmetic.
 
-The extra digit for addition covers a carry: 9.99 + 0.01 = 10.00. Subtraction needs the same bound because subtracting a negative number can increase magnitude. For multiplication, each operand magnitude is below 10^p, so the product is below 10^(p1+p2). A conservative p1+p2+1 rule is also used by some engines.
+## Choose the rounding boundary
 
-Division can have an infinite decimal expansion. At output scale t, compute a × 10^(s2+t−s1) divided by b; if the exponent is negative, multiply the denominator instead. Keep a remainder, not just a quotient. For instance 1/3 at scale two becomes unscaled 33 with a nonzero remainder. The result is an approximation even with decimal operands. Division by zero has no finite decimal representation.
+**Rounding** selects a representable value at a requested resolution. At an exact halfway point a rule must decide which neighbor wins. For the first two lines, the nearest cents are zero and one. The recorded queries with `ROUND` choose one cent on each line. The negative half-cent on line 3 becomes negative one cent in the DataFusion run.
 
-These are constructions and type bounds, not universal SQL return-type rules. A system with a width cap may lower the scale, reject an operation, promote storage, or report overflow. It cannot infer the required precision of each row independently without changing the column's type contract.
+If an invoice posts each line separately, the ledger may require the sum of the posted fees.
 
-### Quantization
+```sql
+SELECT SUM(ROUND(price * rate, 2)) AS amount FROM lines WHERE id <= 2
+```
 
-To cast from scale u to a smaller scale t, let d = 10^(u−t). Integer division toward zero gives quotient q and signed remainder r such that n = qd + r and |r| is less than d. For nearest with ties away from zero, increment the magnitude of q by one when 2|r| is at least d. For ties to even, increment on a strict majority or on an exact tie with odd q. Truncation simply keeps q.
+If a single fee is posted for the invoice, the contract may instead call for the rounded sum.
 
-To increase scale, multiply by 10^(t−u); this is exact but can overflow. Precision must be checked **after rounding**, because a carry can add a digit. The intermediate arithmetic also needs enough headroom or an overflow-safe algorithm.
+```sql
+SELECT ROUND(SUM(price * rate), 2) AS amount FROM lines WHERE id <= 2
+```
 
-## Worked example: an invoice adjustment
+Both formulas use the same two input rows, including the repeated price and rate. Each contributes half a cent before rounding. The first query adds two whole cents. The second adds the exact halves and then rounds a value already equal to one cent.
 
-Use A = DECIMAL(4,2), value 12.34, and B = DECIMAL(3,3), value 0.567. Destination: DECIMAL(6,2). The exercise models exact arithmetic followed by one explicit cast using nearest, ties away from zero. It does not claim that all SQL engines use that cast policy.
+This is a counterexample to moving `ROUND` through `SUM` as a general rewrite. No floating-point approximation or parallel reduction order is needed to explain the difference. A change in where the query discards fractional cents is sufficient.
 
-| Stage | A | B | Result |
-| --- | ---: | ---: | --- |
-| Read | 1234 at scale 2 | 567 at scale 3 | both present |
-| Align to scale 3 | 12340 | 567 | same unit 0.001 |
-| Add | 12340 | 567 | 12907 at scale 3 = 12.907 |
-| Reduce to scale 2 | quotient 1290 | remainder 7 (divisor 10) | 1291 after rounding |
-| Validate | magnitude 1291 | max 999999 | 12.91 |
+## Worked example: inspect the stored amounts
 
-The uncapped addition type rule gives DECIMAL(6,3): two integer positions, three fractional positions, plus one carry position. The destination type has four integer positions and two fractional positions. Reducing the scale changes the value; the preceding alignment did not.
+The DataFusion 56.0.0 recording includes two identical charges, a credit, a repeating quotient, a price near the column limit and a missing price. **Per line** and **At end** restrict the invoice to the first two rows. The other choices show all six.
 
-<DecimalArithmeticLab />
+Compare **Multiply**, **Cast** and **Round**. Read **Integers** alongside the formatted results. A larger stored integer need not represent a larger amount when the scale changes.
 
-Advance through the five stages. Change the operation to multiplication: the integer product is 699678 at scale five (6.99678), rounded to 7.00 at scale two. Division is the exact rational 1234000/56700; at scale two, quotient 2176 and remainder 20800 give 21.76 with the selected rounding. Try destination precision three and scale two with the carry-overflow example: 9.99 + 0.005 rounds to 10.00, which needs four digits. Truncation gives 9.99 and succeeds. For the negative tie, choose scale one to see −1.25 round to −1.3 rather than −1.2.
+<ScaledMoneyLab />
 
-The large-integer scenario deliberately exceeds JavaScript's safe integer domain. BigInt keeps the integer operations exact. The simulator does not enforce intermediate bit width; it models a sufficiently wide rational intermediate and checks the destination. This makes the type limit observable without pretending that arbitrary precision is free in a real kernel.
+Here is the beginning of **Multiply**'s integer trace (abridged).
 
-### Correctness invariant
+```text
+Amount type: Decimal128(14, 5)
+Row 1 integer: 500
+Row 2 integer: 500
+Row 3 integer: -500
+```
 
-After alignment, a × 10^(t−s1) × 10^(−t) is exactly the original A, and similarly for B. Thus integer addition produces the exact sum at scale t. Multiplication follows by multiplying the powers of ten. Quantization changes the exact result by at most half an output unit under nearest rounding (unless no result is representable); truncation has error strictly below one unit. A successful output must satisfy both its numeric rounding contract and |n| below 10^p.
+The formatted results for **Cast** and **Round** agree on this dataset. Their schemas differ. The cast explicitly requests `DECIMAL(12,2)`. DataFusion's rounding function returns `Decimal128(14, 2)` here. The fractional places match, but the rounded result has two more digits available to the left. A later operation that derives its type from the input precision can observe the difference.
 
-## Edge cases and common mistakes
+### Make the carry visible
 
-- **Intermediate overflow:** even when a final result fits, scaling a large operand or multiplying two 38-digit numbers can require more than 128 bits. Use a wider intermediate, checked decomposition, or a defined error; wrapping is not an acceptable substitute for exact arithmetic. Cancellation does not make an overflowing intermediate safe.
-- **Rounding carry:** 999.995 to DECIMAL(5,2) becomes 1000.00 under nearest away from zero, outside the domain. Validate after rounding.
-- **Double rounding:** 1.2449 to three decimals gives 1.245; to two gives 1.25. Directly rounding the original to two gives 1.24. The optimizer must not move casts through operators unless it can prove equivalence.
-- **Negative values:** signed division typically truncates toward zero, not toward negative infinity. Do not implement symmetric nearest rounding by always adding half the denominator before dividing.
-- **NULL and empty batches:** strict arithmetic skips invalid lanes and propagates NULL; a hidden zero divisor is not an observable divide-by-zero. An empty batch has no values to evaluate but still has its bound output type. A valid zero divisor requires the configured error or null-on-error behavior.
-- **Duplicates and ordering:** elementwise arithmetic keeps row positions and duplicate values. Numerical comparison requires scale alignment or equivalent canonicalization; comparing raw payloads across scales gives the wrong order. Hash keys representing numerically equal values must obey the equality/hash contract chosen by the engine.
-- **Aggregation:** SUM can exceed input precision as group size grows. Partial states may need a wider accumulator; premature per-partition rounding can make results depend on partition boundaries. AVG also needs division and an explicit result policy.
-- **Parsing and casting:** parse decimal text directly into digits; converting through a binary float may already lose information. Reject invalid type metadata and input magnitudes. Negative scale in Arrow means powers of ten to the left of the decimal point; it is not supported by this article's small model.
+In **Add**, line 5 produces `1000000.005`. The wider result column can hold it. The program separately asks for the original price type.
 
-<Aside type="caution" title="A wider integer does not fix a bad type policy">
-A 256-bit intermediate can prevent a machine overflow, but it does not make 10.00 valid in DECIMAL(3,2). Nor does converting a Decimal128 to Double preserve all 38 decimal digits. Numeric domain, intermediate storage and rounding semantics are independent.
-</Aside>
+```sql
+SELECT CAST(price + rate AS DECIMAL(8,2)) FROM lines WHERE id = 5
+```
+
+DataFusion reported the following error.
+
+```text
+Failed to cast field 'price@0 + rate@1' from Decimal128(10, 3) to Decimal128(8, 2)
+caused by
+Arrow error: Invalid argument error: 1000000.01 is too large to store in a Decimal128 of precision 8. Max is 999999.99
+```
+
+The reported offending value already has two fractional places. The addition succeeded and the conversion to the destination type failed. A wider intermediate lets the expression finish. It cannot enlarge the destination column.
+
+### Why a wider product has another zero
+
+Choose **Wide** and inspect the optimized projection. The SQL requests a 42-digit price and a ten-digit rate. DataFusion initially represents them using different integer widths. Look for the extra pair of casts (abridged).
+
+```text
+  Projection: lines.id, lines.price, lines.rate, CAST(CAST(lines.price AS Decimal256(42, 2)) AS Decimal256(43, 3)) * CAST(CAST(lines.rate AS Decimal128(10, 3)) AS Decimal256(43, 3)) AS amount
+```
+
+**Type coercion** converts the inputs to compatible types for an operation. Keeping forty whole places from the wider price and three fractional places from the rate requires 43 digits. Both operands now have scale three. Multiplying them gives scale six. The recorded output is `Decimal256(76, 6)`. Arrow caps this width's precision at 76 digits.
+
+The first integer is now 5000. Dividing by a million gives the same half-cent as before. An extra trailing zero came from the operand conversions. It supplies no additional information about the original invoice.
 
 ## In real engines
 
-**Arrow and DataFusion.** The [Arrow format](https://arrow.apache.org/docs/format/Columnar.html) defines the fixed-width memory representation, not SQL error policy. The [arrow-rs numeric kernel source](https://arrow.apache.org/rust/src/arrow_arith/numeric.rs.html) has a generic decimal operation over native integer types. Its addition path aligns scales, reserves a carry digit, caps precision at the type maximum and uses checked arithmetic; multiplication combines scales and reserves an extra digit in its type calculation. Its scaled division helper can generate quotient digits without materializing an overflowing scaled numerator and truncates toward zero. These links describe the moving published source, not a guarantee about all versions. [DataFusion's SQL type mapping](https://datafusion.apache.org/user-guide/sql/data_types.html) maps precision up to 38 to Decimal128 and larger precision to Decimal256; its [binary type-coercion implementation](https://github.com/apache/datafusion/blob/main/datafusion/expr-common/src/type_coercion/binary.rs) establishes operand/result types before physical execution. A kernel's supported width is not itself a promise that every SQL expression can use it.
+The Python companion ran the ordinary-width queries with the same prices and rates. It uses decimal casts on the text inputs to Spark. The mixed-width experiment is specific to the Rust program.
 
-**Spark 3.5.8.** The [Decimal API](https://spark.apache.org/docs/3.5.8/api/scala/org/apache/spark/sql/types/Decimal.html) describes an internal representation using a long where possible and a BigDecimal otherwise. Its SQL DecimalType is capped at precision 38. The planner must derive result precision and scale, then account for the cap and the configuration controlling precision loss. [ANSI compliance](https://spark.apache.org/docs/3.5.8/sql-ref-ansi-compliance.html) distinguishes arithmetic overflow behavior: decimal overflow can yield NULL outside ANSI mode and throws in ANSI mode. Do not assume this is the same physical implementation as an Arrow Decimal128 kernel or that decimal arithmetic always fails in the same way as integer arithmetic.
+| Expression | DataFusion 56.0.0 | DuckDB 2.0.1 | Spark 4.3.0 |
+| --- | --- | --- | --- |
+| Add | `Decimal128(10, 3)` | `DECIMAL(10,3)` | `decimal(10,3)` |
+| Multiply | `Decimal128(14, 5)` | `DECIMAL(13,5)` | `decimal(14,5)` |
+| Round product to cents | `Decimal128(14, 2)` | `DECIMAL(13,2)` | `decimal(12,2)` |
+| Divide | `Decimal128(15, 6)` | `DOUBLE` | `decimal(17,8)` |
 
-**DuckDB 1.4.** Its [numeric type documentation](https://duckdb.org/docs/1.4/sql/data_types/numeric) describes signed integers of 16, 32, 64 and 128 bits selected by decimal width. Addition, subtraction and multiplication return fixed-point decimals or reject a required width greater than 38. Decimal division uses approximate floating-point arithmetic and returns a floating-point result. Thus a query involving division and then a cast back to DECIMAL can differ from the simulator's rational division followed by a single rounding. Inspect actual result types, not only displayed values.
+Arrow Rust 60.2.0's multiplication kernel adds the two precisions and one extra digit, subject to the width limit. Its division rule starts with the dividend's scale plus four. The dividend has scale two, giving six places. The whole-digit budget uses the dividend's six whole places plus the divisor's three fractional places. That gives nine whole places and fifteen digits in total.
 
-A useful cross-engine experiment is to explicitly cast both invoice operands as above, inspect the type of their sum, product and quotient, and then explicitly cast each to DECIMAL(6,2). In Spark and DuckDB, use typeof(expression). Also try the overflow cast with ANSI mode on and off where supported. Record engine version and configuration. The expected mathematical values above are not measured engine outputs.
+Spark's `Divide.resultDecimalType` uses the divisor's precision in the scale calculation. Here the dividend scale plus divisor precision plus one is eight. With the same nine whole places the precision becomes seventeen.
+
+The recorded fourth quotient shows the practical effect. These are the values returned to the clients, including the digits printed by the Python drivers.
+
+| Engine | Result for line 4 |
+| --- | --- |
+| DataFusion 56.0.0 | `3.333333` |
+| DuckDB 2.0.1 | `3.3333333333333335` |
+| Spark 4.3.0 | `3.33333333` |
+| PostgreSQL 16.2 | `3.3333333333333333` |
+
+DuckDB documents floating-point division for fixed-point inputs. More displayed digits here do not imply exact decimal arithmetic. PostgreSQL returned a Python `Decimal` through psycopg. Its `numeric` documentation specifies rounding ties away from zero. All four engines returned `0.02` dollars for **Per line** and `0.01` dollars for **At end**.
 
 ## Costs and trade-offs
 
-For N rows and a dense fixed-width result, a binary Decimal128 kernel reads 32N bytes of input payload and writes 16N bytes, excluding bitmaps, offsets, cache effects and other operators. Decimal256 doubles these figures to 96N bytes total. At N = 1,048,576, these are 48 MiB and 96 MiB respectively, plus validity masks if needed. These are analytical buffer sizes, not measured bandwidth or timings.
+An Arrow Decimal128 value occupies 16 bytes in the value buffer. Decimal256 uses 32 bytes. That difference applies even when every amount in the batch is small. It excludes validity information and any additional buffers kept during conversion.
 
-For a fixed width, elementwise operations are O(N) time and O(N) output storage. Multiword addition propagates carries between machine words; multiplication combines partial products and division is typically more expensive. For W machine words, basic addition is O(W), schoolbook multiplication O(W²); actual implementations can specialize. Scale differences introduce additional multiplications or division by powers of ten, often constant for a whole batch. A scalar operand can be rescaled once. Same-scale addition avoids alignment; narrower fixed-width values can improve cache density and offer more SIMD opportunities, whereas wide arithmetic may need several instructions per lane and reduce throughput.
+Wider types can accommodate intermediate results that would overflow a narrow type. They can also increase the amount of data moving between kernels. The wide example introduces conversions on both sides of the product. The recorded plans establish the types and expressions. They give no timing comparison.
 
-Avoid needless allocation of arbitrary-precision objects per row, but preserve exactness before optimizing. Fast paths for small values and equal scales, plus a checked slow path for exceptional cases, can reduce overhead. Parallel workers can independently process batches, but aggregation states and exchange schemas must retain consistent precision and scale. Never substitute floating point merely because a wide integer is slower unless the query's semantics permit approximation.
+Start with a bound on the largest whole amount and the smallest unit that must survive. Include the number of contributions that can enter a sum. Decide separately where the business rule permits rounding. Choosing a narrow final column before doing this analysis can make a harmless carry into a rejected invoice.
 
 ## In Rust
 
-A dependency-free teaching kernel for addition followed by an explicit cast. It accepts valid nonnegative-scale types up to 38 digits and uses checked i128 intermediates. Its conservative intermediate-overflow policy can reject a calculation that a wider implementation could finish. It returns a distinct error for invalid input/type, intermediate overflow and destination overflow; NULL and empty batch semantics can be handled outside this scalar kernel. The assertions below specify reproducible expected results, not a recorded Rust compiler run.
+From `lab/` run the example and its companion.
 
-```rust title="decimal_add.rs"
-#[derive(Clone, Copy)]
-struct Ty { p: u32, s: u32 }
-#[derive(Debug, PartialEq)]
-enum ErrKind { Invalid, Intermediate, Precision }
-
-fn ten(s: u32) -> Result<i128, ErrKind> {
-    10_i128.checked_pow(s).ok_or(ErrKind::Intermediate)
-}
-fn valid(t: Ty) -> bool { t.p >= 1 && t.p <= 38 && t.s <= t.p }
-fn fits(n: i128, t: Ty) -> Result<bool, ErrKind> {
-    Ok(n.unsigned_abs() < ten(t.p)? as u128)
-}
-fn scale(n: i128, from: u32, to: u32) -> Result<i128, ErrKind> {
-    if to >= from {
-        return n.checked_mul(ten(to - from)?).ok_or(ErrKind::Intermediate);
-    }
-    let d = ten(from - to)?;
-    let q = n / d;
-    let r = n % d;
-    // d is a positive power of ten; d/2 is exact here.
-    if r.unsigned_abs() >= (d / 2) as u128 {
-        q.checked_add(n.signum()).ok_or(ErrKind::Intermediate)
-    } else { Ok(q) }
-}
-fn add(a: Option<i128>, x: Ty, b: Option<i128>, y: Ty, z: Ty)
-    -> Result<Option<i128>, ErrKind>
-{
-    if !valid(x) || !valid(y) || !valid(z) { return Err(ErrKind::Invalid); }
-    let (Some(a), Some(b)) = (a,b) else { return Ok(None); };
-    if !fits(a,x)? || !fits(b,y)? { return Err(ErrKind::Invalid); }
-    let t = x.s.max(y.s);
-    let n = scale(a,x.s,t)?.checked_add(scale(b,y.s,t)?)
-        .ok_or(ErrKind::Intermediate)?;
-    let out = scale(n,t,z.s)?;
-    if !fits(out,z)? { return Err(ErrKind::Precision); }
-    Ok(Some(out))
-}
-fn main() {
-    let x = Ty { p:4, s:2 };
-    let y = Ty { p:3, s:3 };
-    let z = Ty { p:6, s:2 };
-    assert_eq!(add(Some(1234),x,Some(567),y,z), Ok(Some(1291)));
-    assert_eq!(add(None,x,Some(567),y,z), Ok(None));
-    assert_eq!(add(Some(999),x,Some(5),y,Ty{p:3,s:2}),
-        Err(ErrKind::Precision));
-    assert_eq!(add(Some(-125),x,Some(0),y,Ty{p:4,s:1}),
-        Ok(Some(-13)));
-    assert_eq!(add(Some(10000),x,Some(0),y,z), Err(ErrKind::Invalid));
-    let wide = Ty { p:38, s:0 };
-    let fine = Ty { p:38, s:1 };
-    assert_eq!(add(Some(10_i128.pow(37)),wide,Some(0),fine,wide),
-        Ok(Some(10_i128.pow(37))));
-    assert_eq!(add(Some(9*10_i128.pow(37)),wide,Some(0),fine,wide),
-        Err(ErrKind::Intermediate));
-}
+```bash
+cargo run -p m06-expressions --example money
+python3 crates/m06-expressions/python/money.py
 ```
 
-Save as decimal_add.rs and run `rustc --edition=2021 decimal_add.rs && ./decimal_add`. Expected: no output and exit zero. The final two assertions distinguish a scale-up that fits from one that does not, despite the mathematical output fitting the destination in both cases. A production implementation may use i256 or avoid forming the entire scaled intermediate. Do not replace checked operations with wrapping arithmetic.
+The program takes the last column of each result and reads its underlying integer. The ordinary-width branch begins as follows (abridged).
+
+```rust
+            let value = if col.is_null(i) {
+                "NULL".to_string()
+            } else if let Some(a) = col.as_any().downcast_ref::<Decimal128Array>() {
+                a.value(i).to_string()
+            } else {
+```
+
+The other branch reads a `Decimal256Array`. The lab preserves these integers as text. The browser never needs to convert a wide payload through a floating-point number to display it.
 
 ## Check yourself
 
 <details>
-<summary>What does unscaled −12345 at scale three represent, and can it fit DECIMAL(4,3)?</summary>
+<summary>Why does addition use scale three while the ordinary product uses five?</summary>
 
-−12.345. No; precision five is required, independently of the sign.
+Addition aligns both inputs to the finer unit. Multiplication multiplies the units, so their scales add.
+
 </details>
 
 <details>
-<summary>Why is adding raw integers 1234 and 567 incorrect for the invoice?</summary>
+<summary>Which query posts two cents and why?</summary>
 
-They use different units. Align the first to 12340 at scale three before adding.
+Per line rounds each half-cent to a cent before adding. At end adds the exact halves first.
+
 </details>
 
 <details>
-<summary>What happens when 9.995 is cast to DECIMAL(3,2) with nearest, ties away from zero?</summary>
+<summary>Why did the fifth addition succeed before the cast failed?</summary>
 
-It rounds to 10.00; unscaled 1000 exceeds the limit 999. The destination overflows.
+The intermediate type reserves a seventh whole digit. The destination permits only six.
+
 </details>
 
 <details>
-<summary>Why might DECIMAL(38,0) multiplication require more than 128 bits even if a later cast reduces the scale or a later operation cancels it?</summary>
+<summary>Why can 500 and 5000 describe the same fee?</summary>
 
-The product can have 76 digits. Intermediate representation must satisfy the operation before the later transformation. Wider arithmetic or an equivalent safe algorithm is necessary.
+Their scales are five and six respectively. Increasing the scale by one divides the value of each stored unit by ten.
+
 </details>
 
 <details>
-<summary>Why can the same decimal division query differ in DuckDB and a fixed-point engine?</summary>
+<summary>Does a decimal dividend guarantee a decimal quotient?</summary>
 
-DuckDB 1.4 uses binary floating-point division; a fixed-point engine may choose an integer quotient at a specified decimal scale. Their approximation and rounding boundaries differ.
+DuckDB returned DOUBLE for this division. Check the type of the expression itself.
+
 </details>
 
-## Summary and further reading
+## Further reading
 
-Decimal arithmetic is integer arithmetic with explicit units, a type-level digit budget, and a rounding contract. Align scales for addition, combine scales for multiplication, retain a remainder for division, and validate after rounding. Treat intermediate width and SQL precision as separate constraints.
-
-Primary references: [Arrow columnar layout](https://arrow.apache.org/docs/format/Columnar.html), [arrow-rs arithmetic implementation](https://arrow.apache.org/rust/src/arrow_arith/numeric.rs.html), [DataFusion type mapping](https://datafusion.apache.org/user-guide/sql/data_types.html), [Spark 3.5.8 Decimal API](https://spark.apache.org/docs/3.5.8/api/scala/org/apache/spark/sql/types/Decimal.html), and [DuckDB 1.4 numeric types](https://duckdb.org/docs/1.4/sql/data_types/numeric). Continue with [date and timestamp arithmetic](../date-and-timestamp-arithmetic/) for another example of typed integer payloads with nontrivial semantics.
+- [Arrow Rust 60.2.0, decimal types and widths](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-schema/src/datatype.rs) and [arithmetic kernels](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-arith/src/numeric.rs)
+- [DataFusion 56.0.0, binary coercion](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr-common/src/type_coercion/binary.rs) and [decimal rounding](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions/src/math/round.rs)
+- [DuckDB 2.0, fixed-point decimals and division](https://duckdb.org/docs/2.0/sql/data_types/numeric.html)
+- [PostgreSQL 16, numeric types](https://www.postgresql.org/docs/16/datatype-numeric.html)
+- [Spark 4.3.0, decimal result types in arithmetic expressions](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/arithmetic.scala)
