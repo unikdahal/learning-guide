@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  eagerAggregationSim,
   ruleFixpointSim,
   datafusionRuleSim,
 } from '../../src/components/visuals/optimizer/m12-logical-opt-models-ext.mjs';
@@ -26,10 +25,7 @@ import {
   dpJoinRustLabSim,
 } from '../../src/components/visuals/cbo/m13-cbo-models.mjs';
 
-test('Module 12 extended models (3 articles)', () => {
-  const eager = eagerAggregationSim({ factRowsM: 20, distinctGroupsK: 10, dimRowsK: 50, enabled: true });
-  assert.ok(eager.speedup > 100);
-
+test('Module 12 extended models (2 articles)', () => {
   const fp = ruleFixpointSim({ scenario: 'oscillate', maxPasses: 8 });
   assert.equal(fp.converged, false);
   assert.equal(fp.passesUsed, 8);

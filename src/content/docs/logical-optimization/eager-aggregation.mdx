@@ -10,65 +10,248 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import EagerAggLab from '@components/visuals/optimizer/EagerAggLab.astro';
+import EarlyGroupLab from '@components/visuals/optimizer/EarlyGroupLab.astro';
 
-<ArticleMeta module="12" slug="eager-aggregation" minutes={13} lab="m12-logical-opt/src/lib.rs" />
+<ArticleMeta module="12" slug="eager-aggregation" minutes={10} lab="m12-logical-opt/examples/eager.rs" />
 
-In classic star-schema analytics, queries join a massive fact table (`sales`, 20M rows) to a dimension table (`stores`, 50k rows) and then aggregate:
+Buyer 1 paid two fees of 7. Buyer 2 paid one fee of 1. Average the three fees and the answer is 5. Average the two buyers' averages and the answer is 4.
+
+This is the danger in reducing a sales table before joining it to buyers. A summary can save work at the join and quietly change what a row is worth.
+
+## The question
+
+Which rows can we combine before a join? What information must each group carry so the final aggregate can reconstruct the answer?
+
+**Eager aggregation** groups rows on an input to a join before the join runs. The query may still need another aggregation above the join. The lower operation produces a summary and the upper one combines summaries into the requested groups.
+
+## Start with the join's view of a sale
+
+The report asks for fees by buyer activity. The four buyers in this exercise have IDs 1 through 4. Buyers 1, 2 and 4 have activity flag 1. Buyer 3 has flag 0.
 
 ```sql
-SELECT st.region, SUM(s.revenue)
-FROM sales s
-JOIN stores st ON s.store_id = st.id
-GROUP BY st.region;
+SELECT active, sum(fee) AS total
+FROM buyers JOIN sales ON id = buyer
+GROUP BY active ORDER BY active
 ```
 
-Normally, the join runs **first**—probing 20 million fact rows against `stores`—and the aggregation runs **last**. **Eager aggregation** (Yan & Larson, 1994/1995) flips that order: it pushes a **partial `GROUP BY s.store_id` aggregation below the join**, collapsing 20 million `sales` rows into at most 50k per-store partial sums *before* the join ever executes, followed by a tiny final `GROUP BY st.region` above the join!
+The sales input has these rows.
 
-## Validity conditions (when eager aggregation is legal)
+| Sale | Buyer | Fee |
+| --- | --- | --- |
+| 10 | 1 | 7 |
+| 11 | 1 | 7 |
+| 12 | 2 | 1 |
+| 13 | 3 | NULL |
+| 14 | NULL | 9 |
 
-Pushing an aggregate below a join $F \bowtie D$ is **not** always semantically valid. Four strict conditions must hold:
+Sales 10 and 11 see exactly the same matching buyers. The join tests only the buyer key. Whatever activity group receives the first sale also receives the second. They can travel together as a subtotal of 14.
 
-1. **Decomposable aggregate functions**: Every aggregate (`SUM`, `COUNT`, `MIN`, `MAX`, `AVG` split into `SUM`/`COUNT`) must support two-stage partial/final merging. Holistic aggregates (`MEDIAN`, `COUNT(DISTINCT)`) cannot be eagerly split unless the grouping key already determines the distinct column.
-2. **Join keys included in the eager `GROUP BY`**: The pre-aggregate on $F$ must group by the union of $F$'s original `GROUP BY` columns **and** all columns of $F$ referenced in the join predicate (e.g., `s.store_id`), so the join still sees exact join keys.
-3. **No duplication distortion (or `COUNT` compensation)**: If `st.id` is **unique** (primary key), each pre-aggregated row of $F$ matches at most one row of $D$, so `SUM(s.revenue)` is untouched. If `st.id` is *not* unique and a store row duplicates `k` times, `SUM` must be multiplied by the right-side multiplicity `k` (generalized **eager split** / **double eager aggregation**).
-4. **NULL and outer-join safety**: On a `LEFT OUTER JOIN`, unmatched rows must still contribute properly (watch `COUNT(*)` vs `COUNT(d.col)` when `d` is NULL-padded).
+Sale 12 has a different key. It also ends up in activity group 1, but we learn that from the buyers table. The lower grouping must keep it separate. Sale 13 contributes a group with no known fees. Sale 14 belongs to a NULL key group that fails the ordinary equality join.
 
-<EagerAggLab />
+This leads to a second formulation.
 
-## Why eager aggregation is a cost-based decision
+```sql
+SELECT active, sum(subtotal) AS total
+FROM buyers JOIN
+(SELECT buyer, sum(fee) AS subtotal FROM sales GROUP BY buyer) p
+ON id = buyer GROUP BY active ORDER BY active
+```
 
-Unlike projection pruning (which is always a win), eager aggregation **can hurt performance** when the pre-aggregation grouping key (`s.store_id`) has nearly as many distinct values as rows in `sales` (high cardinality, low reduction ratio). In that case, you pay for an expensive hash table *before* the join without shrinking the join input! Consequently, mature optimizers (Oracle, SQL Server, CockroachDB, DuckDB/Calcite) gate eager aggregation on **estimated reduction factor** (e.g., only push when `NDV(group_keys) < 0.2 × input_rows`).
+The lower key answers “which sales match the same buyers?” The upper key answers “which matches belong in the same report row?” Confusing the two is an easy way to lose an aggregation. Even if every buyer ID occurs once, many buyers can have the same activity flag.
 
-## Check your understanding
+For each matching buyers row, adding a subtotal contributes exactly what adding the individual known fees would contribute. The upper sum ignores a NULL subtotal. If every subtotal in an output group is NULL, the final sum is NULL too. Activity group 0 exercises that case.
+
+This argument assumes exact addition with sufficient range. Regrouping floating-point additions can change rounding. Even for integers, check the type and overflow behavior of the intermediate sum and the sum of sums. Two SQL formulations can agree on values and expose different types.
+
+## Preserve copies and conditions
+
+Does the proof require a unique buyer ID? Imagine a second copy of buyer 1. Each sale for that buyer now contributes twice. A subtotal joined to both copies also contributes twice. The **Duplicate key** query constructs that input with UNION ALL. The total rises from 15 to 29.
+
+The important property is that all sales inside a subtotal match the same collection of buyers rows, including copies. [Join elimination](../join-elimination/) poses a different problem. Removing a join can erase copies. Early grouping here keeps the join that produces them.
+
+A condition involving the individual fee changes the proof. The lab uses a small integer threshold to expose the dependency.
+
+```sql
+SELECT active, sum(fee) AS total
+FROM buyers JOIN sales ON id = buyer AND fee > active
+GROUP BY active ORDER BY active
+```
+
+Both fees of 7 exceed the flag 1. The fee of 1 fails. The NULL fee cannot make the comparison true. We need to know whether each fee qualifies before including it. Testing the subtotal against the threshold would test a different quantity.
+
+The alternative groups by **buyer and fee**. Every row in such a group has the same outcome for the extra test against a fixed buyer. This still combines the two equal fees for buyer 1. With many different fees the extra key could leave almost as many groups as sales.
+
+Apply this test to any proposed grouping. List every sales value read by the join and by later operations. Either keep that information in the key or explain precisely how the summary replaces it. [Projection pruning](../projection-pruning/) uses the same habit of tracing requirements down a plan.
+
+## Choose a summary the parent can combine
+
+An aggregate's **state** is the information it carries while processing input. A displayed answer may contain less information than its state.
+
+For the mean fee, keep a sum and a count of known fees. Buyer 1 contributes a sum of 14 and a count of 2. Buyer 2 contributes 1 and 1. Buyer 3 contributes no known value. The unidentified sale cannot match. Combining those counts gives three priced sales.
+
+```sql
+SELECT CAST(sum(subtotal) AS DOUBLE PRECISION) / sum(n) AS mean_fee
+FROM buyers JOIN
+(SELECT buyer, sum(fee) AS subtotal, count(fee) AS n
+ FROM sales GROUP BY buyer) p ON id = buyer
+```
+
+The division happens once. This particular query relies on the positive denominator in the fixture. A general rewrite must return NULL when the combined count is zero. It must also match the engine's result type for AVG. The explicit floating-point division here demonstrates the arithmetic on these inputs.
+
+Compare this with computing the average inside each buyer group and averaging those results. The known local means are 7 and 1. The latter calculation gives each priced buyer one vote. It's a legitimate report with a different unit of observation.
+
+Counting distinct values introduces another obstacle. Two buyer groups can contain the same fee. Adding counts of distinct fees per buyer would count that fee in both groups. To combine them exactly, retain enough information to identify overlaps, such as the sets of fee values themselves.
+
+## Account for a missing group
+
+A left join distinguishes a sale whose fee is unknown from a buyer who never made a purchase. Compare three counts on the same joined rows.
+
+```sql
+SELECT id, count(*) AS joined, count(sid) AS sold,
+count(fee) AS priced, sum(fee) AS total
+FROM buyers LEFT JOIN sales ON id = buyer
+GROUP BY id ORDER BY id
+```
+
+Here is the DataFusion 56.0.0 result table. Blank cells mean NULL.
+
+```text
++----+--------+------+--------+-------+
+| id | joined | sold | priced | total |
++----+--------+------+--------+-------+
+| 1  | 2      | 2    | 2      | 14    |
+| 2  | 1      | 1    | 1      | 1     |
+| 3  | 1      | 1    | 0      |       |
+| 4  | 1      | 0    | 0      |       |
++----+--------+------+--------+-------+
+```
+
+Buyer 3 has a lower group containing a real sale. Buyer 4 has no lower group. Joining buyer 4 to the grouped sales therefore supplies NULL for every summary column. The original left join would have supplied one padded row.
+
+Reconstruct the counts separately. The missing group needs a default of one for joined rows and zero for sales and known fees. Leave the sum NULL. The example uses the fact that every actual sale ID is non-NULL. Otherwise counting rows in a group would be insufficient to reconstruct `count(sid)`.
+
+The alternative also relies on one buyers row per ID in this case. That lets it omit the final grouping by ID. The earlier duplicate-key argument kept a final sum. Don't transfer the shortcut between those queries.
+
+## Worked example: compare two SQL formulations
+
+<EarlyGroupLab />
+
+Select **Totals**. The first two stages show the original SQL before and after DataFusion's optimizer. **Alternative SQL** changes the query text and shows its optimized plan. The program executes both formulations. The alternative is an explicit rewrite we supplied.
+
+In the optimized original, the only grouping sits above the join (abridged).
+
+```text
+    Aggregate: groupBy=[[buyers.active]], aggr=[[sum(CAST(sales.fee AS Int64))]]
+      Projection: buyers.active, sales.fee
+        Inner Join: buyers.id = sales.buyer
+```
+
+Look below the join in the alternative for a second grouping on sales.buyer. Then switch between **Mean** and **Wrong weights**. These are separate questions. Both plans within Wrong weights compute the buyer-weighted answer, with the join inputs exchanged. Compare that answer with the sale-weighted Mean.
+
+Finally inspect **Missing** and **Threshold**. In one case the alternative can finish with a projection that supplies defaults. In the other it needs an additional grouping column and a final sum.
+
+## In real engines
+
+What evidence would establish that an optimizer did this automatically? Start with SQL that has only an upper aggregate. Look for an additional grouping below the join on the path from sales. A partial sum anywhere in the plan is insufficient evidence.
+
+| Engine | Original Totals | Explicit alternative |
+| --- | --- | --- |
+| DataFusion 56.0.0 | Logical aggregate above join | Additional grouping by buyer below join |
+| PostgreSQL 16.2 | Merge Join emits four rows | Hash Join emits three rows |
+| Spark 4.3.0 | Partial sum above SortMergeJoin | Buyer grouping on sales branch |
+| DuckDB 2.0.1 | Optimized grouping above join | Grouping on sales branch too |
+
+PostgreSQL's execution counters show five sales entering the alternative's lower HashAggregate and four groups leaving it. One group has a NULL buyer key. Three groups reach the upper aggregate through the join. Both versions produce two report rows.
+
+Spark's `AggUtils` constructs partial and final stages for ordinary aggregation. A partial stage can combine rows before redistributing them between workers. In the original Totals its `partial_sum` consumes joined rows. Locate the join before drawing a conclusion from the operator name.
+
+DataFusion's floating-point average accumulator in `average.rs` exposes count and sum in its state. That is a useful check on the weighting argument. It doesn't imply the optimizer moved that state through this join.
+
+### Make DuckDB introduce the lower grouping
+
+The Python program creates a second DuckDB 2.0.1 database. It gives four buyers IDs 0 through 3 and sets activity to the remainder after division by two. It assigns 400 unit-fee sales evenly across those buyers. The SQL contains one aggregation.
+
+```sql
+SELECT id, active, sum(fee) AS total FROM buyers JOIN sales
+ON id = buyer GROUP BY id, active ORDER BY id, active
+```
+
+Each buyer's total is 100. Compare the optimized logical plans with the optimizer enabled and with only `partial_aggregate_pushdown` disabled.
+
+| Final grouping | Default | Rule disabled |
+| --- | --- | --- |
+| Activity | One aggregate above the join | Same placement |
+| ID and activity | One above and one below | Only the upper aggregate |
+
+DuckDB's `PassesLowerGroupHeuristic` requires fewer grouping expressions below than above. A single buyer key cannot improve on one final expression by this test. It can improve on two. The implementation also checks estimated row counts. Changing a grouping list here demonstrates one condition in a larger decision.
+
+## Costs and trade-offs
+
+On the larger input, grouping can reduce 400 sales to four buyer summaries. That requires building and updating the groups. If each sale belongs to a different buyer, the same work may barely reduce the input.
+
+A selective join changes the calculation again. A report covering a small set of buyers might reject most sales immediately. Summarizing all buyers first could spend most of its time on groups the join discards. The examples compare row counts and plans. They make no timing claim.
+
+## In Rust
+
+The example executes each pair and compares the printed tables.
+
+```rust
+        let result = df.collect().await?;
+        let rewritten = other.collect().await?;
+        let table = pretty_format_batches(&result)?.to_string();
+        assert_eq!(table, pretty_format_batches(&rewritten)?.to_string());
+```
+
+This compares displayed values and column names on the fixture. A production rule must also preserve the declared schema and handle the zero-count case discussed above.
+
+Run from `lab/`. The comparison uses DuckDB, pgserver with psycopg, and PySpark. It spells DOUBLE PRECISION as DOUBLE for Spark.
+
+```bash
+cargo run -p m12-logical-opt --example eager
+python3 crates/m12-logical-opt/python/eager.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why must the join key (`s.store_id`) be included in the eager partial `GROUP BY` even though the user only grouped by `st.region`?</summary>
-Because the join above the partial aggregate still needs `s.store_id` to match each pre-aggregated fact row against the right `stores` row so it can look up `st.region`.
+<summary>Why keep the upper grouping in Totals?</summary>
+
+Buyers 1 and 2 share an activity flag. Their separate subtotals belong in one report row.
+
 </details>
 
 <details>
-<summary>2. Why can't `MEDIAN(s.revenue)` be pushed below a join via standard eager aggregation?</summary>
-Because `MEDIAN` is a holistic aggregate—you cannot compute exact global medians by merging per-store local medians.
+<summary>Why does counting all sales give the wrong denominator for Mean?</summary>
+
+Sale 13 joins but has no known fee. AVG excludes it from the denominator.
+
 </details>
 
 <details>
-<summary>3. When does eager aggregation actually make a query SLOWER?</summary>
-When the fact table's join/grouping key has very high cardinality (close to 1 row per group), so pre-aggregation burns CPU and hash-table memory without meaningfully reducing the number of rows entering the join.
+<summary>Why does a repeated buyer increase the total by 14?</summary>
+
+Both of that buyer's fees contribute again. The grouped formulation repeats the subtotal through the join.
+
 </details>
 
 <details>
-<summary>4. What goes wrong if you eagerly pre-aggregate `SUM(s.revenue)` on `s.store_id` before joining to a table where `st.id` has duplicate rows?</summary>
-If a `store_id` appears 3 times in `stores`, the un-pushed join would count each `sales` row 3 times; the eager partial sum must be multiplied by the right-side match count (or eager aggregation must be restricted to unique-key joins).
+<summary>Which count separates buyers 3 and 4?</summary>
+
+Counting sale IDs finds a real sale for buyer 3 and no sale for buyer 4. The other two counts agree.
+
 </details>
 
 <details>
-<summary>5. Why is eager aggregation especially impactful in distributed MPP engines like Spark or Trino?</summary>
-Because shrinking 20M fact rows to 50k partial-aggregate rows *before* the join also shrinks network shuffle volume by up to 400×!
+<summary>What distinguishes Spark's partial sum from eager aggregation in Totals?</summary>
+
+Its input has already passed through the join. Eager grouping must occur on the sales branch before the join.
+
 </details>
 
 ## Further reading
 
-- Weipeng P. Yan and Per-Åke Larson, *Eager Aggregation and Lazy Aggregation* (VLDB, 1995).
-- Apache Calcite, `AggregateJoinTransposeRule`.
-- Google Spanner / F1 & Oracle Cost-Based Query Transformation papers, *Group-By Placement*.
+- [DataFusion 56.0.0, average accumulator](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate/src/average.rs)
+- [PostgreSQL 16, aggregate functions and result types](https://www.postgresql.org/docs/16/functions-aggregate.html)
+- [Spark 4.3.0, partial and final aggregation](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/AggUtils.scala)
+- [DuckDB 2.0.1, partial aggregate pushdown](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/partial_aggregate_pushdown.cpp)
+- [DuckDB 2.0.1, optimizer passes](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/optimizer.cpp)

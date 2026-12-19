@@ -1,29 +1,4 @@
-// Pure deterministic simulation models for Module 12 (Logical optimization, articles 12–14).
-
-export function eagerAggregationSim({
-  factRowsM = 20,
-  distinctGroupsK = 10,
-  dimRowsK = 50,
-  enabled = true,
-} = {}) {
-  const naiveJoinRowsM = factRowsM;
-  const eagerJoinRowsM = Number((distinctGroupsK / 1000).toFixed(3));
-  const speedup = Math.round(naiveJoinRowsM / Math.max(0.01, eagerJoinRowsM));
-  const beneficial = distinctGroupsK < factRowsM * 500;
-  return {
-    enabled,
-    naiveJoinRowsM,
-    eagerJoinRowsM,
-    beneficial,
-    speedup: enabled && beneficial ? speedup : 1,
-    note:
-      !beneficial
-        ? `High group cardinality (${distinctGroupsK}k) makes partial pre-aggregation barely shrink rows; better to aggregate after join.`
-        : enabled
-          ? `Pre-aggregating fact table collapses ${factRowsM}M rows into ${distinctGroupsK}k partial groups before joining ${dimRowsK}k dim rows (~${speedup}× smaller join input).`
-          : `Without eager aggregation, all ${factRowsM}M fact rows flow through the join before collapsing to ${distinctGroupsK}k groups.`,
-  };
-}
+// Pure deterministic simulation models for Module 12 (Logical optimization, articles 13–14).
 
 export function ruleFixpointSim({
   scenario = 'converges',

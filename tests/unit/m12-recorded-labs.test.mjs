@@ -286,3 +286,22 @@ test('Top-K preserves the offset, ordering and join multiplicity', () => {
   assert.match(inner.result, /\| 2  \|/);
   assert.equal(copies.result.match(/\| 1  \|/g).length, 2);
 });
+
+import { cases as early } from '../../src/components/visuals/optimizer/eager-data.mjs';
+
+test('Early grouping preserves weights, padding and join dependencies', () => {
+  checkRecords(early, 6);
+  for (const c of early) assert.ok(c.alternate.startsWith('SELECT'));
+  const [total, mean, unweighted, missing, repeated, threshold] = early;
+  assert.equal(total.full.match(/Aggregate:/g).length, 1);
+  assert.match(total.after, /Aggregate:.*buyers.active[\s\S]*Inner Join:[\s\S]*Aggregate:.*sales.buyer/);
+  assert.match(total.result, /\| 1 +\| 15/);
+  assert.match(mean.alternate, /count\(fee\)/);
+  assert.match(mean.result, /5\.0/);
+  assert.match(unweighted.result, /4\.0/);
+  assert.match(missing.result, /\| 3 +\| 1 +\| 1 +\| 0 +\| +\|/);
+  assert.match(missing.result, /\| 4 +\| 1 +\| 0 +\| 0 +\| +\|/);
+  assert.match(repeated.result, /\| 29/);
+  assert.match(threshold.after, /groupBy=\[\[sales.buyer, sales.fee/);
+  assert.match(threshold.result, /14/);
+});

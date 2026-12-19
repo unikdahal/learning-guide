@@ -1,0 +1,239 @@
+DataFusion 56.0.0
+CREATE TABLE buyers (id INT, active INT) AS VALUES (1,1),(2,1),(3,0),(4,1)
+CREATE TABLE sales (sid INT, buyer INT, fee INT) AS VALUES (10,1,7),(11,1,7),(12,2,1),(13,3,NULL),(14,NULL,9)
+=== Totals
+SELECT active, sum(fee) AS total FROM buyers JOIN sales ON id = buyer GROUP BY active ORDER BY active
+-- alternate
+SELECT active, sum(subtotal) AS total FROM buyers JOIN (SELECT buyer, sum(fee) AS subtotal FROM sales GROUP BY buyer) p ON id = buyer GROUP BY active ORDER BY active
+-- before
+Sort: buyers.active ASC NULLS LAST
+  Projection: buyers.active, sum(sales.fee) AS total
+    Aggregate: groupBy=[[buyers.active]], aggr=[[sum(sales.fee)]]
+      Inner Join:  Filter: buyers.id = sales.buyer
+        TableScan: buyers
+        TableScan: sales
+-- full
+Sort: buyers.active ASC NULLS LAST
+  Projection: buyers.active, sum(sales.fee) AS total
+    Aggregate: groupBy=[[buyers.active]], aggr=[[sum(CAST(sales.fee AS Int64))]]
+      Projection: buyers.active, sales.fee
+        Inner Join: buyers.id = sales.buyer
+          TableScan: buyers projection=[id, active]
+          TableScan: sales projection=[buyer, fee]
+-- after
+Sort: buyers.active ASC NULLS LAST
+  Projection: buyers.active, sum(p.subtotal) AS total
+    Aggregate: groupBy=[[buyers.active]], aggr=[[sum(p.subtotal)]]
+      Projection: buyers.active, p.subtotal
+        Inner Join: buyers.id = p.buyer
+          TableScan: buyers projection=[id, active]
+          SubqueryAlias: p
+            Projection: sales.buyer, sum(sales.fee) AS subtotal
+              Aggregate: groupBy=[[sales.buyer]], aggr=[[sum(CAST(sales.fee AS Int64))]]
+                TableScan: sales projection=[buyer, fee]
+-- result
+2 row(s)
++--------+-------+
+| active | total |
++--------+-------+
+| 0      |       |
+| 1      | 15    |
++--------+-------+
+=== Mean
+SELECT avg(fee) AS mean_fee FROM buyers JOIN sales ON id = buyer
+-- alternate
+SELECT CAST(sum(subtotal) AS DOUBLE PRECISION) / sum(n) AS mean_fee FROM buyers JOIN (SELECT buyer, sum(fee) AS subtotal, count(fee) AS n FROM sales GROUP BY buyer) p ON id = buyer
+-- before
+Projection: avg(sales.fee) AS mean_fee
+  Aggregate: groupBy=[[]], aggr=[[avg(sales.fee)]]
+    Inner Join:  Filter: buyers.id = sales.buyer
+      TableScan: buyers
+      TableScan: sales
+-- full
+Projection: avg(sales.fee) AS mean_fee
+  Aggregate: groupBy=[[]], aggr=[[avg(CAST(sales.fee AS Float64))]]
+    Projection: sales.fee
+      Inner Join: buyers.id = sales.buyer
+        TableScan: buyers projection=[id]
+        TableScan: sales projection=[buyer, fee]
+-- after
+Projection: CAST(sum(p.subtotal) AS Float64) / CAST(sum(p.n) AS Float64) AS mean_fee
+  Aggregate: groupBy=[[]], aggr=[[sum(p.subtotal), sum(p.n)]]
+    Projection: p.subtotal, p.n
+      Inner Join: buyers.id = p.buyer
+        TableScan: buyers projection=[id]
+        SubqueryAlias: p
+          Projection: sales.buyer, sum(sales.fee) AS subtotal, count(sales.fee) AS n
+            Aggregate: groupBy=[[sales.buyer]], aggr=[[sum(CAST(sales.fee AS Int64)), count(sales.fee)]]
+              TableScan: sales projection=[buyer, fee]
+-- result
+1 row(s)
++----------+
+| mean_fee |
++----------+
+| 5.0      |
++----------+
+=== Wrong weights
+SELECT avg(local_mean) AS mean_fee FROM buyers JOIN (SELECT buyer, avg(fee) AS local_mean FROM sales GROUP BY buyer) p ON id = buyer
+-- alternate
+SELECT avg(local_mean) AS mean_fee FROM (SELECT buyer, avg(fee) AS local_mean FROM sales GROUP BY buyer) p JOIN buyers ON id = buyer
+-- before
+Projection: avg(p.local_mean) AS mean_fee
+  Aggregate: groupBy=[[]], aggr=[[avg(p.local_mean)]]
+    Inner Join:  Filter: buyers.id = p.buyer
+      TableScan: buyers
+      SubqueryAlias: p
+        Projection: sales.buyer, avg(sales.fee) AS local_mean
+          Aggregate: groupBy=[[sales.buyer]], aggr=[[avg(sales.fee)]]
+            TableScan: sales
+-- full
+Projection: avg(p.local_mean) AS mean_fee
+  Aggregate: groupBy=[[]], aggr=[[avg(p.local_mean)]]
+    Projection: p.local_mean
+      Inner Join: buyers.id = p.buyer
+        TableScan: buyers projection=[id]
+        SubqueryAlias: p
+          Projection: sales.buyer, avg(sales.fee) AS local_mean
+            Aggregate: groupBy=[[sales.buyer]], aggr=[[avg(CAST(sales.fee AS Float64))]]
+              TableScan: sales projection=[buyer, fee]
+-- after
+Projection: avg(p.local_mean) AS mean_fee
+  Aggregate: groupBy=[[]], aggr=[[avg(p.local_mean)]]
+    Projection: p.local_mean
+      Inner Join: p.buyer = buyers.id
+        SubqueryAlias: p
+          Projection: sales.buyer, avg(sales.fee) AS local_mean
+            Aggregate: groupBy=[[sales.buyer]], aggr=[[avg(CAST(sales.fee AS Float64))]]
+              TableScan: sales projection=[buyer, fee]
+        TableScan: buyers projection=[id]
+-- result
+1 row(s)
++----------+
+| mean_fee |
++----------+
+| 4.0      |
++----------+
+=== Missing
+SELECT id, count(*) AS joined, count(sid) AS sold, count(fee) AS priced, sum(fee) AS total FROM buyers LEFT JOIN sales ON id = buyer GROUP BY id ORDER BY id
+-- alternate
+SELECT id, coalesce(n, 1) AS joined, coalesce(n, 0) AS sold, coalesce(k, 0) AS priced, subtotal AS total FROM buyers LEFT JOIN (SELECT buyer, count(*) AS n, count(fee) AS k, sum(fee) AS subtotal FROM sales GROUP BY buyer) p ON id = buyer ORDER BY id
+-- before
+Sort: buyers.id ASC NULLS LAST
+  Projection: buyers.id, count(Int64(1)) AS count(*) AS joined, count(sales.sid) AS sold, count(sales.fee) AS priced, sum(sales.fee) AS total
+    Aggregate: groupBy=[[buyers.id]], aggr=[[count(Int64(1)), count(sales.sid), count(sales.fee), sum(sales.fee)]]
+      Left Join:  Filter: buyers.id = sales.buyer
+        TableScan: buyers
+        TableScan: sales
+-- full
+Sort: buyers.id ASC NULLS LAST
+  Projection: buyers.id, count(Int64(1)) AS count(*) AS joined, count(sales.sid) AS sold, count(sales.fee) AS priced, sum(sales.fee) AS total
+    Aggregate: groupBy=[[buyers.id]], aggr=[[count(Int64(1)), count(sales.sid), count(sales.fee), sum(CAST(sales.fee AS Int64))]]
+      Projection: buyers.id, sales.sid, sales.fee
+        Left Join: buyers.id = sales.buyer
+          TableScan: buyers projection=[id]
+          TableScan: sales projection=[sid, buyer, fee]
+-- after
+Sort: buyers.id ASC NULLS LAST
+  Projection: buyers.id, CASE WHEN __common_expr_1 THEN p.n ELSE Int64(1) END AS joined, CASE WHEN __common_expr_1 THEN p.n ELSE Int64(0) END AS sold, CASE WHEN p.k IS NOT NULL THEN p.k ELSE Int64(0) END AS priced, p.subtotal AS total
+    Projection: p.n IS NOT NULL AS __common_expr_1, buyers.id, p.n, p.k, p.subtotal
+      Left Join: buyers.id = p.buyer
+        TableScan: buyers projection=[id]
+        SubqueryAlias: p
+          Projection: sales.buyer, count(Int64(1)) AS count(*) AS n, count(sales.fee) AS k, sum(sales.fee) AS subtotal
+            Aggregate: groupBy=[[sales.buyer]], aggr=[[count(Int64(1)), count(sales.fee), sum(CAST(sales.fee AS Int64))]]
+              TableScan: sales projection=[buyer, fee]
+-- result
+4 row(s)
++----+--------+------+--------+-------+
+| id | joined | sold | priced | total |
++----+--------+------+--------+-------+
+| 1  | 2      | 2    | 2      | 14    |
+| 2  | 1      | 1    | 1      | 1     |
+| 3  | 1      | 1    | 0      |       |
+| 4  | 1      | 0    | 0      |       |
++----+--------+------+--------+-------+
+=== Duplicate key
+SELECT sum(fee) AS total FROM (SELECT id FROM buyers UNION ALL SELECT id FROM buyers WHERE id = 1) b JOIN sales ON id = buyer
+-- alternate
+SELECT sum(subtotal) AS total FROM (SELECT id FROM buyers UNION ALL SELECT id FROM buyers WHERE id = 1) b JOIN (SELECT buyer, sum(fee) AS subtotal FROM sales GROUP BY buyer) p ON id = buyer
+-- before
+Projection: sum(sales.fee) AS total
+  Aggregate: groupBy=[[]], aggr=[[sum(sales.fee)]]
+    Inner Join:  Filter: b.id = sales.buyer
+      SubqueryAlias: b
+        Union
+          Projection: buyers.id
+            TableScan: buyers
+          Projection: buyers.id
+            Filter: buyers.id = Int64(1)
+              TableScan: buyers
+      TableScan: sales
+-- full
+Projection: sum(sales.fee) AS total
+  Aggregate: groupBy=[[]], aggr=[[sum(CAST(sales.fee AS Int64))]]
+    Projection: sales.fee
+      Inner Join: b.id = sales.buyer
+        SubqueryAlias: b
+          Union
+            TableScan: buyers projection=[id]
+            Filter: buyers.id = Int32(1)
+              TableScan: buyers projection=[id]
+        TableScan: sales projection=[buyer, fee]
+-- after
+Projection: sum(p.subtotal) AS total
+  Aggregate: groupBy=[[]], aggr=[[sum(p.subtotal)]]
+    Projection: p.subtotal
+      Inner Join: b.id = p.buyer
+        SubqueryAlias: b
+          Union
+            TableScan: buyers projection=[id]
+            Filter: buyers.id = Int32(1)
+              TableScan: buyers projection=[id]
+        SubqueryAlias: p
+          Projection: sales.buyer, sum(sales.fee) AS subtotal
+            Aggregate: groupBy=[[sales.buyer]], aggr=[[sum(CAST(sales.fee AS Int64))]]
+              TableScan: sales projection=[buyer, fee]
+-- result
+1 row(s)
++-------+
+| total |
++-------+
+| 29    |
++-------+
+=== Threshold
+SELECT active, sum(fee) AS total FROM buyers JOIN sales ON id = buyer AND fee > active GROUP BY active ORDER BY active
+-- alternate
+SELECT active, sum(subtotal) AS total FROM buyers JOIN (SELECT buyer, fee, sum(fee) AS subtotal FROM sales GROUP BY buyer, fee) p ON id = buyer AND fee > active GROUP BY active ORDER BY active
+-- before
+Sort: buyers.active ASC NULLS LAST
+  Projection: buyers.active, sum(sales.fee) AS total
+    Aggregate: groupBy=[[buyers.active]], aggr=[[sum(sales.fee)]]
+      Inner Join:  Filter: buyers.id = sales.buyer AND sales.fee > buyers.active
+        TableScan: buyers
+        TableScan: sales
+-- full
+Sort: buyers.active ASC NULLS LAST
+  Projection: buyers.active, sum(sales.fee) AS total
+    Aggregate: groupBy=[[buyers.active]], aggr=[[sum(CAST(sales.fee AS Int64))]]
+      Projection: buyers.active, sales.fee
+        Inner Join: buyers.id = sales.buyer Filter: sales.fee > buyers.active
+          TableScan: buyers projection=[id, active]
+          TableScan: sales projection=[buyer, fee]
+-- after
+Sort: buyers.active ASC NULLS LAST
+  Projection: buyers.active, sum(p.subtotal) AS total
+    Aggregate: groupBy=[[buyers.active]], aggr=[[sum(p.subtotal)]]
+      Projection: buyers.active, p.subtotal
+        Inner Join: buyers.id = p.buyer Filter: p.fee > buyers.active
+          TableScan: buyers projection=[id, active]
+          SubqueryAlias: p
+            Projection: sales.buyer, sales.fee, sum(sales.fee) AS subtotal
+              Aggregate: groupBy=[[sales.buyer, sales.fee]], aggr=[[sum(CAST(sales.fee AS Int64))]]
+                TableScan: sales projection=[buyer, fee]
+-- result
+1 row(s)
++--------+-------+
+| active | total |
++--------+-------+
+| 1      | 14    |
++--------+-------+

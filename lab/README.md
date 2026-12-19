@@ -122,6 +122,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | CTEs: inline or materialize | `cargo run -p m12-logical-opt --example reuse` and `python3 crates/m12-logical-opt/python/reuse.py` |
 | Inferring filters and transitive predicates | `cargo run -p m12-logical-opt --example infer` and `python3 crates/m12-logical-opt/python/infer.py` |
 | Pushing down limits and top-K | `cargo run -p m12-logical-opt --example topk` and `python3 crates/m12-logical-opt/python/topk.py` |
+| Eager aggregation | `cargo run -p m12-logical-opt --example eager` and `python3 crates/m12-logical-opt/python/eager.py` |
 
 The Module 02 examples measure the hardware, so run them one at a time on an otherwise idle machine; `storage` writes a 1 GiB file under `data/`. Timings depend on your machine. The articles say what hardware produced theirs; compare shapes and
 ratios, not absolute numbers.
