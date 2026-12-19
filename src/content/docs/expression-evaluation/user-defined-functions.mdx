@@ -8,71 +8,240 @@ pagefind: true
 sidebar:
   order: 12
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import UdfBoundaryLab from '@components/visuals/expressions/UdfBoundaryLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import CallbackInputsLab from '@components/visuals/expressions/CallbackInputsLab.astro';
 
-<ArticleMeta module="06" slug="user-defined-functions" minutes={12} lab="m06-expressions/src/lib.rs" />
+<ArticleMeta module="06" slug="user-defined-functions" minutes={10} lab="m06-expressions/examples/callbacks.rs" />
 
-No built-in SQL function library can anticipate every business rule, proprietary tokenizer, geo-hash, or ML scoring model. **User-Defined Functions (UDFs)** let users plug custom code into the query engine—but *how* the engine invokes that code determines whether the query runs in **12 milliseconds** or **2 minutes**.
+A parcel with an unknown piece count should incur the minimum charge of one piece. The Python function contains that rule. On the first run, DuckDB returned NULL for the parcel. The function never saw it.
+
+A registration option changed the answer without changing the function body or the SQL. It also changed the length of the array delivered to the Arrow implementation.
 
 ## The question
 
-What are the three UDF kinds (scalar, aggregate, table), why are row-by-row Python/JVM UDFs notoriously slow, and how do vectorized Arrow UDFs eliminate most of the boundary tax?
+When a query calls code you supply, who decides which inputs reach it, how many arrive together and what to do with missing values?
 
-## The three UDF interfaces
+## Define the contract before writing the function
 
-| UDF kind | Input → Output contract | Engine integration point |
+A **user-defined function**, or UDF, gives the query engine a name for code supplied by an application or database user. The engine needs a **signature** so it can check the argument types and plan for the result. It also needs to know the shape of the operation.
+
+| Kind | What the caller expects | Example use |
 | --- | --- | --- |
-| **Scalar UDF (`ScalarUDF`)** | `N` input values → `N` output values (1-to-1 per row) | Runs inside `Filter`, `Projection`, `Join` expressions |
-| **Aggregate UDF (`UDAF`)** | Group of rows → 1 summary value (`update_batch`, `merge_batch`, `evaluate`) | Runs inside `HashAggregate`; must support **partial + final `merge()`** for parallel execution! |
-| **Table UDF (`UDTF`)** | Arguments (or input table) → stream of `RecordBatch`es | Runs in `FROM` (`TableScan` source) |
+| Scalar function | A value for each input position | Determine billable pieces for each parcel |
+| Aggregate function | A result for a group of inputs | Combine parcel charges for a customer |
+| Table function | Rows with a declared schema | Read shipment records from a custom source |
 
-## The language-boundary tax: Row UDF vs. Vectorized Arrow UDF
+An aggregate may need to merge partial states computed on different partitions. A table function has to expose columns that later operators can reference. A scalar function has a simpler obligation here. It must preserve the correspondence between each parcel and its result.
 
-Suppose a Rust or C++ engine calls a Python UDF over 1,000,000 rows:
-- **Row-by-row Python UDF**: crosses the Rust → Python FFI boundary **1,000,000 times**, acquires the Python GIL, boxes each C integer/string into a heap-allocated `PyObject`, invokes Python bytecode, and unboxes the result back into Arrow. Overhead: **~1,500–2,000 ms** for trivial math!
-- **Vectorized Arrow UDF (PySpark `pandas_udf`, DuckDB Arrow UDF, DataFusion `datafusion-python`)**: hands an entire **8,192-row Arrow `RecordBatch`** across the **Arrow C Data Interface (zero-copy!)** once per batch—just **123 boundary crossings** instead of 1,000,000—letting NumPy/PyArrow/PyTorch execute vectorized C/SIMD code inside Python!
-- **Native in-process Rust/C++ UDF**: zero FFI, zero GIL, direct Arrow `&PrimitiveArray` slices—**~10–15 ms**.
+The example registers a scalar function called `billable`. Both its argument and its result are signed 64-bit integers. A present count passes through unchanged. A missing count becomes one. A known zero stays zero. This last distinction rules out a tempting shortcut in Python. Testing whether the input is truthy would group zero with `None`.
 
-## Interactive lab: UDF language-boundary overhead simulator
+The rule is small enough to express with SQL `COALESCE`. That makes it a useful control. In production the SQL expression would also avoid introducing a callback just to provide a default. Here we want to see what information the callback interface conveys.
 
-Compare FFI crossings and modeled runtime on 1,000,000 rows across a row-by-row Python UDF, a vectorized Arrow UDF, and a native Rust scalar UDF.
+## Separate a scalar result from a scalar call
 
-<UdfBoundaryLab />
+A **callback** is a function the engine invokes as part of evaluating a query. The word *scalar* in SQL describes how the result relates to the input. It leaves the physical calling convention open.
 
-<Aside type="caution" title="UDFs are opaque to the optimizer unless annotated">
-By default, an optimizer treats a UDF as an opaque black box: it cannot push predicates through a UDF, cannot fold it if its volatility (`Immutable` vs `Volatile`) is undeclared, and cannot prune columns inside it. Always declare pure UDFs as `Volatility::Immutable` so constant folding and CSE can still optimize them!
-</Aside>
+A row-oriented interface can invoke Python with one integer at a time. An array interface can pass the entire column segment to one invocation. A third possibility arises when the argument is a literal repeated across every row. The evaluator can pass one scalar value and accept a scalar result that applies to the entire batch.
+
+All three paths have to preserve duplicates. Two parcels with three pieces each are separate rows. A batch callback that returns only distinct counts would lose the mapping between the output array and the parcel IDs.
+
+The same constraint applies after selection. If a [conditional expression](../conditional-expressions-case-and-or/) evaluates its chosen arm on selected rows, the callback may receive a shorter array. It needs to return one value for each position it received. The surrounding evaluator is responsible for restoring those positions to the original rows.
+
+## Decide who owns NULL
+
+A **strict** function returns NULL whenever an argument is NULL. If the engine knows this contract, it can skip invoking the function on such inputs. With a single nullable argument, it can gather the present values, process them and place the results back in the corresponding positions.
+
+Our billing rule deliberately violates that contract. It needs the chance to turn an unknown count into a known charge. If the engine intercepts NULL, even a perfect implementation of the rule inside the callback cannot supply the minimum.
+
+Compare two ways to add a fallback.
+
+```sql
+SELECT id, pieces, billable(COALESCE(pieces, 0)) AS charged FROM parcels ORDER BY id
+```
+
+This version changes the input. Missing counts become known zeros before the callback runs. The function cannot distinguish them from a parcel explicitly marked empty.
+
+```sql
+SELECT id, pieces, COALESCE(billable(pieces), 0) AS charged FROM parcels ORDER BY id
+```
+
+This version changes the result only if the function expression returns NULL. When the callback receives a missing count and returns one, the outer fallback has nothing to do. If the engine supplies NULL on the callback's behalf, the outer fallback replaces that NULL with zero.
+
+Pushing a fallback through a function therefore requires a proof about how the function handles both the original missing value and its proposed replacement. Knowing its input and result types is insufficient.
+
+## Worked example: trace the callback boundary
+
+The six rows contain two equal counts, two unknown counts, a known zero and a single piece. **Column** runs the following query.
+
+```sql
+SELECT id, pieces, billable(pieces) AS charged FROM parcels ORDER BY id
+```
+
+Start with **Rust**. Switch to **DuckDB** and compare the lists for the two NULL policies. A nested list represents an array delivered in one call. In **PostgreSQL**, each entry comes from a notice raised inside the function. **Spark** reports counters. The result table always shows the DataFusion reference.
+
+<CallbackInputsLab />
+
+The DataFusion 56.0.0 trace for **Column** has one line.
+
+```text
+Array: 3, NULL, 0, 3, 1, NULL
+```
+
+Positions 2 and 6 receive the minimum. Position 3 stays zero. The two threes arrive in their original positions. Switch to **Literal** to replace the argument with a typed three. The result still contains all six parcel IDs, but the callback now records a single scalar.
+
+```text
+Scalar: 3
+```
+
+**Missing** supplies a typed NULL literal. Choose **Optimized** and inspect the projection (abridged).
+
+```text
+  Projection: parcels.id, parcels.pieces, billable(Int64(NULL)) AS charged
+```
+
+The [constant folder](../constant-folding-and-simplification/) resolved the cast. The call itself remains in the plan. The Rust example declares the instrumented function volatile so the optimizer cannot assume repeated invocations are interchangeable. The callback sees a scalar NULL and supplies one for every output row.
+
+This is an important distinction when reading logs. A volatile declaration places limits on reuse. It gives no promise that a particular callback interface will invoke your code separately for every displayed row. A scalar argument here produced a scalar result.
+
+## In real engines
+
+### DuckDB 2.0.1 and PyArrow 26.0.1
+
+The companion registers a Python function twice under each calling convention, in separate connections. It uses `side_effects=True` because the functions append to a diagnostic log. Both implementations supply one for a missing count. The Arrow implementation calls `pyarrow.compute.fill_null`.
+
+These are the **Column** observations for the same six parcels. The final column gives the SQL result for parcel 2.
+
+| Interface | NULL policy | Callback invocations | Positions received | Charge for parcel 2 |
+| --- | --- | ---: | ---: | ---: |
+| Native Python | Default | 4 | 4 | NULL |
+| Native Python | Special | 6 | 6 | 1 |
+| Arrow | Default | 1 | 4 | NULL |
+| Arrow | Special | 1 | 6 | 1 |
+
+Here are the two Arrow input traces in that order (abridged).
+
+```text
+inputs [[3, 0, 3, 1]]
+```
+
+```text
+inputs [[3, None, 0, 3, 1, None]]
+```
+
+The default policy removed both missing positions before calling the function. DuckDB still returned six rows, with NULL in those positions. With `null_handling="special"`, the callback received the missing values and applied the rule. A change in interface reduced the number of Python invocations. A change in NULL policy changed the bill.
+
+### PostgreSQL 17.12
+
+The PL/pgSQL function emits a notice with its argument before returning the first non-null value among the argument and one. The script installs it in the session's temporary schema. It changes the declaration between `STRICT` and `CALLED ON NULL INPUT`.
+
+The strict version emitted four notices for **Column**. The other emitted six, including two missing values. The difference is clearest in **Missing**. The strict version never entered the body. The other executed once per parcel and returned one each time. PostgreSQL documents the skipped invocation as part of the strict contract.
+
+### Spark 4.3.0
+
+**Guard** gives zero to any parcel whose count fails the positive test.
+
+```sql
+SELECT id, pieces, CASE WHEN pieces > 0 THEN billable(pieces) ELSE 0 END AS charged FROM parcels ORDER BY id
+```
+
+DataFusion's callback recorded the selected values.
+
+```text
+Array: 3, 3, 1
+```
+
+DuckDB's native Python probe also saw those three values. The regular PySpark UDF, registered with `useArrow=False`, recorded a different trace.
+
+```text
+calls 6 missing 2
+```
+
+The optimized Spark plan explains where the extra calls came from (abridged).
+
+```text
++- Project [id#0L, pieces#1L, CASE WHEN (pieces#1L > 0) THEN pythonUDF0#13L ELSE 0 END AS charged#11L]
+   +- BatchEvalPython [billable(pieces#1L)#12L], [pythonUDF0#13L]
+      +- LogicalRDD [id#0L, pieces#1L], false
+```
+
+Read from the bottom. `BatchEvalPython` produces a column named `pythonUDF0#13L`. The projection then decides which rows use that column. The SQL condition controls which answers appear. Here it left Python exposed to both missing values and the known zero.
+
+PySpark's UDF documentation warns about conditional evaluation. If the callback can fail on certain inputs, handle those inputs inside the callback. An outer `CASE` alone is an unreliable safety check for this interface. The counters describe this local run. They should never serve as a billing ledger.
+
+## Costs and trade-offs
+
+Crossing into a different runtime can involve packaging arguments, transferring data and constructing objects. A batch interface can spread some of that work across many rows. The DuckDB traces establish the invocation counts for this fixture. They leave the actual time per call unmeasured.
+
+Batching helps most when the callback can keep operating on arrays. The example deliberately converts an Arrow batch to a Python list for inspection. That diagnostic work would distort a benchmark. Remove it before comparing implementations.
+
+An application also has to maintain the registration contract. The engine can see a built-in fallback in its expression tree. A custom function exposes only what its interface declares about types, volatility and other behavior. The [shared expression experiment](../common-subexpression-elimination/) shows how changing a declaration can alter reuse even when the function body stays the same.
+
+## In Rust
+
+Run from `lab/`. The Python companion uses DuckDB, PyArrow, psycopg and PySpark. Set the PostgreSQL connection variables for a server that permits temporary objects.
+
+```bash
+cargo run -p m06-expressions --example callbacks
+python3 crates/m06-expressions/python/callbacks.py
+```
+
+DataFusion's `create_udf` accepts the signature, volatility and implementation. The closure records whether its argument was a scalar before getting an array view of the input (abridged).
+
+```rust
+            let scalar = matches!(args[0], ColumnarValue::Scalar(_));
+            let input = args[0].clone().into_array(1)?;
+            let pieces = input.as_any().downcast_ref::<Int64Array>().unwrap();
+```
+
+The one in `into_array(1)` sets the length for an expanded scalar. An existing array passes through at its original length. The downcast relies on the registered integer signature.
+
+```rust
+            let output = Int64Array::from_iter_values(pieces.iter().map(|v| v.unwrap_or(1)));
+```
+
+The closure returns a scalar for a scalar input and an array otherwise. The separate shape check prevents a one-element array from masquerading as a value that should apply to every row.
 
 ## Check yourself
 
 <details>
-<summary>1. Why must an Aggregate UDF (UDAF) implement <code>merge_batch</code> in addition to <code>update_batch</code>?</summary>
-So the engine can run <strong>two-stage parallel aggregation</strong>: each worker thread/partition accumulates a partial state via <code>update_batch</code>, and the final stage combines those partial states via <code>merge_batch</code>.
+<summary>Why did the first DuckDB run return NULL despite the fallback inside Python?</summary>
+
+The default policy intercepted the missing inputs. The Python body never ran for those positions.
+
 </details>
 
 <details>
-<summary>2. Why is a vectorized Arrow/Pandas UDF often 20–50× faster than a row-by-row Python UDF?</summary>
-It amortizes FFI crossings, GIL acquisition, and serialization across 8,192-row batches via the zero-copy Arrow C Data Interface, and lets Python run vectorized C/NumPy/PyArrow kernels instead of a Python-level per-row loop.
+<summary>Which parcel catches a Python implementation that tests truthiness?</summary>
+
+Parcel 3 has a known zero. A truthiness test would treat it like a missing count and incorrectly charge one.
+
 </details>
 
 <details>
-<summary>3. Why can't an optimizer constant-fold <code>my_udf(42)</code> if the UDF does not declare its volatility?</summary>
-Without knowing whether <code>my_udf</code> is <code>Immutable</code> (deterministic, side-effect free) vs. <code>Volatile</code> (like <code>random()</code> or reading external state), folding it at compile time could silently change query semantics.
+<summary>How can one Rust callback result supply six output rows?</summary>
+
+The typed literal arrives as a scalar. The closure returns a scalar, allowing the evaluator to use that value for every row.
+
 </details>
 
 <details>
-<summary>4. What extra safety risk does running a native C/Rust UDF inside the query engine process introduce compared to an out-of-process RPC or WASM UDF?</summary>
-An in-process native C/C++ UDF can segfault, corrupt memory, or leak allocations inside the database server. Engines isolating untrusted tenant UDFs therefore use **WebAssembly (WASM)** sandboxes or Arrow Flight out-of-process workers.
+<summary>Why does the location of COALESCE matter?</summary>
+
+Before the function, it erases the distinction between zero and missing. After the Rust function, missing values have already become one.
+
 </details>
 
 <details>
-<summary>5. How does a Table UDF (UDTF) differ from a Scalar UDF in where it appears in a SQL query?</summary>
-A Scalar UDF appears in expression positions (<code>SELECT</code>, <code>WHERE</code>) mapping 1 row to 1 value, whereas a Table UDF appears in the <code>FROM</code> clause and acts as a relational source emitting a stream of rows/batches.
+<summary>Which Spark plan detail tells you the guard cannot protect this callback?</summary>
+
+The Python evaluation sits below the projection that chooses the conditional result. The callback has already received the inputs when the projection uses its output.
+
 </details>
 
 ## Further reading
 
-- Apache DataFusion User Guide, *Adding Scalar, Aggregate, and Window UDFs (`ScalarUDFImpl` / `Accumulator`)*.
-- DuckDB Documentation, *Python Vectorized Arrow UDFs* — zero-copy Python UDF execution over `DataChunk`s.
+- [DataFusion 56.0.0, create_udf](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr/src/expr_fn.rs), [ColumnarValue](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr-common/src/columnar_value.rs) and [aggregate state](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr-common/src/accumulator.rs)
+- [DuckDB 2.0, Python function types and NULL handling](https://duckdb.org/docs/2.0/clients/python/function.html)
+- [PostgreSQL 17, CREATE FUNCTION and STRICT](https://www.postgresql.org/docs/17/sql-createfunction.html)
+- [PySpark 4.3.0, udf and its conditional evaluation warning](https://github.com/apache/spark/blob/v4.3.0/python/pyspark/sql/functions/builtin.py)

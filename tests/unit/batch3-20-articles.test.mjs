@@ -2,9 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  udfBoundaryCost,
-} from '../../src/components/visuals/expressions/m06-expr-models.mjs';
-import {
   fileReadStages,
   predicatePushdownClassify,
   bloomFalsePositiveRate,
@@ -20,10 +17,6 @@ import {
   hashJoinBuildProbe,
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
-
-test('M06 models: UDF', () => {
-  assert.ok(udfBoundaryCost({ mode: 'arrow_vec' }).ms < udfBoundaryCost({ mode: 'python_row' }).ms);
-});
 
 test('M07 models: file read, pushdown, Bloom FPR, partitions, late mat, async IO, coalescing, scanner', () => {
   assert.equal(fileReadStages.length, 4);

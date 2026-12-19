@@ -205,3 +205,25 @@ test('Compiled projections preserve null rules across the PostgreSQL JIT switch'
   assert.match(compiled[2].full, /NULLs: 0/);
   assert.match(compiled[3].full, /NULLs: 1/);
 });
+
+import { cases as callbacks } from '../../src/components/visuals/expressions/callbacks-data.mjs';
+
+test('Callback inputs distinguish skipped NULLs, scalars and masked projections', () => {
+  complete(callbacks, 6);
+  const [column, literal, missing, guard, before, after] = callbacks;
+  for (const c of callbacks) {
+    assert.match(c.pg, /STRICT\ninputs .*\nCALLED ON NULL INPUT\ninputs/);
+    assert.equal(c.duck.match(/^inputs /gm).length, 4);
+    assert.match(c.spark, /^calls 6 missing \d/);
+  }
+  assert.match(column.duck, /arrow default\ninputs \[\[3, 0, 3, 1\]\]/);
+  assert.equal(column.full, 'Array: 3, NULL, 0, 3, 1, NULL');
+  assert.equal(literal.full, 'Scalar: 3');
+  assert.equal(missing.full, 'Scalar: NULL');
+  assert.match(missing.pg, /^STRICT\ninputs \[\]/);
+  assert.equal(guard.full, 'Array: 3, 3, 1');
+  assert.equal(guard.spark, 'calls 6 missing 2');
+  assert.match(before.result, /\| 2 +\| +\| 0 +\|/);
+  assert.match(after.result, /\| 2 +\| +\| 1 +\|/);
+  assert.equal(column.result, after.result);
+});
