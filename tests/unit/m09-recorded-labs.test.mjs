@@ -114,3 +114,19 @@ test('Masked and compact updates agree even for duplicate destinations and unkno
   assert.equal(scatter[2].result, scatter[3].result);
   assert.ok(scatter[4].full.includes('[0, NULL, NULL, NULL]'));
 });
+
+import { cases as layout } from '../../src/components/visuals/aggregation/layout-data.mjs';
+
+test('Group storage, accumulator capacity and string scratch space can grow separately', () => {
+  complete(layout, 5);
+  const table = layout.map(c => c.full.split('SUM bytes\n')[1].split('\n')
+    .map(line => line.split('|').map(Number)));
+  for (const rows of table) assert.equal(rows.length, 10);
+  assert.deepEqual(table[0][3], [129, 129, 6520, 2112]);
+  assert.deepEqual(table[0][5], [225, 225, 10872, 2112]);
+  assert.deepEqual(table[1].at(-1), [1024, 512, 50360, 4160]);
+  assert.deepEqual(table[2].at(-1), [1024, 512, 107704, 4160]);
+  assert.deepEqual(table[3].at(-1), [1024, 8, 20984, 128]);
+  assert.deepEqual(table[4].at(-1), [1024, 8, 16952, 128]);
+  assert.equal(layout[3].result, layout[4].result);
+});

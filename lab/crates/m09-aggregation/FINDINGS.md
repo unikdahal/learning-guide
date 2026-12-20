@@ -38,3 +38,9 @@ Run these commands from `lab/`. The recorded outputs include versions and plans.
 - Run `cargo run -p m09-aggregation --example scatter`. Two DataFusion 56.0.0 grouped SUM accumulators agree using a Boolean mask or compacted inputs. Mixed retains group IDs [2, 1] with amounts [NULL, 4] in the second batch. Cancel yields a valid zero only for shop 1.
 - Run `python3 crates/m09-aggregation/python/scatter.py`. DuckDB 2.0.1 and Spark 4.3.0 agree on every result. The SQL plans alone do not identify the arrays consumed by a particular kernel. No discrepancy observed. Tracker not checked.
 - [Updates](recordings/scatter-56.txt) · [Companion plans](recordings/scatter-other.txt)
+
+## 7. Eight groups and a growing byte counter
+
+- Run `cargo run -p m09-aggregation --example layout`. In Repeat, DataFusion 56.0.0 GroupValues reports 16952 bytes after eight rows and 20984 bytes after 1024. The group count remains eight. Capped feeds the same rows in slices of at most eight and ends at 16952 bytes. The difference matches the extra 504 u64 hashes in the [batch hash buffer](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr-common/src/binary_map.rs). This is component accounting, not process memory.
+- Run `python3 crates/m09-aggregation/python/layout.py`. DuckDB 2.0.1 uses Perfect Hash Group By for the integers and Hash Group By for the text. The totals agree. Tracker not checked.
+- [Allocation checkpoints](recordings/layout-56.txt) · [DuckDB plans](recordings/layout-other.txt)

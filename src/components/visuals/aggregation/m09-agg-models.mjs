@@ -1,15 +1,5 @@
 // Remaining Module 09 simulation models.
 
-export function aggHashTableLayout({ groups = 250_000, keyWidth = 16, accumBytes = 24, loadFactor = 0.5 }) {
-  const slots = 1 << Math.ceil(Math.log2(Math.max(16, Math.ceil(groups / loadFactor))));
-  const dirBytes = slots * 8; // 4B hash/tag + 4B group_id
-  const payloadBytes = groups * (keyWidth + accumBytes);
-  const totalMB = +((dirBytes + payloadBytes) / (1024 * 1024)).toFixed(2);
-  const fitsL3 = totalMB <= 32;
-  const resizeCount = Math.max(0, Math.ceil(Math.log2(slots / 1024)));
-  return { groups, slots, totalMB, fitsL3, resizeCount, bytesPerGroup: keyWidth + accumBytes };
-}
-
 export function cardinalityAdaptiveAgg({ rows = 5_000_000, distinctGroups = 64, domainSpan = 100 }) {
   const perfectHashEligible = domainSpan <= 65_536 && distinctGroups <= domainSpan;
   const reductionRatio = +(rows / Math.max(1, distinctGroups)).toFixed(1);

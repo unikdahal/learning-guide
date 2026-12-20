@@ -10,81 +10,213 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import AggHashTableLab from '@components/visuals/aggregation/AggHashTableLab.astro';
+import KeyStorageLab from '@components/visuals/aggregation/KeyStorageLab.astro';
 
-<ArticleMeta module="09" slug="designing-the-aggregation-hash-table" minutes={13} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="designing-the-aggregation-hash-table" minutes={10} lab="m09-aggregation/examples/layout.rs" />
 
-A join hash table is **build-once, read-many**, and must store duplicate keys. An **aggregation hash table** is the exact opposite: every key is **strictly unique**, every probe can either **insert a brand-new group** or **mutate an existing accumulator in place**, and the table never deletes keys until it flushes or finishes.
+An aggregation table contains eight account numbers. After another thousand transactions, it still contains eight account numbers. Why would its reported size grow?
 
-Designing that hash table well is one of the highest-leverage engineering wins in an analytical engine. Two architectural choices dominate performance: **how keys are encoded and stored**, and **whether accumulators live row-wise (AoS) or column-wise (SoA)**.
+In DataFusion 56.0.0, the answer depends on the representation of the key and the size of the input batches. To see it, measure the key lookup separately from the running totals.
 
-## Separating the hash directory from key/state storage
+## The question
 
-Never store variable-width keys or wide aggregate states directly inside the open-addressing probe slots! If a slot is 128 bytes wide, a 50%-full table wastes 64 bytes per empty slot, halves the number of slots per cache line, and forces expensive `memcpy`s on every table resize.
+Which parts of a grouped aggregate grow with the number of groups, which grow with key width, and which can grow without a single new key?
 
-Instead, production engines (DataFusion's `GroupValues`, DuckDB's `GroupedAggregateHashTable`, Velox's `HashTable`) split the hash table into **three compact structures**:
+The lab computes a net amount for every account. An outer query counts the reports and sums their totals so the result fits on a small screen.
 
-1. **Hash directory (`slots[]`)**: An open-addressed array (often SwissTable / `hashbrown` with 1-byte SIMD control tags) storing only `(hash_prefix, group_id: u32)` — 4 to 8 bytes per slot!
-   - When the table doubles in size, you **only rehash the tiny 8-byte directory** (using the stored hash prefix, never re-hashing the keys!) and **never move a single key or accumulator byte**.
-2. **Dense group key store (`keys[group_id]`)**:
-   - **Fixed-width single key (`i32`, `i64`, `Date32`)**: Store directly in a flat `Vec<T>` (`keys[group_id]`) plus a `has_null` sentinel — zero indirection.
-   - **Multi-column or variable-width keys (`(country, url, user_id)`)**: Pack keys into a **normalized row format** (Arrow `RowConverter` or DuckDB/Velox `TupleDataLayout`) or store fixed-width **German strings / `StringView`** (16 bytes: 4B length + 4B inline prefix + 8B inline tail or arena pointer) so 90% of string comparisons resolve inline in 1 register compare!
-3. **Dense accumulator arrays (`GroupsAccumulator`)**:
-   - **Columnar (SoA) layout** (DataFusion): Each aggregate expression owns its own contiguous array indexed by `group_id`: `sums: Vec<i128>`, `counts: Vec<u64>`, `nulls: BitVec`. Updating a batch of 2,048 rows becomes a tight scatter loop `for (gid, val) in group_ids.zip(values) { sums[gid] += val; }` with zero virtual dispatch per row!
-   - **Row-wise (AoS) layout** (DuckDB / Velox): Packs `(key_bytes, agg_0_state, agg_1_state, ...)` into a single fixed-width row inside a 64 KB block. When a query computes 5 aggregates over the same high-cardinality groups, AoS touches **1 cache line per row** instead of 5 separate column cache lines!
+```sql
+SELECT count(*) AS groups_seen, sum(net) AS total
+FROM (SELECT account, sum(amount) AS net FROM sales GROUP BY account) AS daily
+```
 
-## Interactive lab: size directory slots, L3 fit, and resize doublings
+The inner aggregate does the work we want to study. The Rust example checks its sums individually, since two amounts credited to the wrong accounts could still produce a correct grand total.
 
-Adjust group count and per-group key+accumulator width below to inspect hash-table footprint, L3 cache residency, and how many directory doublings occur when growing dynamically.
+## Decide what must survive a lookup
 
-<AggHashTableLab />
+Start with the contract from [hash aggregation](../hash-aggregation/). Every occurrence of the same account must reach the same running total. Distinct accounts must remain separate, even if their hashes collide.
 
-## Avoiding resize stalls
+One possible layout puts the key and running sum directly into each slot of a hash table. Finding a slot gives immediate access to the state. This works well as a mental model until the table has to grow.
 
-Growing an open-addressed table from 1,024 slots to 2,097,152 slots triggers **11 doublings**, copying and reinserting millions of directory entries along the way. Three simple tricks eliminate most resize overhead:
-- **Store the 64-bit hash (or top 32 bits)** alongside `group_id` so resizing re-inserts with `stored_hash & new_mask` without ever touching or re-hashing the variable-length string keys.
-- **Seed initial capacity from upstream statistics** (or column dictionary cardinality) when available, avoiding the first 6–8 tiny resizes.
-- **Cap local partial-agg table size** (e.g., 16K–64K slots, fitting inside L2/L3 cache): once a worker's thread-local partial table hits the cap, flush it downstream or switch to partitioned aggregation rather than resizing into DRAM!
+A table with spare slots can accept new entries without allocating space on every insertion. Eventually a new account requires more room. With a larger table, the same hash may direct the lookup to a different starting slot. A resize must preserve the ability to find every existing account.
 
-## Check your understanding
+Imagine that another part of the engine recorded the old slot number as the destination of a pending update. Moving the account breaks that reference. The lookup needs either a way to repair those references or a more stable name for the group.
+
+One solution is to separate the directory used for lookup from the storage used for results. Put a group ID in each directory entry. Use that ID to reach the saved key and the state. The directory can then change its physical layout without changing the meaning of a live ID.
+
+In the DataFusion integer implementation, the directory entry stores a group index and a saved hash. A vector stores the actual integer keys. Looking up an existing entry checks the hash and the key. Saving the hash also lets the table reuse it when reorganizing the entries.
+
+This separation gives the [vectorized update](../vectorized-aggregate-updates/) a useful property. The destination vector refers to group IDs. The sum accumulator can use those IDs without knowing where the lookup table placed the entries.
+
+## Give the key and the sum separate budgets
+
+A fixed-width integer key takes a known amount of space in a packed array. A text key poses two questions. Where do its bytes live? How does the lookup find the beginning and end of the value?
+
+For the Arrow `Utf8` case in this experiment, DataFusion uses `GroupValuesBytes`. Its `ArrowBytesMap` accounts for the table allocation, a byte buffer, offsets and a scratch vector of hashes. Growing one of these buffers can change the reported size while the others stay fixed.
+
+The sum has a different job. It needs a numeric slot for each group and a way to tell whether any known amount has arrived. A missing amount can establish an account without contributing to the total. Treating every new slot as a valid zero would lose that distinction.
+
+Capacity complicates both measurements. The *length* of a vector counts the entries it contains. Its *capacity* counts the entries it can accommodate before needing more space. A vector may reserve many more slots than it currently uses.
+
+That difference makes dividing allocated bytes by the group count a poor way to predict the cost of the next key. One insertion may fit entirely inside existing capacity. Another may trigger growth in multiple structures.
+
+## Change one property at a time
+
+The Rust writer constructs 1,024 transactions in memory. Row numbers start at zero. The amount cycles through −1, 0, 1, 2 and 3. Every thirteenth row, starting at row zero, has a NULL amount.
+
+For the first three cases the account is the row number modulo 512. That gives 512 accounts, each encountered twice. A decimal string padded with leading zeros represents the same account in the text cases. No two distinct account numbers acquire the same label.
+
+| Case | Key representation | Distinct accounts | What changes |
+| --- | --- | ---: | --- |
+| Integer | Signed 64-bit integer | 512 | Baseline |
+| Short | Eight ASCII digits | 512 | Same raw width, text lookup |
+| Long | 128 ASCII digits | 512 | More bytes per label |
+| Repeat | 128 ASCII digits | 8 | Reuse a smaller set of labels |
+| Capped | 128 ASCII digits | 8 | Limit each direct update to eight rows |
+
+The SQL query receives one batch in one input partition. In a separate pass the driver feeds slices of those arrays to the key lookup and sum accumulator. It samples their `size()` methods before calling the final output routine.
+
+For the first four cases, each slice spans the interval between successive checkpoints. For **Capped**, the driver subdivides those intervals. That preserves the input sequence and measurement positions while changing the largest update.
+
+## Worked example: find two independent growth events
+
+Start with **Integer**. The first two columns in **Storage** show cumulative input rows and distinct groups. The last two are the bytes reported by the grouping object and the sum accumulator.
+
+<KeyStorageLab />
+
+DataFusion 56.0.0 produced these consecutive checkpoints (abridged).
+
+```text
+ 128 |    128 |      5496 |      1088
+ 129 |    129 |      6520 |      2112
+ 224 |    224 |      6520 |      2112
+ 225 |    225 |     10872 |      2112
+```
+
+At the 129th account, each counter grows by 1,024 bytes. The integer key vector starts with capacity for 128 keys. Another 128 slots of eight bytes each account for that increase on the key side.
+
+Look at the next change. From 224 to 225 groups, the key counter increases by 4,352 bytes. The sum counter stays fixed. The integer implementation includes the directory allocation in its size calculation. The key vector still has room for this account. The directory and the vectors reached their capacity limits at different times.
+
+Switch to **Short**. The raw label has eight bytes, the same width as the integer. Yet the final grouping object reports 50,360 bytes, compared with 21,624 for **Integer**. The sum accumulator reports 4,160 bytes in both.
+
+In **Long**, compare the 128th and 129th groups. At 128 distinct labels the characters alone occupy 16,384 bytes. One more label crosses that boundary. The key counter jumps from 27,000 to 43,384 bytes. An extra 128 characters triggered a much larger capacity change.
+
+### Why did a table with eight keys grow?
+
+Select **Repeat**. There are only eight groups by the first nonempty checkpoint. The final two lines say (abridged).
+
+```text
+ 512 |      8 |     18928 |       128
+1024 |      8 |     20984 |       128
+```
+
+The last call processed 512 rows at once. The string lookup clears its temporary hash vector and resizes it to the incoming array length. It needs a hash for each incoming value before checking which values are already present.
+
+Now choose **Capped**. After its first eight rows the grouping object stays at 16,952 bytes. Both runs use the same eight labels, and the sum accumulator stays at 128 bytes. The difference between the final key counters is 4,032 bytes.
+
+There are 504 extra hash positions in a 512-row batch compared with an eight-row batch. Each stored hash is a `u64`. Multiplying 504 by eight gives exactly the observed difference. The source includes this temporary vector's capacity in the grouping object's reported size.
+
+## In real engines
+
+The physical plan in DataFusion 56.0.0 shows the grouping operation below the summary calculation (abridged).
+
+```text
+      AggregateExec: mode=Single, gby=[account@0 as account], aggr=[sum(sales.amount)]
+        DataSourceExec: partitions=1, partition_sizes=[1]
+```
+
+You can't tell which directory representation the program measured from that line. The direct pass calls `new_group_values` with a single key column and no clustering. The type selects the primitive or byte-oriented implementation. The driver also constructs the grouped sum from the inner physical aggregate expression.
+
+DuckDB 2.0.1 makes a different decision visible in its plan. Here is the integer case (abridged).
+
+```text
+╭─ Perfect Hash Group By ────────────╮
+│ Groups: #0                         │
+│ Aggregates: sum_no_overflow(#1)    │
+│ ~829 rows                          │
+╰──────────────────┬─────────────────╯
+```
+
+The estimate is 829 rows. The actual inner result has 512 accounts. DuckDB uses ordinary `Hash Group By` for all three text layouts. In `CanUsePerfectHashAggregate` the planner checks the grouping type and the range of values. Equal raw key widths don't imply equal choices.
+
+DuckDB's published description of its general aggregation hash table explains a related design. A separately allocated pointer array refers to payload blocks containing keys and states. Saving the hashes avoids recomputing them from long keys during a resize. The article describes the design. The plans here don't measure the size of DuckDB's internal blocks.
+
+Both engines returned 943 for the overall total in every layout. The number of reports fell from 512 to eight when we changed the account mapping. Reformatting the original account numbers preserved both quantities.
+
+## Costs and trade-offs
+
+A stored hash takes space for every entry. That space can buy cheaper directory growth, particularly when hashing a long key would require reading its characters again. For small integer keys, the cost balance can differ.
+
+Wide states make another layout decision important. Storing many aggregate fields together can bring the fields for one group close together. Separating fields lets a vectorized update touch just the column it needs. In either layout the lookup still needs enough key information to resolve collisions.
+
+The measurements cover only the two reported components. The Arrow input, the caller's ID vector, the query plan and the output arrays have their own costs. A checkpoint also misses any short-lived overlap between old and new allocations during resizing.
+
+Use these numbers to understand where storage grew on this build. They don't establish peak process memory, cache residency or elapsed resize time. Comparing the timings of two engines would require a separate experiment.
+
+## In Rust
+
+Run both commands from `lab/`. The companion uses DuckDB 2.0.1. It executes the four distinct SQL inputs. **Capped** changes only the Rust update loop.
+
+```bash
+cargo run -p m09-aggregation --example layout
+python3 crates/m09-aggregation/python/layout.py
+```
+
+The direct pass gives the same slice boundaries to the key and amount arrays.
+
+```rust
+                let limit = if name == "Capped" { 8 } else { 1024 };
+                while start < end {
+                    let count = (end - start).min(limit);
+                    keys.intern(&[key.slice(start, count)], &mut indices)?;
+                    sum.update_batch(&[amount.slice(start, count)], &indices, None, keys.len())?;
+                    start += count;
+                }
+```
+
+After the last checkpoint, the program emits the sum vector and checks every slot against a separate loop indexed by account number. That check relies on the fixture introducing accounts in numeric order.
+
+To isolate batch storage further, change the cap and leave the checkpoints alone. Predict which counter should change under **Capped**. Check the eight sums before interpreting a difference in size.
+
+## Check yourself
 
 <details>
-<summary>1. Why do production aggregation hash tables separate the hash directory from the key and accumulator storage?</summary>
+<summary>Why can the 129th account cost more than the 128th?</summary>
 
-Keeping directory slots tiny (4–8 bytes storing only a hash tag and `u32` `group_id`) packs 8–16 slots per 64-byte cache line during probing, wastes minimal memory on empty slots at 50% load factor, and lets the directory resize without copying keys or accumulators.
+The earlier account fit in reserved capacity. The next required additional storage for the keys and sums.
 
 </details>
 
 <details>
-<summary>2. What is the cache-locality trade-off between columnar (SoA) vs. row-wise (AoS) accumulator storage?</summary>
+<summary>Does the jump at 225 groups imply that every accumulator resized?</summary>
 
-Columnar (SoA) arrays (`sums[gid]`, `counts[gid]`) enable clean vectorized kernels per aggregate with zero per-row virtual dispatch and work great when groups fit in L2/L3. Row-wise (AoS) layouts co-locate the key and all 5–10 aggregate states on a single cache line, saving DRAM cache misses when group cardinality exceeds L3 cache.
-
-</details>
-
-<details>
-<summary>3. How do 16-byte German strings (`StringView`) accelerate `GROUP BY` on string columns?</summary>
-
-Strings up to 12 bytes live completely inline inside the 16-byte struct (zero heap dereference). Longer strings store a 4-byte length + 4-byte prefix inline, so unequal strings are rejected in a single 64-bit integer comparison without chasing the arena pointer.
+No. The key structure grew. The grouped sum still reported 2,112 bytes.
 
 </details>
 
 <details>
-<summary>4. Why does storing the hash value in each directory slot speed up hash-table resizing?</summary>
+<summary>Why do eight ASCII digits and one signed 64-bit integer have different storage costs?</summary>
 
-During a resize, the engine only needs `stored_hash & new_mask` to place each existing entry into the doubled directory — completely avoiding expensive re-hashing of multi-column or variable-length string keys.
+Both values contain eight raw bytes. The text lookup also accounts for offsets, its character buffer and the temporary hashes used to process a batch.
 
 </details>
 
 <details>
-<summary>5. Why is `std::collections::HashMap<Vec<ScalarValue>, Vec<Box<dyn Accumulator>>>` orders of magnitude slower than a specialized aggregation hash table?</summary>
+<summary>How does Capped separate key growth from temporary storage?</summary>
 
-It performs multiple heap allocations per group (`Vec`, `String`, `Box`), scatters accumulators across random heap addresses (causing DRAM misses), and executes dynamic vtable dispatch on every single input row instead of a tight vectorized loop over dense `group_id` arrays.
+It preserves the labels, input order and distinct count. Only the sizes of the direct updates change. The smaller hash vector accounts for the observed difference.
+
+</details>
+
+<details>
+<summary>Can you add the two byte columns to get the query's peak memory use?</summary>
+
+No. The counters cover two components at selected points in a separate pass. They omit other allocations and may miss temporary peaks.
 
 </details>
 
 ## Further reading
 
-- [Apache DataFusion Blog: *Aggregating Millions of Groups Fast in Apache Arrow DataFusion*](https://datafusion.apache.org/blog/2023/08/05/datafusion_fast_grouping/)
-- [DuckDB: `GroupedAggregateHashTable` & Row Layout Architecture](https://duckdb.org/2024/03/29/external-aggregation.html)
-- [Timo Kersten et al., *Everything You Always Wanted to Know About Compiled and Vectorized Queries But Were Afraid to Ask* (VLDB 2018)](https://www.vldb.org/pvldb/vol11/p2209-kersten.pdf)
+- [DataFusion 56.0.0 group selection](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/group_values/mod.rs) chooses the representation.
+- [Primitive group storage](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/group_values/single_group_by/primitive.rs) keeps indices and hashes. [String group storage](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/group_values/single_group_by/bytes.rs) uses the [byte map](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr-common/src/binary_map.rs).
+- [Primitive grouped accumulators](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate-common/src/aggregate/groups_accumulator/prim_op.rs) account for values and validity.
+- [DuckDB's aggregation hash table design](https://duckdb.org/2022/03/07/aggregate-hashtable.html) describes the directory and payload blocks. [DuckDB 2.0.1 planning](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/physical_plan/plan_aggregate.cpp) checks perfect hash eligibility.
