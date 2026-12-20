@@ -10,99 +10,221 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import UngroupedAggLab from '@components/visuals/aggregation/UngroupedAggLab.astro';
+import WholeInputLab from '@components/visuals/aggregation/WholeInputLab.astro';
 
-<ArticleMeta module="09" slug="ungrouped-aggregation" minutes={10} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="ungrouped-aggregation" minutes={10} lab="m09-aggregation/examples/whole.rs" />
 
-When a query has **no `GROUP BY` clause** — such as `SELECT COUNT(*), SUM(amount), MIN(ts), MAX(ts) FROM orders WHERE status = 'PAID'` — the entire table collapses into **a single output row**.
+A sales report asks for the number of transactions above 99. None qualify. The query still returns a row. In the DataFusion run below, three intermediate rows appear after the filter has stopped every sale.
 
-Because there is no grouping key, an ungrouped aggregation needs **zero hash table**, **zero hashing**, and **zero random memory access**. It should run at pure L1/DRAM sequential scan bandwidth (20–50 GB/s per socket). Yet two subtle issues routinely make naive implementations 10× slower or subtly wrong: **loop-carried dependency stalls** and **empty-input SQL semantics**.
+Add `GROUP BY amount` and the same input produces no rows. To explain the difference, follow the lifetime of a group from the first batch to the end of the stream.
 
-## Vectorizing ungrouped reductions (breaking dependency chains)
+## The question
 
-Look at a naive scalar sum loop:
-```rust
-let mut acc: i64 = 0;
-for &x in values {
-    acc += x;
-}
+When does an aggregate have enough information to emit a row? What must it do if the input ends before the first batch arrives?
+
+```sql
+SELECT count(*) AS rows_in, count(amount) AS priced, sum(amount) AS total
+FROM sales WHERE amount > 99
 ```
-Every iteration depends on the previous iteration's `acc`. Even if an `ADD` instruction has 1-cycle latency, modern CPUs can retire **3–4 additions per cycle** — and with AVX2 (`256-bit`, four `i64` lanes) or AVX-512 (`512-bit`, eight `i64` lanes), they can retire **16–32 additions per cycle**!
 
-To saturate the CPU's execution ports:
-1. **SIMD lane accumulators**: Maintain 4 (or 8) parallel SIMD vector accumulators (`v0, v1, v2, v3`) so independent additions overlap across execution ports.
-2. **Branchless null handling**: For nullable Arrow arrays, avoid `if is_valid(i)` inside the inner loop! Either:
-   - Fast-path when `null_count == 0`: skip the validity bitmap completely and run raw SIMD `vpaddq` / `vaddpd`.
-   - When `null_count > 0`: multiply or bitwise-AND each lane with a validity mask (`val & mask` for `SUM`, `popcnt(validity_word)` for `COUNT(col)`).
-3. **Horizontal combine once per batch**: Only after the loop finishes do you horizontally sum the SIMD lanes into a single scalar `AggState`.
+The table contains five transactions. The amounts are 7, NULL, −7, 4 and 4. A negative amount records a refund. A missing amount means we know a transaction occurred but don't know its value.
 
-## Parallel execution with zero lock contention
+## Create the group before reading the data
 
-With $T$ worker threads scanning morsels of the input:
-- Each thread allocates its own **thread-local `AggState`** (padded to a 64-byte cache line to avoid false sharing!).
-- Workers run at full SIMD speed with **zero atomics and zero locks** during the entire scan.
-- At EOF, a single combine step merges the $T$ thread-local states (`for s in locals { final_state.merge(s); }`) in under a microsecond.
+An *ungrouped aggregate* computes one report over the whole input. You can think of it as a group that exists before the first row arrives. There is no grouping key to discover. Every qualifying row belongs to that group.
 
-## Interactive lab: SIMD lanes × thread-local parallel scaling
+For comparison, a report grouped by amount needs a separate group for each amount that actually occurs after filtering. If no sale reaches that step, there are no keys to report. Even omitting the key from the output columns won't change that rule.
 
-Adjust worker thread count and SIMD lane width on 10M rows below to see how cleanly ungrouped aggregation scales when lock contention and hash-table lookups are eliminated.
+Imagine implementing the ungrouped query with three *accumulators*. An accumulator owns the running state for one aggregate expression. The [previous article](../decomposable-and-holistic-aggregates/) showed how that state can differ from the finished answer.
 
-<UngroupedAggLab />
+| Expression | Starting state | Update for a qualifying transaction |
+| --- | --- | --- |
+| `count(*)` | Zero | Add one |
+| `count(amount)` | Zero | Add one if the amount is present |
+| `sum(amount)` | No value yet | Ignore NULL, otherwise start or extend the sum |
 
-## The empty-input SQL edge case (`0 rows` → `1 row`!)
+Finishing these states immediately gives two zeros and a NULL. That's exactly what the opening query needs. The filter discards every row, so the aggregate never updates its starting state.
 
-Here is the #1 correctness bug in hand-rolled ungrouped aggregators: **What must `SELECT COUNT(*), SUM(x) FROM empty_table` return?**
+Compare that with a report restricted to missing amounts. The transaction with NULL reaches the aggregate. The first counter advances. The other two accumulators still have their initial values. This is why you need both counters to distinguish an empty input from a nonempty input containing only missing amounts.
 
-- **With `GROUP BY k`**: An empty input produces **0 output rows** (no groups were observed).
-- **Without `GROUP BY`**: An empty input **MUST still emit 1 output row**: `(0, NULL)`!
-  - `COUNT(*)` and `COUNT(x)` return `0`.
-  - `SUM(x)`, `AVG(x)`, `MIN(x)`, `MAX(x)` return `NULL`.
+There is a third possibility. A purchase and a refund can cancel. Their total is genuinely zero. An implementation that tests whether the running sum equals zero to detect an empty input would get this case wrong.
 
-Even trickier: `SELECT SUM(x) FROM t WHERE 1 = 0 HAVING COUNT(*) > 0` starts by generating that 1 row `(NULL, count=0)`, and then the `HAVING` filter removes it, yielding 0 rows!
+## Update a batch at a time
 
-## Floating-point associativity note
+Drop the filter and put all five transactions into one partition. The Rust program supplies three Arrow record batches. A batch is a set of equal-length column arrays. Here the only column is a nullable signed integer.
 
-For integers (`i64`/`i128`), addition is strictly associative, so SIMD + multi-threaded reduction produces the **exact bit-identical** sum every time. For `f64`, `(a + b) + c` can differ in the last ULP from `a + (b + c)`. Analytical engines intentionally accept parallel `f64` reduction for speed (or use fixed-point `DECIMAL(38, s)` backed by `i128` whenever exact financial reproducibility is required).
+Consider what each batch contributes. This table works out the updates from the input values. The lab below measures the sizes of the batches at operator boundaries.
 
-## Check your understanding
+| Batch contents | Rows added | Known prices added | Contribution to sum |
+| --- | ---: | ---: | ---: |
+| 7, NULL | 2 | 1 | 7 |
+| −7 | 1 | 1 | −7 |
+| 4, 4 | 2 | 2 | 8 |
+
+The row counter can use the array length. The price counter can subtract the null count from that length. The sum must also inspect the present values. A *vectorized update* gives the accumulator an array to process in one call. The accumulator can choose a different operation for each of these tasks.
+
+The state survives the end of each batch. After the refund, the running sum is zero. The last batch still changes it to 8. Returning a final answer after the refund would lose both later sales.
+
+The important signal is the end of the input stream. A short batch gives no such guarantee. Neither does a batch with no qualifying rows. Another batch might still arrive. For this query, a worker can consume and discard completed batches as it goes, yet it must wait to finish its answer.
+
+## Give each partition its own accumulators
+
+Now put the first two batches into one partition and the last batch into a second. Add a third partition with no batches at all.
+
+Each partition can maintain its own three states. The first sees three transactions and two known amounts that sum to zero. The second sees two transactions totaling 8. The last sees no transactions. Its counts stay at zero and its sum stays absent.
+
+To merge those states, add the row counts and the known-price counts separately. Combine the present sums. If no sum is present, leave the result NULL. For this input the result is five transactions, four known prices and a total of 8.
+
+Notice the change in what a row represents. On the input side each row represents a transaction. Between the partial and final stages each row represents a partition's report. Counting those intermediate rows would give the number of reports. The final stage must use the counts stored inside them.
+
+A different implementation could omit an empty partition's report if the final stage can still produce the correct answer when every partition is empty. The SQL result constrains the final row. It doesn't specify how many intermediate rows must travel between workers.
+
+## Worked example: follow a row through two filters
+
+Select **Serial** and then **Parallel**. The SQL stays the same. Read **Batches** from top to bottom. The outer list contains partitions. Within each partition, each number gives the length of one output batch in rows. An empty inner list means that partition emitted no batches.
+
+<WholeInputLab />
+
+In **Parallel**, DataFusion 56.0.0 reports the following sequence.
+
+```text
+DataSourceExec: 5 rows [[2, 1], [2], []]
+AggregateExec: 3 rows [[1], [1], [1]]
+CoalescePartitionsExec: 3 rows [[1, 1, 1]]
+AggregateExec: 1 row [[1]]
+ProjectionExec: 1 row [[1]]
+```
+
+The third input partition has no batches. The third partial output partition has one batch containing one row. The coalescing step places all three batches in one stream. Their contents still need merging. The next aggregate does that work.
+
+Select **Empty**. All three input streams now run dry at the filter. The partial stage still emits three rows. The final output contains the two zero counts and the missing sum.
+
+**Having** adds a test of the finished count.
+
+```sql
+SELECT count(*) AS rows_in, count(amount) AS priced, sum(amount) AS total
+FROM sales WHERE amount > 99 HAVING count(*) > 0
+```
+
+Look for the two `FilterExec` lines in the trace. The first removes the transactions. The second removes the report. Between them, the final aggregate successfully produced one row.
+
+**Grouped** also returns no rows. This time the partial aggregates emit nothing. Without an observed key, there is no group whose report can be rejected later.
+
+Finally, choose **Filtered**. This version keeps the entire input available to the first counter.
+
+```sql
+SELECT count(*) AS rows_in,
+       count(amount) FILTER (WHERE amount > 99) AS priced,
+       sum(amount) FILTER (WHERE amount > 99) AS total
+FROM sales
+```
+
+An aggregate's `FILTER` clause limits the rows supplied to that expression. Moving the predicate into a shared `WHERE` would change the first count from five to zero. This difference matters whenever a report needs a population and a subset side by side.
+
+## In real engines
+
+In DataFusion 56.0.0, select **Physical** and compare the two input layouts. The single-partition plan contains this operator (abridged).
+
+```text
+  AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1)), count(sales.amount), sum(sales.amount)]
+```
+
+The empty `gby` list means there are no grouping expressions. Counting a non-NULL constant counts every row, including the transaction with a missing amount. The three-partition plan separates `Partial` from `Final`.
+
+The ungrouped implementation is `AggregateStream` in `aggregate_stream.rs`. Its `aggregate_batch` function walks the accumulators. For each one, it applies any filter for that expression and evaluates the arguments. Raw inputs go to `update_batch`. Inputs containing partial states go to `merge_batch`. The stream calls its finalization code when its input ends.
+
+Spark 4.3.0 and DuckDB 2.0.1 received the same five amounts through a SQL `VALUES` view. The Rust fixture alone controls physical partition sizes. Compare **Empty** across these engines.
+
+| Engine | Evidence in the recorded plan |
+| --- | --- |
+| DataFusion 56.0.0 | The filter reads the in-memory input and emits zero rows in the batch trace. |
+| DuckDB 2.0.1 | `EXPLAIN` retains a filter below an ungrouped aggregate. |
+| Spark 4.3.0 | The optimized logical plan already shows an empty local relation below the aggregate. |
+
+Spark's extended output includes these lines (abridged).
+
+```text
+Aggregate [count(1) AS rows_in#53L, count(amount#57) AS priced#54L, sum(amount#57) AS total#55L]
++- LocalRelation <empty>, [amount#57]
+```
+
+Knowing there are no qualifying transactions lets Spark describe the input as empty. It still needs the aggregate's answer. All three engines returned a row containing 0, 0 and NULL. They also agreed that **Having** and **Grouped** return no rows.
+
+## Costs and trade-offs
+
+For these two counts and a sum, the number of running fields stays fixed as more batches arrive. The worker still has to process the input. A query returning a single row can therefore spend most of its time consuming earlier rows.
+
+Independent states let partitions make progress concurrently. There is a cost to starting those partitions and merging their reports. In this tiny run the third partition contributes a whole intermediate row without contributing a single sale.
+
+Don't read the three partitions as a measurement of three busy CPU cores. The recorded lists describe batch boundaries. They don't measure scheduling, processor instructions or elapsed time. Likewise, an array-based interface alone doesn't establish that a compiler used SIMD instructions to process several values at once.
+
+The fixed-state argument also depends on the functions. Replacing the sum with the exact median from the previous lab would still produce one final row. The list of retained prices could grow throughout execution.
+
+## In Rust
+
+Run these commands from `lab/`. The Python program reads the SQL from the checked-in recording and executes it in DuckDB and Spark.
+
+```bash
+cargo run -p m09-aggregation --example whole
+python3 crates/m09-aggregation/python/whole.py
+```
+
+The third partition in `whole.rs` deliberately contains no record batches.
+
+```rust
+    let parts = vec![
+        vec![batch(vec![Some(7), None])?, batch(vec![Some(-7)])?],
+        vec![batch(vec![Some(4), Some(4)])?],
+        vec![],
+    ];
+```
+
+The program first runs the whole query. It then runs each subtree separately to inspect its output with `collect_partitioned`. These are repeated executions on fixed data. You can't add their work together to estimate the cost of a single query.
+
+There is a detail worth keeping if you adapt this tracer. `reset_plan_states` prepares each subtree for execution again. In an earlier run, reusing the grouped plan directly reached a consumed repartition channel and raised `partition not used yet`. Cloning an `Arc` only gives another reference to the same operator.
+
+Try moving the refund to the third partition. Predict the change to the source batch lists. Then check whether the final counts and sum change. This separates the physical layout from the SQL meaning of the report.
+
+## Check yourself
 
 <details>
-<summary>1. What must `SELECT COUNT(*), SUM(amount) FROM orders WHERE 1 = 0` return in SQL?</summary>
+<summary>Why does the last partition emit a partial row even though it had no batches?</summary>
 
-It must return **exactly 1 row**: `(0, NULL)`. Unlike a `GROUP BY` query (which emits 0 rows on empty input), an ungrouped aggregate always produces 1 row initialized to each aggregate's empty state.
+DataFusion finishes the ungrouped accumulators at the end of each partition. Their starting states already describe an empty input.
 
 </details>
 
 <details>
-<summary>2. Why does unrolling into 4 independent SIMD vector accumulators run faster than a single scalar accumulator?</summary>
+<summary>What distinguishes Nulls from Empty in the final row?</summary>
 
-A single accumulator creates a loop-carried dependency chain where each addition waits for the previous one to complete. Multiple SIMD accumulators expose instruction-level and data-level parallelism across all CPU vector ALU ports.
-
-</details>
-
-<details>
-<summary>3. How can an engine compute `COUNT(col)` on a nullable Arrow column without branching per row?</summary>
-
-An Arrow column stores validity in a packed 1-bit-per-row bitmap. Computing `COUNT(col)` over 64 rows at a time is literally a single hardware `POPCNT` instruction on each `u64` word of the validity bitmap!
+The row count is one in Nulls and zero in Empty. Both have zero known prices and a NULL sum.
 
 </details>
 
 <details>
-<summary>4. Why should per-thread `AggState` structs be aligned/padded to 64 bytes in a parallel ungrouped scan?</summary>
+<summary>Does coalescing the partitions add the partial counts?</summary>
 
-If Thread 0's `AggState` and Thread 1's `AggState` sit adjacent on the same 64-byte cache line, every update by Thread 0 invalidates Thread 1's L1 cache line ("false sharing"), destroying multi-core scaling.
+No. The trace still shows three rows after coalescing. The final aggregate merges their fields.
 
 </details>
 
 <details>
-<summary>5. Why do financial queries prefer `DECIMAL(p, s)` (backed by `i128`) over `FLOAT64` for parallel `SUM`?</summary>
+<summary>Why would pushing the Filtered condition into WHERE be wrong?</summary>
 
-Integer `i128` addition is exact and strictly associative, guaranteeing identical penny-exact totals regardless of SIMD lane order or thread scheduling, whereas `f64` rounding can vary by a few ULPs across parallel merge orders.
+The first count has no filter. It must see all five transactions. A shared WHERE would reject every transaction before counting.
+
+</details>
+
+<details>
+<summary>How can you distinguish Having and Grouped without looking at their SQL?</summary>
+
+Inspect the partial output. Having produces three partial rows and then a final row that a filter rejects. Grouped produces no partial rows.
 
 </details>
 
 ## Further reading
 
-- [Arrow-rs `compute::kernels::aggregate` SIMD Reductions](https://docs.rs/arrow-arith/latest/arrow_arith/aggregate/index.html)
-- [DuckDB: Ungrouped Vectorized Aggregates](https://duckdb.org/docs/sql/aggregates.html)
-- [Intel Intrinsics Guide: `_mm256_add_epi64` and `POPCNT`](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html)
+- [DataFusion 56.0.0 AggregateStream](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/aggregate_stream.rs) shows the batch loop and finalization.
+- [DataFusion plan reset](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/execution_plan.rs) explains reuse limits. [RepartitionExec](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/repartition/mod.rs) manages the partition channels.
+- [DuckDB aggregate functions](https://duckdb.org/docs/2.0/sql/functions/aggregates.html) document empty inputs. The [FILTER clause](https://duckdb.org/docs/2.0/sql/query_syntax/filter.html) limits individual aggregates.
+- [Grouping and aggregation semantics](../../relational-model-and-sql/grouping-and-aggregation-semantics/) gives the SQL rules behind the three filter placements.

@@ -29,3 +29,21 @@ test('Partial averages carry weights and exact medians carry lists', () => {
   assert.ok(missing.result.includes('| 2 | 4     | 2.0  | 2.0 |'));
   assert.match(allNull.result, /\| 0 \| +\| +\| +\|/);
 });
+
+import { cases as whole } from '../../src/components/visuals/aggregation/whole-data.mjs';
+
+test('Ungrouped partials emit a row even for an empty partition', () => {
+  complete(whole, 7);
+  const [serial, parallel, nulls, empty, filtered, having, grouped] = whole;
+  assert.equal(serial.result, parallel.result);
+  assert.match(serial.physical, /mode=Single/);
+  assert.ok(parallel.full.includes('[[2, 1], [2], []]'));
+  assert.match(nulls.result, /\| 1 +\| 0 +\| +\|/);
+  assert.ok(empty.full.includes('FilterExec: 0 rows [[], [], []]\nAggregateExec: 3 rows [[1], [1], [1]]'));
+  assert.match(empty.result, /\| 0 +\| 0 +\| +\|/);
+  assert.match(filtered.result, /\| 5 +\| 0 +\| +\|/);
+  assert.match(having.full, /AggregateExec: 1 row .*\nFilterExec: 0 rows/);
+  assert.equal(having.result, 'No rows');
+  assert.equal(grouped.result, having.result);
+  assert.match(grouped.full, /AggregateExec: 0 rows/);
+});

@@ -1,16 +1,5 @@
 // Remaining Module 09 simulation models.
 
-export function ungroupedParallelAgg({ rows = 10_000_000, threads = 8, simdWidth = 4 }) {
-  const serialCyclesPerRow = 3.2;
-  const vecCyclesPerRow = serialCyclesPerRow / Math.max(1, simdWidth);
-  const perThreadMs = +(((rows / threads) * vecCyclesPerRow) / 3e6).toFixed(2);
-  const combineUs = threads * 0.4;
-  const totalMs = +(perThreadMs + combineUs / 1000).toFixed(2);
-  const serialMs = +((rows * serialCyclesPerRow) / 3e6).toFixed(2);
-  const speedup = +(serialMs / Math.max(0.01, totalMs)).toFixed(1);
-  return { rows, threads, simdWidth, totalMs, serialMs, speedup };
-}
-
 export function sortBasedAggCost({ rows = 2_000_000, groups = 200_000, preSorted = false }) {
   const sortWork = preSorted ? 0 : Math.round(rows * Math.log2(Math.max(2, rows)));
   const streamWork = rows;

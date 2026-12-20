@@ -163,6 +163,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | As-of joins | `cargo run --release -p m08-joins --example asof`, then `python3 crates/m08-joins/python/asof_engines.py` |
 | Worst-case optimal joins | `cargo run --release -p m08-joins --example wcoj`, then `python3 crates/m08-joins/python/wcoj_engines.py` |
 | Decomposable and holistic aggregates | `cargo run -p m09-aggregation --example states` and `python3 crates/m09-aggregation/python/states.py` |
+| Ungrouped aggregation | `cargo run -p m09-aggregation --example whole` and `python3 crates/m09-aggregation/python/whole.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

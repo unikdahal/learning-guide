@@ -14,6 +14,11 @@ pub async fn record(ctx: &SessionContext, name: &str, sql: &str) -> Result<Arc<d
     println!("-- after\n{}", df.into_optimized_plan()?.display_indent());
     println!("-- physical\n{}", displayable(plan.as_ref()).indent(false));
     let batches = collect(plan.clone(), ctx.task_ctx()).await?;
-    println!("-- result\n{}\n-- full", pretty_format_batches(&batches)?);
+    let result = if batches.iter().all(|b| b.num_rows() == 0) {
+        "No rows".to_string()
+    } else {
+        pretty_format_batches(&batches)?.to_string()
+    };
+    println!("-- result\n{result}\n-- full");
     Ok(plan)
 }

@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  ungroupedParallelAgg,
   sortBasedAggCost,
   aggHashTableLayout,
   cardinalityAdaptiveAgg,
@@ -11,10 +10,7 @@ import {
   groupingSetsExpand,
 } from '../../src/components/visuals/aggregation/m09-agg-models.mjs';
 
-test('M09 models: ungrouped, sort agg, hash layout, adaptive, spill, distinct, grouping sets', () => {
-  const ug = ungroupedParallelAgg({ rows: 10_000_000, threads: 8, simdWidth: 4 });
-  assert.ok(ug.speedup > 10);
-
+test('M09 models: sort agg, hash layout, adaptive, spill, distinct, grouping sets', () => {
   const sa = sortBasedAggCost({ rows: 2_000_000, groups: 200_000, preSorted: true });
   assert.equal(sa.winner, 'Sort-based aggregation');
 

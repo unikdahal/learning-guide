@@ -8,3 +8,9 @@ Run these commands from `lab/`. The recorded outputs include versions and plans.
 - Run `python3 crates/m09-aggregation/python/states.py` with DuckDB 2.0.1 and Spark 4.3.0. Changing 3 to 90 in Separated leaves both local medians and counts unchanged, but moves the combined median from 6.5 to 10.5. All three engines agree.
 - DuckDB displays division above an aggregate with no separate AVG. Spark displays a partial percentile. These are differences in representation. No wrong result observed. Tracker not checked.
 - [DataFusion states](recordings/states-56.txt) · [Other engines](recordings/states-other.txt)
+
+## 2. Three partial rows from no qualifying sales
+
+- Run `cargo run -p m09-aggregation --example whole` and `python3 crates/m09-aggregation/python/whole.py`. DataFusion 56.0.0 produces three partial rows and one final row after an empty filter. Spark 4.3.0 shows an empty local relation. DuckDB 2.0.1 retains a filter over the values. All return (0, 0, NULL).
+- The Rust trace executes each operator subtree separately. To reproduce a harness mistake, omit `reset_plan_states` around `node.clone()` in a scratch copy. The grouped case then tries to consume an already used repartition channel. DataFusion 56.0.0 panicked with `partition not used yet`. Resetting before reuse completes successfully. This is a plan lifecycle constraint, not evidence of a wrong SQL result. Tracker not checked.
+- [Batch traces](recordings/whole-56.txt) · [Companion plans](recordings/whole-other.txt) · [Repartition channels](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/repartition/mod.rs)
