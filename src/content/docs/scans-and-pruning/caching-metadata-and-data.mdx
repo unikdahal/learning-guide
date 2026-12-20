@@ -9,211 +9,281 @@ sidebar:
   order: 12
 ---
 
-import CacheReadExplorer from '@components/visuals/CacheReadExplorer.astro';
-import Figure from '@components/Figure.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import FileReuseLab from '@components/visuals/scans/FileReuseLab.astro';
+
+<ArticleMeta module="07" slug="caching-metadata-and-data" minutes={10} lab="m07-scans/examples/reuse.rs" />
+
+A Parquet file contains order IDs 1 and 2. Replace it with a file containing 3 and 4.
+A direct read sees the new orders, but a query for ID 3 in the original DataFusion 56.0.0 session returns nothing.
+
+The experiment deliberately preserves the path, file size and modification time.
+Changing just the timestamp brings back the missing row.
+The important question for a cache is what evidence it accepts that a file is still the same file.
 
 ## The question
 
-A dashboard issues the same selective query a hundred times against an object store. Why should every scan fetch and parse the same Parquet footer, only to learn that most row groups cannot match? And if the same compressed column chunk was downloaded a moment ago, why fetch it again?
+Which parts of a scan can a reader safely reuse?
+How do we distinguish a hit on cached metadata from reuse of the data itself, and how can either affect correctness?
 
-Caching avoids repeated work, but a stale footer is more dangerous than a slow query: the engine may silently discard rows that should have matched. The goal is to reuse work **without changing the rows a scan would produce without a cache**.
+## Identify the work being saved
 
-**Prerequisites:** understand Parquet file layout, projection, predicate pushdown and min/max pruning. The following model uses one file, one non-null integer column, one row group and ordinary SQL WHERE semantics. It does not implement Parquet decoding, encryption or a complete object store.
+A **cache** keeps a result of earlier work in case a later request needs it again.
+A **hit** means the lookup found an entry. A **miss** means the reader has to obtain the information some other way.
+Even after finding an entry, the reader may need to decide whether it still applies.
 
-## The idea: three caches, three different jobs
+Consider a repeated query against the original file.
 
-A scan first resolves which files belong to the query, then determines which ranges of those files contain relevant data, then reads and decodes those ranges. Caching each stage removes different work.
+```sql
+SELECT id FROM orders ORDER BY id
+```
 
-<Figure caption="Blue resolves and plans; teal reads bytes; violet emits rows. A hit skips only the work represented by that cache.">
-  <svg class="qe-diagram" width="320" viewBox="0 0 320 256" role="img" aria-label="Query flows from snapshot and listing cache through footer cache to byte range cache, decoder, and output. Each miss fetches its corresponding remote object.">
-    <g class="build"><rect class="qe-node" x="8" y="8" width="185" height="34" rx="5"/><text x="100" y="29" text-anchor="middle">Snapshot / listing</text></g>
-    <path class="qe-edge build" d="M100 42 V62"/><path class="qe-edge build" d="M96 57 L100 62 L104 57"/>
-    <g class="build"><rect class="qe-node" x="8" y="62" width="185" height="34" rx="5"/><text x="100" y="83" text-anchor="middle">Parsed footer</text></g>
-    <path class="qe-edge probe" d="M100 96 V116"/><path class="qe-edge probe" d="M96 111 L100 116 L104 111"/>
-    <g class="probe"><rect class="qe-node" x="8" y="116" width="185" height="34" rx="5"/><text x="100" y="137" text-anchor="middle">Byte range cache</text></g>
-    <path class="qe-edge probe" d="M100 150 V170"/><path class="qe-edge probe" d="M96 165 L100 170 L104 165"/>
-    <rect class="qe-node" x="8" y="170" width="185" height="30" rx="5"/><text x="100" y="190" text-anchor="middle">Decode + filter</text>
-    <path class="qe-edge emit" d="M100 200 V220"/><path class="qe-edge emit" d="M96 215 L100 220 L104 215"/>
-    <g class="emit"><rect class="qe-batch" x="8" y="220" width="185" height="28" rx="5"/><text x="100" y="238" text-anchor="middle">Result rows</text></g>
-    <text class="qe-muted" x="206" y="20">Miss: resolve</text><text class="qe-muted" x="206" y="34">file set</text>
-    <text class="qe-muted" x="206" y="74">Miss: fetch</text><text class="qe-muted" x="206" y="88">+ parse footer</text>
-    <text class="qe-muted" x="206" y="128">Miss: fetch</text><text class="qe-muted" x="206" y="142">data bytes</text>
-  </svg>
-</Figure>
+The reader needs to locate the file, learn its schema, find the ID column and turn the stored values into rows.
+Several stages can leave behind something useful.
 
-| Cache | Key (conceptual) | Value | Work avoided |
-| --- | --- | --- | --- |
-| Listing / catalog | table identity + snapshot or listing generation | paths, sizes, versions | catalog calls, LIST and HEAD |
-| Parsed file metadata | store + object identity + generation + decode context | schema, row group offsets, statistics | range GET, deserialization and allocations |
-| Local raw data | store + object identity + generation + byte range | compressed bytes in RAM or SSD | remote transfer |
-| Decoded data (optional) | raw identity + schema and decoding semantics | arrays / batches | decoding, possibly copying |
+| Cached item | Work it can save | What may still need to happen |
+| --- | --- | --- |
+| Directory listing | Discovering file names | Checking file contents or versions |
+| Parsed Parquet footer | Finding column locations and types | Reading the selected column chunks |
+| Column statistics | Computing bounds for pruning | Testing rows in surviving groups |
+| File byte range | Fetching that range again | Decoding and filtering its contents |
+| Decoded array | Building values from encoded bytes | Applying the current query's conditions |
 
-A footer hit is not a data hit. A data hit does not automatically avoid decompression. A decoded batch cache is not the same as a SQL result cache, whose key must include query semantics, snapshot and other dependencies.
+A footer can answer questions for many different projections.
+Cached bytes for a particular column help only when another read needs those bytes.
+A decoded array can also depend on how the reader interpreted the stored type.
 
-### Finding the footer
+The distinction matters when measuring a second scan.
+A metadata hit can coexist with the same requested byte count as the first scan.
+A filesystem can also satisfy a repeated request from memory without changing the counter in the query engine.
+[Coalescing range reads](../coalescing-range-reads/) showed another reason for different layers to report different byte volumes.
 
-For an ordinary unencrypted Parquet file of length N, the last eight bytes contain a four-byte little-endian metadata length L and the trailing magic PAR1. After validating the magic and bounds, the metadata occupies the half-open byte interval from N - 8 - L to N - 8. A reader may issue a small suffix request and a second request for metadata, or use a larger optimistic suffix request to cover both. The parsed object includes schema, row-group and column-chunk metadata. Page indexes, if present, may need additional reads; a footer is not a guarantee that every index is already cached.
+## Treat statistics as part of the answer
 
-For example, N = 1024 and L = 120 gives metadata [896, 1016) and trailer [1016, 1024). Reading [896, 1024) fetches 128 bytes in one request. HTTP Range uses inclusive end offsets, so this is bytes=896-1023. Validate the header, length and response against the same object generation before trusting any offsets. Encrypted footers use additional format and authorization rules; the plaintext calculation is not a general encrypted reader.
+Imagine that an old footer says the largest ID in the file is two.
+A query asks for a different value.
 
-## Worked example: cold, warm, replaced
+```sql
+SELECT id FROM orders WHERE id = 3
+```
 
-Suppose a mutable object named sales.parquet contains two rows. Version A has values 10 and 20; replacement version B has values 60 and 80. Both versions are deliberately the same size. For this exercise, metadata plus trailer costs one 128-byte remote read and the needed data chunk costs one 64-byte remote read. There is no request for resolving the version in this model: the scan is assumed to have already obtained a reliable generation and pinned subsequent reads to it.
+For the original file, [the maximum proves absence](../zone-maps-and-min-max-statistics/).
+There is no reason to fetch the column to check each value.
+The reader can return an empty result.
 
-Each scan evaluates SELECT amount FROM sales WHERE amount >= threshold. The scans have no ORDER BY; displayed rows are in input order for teaching. Metadata can reject the entire group if its maximum is strictly below the threshold, but a group that survives must still have its rows filtered.
+That argument has an implicit premise. The bound describes the very data the query is supposed to read.
+If the current file contains 3 and 4, a cached maximum of two would exclude a real match.
+The reader might never request the bytes that would reveal its mistake.
 
-<CacheReadExplorer />
+This makes a stale statistic different from a poor estimate used to choose between two correct join algorithms.
+A poor estimate can produce an expensive plan.
+A stale bound used as proof can change which rows are eligible to reach the plan at all.
 
-| Operation | Safe metadata / data | Remote requests | Remote bytes | Rows |
-| --- | --- | ---: | ---: | --- |
-| A, threshold 15 | miss / miss | 2 | 192 | 20 |
-| A, threshold 15 again | hit / hit | 0 | 0 | 20 |
-| Replace A with B | no scan | 0 | 0 | — |
-| B, threshold 50 | miss / miss | 2 | 192 | 60, 80 |
-| B, threshold 0 | hit / hit | 0 | 0 | 60, 80 |
+Offsets have a similar requirement. A cached location for a column chunk describes a particular layout.
+Replacing a file with another of identical length need not put corresponding chunks in the same places.
+Even valid byte addresses can identify the wrong data.
 
-The total is four remote range requests and 384 bytes (not including identity lookup). Without caching, the four scans each fetch metadata and data, for eight requests and 768 bytes. These are deterministic model counts, not a benchmark.
+## Separate lookup from validation
 
-Now switch the simulator to the intentionally broken path-only key. The third scan hits the old maximum 20 and incorrectly prunes the group. The fourth scan passes old pruning but reads the old chunk, returning 10 and 20. Even if the file size is unchanged, the content and statistics can differ. The incorrect mode's smaller traffic is not a performance improvement.
+The **cache key** determines where to look for an entry.
+A path makes a convenient key. The reader already knows it and can look up a candidate before opening the file.
+A path can also name a succession of different files.
 
-### Correctness invariant
+**Validation** decides whether the candidate belongs to the version the reader needs.
+**Invalidation** makes a stale entry unavailable for reuse.
+Removing the entry is one way to invalidate it. Publishing new data under a new key can also prevent accidental reuse.
 
-For each scan, every metadata record and byte range used must describe the same object generation that the scan intends to read. If a valid generation cannot be established, bypass the persistent cache or obtain a consistent snapshot by other means. A cache key is necessary but not sufficient: a GET that is not pinned to that identity can race with an overwrite between HEAD and GET.
+Suppose a validation rule checks size and modification time.
+A difference in either field gives the reader a reason to fetch fresh metadata.
+Equality of both fields establishes only that these two observations have stayed the same.
+It proves identity only if the writer and storage system guarantee that different versions cannot share them.
 
-Object version IDs, immutable file paths, or suitable conditional requests (such as If-Match with an appropriate validator) can enforce this. Treat an ETag as an opaque validator, not necessarily a content hash; last-modified plus size alone may fail to distinguish rapid same-size writes. On mismatch, invalidate or retry the whole affected read against a newly resolved generation rather than mixing old metadata and new bytes. A failed read must not be converted into an empty result.
+The lab deliberately breaks that assumption.
+It writes the replacement to a separate path and closes the writer.
+It sets the timestamp to the original value and renames the completed replacement over the old file.
+No query runs during the replacement. There is no need for a partially written footer to explain the result.
 
-### How to invalidate
+## Worked example: follow one path through two versions
 
-- **Immutable files:** keep metadata and range entries keyed by immutable identity. A fresh table snapshot selects a new file set; do not flush every unchanged file on each commit. Snapshot expiration and deletion still require lifecycle and authorization checks.
-- **Mutable files:** compare trustworthy generation identifiers at lookup; pin each remote read to the resolved generation. Replace or retire old entries. TTL bounds residency or revalidation intervals; it does not by itself guarantee freshness.
-- **Listing cache:** refresh or version the file set independently. Perfect footer freshness cannot repair a listing that omits newly committed files.
-- **Local SSD cache:** write to a temporary file, validate length/checksum where applicable, then atomically publish. Never expose a partial download to readers. Keep an index of cached intervals and use only ranges covered by the matching generation.
-- **Concurrency:** coalesce concurrent misses for the same key (single flight), but do not hold a global cache lock across network I/O. Propagate failures to waiters and allow retries. Keep referenced entries alive while in use; eviction removes discoverability, not the memory of an active reader.
-- **Security:** include store namespace and relevant authorization/decryption context, enforce access on hits as well as misses, and avoid cross-tenant leakage through plaintext bytes or footer statistics.
+The six cases form a sequence. Start with **First** and **Repeat**.
+Then compare **Absent** with **Replaced**. The query stays fixed while the contents change.
+The direct reader opens the current file after each SQL execution.
 
-SQL NULLs are not true for an ordinary >= comparison. An all-null group may be rejected when reliable null counts establish that fact; missing or untrusted statistics mean scan, not reject. NaN, collations, truncated string bounds and schema evolution require the engine's type-aware pruning rules. Do not use min/max to prune IS NULL without null information. Duplicate matching rows must be retained; a cache is not a deduplicator. Empty inputs return no matching rows, and an empty or corrupt footer is not a valid substitute for an empty file.
+<FileReuseLab />
+
+The Rust program uses Arrow Rust 60.2.0 to write two 474-byte Parquet files.
+Each contains one signed 64-bit column and two rows. The time column below is relative to the initial modification time.
+The hits are the sum of hit counts on the file metadata entries present at each inspection.
+
+| DataFusion 56.0.0 case | Direct IDs | Time change | Hits before → after | Scan bytes | SQL output IDs |
+| --- | --- | ---: | --- | ---: | --- |
+| First | 1, 2 | 0 s | 0 → 2 | 50 | 1, 2 |
+| Repeat | 1, 2 | 0 s | 2 → 3 | 50 | 1, 2 |
+| Absent | 1, 2 | 0 s | 3 → 3 | 0 | None |
+| Replaced | 3, 4 | 0 s | 3 → 3 | 0 | None |
+| Fresh | 3, 4 | 0 s | 0 → 2 | 50 | 3 |
+| Changed | 3, 4 | 60 s | 3 → 1 | 50 | 3 |
+
+The first query already registers hits.
+Several stages can consult the same metadata during one query. A hit count cannot be read as a count of repeated SQL statements.
+Repeat adds one hit and still counts 50 bytes for the ID chunk.
+
+Absent correctly returns nothing. After replacement the original session produces this trace (abridged).
+
+```text
+Hits before query: 3
+Hits after query: 3
+Result rows: 0
+File size: 474 bytes
+Modified: +0 s
+Direct IDs: [3, 4]
+```
+
+The direct read establishes that ID 3 is on disk.
+**Fresh** opens a new session against those same bytes. It finds the row.
+That control rules out a replacement file that the SQL reader simply cannot interpret.
+
+**Changed** returns to the original session.
+The program advances the file's modification time by 60 seconds without changing the data.
+The original session now finds ID 3 as well.
+The program sets the timestamp directly. It does not wait for a cache expiration interval.
+
+Why does the last hit count fall from three to one?
+The program sums counters on the current entries. Replacing an entry can discard its accumulated hits.
+Subtracting those totals across invalidation would give a meaningless negative number of lookups.
 
 ## In real engines
 
-**DataFusion.** The [50.0 release notes](https://datafusion.apache.org/blog/output/2025/09/29/datafusion-50.0.0/) introduce a Parquet metadata cache and show inspection through metadata_cache(). The [55.1 CacheManager API and source](https://docs.rs/datafusion/55.1.0/datafusion/execution/cache/cache_manager/index.html) distinguish caches for embedded file metadata, statistics and listings. [ListingTable](https://docs.rs/datafusion-catalog-listing/55.1.0/datafusion_catalog_listing/struct.ListingTable.html) describes embedded metadata reuse for formats such as Parquet. The runtime exposes a metadata cache budget and the reader a suffix size hint in the [configuration reference](https://datafusion.apache.org/user-guide/configs.html). A metadata hit does not prove that a particular custom ObjectStore also caches ranges.
+### DataFusion 56.0.0
 
-**DuckDB.** In the [stable configuration reference](https://duckdb.org/docs/stable/configuration/overview), parquet_metadata_cache and enable_external_file_cache are separate settings: metadata reuse and external file byte reuse. The [Parquet reader source](https://github.com/duckdb/duckdb/blob/main/extension/parquet/parquet_reader.cpp) is the entry point for reading metadata and constructing scans. The [external file cache inspection function](https://duckdb.org/docs/sql/duckdb_table_functions) exposes cached remote file data. Defaults and validation behavior can change between releases; inspect the settings in the actual deployed version rather than relying on a historic PR.
+The optimized logical plan for the equality query includes the same filter before and after replacement.
 
-**Spark.** The [ParquetFileFormat source](https://github.com/apache/spark/blob/master/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/parquet/ParquetFileFormat.scala) uses footer metadata for schema inference and reading. Spark's [SQL performance guide](https://spark.apache.org/docs/latest/sql-performance-tuning.html) describes caching tables in an in-memory columnar format, which is above the raw range cache level. Do not infer that every Spark scan has persistent footer or remote range caching from the existence of DataFrame caching. A filesystem connector or native scan implementation may add its own cache.
+```text
+Filter: orders.id = Int64(3)
+  TableScan: orders projection=[id], partial_filters=[orders.id = Int64(3)]
+```
 
-**Iceberg.** The [table specification](https://iceberg.apache.org/spec/) defines immutable data and metadata files and snapshot-based table state. Cache the immutable Parquet footer independently of the current snapshot pointer. An unchanged data file can be reused across snapshots, while row visibility may change because of delete files; a decoded or result cache must account for applicable deletes, schema and snapshot semantics. Refreshing the catalog pointer is different from invalidating every file's bytes.
+The physical plan still contains a scan. Seeing the filter in the plan cannot tell us whether the scan delivered any rows to check.
+The original session reports zero scan output rows immediately after replacement.
+
+Two validation paths deserve attention.
+In the Parquet metadata reader, `DFParquetMetadata` looks up a file metadata entry by location.
+`CachedFileMetadataEntry::is_valid_for` compares the file size and last modification time with the current object metadata.
+
+The listing table separately looks up collected statistics by table and path.
+Its `CachedFileMetadata::is_valid_for` also checks a fingerprint of the file schema, a description used to recognize the schema that produced those statistics.
+Both generations here have the same schema.
+
+The test makes those validation fields agree across different contents.
+The stale result is consistent with reuse of earlier statistics.
+The file metadata hit count stays unchanged during Replaced, and the program does not trace every statistics lookup.
+It cannot attribute the result to a particular cache entry in isolation.
+
+### DuckDB 2.0.1 and PyArrow 26.0.1
+
+The Python companion repeats the replacement using a separate fixture written by PyArrow.
+Both Python files occupy 490 bytes. The file lengths match within each experiment.
+The writers produced different physical files, so comparing absolute scan sizes across the experiments would be misleading.
+
+DuckDB's `cache_local_files` setting controls whether its external file cache includes local files.
+The companion runs the sequence once with it disabled and once enabled.
+Both executions use `validate_external_file_cache = 'VALIDATE_ALL'`.
+
+The program queries `duckdb_external_file_cache()` for byte count, loaded state and spill state.
+With local caching enabled the replacement step shows these lines (abridged).
+
+```text
+SELECT id FROM read_parquet(?) WHERE id = 3 [(3,)]
+Direct {'id': [3, 4]}
+Cache [(490, True, False)]
+```
+
+DuckDB returns ID 3 in both configurations.
+The disabled run shows an empty cache listing. The enabled run shows a loaded entry.
+The listing records residency at inspection time. It cannot establish whether DuckDB reused or refreshed those bytes during the query.
 
 ## Costs and trade-offs
 
-For M footer lookups, hit fraction h and fixed footer size F, the simplified remote footer traffic is M(1-h)F. If one miss takes r requests, request count is M(1-h)r. Parsing cost is also paid per miss for a parsed cache; a raw footer cache still pays parsing cost. These expressions assume no retries, revalidation or prefetch and are not measured latency.
+A reader can spend less work on validation when a table publishes immutable files.
+Write a new version under a new name, then publish the set of names that belong to a consistent table snapshot.
+Readers of an older snapshot need access to its files until they finish.
 
-A rough serial latency model is requests times round-trip latency plus bytes divided by throughput plus parsing and local lookup cost. Actual scans overlap requests, share bandwidth and may coalesce ranges, so wall time need not scale linearly with request count.
+Mutable paths need a reliable way to detect replacement.
+A version identifier can serve that purpose if it changes with the content and the reader uses it consistently for metadata and data.
+A time limit on cache entries can bound how long an entry survives. By itself it cannot guarantee an immediately fresh read after a write.
 
-Metadata lookup is expected constant time in a hash map; a miss parses work proportional to the serialized metadata size (plus allocation). A range cache with an ordered interval index can find a covering interval in logarithmic time plus work for the returned bytes. Fixed-size blocks simplify keys and eviction but can overfetch. Exact ranges avoid overfetch but can fragment and reduce overlap reuse. Caching decoded arrays saves CPU but often expands compressed bytes and increases memory pressure.
+Capacity is a separate decision.
+Evicting a valid entry to free memory can increase future work.
+Keeping an invalid entry because it was popular can produce wrong answers.
+A replacement policy must operate alongside a freshness rule.
 
-Use byte-weighted budgets rather than entry counts: a wide file with many row groups can have a much larger parsed footer than a narrow file. LRU is a simple policy, but a one-off scan can evict hot entries. Admission policies, separate metadata/data budgets and workload-aware partitioning help. Distributed workers have local hit rates; scheduling tasks near warm caches may help but cannot override correctness or fairness. A cache hit ratio alone hides bytes, decode time, remote requests and eviction churn.
+When investigating a suspicious cache, obtain an independent read of the underlying file.
+Then change one condition at a time. The original session, a fresh session and a timestamp-only change distinguish several explanations that a second timing could never separate.
 
-Measure cold and warm runs separately against the same snapshot, query and projection. Record remote range requests, bytes, metadata parse time, cache hit/miss/eviction counts, peak cache bytes and result equality. Explicitly control the OS page cache or report it as a confounder. Include a mutation test and a workload with no reuse. Do not turn expected savings into a claimed benchmark.
+## In Rust
 
-## In Rust: model the generation key
+Run from `lab/`. Both examples create private temporary files.
 
-This standalone std-only program models parsed metadata and decoded values (the actual visual charges raw data transfer, then filters values). It uses a single group per immutable generation, an in-memory map and no eviction. Production code would replace the mock source with conditional range reads, verify identity, decode bytes and bound memory. The counters are deterministic remote-read equivalents.
+```sh
+cargo run -p m07-scans --example reuse
+python3 crates/m07-scans/python/reuse.py
+```
 
-~~~rust title="cache.rs"
-use std::collections::HashMap;
+The Rust program inspects the cache around the query without issuing its own lookup for the file.
 
-#[derive(Default)]
-struct Cache {
-    meta: HashMap<(&'static str, u8), i32>,
-    data: HashMap<(&'static str, u8), Vec<i32>>,
-    reads: usize,
-    bytes: usize,
-}
+```rust
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let hits = || cache.list_entries().values().map(|e| e.hits).sum::<usize>();
+```
 
-impl Cache {
-    fn scan(&mut self, generation: u8, threshold: i32) -> Vec<i32> {
-        let key = ("sales.parquet", generation);
-        let source: &[i32] = match generation {
-            1 => &[10, 20],
-            2 => &[60, 80],
-            _ => panic!("unknown generation"),
-        };
-        let max = match self.meta.get(&key) {
-            Some(&v) => v,
-            None => {
-                self.reads += 1;
-                self.bytes += 128;
-                let v = *source.iter().max().unwrap();
-                self.meta.insert(key, v);
-                v
-            }
-        };
-        if max < threshold {
-            return vec![];
-        }
-        if !self.data.contains_key(&key) {
-            self.reads += 1;
-            self.bytes += 64;
-            self.data.insert(key, source.to_vec());
-        }
-        self.data[&key].iter().copied()
-            .filter(|v| *v >= threshold).collect()
-    }
-}
-
-fn main() {
-    let mut c = Cache::default();
-    assert_eq!(c.scan(1, 15), vec![20]);
-    assert_eq!((c.reads, c.bytes), (2, 192));
-    assert_eq!(c.scan(1, 15), vec![20]);
-    assert_eq!((c.reads, c.bytes), (2, 192));
-    assert_eq!(c.scan(2, 50), vec![60, 80]);
-    assert_eq!((c.reads, c.bytes), (4, 384));
-    assert_eq!(c.scan(2, 0), vec![60, 80]);
-    assert_eq!(c.scan(2, 81), Vec::<i32>::new());
-    assert_eq!((c.reads, c.bytes), (4, 384));
-}
-~~~
-
-Run with rustc cache.rs followed by the resulting executable. The assertions are the expected correctness contract; this example is not an actual storage benchmark. For a general empty source, replace unwrap with an explicit empty-group state rather than inventing a maximum.
+The direct check constructs a new `ParquetRecordBatchReaderBuilder` from an open file handle.
+It bypasses the session's metadata cache.
+Keeping this independent check in the program makes the mismatch visible even if a later engine version changes its plan or counters.
 
 ## Check yourself
 
 <details>
-<summary>A footer cache hits and the data cache misses. What work remains?</summary>
+<summary>Why can Repeat have an extra hit and still count 50 bytes?</summary>
 
-Fetch relevant byte ranges, decode the needed columns, apply residual predicates and emit rows. Pruned groups need no data reads.
+The hit concerns metadata. The scan still requests the ID values for the two rows.
+
 </details>
 
 <details>
-<summary>Why is file path plus byte range insufficient for a mutable object?</summary>
+<summary>Which observation proves that the replacement reached the path?</summary>
 
-The same range may hold different bytes after an overwrite. A trustworthy generation and a read pinned to it are required.
+The independent reader sees IDs 3 and 4 immediately after replacement. A fresh SQL session also finds ID 3.
+
 </details>
 
 <details>
-<summary>A query holds an Iceberg snapshot while a new snapshot commits. Must every cached footer be invalidated?</summary>
+<summary>Why would validating the schema alone fail here?</summary>
 
-No. Reuse immutable file identities; independently select the correct snapshot and apply its delete semantics.
+Both files describe the same column with the same type. Their values and bounds differ.
+
 </details>
 
 <details>
-<summary>What does the simulator's unsafe third query teach?</summary>
+<summary>Did Changed demonstrate a 60-second cache lifetime?</summary>
 
-Old max 20 prunes a group whose actual max is 80. A stale cache can silently lose rows even when it performs no network I/O.
+The program set a different modification time directly. It measured no expiration delay.
+
 </details>
 
 <details>
-<summary>When can caching slow a scan?</summary>
+<summary>Does a loaded DuckDB entry prove a hit on the preceding query?</summary>
 
-With low reuse, copying, lookup, SSD writes, contention and evictions may exceed saved remote work. Measure against the same uncached result and workload.
+The entry could have been loaded during that query. The listing reports its current state without identifying the event that created it.
+
 </details>
-
-**Remember:** a cache changes where information comes from, not what information is valid. Resolve the correct file set, pin generation, prune conservatively, decode and filter, and treat misses as ordinary reads.
 
 ## Further reading
 
-- [Parquet format specification](https://github.com/apache/parquet-format#file-format) and [Arrow Rust footer tail](https://arrow.apache.org/rust/parquet/file/metadata/struct.FooterTail.html).
-- [DataFusion 50.0 release: Parquet metadata cache](https://datafusion.apache.org/blog/output/2025/09/29/datafusion-50.0.0/) and [DataFusion configuration](https://datafusion.apache.org/user-guide/configs.html).
-- [DuckDB configuration](https://duckdb.org/docs/stable/configuration/overview) and [external file cache inspection](https://duckdb.org/docs/sql/duckdb_table_functions).
-- [Iceberg table specification](https://iceberg.apache.org/spec/).
+- [DataFusion 56.0.0, file metadata and statistics validation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/execution/src/cache/cache_manager.rs)
+- [DataFusion 56.0.0, listing table statistics lookup](https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/table.rs)
+- [DataFusion 56.0.0, Parquet metadata reuse](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/metadata.rs) and [entry hit counts](https://github.com/apache/datafusion/blob/56.0.0/datafusion/execution/src/cache/default_cache.rs)
+- [DuckDB 2.0, external file cache settings](https://duckdb.org/docs/2.0/configuration/overview)
+- [DuckDB 2.0, duckdb_external_file_cache](https://duckdb.org/docs/2.0/sql/meta/duckdb_table_functions#duckdb_external_file_cache)

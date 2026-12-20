@@ -227,3 +227,23 @@ test('Coalesced reads cover six wanted chunks at the inclusive gap threshold', (
     else assert.equal(other.length, 3);
   }
 });
+
+import { cases as reuse } from '../../src/components/visuals/scans/reuse-data.mjs';
+
+test('A preserved mtime and size hide a replacement from the original 56.0.0 session', () => {
+  complete(reuse, 6);
+  const [first, repeat, absent, replaced, fresh, changed] = reuse;
+  assert.equal(first.result, repeat.result);
+  assert.match(repeat.full, /Hits before query: 2\nHits after query: 3/);
+  for (const c of [first, repeat, fresh, changed]) assert.match(c.full, /bytes_scanned: 50/);
+  for (const c of reuse) assert.match(c.full, /File size: 474 bytes/);
+  assert.equal(absent.result, replaced.result);
+  assert.match(replaced.full, /Result rows: 0/);
+  for (const c of [replaced, fresh, changed]) {
+    assert.equal(c.sql, absent.sql);
+    assert.match(c.full, /Direct IDs: \[3, 4\]/);
+  }
+  assert.match(fresh.result, /\| 3 +\|/);
+  assert.equal(changed.result, fresh.result);
+  assert.match(changed.full, /Modified: \+60 s/);
+});

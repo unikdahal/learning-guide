@@ -84,3 +84,13 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - Two adjacent pairs merge without extra bytes. Moving the gap threshold from 55 to 56 bytes reduces four reads to two. At 65 bytes one read fetches 529 bytes. PyArrow 26.0.1 agrees on data ranges and also issues a full-file callback on this small input before those reads.
 - Reader callbacks and scan counters have different scopes. No evidence of a bug. Tracker not checked.
 - [Rust trace](recordings/ranges-56.txt) · [PyArrow trace](recordings/ranges-other.txt)
+
+## 12. Replacing a file while preserving both validation fields can return stale results
+
+**DataFusion 56.0.0 on local storage.** Validation limitation under deliberately preserved metadata. Upstream tracker not checked. No issue filed.
+
+- Run `cargo run -p m07-scans --example reuse`. Register a two-row Parquet file with IDs 1 and 2, read it and query for ID 3. Atomically replace it with IDs 3 and 4, keeping the same path, 474-byte size and modification time. Repeat `SELECT id FROM orders WHERE id = 3`.
+- A direct reader and fresh session see the new ID 3. The original session still returns no rows. Moving the modification time forward by 60 seconds without rewriting the bytes restores the row.
+- [Validation code](https://github.com/apache/datafusion/blob/56.0.0/datafusion/execution/src/cache/cache_manager.rs) compares size and mtime for file metadata, plus schema identity for statistics. This test intentionally defeats those signals. It does not isolate one cache or imply normal timestamp-changing updates fail.
+- Run `python3 crates/m07-scans/python/reuse.py` for DuckDB 2.0.1 with VALIDATE_ALL. PyArrow 26.0.1 writes two 490-byte generations. DuckDB returns 3 with local caching off and on.
+- [Rust trace](recordings/reuse-56.txt) · [DuckDB controls](recordings/reuse-other.txt)
