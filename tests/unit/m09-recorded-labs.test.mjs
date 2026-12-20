@@ -177,3 +177,23 @@ test('Distinct buyers, ordinary copies and distinct items need different keys', 
   assert.match(both.result, /1 +\| 2 +\| 2 +\| 5/);
   assert.match(triples.result, /1 +\| 3 +\| 4 +\| 4/);
 });
+
+import { cases as visitors } from '../../src/components/visuals/aggregation/visitors-data.mjs';
+
+test('DataFusion HLL partials merge byte-for-byte, including overlapping visitor ranges', () => {
+  complete(visitors, 5);
+  for (const [i, c] of visitors.entries()) {
+    assert.match(c.physical, /mode=Final[\s\S]*mode=Partial/);
+    assert.match(c.full, /Bytes per sketch: 16384/);
+    assert.match(c.full, /Every register matches one pass: true/);
+    assert.match(c.result, new RegExp('\\| ' + [1, 384, 49777, 74819, 99917][i] + ' +\\|$','m'));
+    const sample = c.full.split('Register | A | B | Union\n')[1].split('\nEvery')[0];
+    for (const line of sample.split('\n')) {
+      const [, a, b, union] = line.split('|').map(Number);
+      assert.equal(union, Math.max(a, b));
+    }
+  }
+  assert.match(visitors[0].full, /8697 \| 1 \| 1 \| 1/);
+  assert.match(visitors[1].full, /Union: 380 occupied/);
+  assert.match(visitors[3].full, /6 \| 5 \| 2 \| 5/);
+});

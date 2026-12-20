@@ -9,378 +9,210 @@ sidebar:
   attrs: {}
 pagefind: true
 ---
-import ArticleMeta from '@components/ArticleMeta.astro';
-import HllLab from '@components/visuals/aggregation/HllLab.astro';
-import Figure from '@components/Figure.astro';
-import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="09" slug="approximate-distinct-counts-with-hyperloglog" minutes={20} lab="m09-aggregation/src/lib.rs" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import VisitorRegistersLab from '@components/visuals/aggregation/VisitorRegistersLab.astro';
+
+<ArticleMeta module="09" slug="approximate-distinct-counts-with-hyperloglog" minutes={10} lab="m09-aggregation/examples/visitors.rs" />
+
+Two servers each log 50,000 different visitors. If the same people use both servers, adding the counts doubles the audience. If nobody uses both, addition gives the right answer. The local counts alone cannot tell you which happened.
+
+HyperLogLog keeps a small summary of the identifiers seen by each server. The servers can combine those summaries without exchanging visitor lists. The combination can be exact even when the audience estimate is wrong.
 
 ## The question
 
-A dashboard asks how many distinct users visited a site this week. A billion events may contain
-millions of different user IDs. An exact `COUNT(DISTINCT user_id)` needs to distinguish all those IDs,
-whether by sorting, hashing or another exact representation. What if a small statistical error is
-acceptable and the same user may appear on many workers?
+What information can you throw away about a visitor while still recognizing the effect of a repeat visit? How can two workers combine what remains without knowing which visitors they share?
 
-HyperLogLog (HLL) replaces the growing set of identities with a fixed-size array of small counters
-called **registers**. It estimates the number of different values, not the number of rows, and it can
-combine partial states without retaining individual values. Prerequisites: [hash functions](../../joins/hash-functions-for-query-engines/)
-and [partial and final aggregation](../partial-and-final-aggregation/).
-
-## The idea: rare events reveal scale
-
-Imagine hashing each distinct key to independent, uniformly distributed bits. A suffix starting
-with one zero occurs with probability one half; two zeros with probability one quarter; eight
-zeros with probability 1/256. Seeing a very rare suffix suggests many distinct attempts. Repeating
-the same input produces the same hash, so a duplicate provides no new independent attempt.
-
-One maximum is too noisy: a lucky key could produce a long run of zeros immediately. Split the
-hash space into many buckets and keep one maximum per bucket. Each bucket then provides a noisy
-measurement, and their combination is much more stable.
-
-For a hash of 64 bits and precision p, use the first p bits as an index j into m = 2^p registers.
-The remaining 64 − p bits supply a rank: one plus the count of leading zero bits. If all remaining
-bits are zero, the rank is 65 − p. Zero is reserved for a register that has never been updated.
-
-<Figure caption="One update, using p = 4. The prefix selects register 2; the suffix begins 001, so its rank is 3. The remaining hash bits are not used after the first one.">
-  <svg class="qe-diagram" width="330" viewBox="0 0 330 154" role="img" aria-label="Hash 0010 0010 selects bucket 2 with rank 3, updating its previous rank 1 to 3">
-    <g class="build"><rect class="qe-batch" x="30" y="22" width="94" height="34" rx="5" /><text x="77" y="43" text-anchor="middle">0010</text></g>
-    <g class="probe"><rect class="qe-batch" x="130" y="22" width="94" height="34" rx="5" /><text x="177" y="43" text-anchor="middle">0010</text></g>
-    <text x="77" y="14" text-anchor="middle">index bits</text><text x="177" y="14" text-anchor="middle">suffix prefix</text>
-    <text x="233" y="43">1…</text>
-    <path class="qe-edge build" d="M77 56 V80" /><path class="qe-edge probe" d="M177 56 V80" />
-    <text x="77" y="92" text-anchor="middle">j = 2</text><text x="177" y="92" text-anchor="middle">rank = 3</text>
-    <path class="qe-edge" d="M77 97 V108 H127 V117 M177 97 V108 H127" />
-    <g class="emit"><rect class="qe-batch" x="55" y="117" width="230" height="30" rx="5" /><text x="170" y="136" text-anchor="middle">R[2] = max(1, 3) = 3</text></g>
-  </svg>
-</Figure>
-
-The update rule is simply R[j] = max(R[j], rank). The index bits must not be counted again
-when calculating the rank. Hashing the SQL value must be deterministic across workers and
-consistent with the engine's equality semantics; for example, an engine that considers signed
-floating-point zeros equal must not distinguish them here.
-
-For uniformly distributed independent suffix bits, the probability of rank at least k is
-2^(−(k−1)), until the finite suffix runs out. Roughly, doubling the number of distinct keys
-in a bucket raises its typical maximum by one. A register does not count how many keys landed
-there, and different keys can have the same register and rank.
-
-### From registers to a number
-
-The original HLL raw estimator uses the harmonic mean of the quantities 2^R[j], scaled by
-the number of registers and a correction factor:
-
-$$
-E_{raw} = \frac{\alpha_m m^2}{\sum_{j=0}^{m-1}2^{-R[j]}}
-$$
-
-Here the normalization constant alpha depends on m (0.673 for m = 16; 0.697 for 32;
-0.709 for 64; approximately 0.7213/(1 + 1.079/m) for m at least 128).
-The harmonic mean prevents one exceptionally large register from dominating the result:
-the reciprocal terms for large ranks are tiny.
-
-The raw estimator is poor for tiny cardinalities: even when all 16 registers are zero it
-returns 10.768. With V zero registers, linear counting estimates how many independent
-placements were needed to occupy the observed fraction of buckets:
-
-$$
-E_{small} = m\ln(m/V)
-$$
-
-The derivation is that the expected empty fraction after n independent placements is
-(1 − 1/m)^n, approximately exp(−n/m). Solving the latter expression gives the formula.
-Original HLL uses this correction when the raw estimate is at most 2.5m and V is positive.
-Never divide by V when it is zero. HLL++ and other variants have different bias corrections
-and switching rules. The teaching model uses only these two original estimates; it omits
-the large-range correction for finite hash collisions.
-
-## Worked example: two workers, one union
-
-The query is a count of distinct non-NULL user IDs over all input partitions. For this exercise,
-p = 4, so there are 16 registers per worker. Use the following **illustrative precomputed hashes**:
-each 8-bit prefix shown is followed by a one bit and then zeros to make a 64-bit value.
-This keeps the diagram compact and makes a suffix prefix of 0000 have rank 5. These chosen
-hashes are not a benchmark or a random sample.
-
-<HllLab />
-
-Step through the input using Next, or change the scenario. The two local sketches and their
-element-wise maximum are visible after every operation. Predict which register changes before
-advancing. The exact count uses a separate set solely as an educational oracle, not as part
-of the sketch. The percentage is signed observed error, not an error guarantee.
-
-| Step | Worker | ID | Hash prefix (index / suffix) | Index | Rank | Local update |
-| ---: | --- | --- | --- | ---: | ---: | --- |
-| 1 | A | a | 0001 / 1000 | 1 | 1 | 0 → 1 |
-| 2 | A | b | 0010 / 0010 | 2 | 3 | 0 → 3 |
-| 3 | A | c | 0001 / 0100 | 1 | 2 | 1 → 2 |
-| 4 | A | a | 0001 / 1000 | 1 | 1 | 2 → 2 |
-| 5 | B | d | 1001 / 0001 | 9 | 4 | 0 → 4 |
-| 6 | B | b | 0010 / 0010 | 2 | 3 | 0 → 3 |
-| 7 | B | NULL | — | — | — | ignored |
-| 8 | B | e | 1111 / 1000 | 15 | 1 | 0 → 1 |
-
-All other registers remain zero.
-
-| Register index | A | B | Union |
-| ---: | ---: | ---: | ---: |
-| 1 | 2 | 0 | 2 |
-| 2 | 3 | 3 | 3 |
-| 9 | 0 | 4 | 4 |
-| 15 | 0 | 1 | 1 |
-| Other 12 | 0 | 0 | 0 |
-
-The raw denominator is 12 + 1/4 + 1/8 + 1/16 + 1/2 = 12.9375.
-The raw estimate is approximately 13.32, below 40. The small-range estimate is
-16 ln(16/12) = 4.6029. The exact count is 5 and the observed relative error is −7.94%.
-An integer API that rounds this estimate would return 5; the equality is incidental.
-
-A SQL fixture for the exact baseline (the approximate function name varies by engine):
+The reference answer is [an exact distinct count](../distinct-aggregates/). In the lab every visitor has a signed 64-bit integer identifier. A NULL means the visit has no known identifier. We count different known identifiers, which need not correspond one to one with people.
 
 ```sql
-WITH visits(worker, user_id) AS (
-  VALUES ('A','a'), ('A','b'), ('A','c'), ('A','a'),
-         ('B','d'), ('B','b'), ('B',NULL), ('B','e')
-)
-SELECT COUNT(DISTINCT user_id) AS exact_count FROM visits;
--- exact_count = 5
+SELECT count(DISTINCT visitor) AS exact_n, approx_distinct(visitor) AS estimate FROM visits
 ```
 
-### Why merging is correct
+Putting both expressions in the same report gives us a check on the estimate. It also means the query still pays for exact counting. The storage measurement below isolates the approximate state in a separate execution.
 
-For each bucket, the maximum over the union of two sets equals the maximum of the two
-local maxima. Thus merging sketches with identical hash and precision parameters yields
-the same register array as processing the concatenated streams. It is associative,
-commutative and idempotent.
+## Look for an unusually long run of zeros
 
-<Figure caption="Partial states travel through an exchange. The final operator takes maxima, not a sum of local cardinality estimates.">
-  <svg class="qe-diagram" width="330" viewBox="0 0 330 166" role="img" aria-label="Worker A and B send register states to element-wise maximum, which produces the union estimate">
-    <g class="build"><rect class="qe-batch" x="8" y="8" width="145" height="40" rx="5" /><text x="80" y="24" text-anchor="middle">Worker A</text><text x="80" y="39" text-anchor="middle">partial sketch</text></g>
-    <g class="probe"><rect class="qe-batch" x="177" y="8" width="145" height="40" rx="5" /><text x="250" y="24" text-anchor="middle">Worker B</text><text x="250" y="39" text-anchor="middle">partial sketch</text></g>
-    <path class="qe-edge build" d="M80 48 V64 H125 V77" /><path class="qe-edge probe" d="M250 48 V64 H205 V77" />
-    <rect class="qe-node" x="76" y="77" width="178" height="34" rx="5" /><text x="165" y="98" text-anchor="middle">element-wise max</text>
-    <path class="qe-edge emit" d="M165 111 V127" />
-    <g class="emit"><rect class="qe-batch" x="76" y="127" width="178" height="32" rx="5" /><text x="165" y="147" text-anchor="middle">estimate union ≈ 4.60</text></g>
-  </svg>
-</Figure>
+A **sketch** is a summary that trades detail for space. This one begins by hashing each identifier. A hash function turns the identifier into a fixed sequence of bits. We want the same identifier to give the same bits everywhere, and different identifiers to spread out much like independent random draws.
 
-Summing even the exact local distinct counts gives 3 + 3 = 6, not 5, because b occurs on
-both workers. Summing local HLL estimates has the same overlap problem. Merge the state
-first, then estimate once. For grouped aggregation, exchange partial states by the group
-key so every sketch for that group reaches the same final reducer.
+Imagine reading bits from one end until the first one. With independent fair bits, the chance of starting with a zero is one half. The chance of starting with two zeros is one quarter. Each additional required zero halves the probability again.
 
-<Aside type="caution" title="A sketch is not a set">
-A register records only a maximum rank. It cannot enumerate keys, test exact membership,
-undo a deletion, or recover the next-largest rank after removing the current maximum.
-For sliding windows, retain separate time-slice sketches and merge the active slices, or
-choose a different algorithm. Ordinary HLL does not directly subtract a sketch.
-</Aside>
+A long run of zeros is evidence that you may have tried many different identifiers. It takes many chances, on average, to see a rare pattern. On any particular input you could also just be lucky. The longest run in the whole data set would be a very noisy guide to its size.
+
+Now think about duplicates. Reading the same identifier again gives exactly the same pattern. If you remember only the longest run so far, the repeat cannot improve the record. An exact set achieves this by remembering every identifier. Here it follows from the way the summary updates.
+
+## Keep many small records
+
+Use some of the hash bits to pick a bucket. Use the remaining bits to measure the run. Keeping these two pieces separate matters. The bits that selected a particular bucket already have fixed values within that bucket. Counting them again could bias the measurement.
+
+Each bucket has a **register**, a small integer holding the largest rank seen there. The **rank** is the zero count plus one. This leaves zero available for a register that has never seen a value. A pattern that begins immediately with a one still makes an observable change to an empty register.
+
+Descriptions often count leading zeros, starting at the most significant end. DataFusion 56.0.0 uses the other direction. Its dense implementation takes the low 14 bits of a 64-bit hash as the register index. It shifts those bits away and counts trailing zeros in the remaining 50 bits. A sentinel bit marks the end so the search stops even if all remaining bits are zero.
+
+The direction makes no statistical difference under the fair-bit assumption. It matters completely when comparing or combining actual register arrays. Workers must agree about the hash, its seed, the encoding of values, the register layout and the rank convention.
+
+Two different visitors can land in the same bucket. The larger rank survives. If the later rank is smaller, the entire sketch may look as though the second visitor never arrived. You cannot use the sketch to answer whether a particular person visited.
+
+## Why the merge works
+
+Fix one register. For the first server, its value is the maximum of all ranks assigned there, starting at zero. The second server computed the same kind of maximum from its own rows.
+
+The largest rank in the combined input must be the larger of those two maxima. If neither worker saw a value there, both maxima are zero. If both saw the same visitor, its rank can appear twice without changing the maximum.
+
+Apply that argument independently at every position. The result has three useful properties.
+
+- Worker order does not matter. Taking the larger of two numbers gives the same result in either order.
+- Workers can combine in stages. The largest rank among several workers survives any arrangement of pairwise maxima.
+- Merging the same sketch twice leaves the result unchanged. This property is called **idempotence**.
+
+The last point applies to the sketch alone. A report that also sums revenue could double that revenue if a worker's output arrived twice.
+
+This proof makes no assumption about how well the hash spreads visitors. Even a poor hash would give the same merged registers as a single pass using that hash. Good distribution matters when we turn the registers into a population estimate.
+
+## From registers to an estimate
+
+Early on, most registers are empty. Each new visitor has a good chance of reaching an empty one. As more buckets fill, collisions become common. The count of occupied registers begins to understate the number of visitors, eventually approaching a ceiling even as the audience keeps growing.
+
+Ranks provide information beyond that ceiling. A bucket that sees many different visitors has more chances to reach a high rank. The estimator combines evidence from across the buckets so that a single exceptionally high rank cannot dictate the result.
+
+DataFusion builds a histogram, a count of how many registers have each rank. In `count_from_histogram`, a loop visits the ordinary ranks from high to low. Each step adds the frequency for that rank and halves the running value. Contributions from higher ranks therefore receive more halvings. Separate terms account for empty registers and for the largest possible rank.
+
+The final estimate divides a scaled square of the register count by the corrected value and rounds to an integer. Two sketches with the same histogram give the same estimate. They can still behave differently when merged with another sketch. The histogram has lost the positions needed to line up matching registers.
+
+## Worked example: the same two local counts
+
+Select **Replay**, **Overlap** and **Disjoint**. In each case both partitions contain 50,000 known IDs apiece and one NULL each. Only the starting identifier in the second range changes. Follow register 6 in Overlap, then compare the occupied counts across the three unions.
+
+<VisitorRegistersLab />
+
+The Rust driver runs the SQL report in DataFusion 56.0.0. It then requests just `approx_distinct` and collects the serialized state from the partial aggregate in each partition. The table in Registers displays the first occupied positions, up to six. The program checks all positions.
+
+| Input | Exact visitors | Occupied union registers | DataFusion estimate |
+| --- | ---: | ---: | ---: |
+| One | 1 | 1 | 1 |
+| Small | 384 | 380 | 384 |
+| Replay | 50,000 | 15,592 | 49,777 |
+| Overlap | 75,000 | 16,211 | 74,819 |
+| Disjoint | 100,000 | 16,347 | 99,917 |
+
+**One** is the simplest check on rank numbering. Both partitions contain visitor zero. Register 8,697 holds rank 1 in each partition and in the union. The two NULLs introduce no additional occupied register.
+
+**Small** shows why an exact answer on a small input does not prove exact storage. The union already has fewer occupied registers than different visitors. The estimate happens to land on the exact integer.
+
+Here is part of **Overlap** (abridged).
+
+```text
+Register | A | B | Union
+       0 | 2 | 2 | 2
+       1 | 2 | 2 | 2
+       2 | 3 | 3 | 3
+       3 | 3 | 3 | 3
+       5 | 4 | 4 | 4
+       6 | 5 | 2 | 5
+```
+
+At register 6, the second partition's rank loses. We cannot conclude that its contributing visitor was also in the first partition. Even Disjoint has positions where both workers recorded a nonzero rank. Sharing a register is much easier than sharing an identifier.
 
 ## In real engines
 
-- **Spark SQL 3.5.8** exposes `approx_count_distinct(expr, relativeSD)`. Its
-  [HLL++ helper](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/HyperLogLogPlusPlusHelper.scala)
-  derives precision from the requested RSD, normalizes floating-point values and hashes values with XXH64
-  (seed 42), extracts the high bits for the register index and counts zeros in the
-  shifted suffix. It packs ten 6-bit registers into each 64-bit word, merges their fields
-  by maximum, and applies empirical bias correction and small-range estimation before
-  rounding. The [aggregate expression](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/HyperLogLogPlusPlus.scala)
-  owns the buffer and skips NULL input.
-- **Apache DataFusion** documents [approx_distinct](https://datafusion.apache.org/user-guide/sql/aggregate_functions.html).
-  The [aggregate source](https://github.com/apache/datafusion/blob/main/datafusion/functions-aggregate/src/approx_distinct.rs)
-  demonstrates batch updates, skipping logically null positions, binary serialized
-  partial states and merge/evaluate methods. Its dense state uses 16,384 byte registers
-  in the inspected implementation; the source also supports sparse hash states and
-  specializations for bounded domains. Exact and approximate paths may differ by type.
-  The source is on main and can evolve.
+### DataFusion 56.0.0 exposes the state between two operators
 
-Both engines implement a partial/final aggregate contract, but their hashing,
-precision, encoding and estimator details differ. The registers are not a portable
-interchange format. Do not merge a Spark buffer with a DataFusion state, or even
-different versions of one format without an explicit compatibility contract.
+The physical plan for the report includes these lines (abridged).
+
+```text
+  AggregateExec: mode=Final, gby=[], aggr=[count(DISTINCT visits.visitor), approx_distinct(visits.visitor)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(DISTINCT visits.visitor), approx_distinct(visits.visitor)]
+```
+
+The [partial aggregate](../partial-and-final-aggregation/) can send a sketch to the final stage. In the separate ungrouped sketch query, the measured binary value occupies 16,384 bytes even in One. Each register takes one byte. That figure excludes the surrounding Arrow arrays and execution overhead.
+
+It would be a mistake to multiply that size by the number of shops in every grouped query. In `approx_distinct.rs`, `HllGroupsAccumulator` has a sparse representation for small groups. It can hold hashes before promoting a group to dense registers. The source sets `SPARSE_LIMIT` to 256 distinct hashes. The lab inspects the ungrouped path.
+
+### DuckDB 2.0.1 and Spark 4.3.0 vary in their estimates
+
+The Python driver uses the same ID ranges and NULLs. DuckDB documents `approx_count_distinct` as HyperLogLog. Spark's `HyperLogLogPlusPlus` implements the HLL++ variant. Its optional second argument sets a target for relative standard deviation, a measure of how widely errors spread relative to the true count.
+
+| Input | Exact | DuckDB | Spark default 0.05 | Spark 0.02 |
+| --- | ---: | ---: | ---: | ---: |
+| One | 1 | 1 | 1 | 1 |
+| Small | 384 | 378 | 386 | 383 |
+| Replay | 50,000 | 50,244 | 50,113 | 50,201 |
+| Overlap | 75,000 | 75,641 | 74,813 | 74,685 |
+| Disjoint | 100,000 | 99,467 | 95,546 | 100,183 |
+
+A tighter setting moves Spark closer on Disjoint but farther away on Replay and Overlap. There is no contradiction. Lower expected spread across many inputs does not order the errors on an individual input. These ranges also share IDs, so the rows are poor substitutes for independent trials.
 
 ## Costs and trade-offs
 
-For n input rows, m registers and a constant-time hash on fixed-width values, a dense
-sketch takes O(n) update time, O(m) state, and O(m) per merge or final estimate.
-Variable-width keys additionally incur hashing cost proportional to their bytes.
-An update touches one register; dense layouts are compact but access is hash-directed.
-A register may be packed into six bits for a 64-bit hash with p at least 4, or kept
-as a byte to simplify extraction and updates. For many groups, multiply state size
-by the number of simultaneously active groups; group lookup and allocation do not disappear.
+The usual approximate relative standard error for HyperLogLog is `1.04 / sqrt(m)` for `m` registers. DataFusion's source gives 0.8125% for its dense array. That is a statistical scale under hashing assumptions. It puts no hard ceiling on the error of a particular report. Halving the formula's error requires four times as many registers.
 
-Under the ideal hashing assumptions and in the usual estimation range, the original HLL
-relative standard error is approximately 1.04 / sqrt(m). This is a statistical standard
-error, not an absolute error bound or a guaranteed confidence interval.
+A dense sketch has a predictable payload even for a very large audience. The same fixed work can be expensive for tiny groups. Scanning every register to combine two sketches of one visitor each is a good reason to consider sparse storage.
 
-| Precision p | Registers m | Byte-per-register payload | Approximate relative standard error |
-| ---: | ---: | ---: | ---: |
-| 4 | 16 | 16 B | 26.0% |
-| 10 | 1,024 | 1 KiB | 3.25% |
-| 12 | 4,096 | 4 KiB | 1.625% |
-| 14 | 16,384 | 16 KiB | 0.8125% |
-
-Increasing precision by two bits quadruples memory and approximately halves error.
-For p = 14, ten workers with one dense sketch each transfer roughly 160 KiB of register
-payload in total, before serialization and exchange overhead. Ten workers with a million
-distinct 8-byte IDs each might instead send up to 80 MB of raw IDs for an exact approach
-before local deduplication or compression. These are payload calculations, not measurements
-or assertions that every exact plan transfers all IDs.
-
-HLL wins when distinct cardinality is large, error is acceptable, and fixed-size state
-reduces memory or exchange volume. For tiny groups, dense HLL can cost more than an exact
-small set; sparse states and adaptive representation can help. For exact billing, uniqueness
-constraints, or reconciliation, use an exact count.
-
-Edge cases:
-
-- Empty and all-NULL input: all registers remain zero; linear counting gives zero.
-  An ungrouped distinct count returns one result; grouped aggregation creates no group
-  for a nonexistent grouping key.
-- Duplicates: repeated identical values never change the final sketch, even across workers.
-- Hash collisions: two distinct keys may hash identically, or share index and rank.
-  A good hash spreads keys uniformly; even good finite hashes can collide.
-- Skew: repeated hot keys do not inflate the estimate, but poor hash distribution can
-  concentrate distinct values into a few buckets. A hot group can still overload one reducer.
-- Saturation: if no zero registers remain, linear counting is undefined. The raw estimator
-  is used in this model; when the hash domain itself saturates, the model is not reliable.
-- Incompatibility: reject different precision, hash version/seed, normalization, or serialized
-  format. Do not silently align register arrays by position.
-- Ordering: order and partition layout do not affect the final registers; floating-point
-  finalization and serialization details can still affect reproducibility across implementations.
+Use the business decision to choose the required precision. For audience trends, a small estimation error may be acceptable. If a count decides whether to bill for exceeding a limit, a near-threshold estimate can put the customer on the wrong side. Keep a way to obtain an exact answer where that distinction matters.
 
 ## In Rust
 
-This standalone model accepts already-hashed 64-bit values, uses 16 byte registers and
-the original small-range correction, and deliberately does not implement HLL++ bias
-tables or large-range correction. The caller must supply compatible hashes. Use
-`rustc --test hll.rs -o hll-tests` and run `./hll-tests`.
+The driver takes the maximum at each position and checks the result against another DataFusion partial built from both ID ranges together.
 
-```rust title="hll.rs"
-const M: usize = 16;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Hll {
-    regs: [u8; M],
-}
-
-impl Hll {
-    fn new() -> Self {
-        Self { regs: [0; M] }
-    }
-
-    fn add(&mut self, hash: Option<u64>) {
-        let Some(x) = hash else { return };
-        let j = (x >> 60) as usize;
-        // Move the suffix to the high end and add a sentinel after it.
-        let rank = ((x << 4) | (1u64 << 3)).leading_zeros() as u8 + 1;
-        self.regs[j] = self.regs[j].max(rank);
-    }
-
-    fn merge(&mut self, other: &Self) {
-        for (a, b) in self.regs.iter_mut().zip(other.regs) {
-            *a = (*a).max(b);
-        }
-    }
-
-    fn estimate(&self) -> f64 {
-        let denom: f64 = self.regs.iter()
-            .map(|r| 2f64.powi(-i32::from(*r))).sum();
-        let raw = 0.673 * (M * M) as f64 / denom;
-        let v = self.regs.iter().filter(|&&r| r == 0).count();
-        if v > 0 && raw <= 2.5 * M as f64 {
-            M as f64 * (M as f64 / v as f64).ln()
-        } else {
-            raw
-        }
-    }
-}
-
-fn teaching_hash(prefix: u8) -> u64 {
-    (u64::from(prefix) << 56) | (1u64 << 55)
-}
-
-#[test]
-fn worked_example_and_union() {
-    let a = [Some(0x18), Some(0x22), Some(0x14), Some(0x18)];
-    let b = [Some(0x91), Some(0x22), None, Some(0xf8)];
-    let mut left = Hll::new();
-    let mut right = Hll::new();
-    let mut serial = Hll::new();
-    for x in a {
-        left.add(x.map(teaching_hash));
-        serial.add(x.map(teaching_hash));
-    }
-    for x in b {
-        right.add(x.map(teaching_hash));
-        serial.add(x.map(teaching_hash));
-    }
-    left.merge(&right);
-    assert_eq!(left, serial);
-    assert_eq!(left.regs, [0,2,3,0,0,0,0,0,0,4,0,0,0,0,0,1]);
-    assert!((left.estimate() - 4.6029131592).abs() < 1e-9);
-    let before = left.clone();
-    left.merge(&right);
-    assert_eq!(left, before);
-}
-
-#[test]
-fn empty_duplicate_and_all_zero_suffix() {
-    let mut h = Hll::new();
-    h.add(None);
-    assert_eq!(h.estimate(), 0.0);
-    h.add(Some(0));
-    assert_eq!(h.regs[0], 61);
-    let before = h.clone();
-    h.add(Some(0));
-    assert_eq!(h, before);
-}
+```rust
+        let merged: Vec<_> = halves[0]
+            .iter()
+            .zip(&halves[1])
+            .map(|(x, y)| *x.max(y))
+            .collect();
+        assert_eq!(merged, once[0]);
 ```
 
-The sentinel at bit 3 after shifting ensures an all-zero 60-bit suffix has rank 61,
-not 65. A real wrapper should encode precision and hash compatibility in its state
-metadata rather than assume them.
+The reference pass places every known ID in one partition and leaves the other empty. The batch helper adds one NULL per populated batch. The combined pass therefore has one fewer NULL, which the numeric accumulator ignores. The assertion compares the entire byte arrays before estimation.
+
+Run from `lab/` with DuckDB 2.0.1, PySpark 4.3.0 and Java available for the companion.
+
+```sh
+cargo run -p m09-aggregation --example visitors
+python3 crates/m09-aggregation/python/visitors.py
+```
 
 ## Check yourself
 
 <details>
-<summary>A key with index bits 0110 and suffix starting 0001 arrives. What changes?</summary>
+<summary>Why reserve rank zero?</summary>
 
-Register 6 takes the maximum of its current rank and 4; no other register changes.
+It identifies an untouched register. A visitor whose remaining bits start with a one has zero initial zeros and receives rank one.
+
 </details>
 
 <details>
-<summary>Two workers see the same key. Why does their union not double count it?</summary>
+<summary>Why can Disjoint have occupied positions in common?</summary>
 
-The compatible hash produces the same index and rank, and max is idempotent.
+Many identifiers map to each register. Different visitors can choose the same index even when the input sets share no identifiers.
+
 </details>
 
 <details>
-<summary>What happens to typical relative standard error when p increases from 10 to 12?</summary>
+<summary>Would sending the rank histogram suffice for a union?</summary>
 
-The register count quadruples and error approximately halves, from 3.25% to 1.625%.
+No. The histogram loses which ranks occurred at matching positions. The maximum must be taken at each position before reducing to frequencies.
+
 </details>
 
 <details>
-<summary>The same bucket receives ranks 1, 3 and 2. Can you recover how many keys arrived?</summary>
+<summary>How can the merged bytes match while Replay misses the exact answer?</summary>
 
-No. Only the maximum 3 survives; even repeated occurrences and distinct lower-rank keys are indistinguishable.
+The assertion checks that distributed processing preserves the sketch. Both ways of forming it discard the same information before estimating the audience.
+
 </details>
 
 <details>
-<summary>Can a sketch for the last seven days be computed by subtracting yesterday's expired sketch?</summary>
+<summary>Does Spark's 0.02 setting guarantee a closer estimate on every input?</summary>
 
-Not with ordinary HLL. Retain sketches for independent time slices and merge the slices still in scope.
+No. Replay and Overlap both move farther from the exact count. The setting concerns statistical spread.
+
 </details>
-
-In short: hash consistently, split into index and rank, preserve per-bucket maxima,
-merge compatible states, then estimate. The result trades exact identities for compact
-statistical evidence.
 
 ## Further reading
 
-- Flajolet et al., [HyperLogLog: the analysis of a near-optimal cardinality estimation algorithm](https://dmtcs.episciences.org/articles/3545), 2007.
-- Heule, Nunkesser and Hall, [HyperLogLog in Practice: Algorithmic Engineering of a State of the Art Cardinality Estimation Algorithm](https://research.google.com/pubs/archive/40671.pdf), 2013.
-- [Spark 3.5.8 HLL++ helper](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/HyperLogLogPlusPlusHelper.scala).
-- [DataFusion approximate distinct implementation](https://github.com/apache/datafusion/blob/main/datafusion/functions-aggregate/src/approx_distinct.rs).
+- [DataFusion 56.0.0 HyperLogLog](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate/src/hyperloglog.rs) implements rank extraction, merging and the histogram estimator. Its [hash utilities](https://github.com/apache/datafusion/blob/56.0.0/datafusion/common/src/hash_utils.rs) define the shared seed.
+- [DataFusion approximate distinct accumulators](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate/src/approx_distinct.rs) show sparse and dense states.
+- [Spark 4.3.0 HyperLogLogPlusPlus](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/HyperLogLogPlusPlus.scala) describes the precision argument.
+- [DuckDB 2.0 aggregate functions](https://duckdb.org/docs/2.0/sql/functions/aggregates.html) lists its approximate counting method.

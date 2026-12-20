@@ -172,6 +172,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Low vs high cardinality grouping | `cargo run -p m09-aggregation --example domain` and `python3 crates/m09-aggregation/python/domain.py` |
 | Spilling aggregation | `cargo run -p m09-aggregation --example overflow` and `python3 crates/m09-aggregation/python/overflow.py` |
 | DISTINCT aggregates | `cargo run -p m09-aggregation --example receipts` and `python3 crates/m09-aggregation/python/receipts.py` |
+| Approximate distinct counts with HyperLogLog | `cargo run -p m09-aggregation --example visitors` and `python3 crates/m09-aggregation/python/visitors.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |
