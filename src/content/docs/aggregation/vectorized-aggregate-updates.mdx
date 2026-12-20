@@ -8,296 +8,228 @@ sidebar:
   order: 6
 pagefind: true
 ---
-import VectorAggregateLab from '@components/visuals/VectorAggregateLab.astro';
-import Figure from '@components/Figure.astro';
-import { Aside } from '@astrojs/starlight/components';
+
+import ArticleMeta from '@components/ArticleMeta.astro';
+import ScatterSumsLab from '@components/visuals/aggregation/ScatterSumsLab.astro';
+
+<ArticleMeta module="09" slug="vectorized-aggregate-updates" minutes={10} lab="m09-aggregation/examples/scatter.rs" />
+
+A payment report needs two totals per shop. One includes every booked transaction. The other includes only paid transactions. A batch of sales can supply both calculations, but the same row may need to update one total and leave the other alone.
+
+The hard part is keeping each amount attached to the right shop when a filter removes rows. In the first batch below, two surviving payments must update the very same slot.
 
 ## The question
 
-A query asks for three aggregates per customer. The input arrives in columnar batches, perhaps thousands of rows at a time. Should the engine hash the customer key once for every aggregate? Should it turn the batch back into individual rows, dispatching a virtual function for every value? Neither is necessary.
-
-The key idea is to separate **finding the group** from **updating its state**. First compute a dense group index for each input row. Then let each aggregate run its own tight loop over that index vector and its argument columns. Group identity is shared; aggregate state is not.
-
-**Prerequisites:** SQL GROUP BY, hash tables, Arrow-style arrays and validity bits, and partial/final aggregation. See [hash aggregation](../hash-aggregation/) and [partial and final aggregation](../partial-and-final-aggregation/). We will use one nullable string key and nullable signed integer amounts; examples use small exact integers and make no assumption about SQL output order.
-
-## The idea: one lookup, many updates
-
-A hash table maps distinct *keys* to group IDs. An ID is a dense integer slot, not a hash value or necessarily a bucket offset. When a new key arrives, allocate a slot and initialize all accumulator states. When a familiar key arrives, return its existing ID. A hash collision still requires a key equality check.
-
-<Figure caption="A batch is interned once. The resulting group-index vector is reused by independent aggregate kernels; only the final emission combines their states into rows.">
-  <svg class="qe-diagram" width="340" viewBox="0 0 340 220" role="img" aria-label="Keys flow into group interning, which produces group indices. Indices and amount values flow into SUM and COUNT state columns, then final output.">
-    <g class="build">
-      <rect class="qe-batch" x="8" y="8" width="148" height="30" rx="5" />
-      <text x="82" y="27" text-anchor="middle">keys [A, B, A, …]</text>
-      <path class="qe-edge" d="M82 38 V56 l-4 -5 m4 5 l4 -5" />
-      <rect class="qe-batch" x="8" y="58" width="148" height="30" rx="5" />
-      <text x="82" y="77" text-anchor="middle">intern → [0,1,0,…]</text>
-    </g>
-    <g class="probe">
-      <rect class="qe-batch" x="184" y="58" width="148" height="30" rx="5" />
-      <text x="258" y="77" text-anchor="middle">amount + validity</text>
-      <path class="qe-edge" d="M82 88 V104 H258 M258 88 V104 M82 104 V121 l-4 -5 m4 5 l4 -5 M258 104 V121 l-4 -5 m4 5 l4 -5" />
-      <rect class="qe-batch" x="8" y="123" width="148" height="30" rx="5" />
-      <text x="82" y="142" text-anchor="middle">SUM slots</text>
-      <rect class="qe-batch" x="184" y="123" width="148" height="30" rx="5" />
-      <text x="258" y="142" text-anchor="middle">COUNT slots</text>
-    </g>
-    <g class="emit">
-      <path class="qe-edge" d="M82 153 V168 H170 M258 153 V168 H170 V183 l-4 -5 m4 5 l4 -5" />
-      <rect class="qe-batch" x="96" y="185" width="148" height="30" rx="5" />
-      <text x="170" y="204" text-anchor="middle">result rows</text>
-    </g>
-  </svg>
-</Figure>
-
-The mapping for a batch of length B has B entries. Every entry is in the interval from zero (inclusive) to the current number of groups G (exclusive). Two rows with equal grouping keys must map to the same slot. Conversely, distinct keys must not alias. A group ID is local to the aggregation state: a later batch can reuse it, but a different partition may assign a different ID to the same key.
-
-The group table owns keys. The accumulator may store a structure of arrays: a contiguous SUM array, a seen bitmap or Boolean array, a COUNT array, and so on. Each kernel receives an input argument array, the group-index array, an optional aggregate filter, and the total number of groups. New slots must be initialized even for rows whose aggregate input is NULL or rejected by a filter.
-
-This is a **scatter** operation: read input lane i sequentially, but update state at index g[i]. It is vectorized in the batch-processing sense, not necessarily a single SIMD scatter-add instruction. Repeated destination indices are legal and must accumulate, not overwrite.
-
-## Worked example
-
-Consider the query (row IDs below are illustrative, not part of the query):
+How can a grouped aggregate look up each row's key once and then update several columns of state, even when the aggregates have different filters?
 
 ```sql
-SELECT region, SUM(amount), COUNT(amount), COUNT(*)
-FROM sales
-GROUP BY region;
+SELECT shop, sum(amount) FILTER (WHERE paid) AS receipts,
+       sum(amount) AS booked
+FROM sales GROUP BY shop ORDER BY shop
 ```
 
-| Lane | region | amount | Group ID |
-| ---: | --- | ---: | ---: |
-| 0 | A | 10 | 0 |
-| 1 | B | NULL | 1 |
-| 2 | A | -3 | 0 |
-| 3 | NULL | 5 | 2 |
-| 4 | B | 0 | 1 |
-| 5 | NULL | NULL | 2 |
+The Rust example runs this query and then calls DataFusion's grouped accumulator interface directly. It checks two ways to supply the paid transactions against the SQL result.
 
-All six rows survive grouping. SQL GROUP BY treats NULL grouping keys as one group; this is not the same as the SQL comparison NULL = NULL, which is UNKNOWN.
+## Build one vector of destinations
 
-### Pass 1 — intern the keys
+A *vectorized update* passes an array of values to an accumulator in one call. For [ungrouped aggregation](../ungrouped-aggregation/), all the values belong to the same answer. For grouped aggregation, each input position also needs a destination.
 
-Start with an empty map. Lane 0 inserts A at slot 0; lane 1 inserts B at slot 1; lane 2 finds A; lane 3 inserts the NULL key at slot 2; lanes 4 and 5 reuse B and NULL. The completed index vector is `[0, 1, 0, 2, 1, 2]`. Every state column now has three slots.
+The [hash aggregation](../hash-aggregation/) lab assigned each distinct key a dense integer ID. Use those IDs as indices into the totals. If shop 1 gets ID 0, the first slot of the receipts array and the first slot of the booked array both belong to shop 1.
 
-### Pass 2 — SUM(amount)
+Here is the first batch of **Mixed**. Positions start at zero. A missing payment flag means the payment status is unknown.
 
-Initialize numeric sums to zero and separate seen flags to false. At each valid lane, add the amount to its slot and set the corresponding seen flag. A NULL amount does not read or add the underlying physical value.
+| Position | Shop | Amount | Paid | Destination ID |
+| ---: | ---: | ---: | --- | ---: |
+| 0 | 1 | 5 | True | 0 |
+| 1 | 2 | 30 | False | 1 |
+| 2 | 1 | 7 | True | 0 |
+| 3 | 1 | −5 | NULL | 0 |
 
-| After lane | Raw sums [0,1,2] | Seen flags [0,1,2] |
-| --- | --- | --- |
-| start | [0,0,0] | [F,F,F] |
-| 0 | [10,0,0] | [T,F,F] |
-| 1 | [10,0,0] | [T,F,F] |
-| 2 | [7,0,0] | [T,F,F] |
-| 3 | [7,0,5] | [T,F,T] |
-| 4 | [7,0,5] | [T,T,T] |
-| 5 | [7,0,5] | [T,T,T] |
+Apply the booked update to all four amounts. The result for shop 1 is 5 plus 7 minus 5, or 7. Shop 2 starts with 30. The paid update sees 5 and 7 for shop 1. Shop 2 has no paid contribution yet.
 
-Notice that B's valid zero changes its flag even though the raw sum stays zero. Without this flag, an all-NULL group and a group summing to zero would be indistinguishable.
+Reading consecutive input values and writing to positions given by a separate index array is a *scatter*. Here the write is an addition to a running total. Some positions repeat. These updates depend on the state left by previous updates to the same destination.
 
-### Pass 3 — COUNT
+Suppose two lanes of a processor independently read the original total for shop 1. One adds 5 and the other adds 7. If each simply stores its own answer, the last store loses a payment. A correct implementation must combine the contributions or arrange for each update to see the preceding one.
 
-Reuse the same indexes. COUNT(amount) increments only for valid amounts; COUNT(*) increments for every row. For teaching, the interactive model computes both in the same pass; an engine can instead dispatch two independent aggregate kernels. Neither needs to hash the group key again.
+This is why an array interface by itself tells you little about machine instructions. A vectorized engine can hand a whole column to a loop that updates one destination at a time.
 
-| After lane | COUNT(amount) | COUNT(*) |
-| --- | --- | --- |
-| start | [0,0,0] | [0,0,0] |
-| 0 | [1,0,0] | [1,0,0] |
-| 1 | [1,0,0] | [1,1,0] |
-| 2 | [2,0,0] | [2,1,0] |
-| 3 | [2,0,1] | [2,1,1] |
-| 4 | [2,1,1] | [2,2,1] |
-| 5 | [2,1,1] | [2,2,2] |
+## Keep the selection and the values aligned
 
-### Explore the state transitions
+The paid flag gives us a *mask*, a Boolean value at each input position. SQL `FILTER` accepts true and rejects both false and unknown. There are two useful ways to express that selection.
 
-Predict the destination slot before pressing Next. Compare the all-NULL scenario with the mixed batch: B's valid zero is different from a NULL SUM. Try the hot group to observe repeated destinations, or empty input to see why grouped aggregation emits no rows.
+**Keep the original arrays.** Supply the amounts, group IDs and mask together. At position 2 the mask says true, the amount is 7 and the destination is 0. A rejected row needs no addition.
 
-<VectorAggregateLab />
+**Compact both arrays.** Collect the amounts at the true positions and collect the IDs at exactly those same positions, in the same order. The new arrays no longer need a mask. Every pair is eligible for the paid update.
 
-### Pass 4 — emit
+The first method examines the selection while updating. The second applies it before updating. Both visit precisely the same sequence of eligible pairs. Starting with the same state, they therefore make the same additions in the same order.
 
-After all relevant batches have been processed, materialize keys and aggregate results in the same slot order (or apply a shared permutation). The final SUM is NULL if its seen flag is false. COUNT is never NULL.
+Try compacting only the amounts. The first two values are now 5 and 7. The first two IDs in the original vector are 0 and 1. Pairing those prefixes would credit the second payment to shop 2. The total across shops would still be correct. A test of the grand total would miss the error.
 
-| region | SUM(amount) | COUNT(amount) | COUNT(*) |
-| --- | ---: | ---: | ---: |
-| A | 7 | 2 | 2 |
-| B | 0 | 1 | 2 |
-| NULL | 5 | 1 | 2 |
+A second mistake is to run group discovery only on the selected rows. Shop 2 would be absent after the first batch, even though its booked total must include 30. The grouping operation must account for the full input that survived any common `WHERE` clause.
 
-Without ORDER BY this ordering is not guaranteed. A later batch may add more groups or update existing ones, so emitting before the relevant input ends would be incorrect unless the engine can prove a group complete or is explicitly emitting partial state.
+## Distinguish three reasons a slot can stay empty
 
-## Correctness invariants and edge cases
+In the second batch, two new shops enter the report. The running state needs room for four groups, even if a specific aggregate updates fewer than four.
 
-For each aggregate, its state after processing a prefix of lanes must equal the fold of precisely those lanes assigned to that group that qualify for that aggregate. This inductive invariant starts with the identity state, is preserved by every update, and implies the final result.
+| Position | Shop | Amount | Paid | Destination ID |
+| ---: | ---: | ---: | --- | ---: |
+| 0 | 3 | NULL | True | 2 |
+| 1 | 2 | 20 | False | 1 |
+| 2 | 2 | 4 | True | 1 |
+| 3 | 4 | 9 | False | 3 |
 
-- **Duplicate keys:** process every lane. A vector scatter of independently computed sums into repeated slots loses updates if it uses last-writer-wins stores.
-- **NULL grouping keys:** intern them as equal for grouping. A NULL argument is a separate question governed by the aggregate.
-- **Aggregate FILTER:** only TRUE updates the filtered aggregate. FALSE and UNKNOWN are skipped. The group must still exist even when all filters reject its rows. Different aggregates may have different masks.
-- **Empty input:** grouped aggregation with a nonempty GROUP BY list returns zero rows. Ungrouped aggregation creates one state even with no input: COUNT is zero and SUM is NULL.
-- **Multiple batches:** keep group lookup and states across batches. If a state table compacts or emits a subset, it must remap all surviving IDs consistently; never retain stale indexes.
-- **Partial merge:** local group IDs are not global. Re-intern the partial keys in the destination table, then combine states. For AVG, merge sums and counts, not averages; for COUNT, add partial counts instead of counting partial rows.
-- **Overflow and floating point:** the example uses checked i64 sums. Production SQL engines have different type widening, error and overflow rules; floating-point addition is not associative, and changing accumulation order may change low bits.
-- **DISTINCT and order-sensitive functions:** a SUM/COUNT update is not a general implementation of DISTINCT or ordered aggregates. Additional per-group structures or ordering are required.
+Shop 3 passes the paid filter. Its amount is NULL, so `sum` still has nothing to add. Shop 4 has a known amount, but fails the paid filter. Its booked total is 9. Both shops have NULL receipts for different reasons.
 
-<Aside type="caution" title="The repeated-index trap">
-  Suppose two SIMD lanes both target slot 0, containing 10. One lane adds 2 and one adds 3. If both load 10 and scatter 12 and 13, one contribution is lost. The result must be 15. Use ordered scalar updates, conflict detection and reduction, private lane states with a correct merge, or another conflict-safe strategy.
-</Aside>
+Shop 2 had no eligible payment in the first batch. Its existing slot receives 4 in the second. An empty slot can be temporary. Don't finalize it just because one batch didn't contribute.
+
+A grouped sum needs to distinguish an absent value from a total of zero. One way to implement that distinction is to keep a validity flag alongside each running sum. The first selected, present amount makes the slot valid. A later refund may bring it back to zero without making it invalid.
+
+The mask answers whether a row is eligible. The amount's validity tells us whether that row has a numeric contribution. The state's validity records whether any contribution has ever arrived for this group. Those three decisions can differ.
+
+## Worked example: follow the second payment
+
+Choose **Mixed** and read the first batch in **Updates**. The program prints `T` for true, `F` for false and `?` for a missing flag. The following lines come from DataFusion 56.0.0 and the Rust driver (abridged).
+
+```text
+IDs: [0, 1, 0, 0]
+Paid: T F T ?
+Selected IDs: [0, 0]
+Selected amounts: [5, 7]
+```
+
+<ScatterSumsLab />
+
+Find the two zeros in the selected IDs. Each represents a separate payment. Treating this vector as a set of destinations would lose the fact that the same destination needs two contributions.
+
+Now read the second batch (abridged).
+
+```text
+Batch 1: 4 groups
+IDs: [2, 1, 1, 3]
+Paid: T F T F
+Selected IDs: [2, 1]
+Selected amounts: [NULL, 4]
+```
+
+The first selected amount is missing. Removing it without removing its ID would move 4 into shop 3's slot. The compacted update keeps that NULL in position and lets the sum handle it.
+
+Try **All**. Every transaction is marked paid. The sum columns agree, including the NULL for shop 3. Now compare **None** with **Unknown**. Different masks select the same empty sequence. The four booked totals survive in both cases.
+
+Finally try **Cancel**. Only the purchase of 5 and its refund qualify. The receipts array contains one present zero and three NULLs. This case catches implementations that use zero as a marker for missing state.
 
 ## In real engines
 
-**Apache DataFusion 50.0.0.** The grouped hash aggregation stream in [row_hash.rs](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/aggregates/row_hash.rs) interns evaluated group values into a reusable `current_group_indices` vector. It obtains the total group count and loops over accumulators, invoking `update_batch` for raw input or `merge_batch` for intermediate states. The [GroupsAccumulator contract](https://github.com/apache/datafusion/blob/50.0.0/datafusion/expr-common/src/groups_accumulator.rs) explicitly accepts the index vector, optional filter and group count. This is the closest match to the teaching model. The exact accumulator storage, null handling and optimized path depend on the aggregate and type.
+Select **Physical**. DataFusion 56.0.0 places both sums in the same operator (abridged).
 
-**DuckDB v1.4.0.** [GroupedAggregateHashTable](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/aggregate_hashtable.cpp) uses vectors of group-state addresses rather than requiring every state access to be through a dense integer slot. Its dictionary path finds or creates groups for unique dictionary entries, caches their aggregate addresses, maps each input lane to an address, and invokes aggregate updates. The shared idea is separating group resolution from state updates; the memory representation is different.
+```text
+    AggregateExec: mode=Single, gby=[shop@0 as shop], aggr=[sum(sales.amount) FILTER (WHERE sales.paid), sum(sales.amount)]
+```
 
-**Apache Spark v3.5.8.** [HashAggregateExec.scala](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/HashAggregateExec.scala) includes generated keyed consumption through `doConsumeWithKeys` and specialized aggregation maps. Its whole-stage codegen path can fuse grouping lookup and updates into generated row processing rather than exposing the same group-index-vector interface as DataFusion. Batch vectorization and code generation attack related overheads with different execution contracts.
+The plan tells us which sum receives the filter. To see how the grouped hash implementation applies it, open `aggregate_hash_table/common.rs`. The table registers keys from the full input. The function `evaluate_compacted_args` can filter a batch before evaluating the arguments of an individual aggregate.
+
+The helper `compact_group_indices` then selects the corresponding destinations. It handles missing mask entries and can reuse the input slice when all rows pass. When no rows pass, the argument evaluator can construct empty arrays. These cases avoid unnecessary work at opposite ends of the selection range.
+
+For the integer sum, `Sum::create_groups_accumulator` builds a `PrimitiveGroupsAccumulator`. Its `update_batch` grows the values vector to the requested group count. It delegates validity handling to `NullState` and applies the arithmetic operation at the supplied indices.
+
+The example calls two accumulators directly to compare the masked and compacted interfaces. The replay doesn't imply that DataFusion's SQL operator runs both implementations for every filtered sum.
+
+DuckDB 2.0.1 displays two aggregate arguments under `Perfect Hash Group By` (abridged).
+
+```text
+│ sum_no_overflow(#1) FILTER (WHERE #2) Filter: #2, │
+│ sum_no_overflow(#3)                               │
+```
+
+Spark 4.3.0 displays the filter on only one of the partial sums (abridged).
+
+```text
+                           +- *(1) HashAggregate(keys=[shop#0L], functions=[partial_sum(amount#1L) FILTER (WHERE paid#2), partial_sum(amount#1L)], output=[shop#0L, sum#9L, sum#10L])
+```
+
+All three engines agree on the two totals for every shop across the five cases. Those plan lines establish the scope of the filter. They don't tell us whether DuckDB or Spark built an intermediate vector identical to the Rust example's.
 
 ## Costs and trade-offs
 
-Let N be input rows, G groups, B rows per batch and K aggregates. With expected constant-time hashing of fixed-width keys, group resolution costs expected O(N); K ordinary update loops cost O(NK). Finalization costs O(GK). Variable-length key hashing and equality add key-byte costs; pathological collisions can increase lookup costs. The group-index scratch space costs O(B), and fixed-size state costs O(GK), in addition to key storage and hash-table overhead.
+A shared ID vector saves repeated key lookups when several aggregates group by the same columns. Each additional aggregate still has its own argument evaluation, validity rules and state updates.
 
-For a 1,024-row batch with three aggregates, the teaching model resolves 1,024 group IDs instead of 3,072 if each aggregate independently looked up every key. This is a count of logical lookups, **not a measured 3× speedup**: a fused row-at-a-time implementation may also resolve each key only once. On a 64-bit platform, 1,024 usize indexes occupy 8 KiB, excluding capacity overhead.
+Compaction trades extra copying for a shorter update loop. When only a few rows pass, applying the filter early can also avoid evaluating expensive arguments on rejected rows. When almost every row passes, copying IDs and amounts can cost more than processing the mask in place.
 
-| Situation | Likely effect (hypothesis) |
-| --- | --- |
-| Few hot groups | State stays cache-resident; repeated dependencies can limit instruction-level parallelism. |
-| Many random groups | State scatter becomes less local; cache and TLB misses can dominate. |
-| Many simple aggregates | Reuse of the group mapping is valuable; each kernel has a predictable type and control flow. |
-| One aggregate, tiny batches | Extra mapping writes and passes may outweigh dispatch savings compared with fused execution. |
-| Large or variable states | Memory allocation and pointer chasing can overwhelm the benefit. |
+DataFusion's implementation includes a useful detail. When more than four fifths of the group indices are selected, its compaction helper copies contiguous selected ranges. Otherwise it visits selected positions individually. The all-selected shortcut runs first. These are implementation choices in version 56.0.0. The example doesn't measure a crossover point.
 
-Contiguous argument loads and bitmap reads are friendly to CPU caches. The scattered state writes are less predictable. A structure-of-arrays layout lets a SUM pass touch SUM state without pulling in unrelated aggregate fields, while a row-state layout can be advantageous when a fused kernel updates several fields together.
-
-Parallel workers normally build private tables or own disjoint partitions to avoid shared-write contention; repartition or merge states later. Network traffic is governed by the number and size of emitted partial groups, not by vectorization alone. Memory limits may require partitioning/spilling or adaptive strategies; a batch-sized scratch vector does not cap total group-state memory.
+The distribution of IDs also matters. Frequent returns to a few slots can keep the state close to the processor. Repeated destinations create dependencies, while scattered writes to many groups can bring more memory into play. A timing comparison would need to control both the mask and the ID sequence.
 
 ## In Rust
 
-This standalone standard-library example models the same input and output. It deliberately retains the group map across the two batches, keeps the SUM seen flag independent of COUNT, and uses separate aggregate passes. It is a small correctness reference, not an Arrow kernel or production benchmark.
+Run these commands from `lab/`. The companion uses DuckDB 2.0.1 and PySpark 4.3.0.
 
-```rust title="vector_aggregate.rs"
-use std::collections::HashMap;
-
-type Key = Option<&'static str>;
-type Row = (Key, Option<i64>);
-type ResultRow = (Key, Option<i64>, usize, usize);
-
-#[derive(Default)]
-struct Groups {
-    ids: HashMap<Key, usize>,
-    keys: Vec<Key>,
-    sums: Vec<i64>,
-    seen: Vec<bool>,
-    counts: Vec<usize>,
-    rows: Vec<usize>,
-}
-
-impl Groups {
-    fn update(&mut self, batch: &[Row]) {
-        let mut indexes = Vec::with_capacity(batch.len());
-        for &(key, _) in batch {
-            let g = if let Some(&g) = self.ids.get(&key) {
-                g
-            } else {
-                let g = self.keys.len();
-                self.ids.insert(key, g);
-                self.keys.push(key);
-                self.sums.push(0);
-                self.seen.push(false);
-                self.counts.push(0);
-                self.rows.push(0);
-                g
-            };
-            indexes.push(g);
-        }
-        for (&g, &(_, amount)) in indexes.iter().zip(batch) {
-            if let Some(v) = amount {
-                self.sums[g] = self.sums[g].checked_add(v).unwrap();
-                self.seen[g] = true;
-            }
-        }
-        for (&g, &(_, amount)) in indexes.iter().zip(batch) {
-            self.rows[g] += 1;
-            if amount.is_some() {
-                self.counts[g] += 1;
-            }
-        }
-    }
-
-    fn finish(&self) -> Vec<ResultRow> {
-        self.keys.iter().enumerate().map(|(g, &key)| {
-            (key, self.seen[g].then_some(self.sums[g]),
-             self.counts[g], self.rows[g])
-        }).collect()
-    }
-}
-
-fn main() {
-    let mut groups = Groups::default();
-    groups.update(&[(Some("A"), Some(10)), (Some("B"), None),
-                    (Some("A"), Some(-3))]);
-    groups.update(&[(None, Some(5)), (Some("B"), Some(0)),
-                    (None, None)]);
-    assert_eq!(groups.finish(), vec![
-        (Some("A"), Some(7), 2, 2),
-        (Some("B"), Some(0), 1, 2),
-        (None, Some(5), 1, 2),
-    ]);
-
-    let mut nulls = Groups::default();
-    nulls.update(&[(None, None), (None, None)]);
-    assert_eq!(nulls.finish(), vec![(None, None, 0, 2)]);
-
-    let mut hot = Groups::default();
-    hot.update(&[(Some("A"), Some(2)), (Some("A"), Some(3))]);
-    assert_eq!(hot.finish(), vec![(Some("A"), Some(5), 2, 2)]);
-
-    assert!(Groups::default().finish().is_empty());
-    groups.update(&[]);
-    assert_eq!(groups.finish().len(), 3);
-}
+```bash
+cargo run -p m09-aggregation --example scatter
+python3 crates/m09-aggregation/python/scatter.py
 ```
 
-Save as `vector_aggregate.rs` and run `rustc vector_aggregate.rs && ./vector_aggregate`. The assertions should pass without output; compilation and timing are not claimed here. For a real Arrow implementation, replace the tuple input with a key array, amount buffer and validity bitmap, and preserve the same index/state invariants. The reference panics on signed SUM overflow and does not implement spilling, filtering or a general SQL type system.
+The program gets two fresh grouped accumulators from the physical sum expression. This is the first update and the selection for the second one.
+
+```rust
+            masked.update_batch(std::slice::from_ref(amount), &ids, Some(paid), keys.len())?;
+            let selected: Vec<_> = ids
+                .iter()
+                .zip(paid)
+                .filter_map(|(&id, flag)| (flag == Some(true)).then_some(id))
+                .collect();
+            let values = filter(amount.as_ref(), paid)?;
+```
+
+The compact call uses the same total group count, even for an empty selection.
+
+```rust
+            compact.update_batch(&[values], &selected, None, keys.len())?;
+```
+
+Passing the number of selected rows as the last argument would be unsafe for the algorithm. A single selected row could target the last of many groups. The state array must cover every valid destination.
+
+Both accumulators finish with `EmitTo::All`. The example checks each output slot against the other implementation and the ordered receipts column. This positional comparison works here because shops first appear in ascending order. For arbitrary input, compare by key as in the hash aggregation lab.
 
 ## Check yourself
 
 <details>
-<summary>Keys [X,Y,X,X], amounts [1,NULL,2,-3]: what are the indexes and outputs?</summary>
+<summary>Why do the first two selected amounts have the same destination?</summary>
 
-Indexes [0,1,0,0]. X has SUM 0, COUNT(amount) 3, COUNT(*) 3. Y has NULL, 0, 1.
+They came from positions 0 and 2. Both transactions belong to shop 1, which received ID 0.
+
 </details>
 
 <details>
-<summary>Why not use hash values as accumulator indexes?</summary>
+<summary>Why does the second compacted vector still contain a NULL amount?</summary>
 
-Hashes can collide and span a huge sparse domain. Interning resolves equality and assigns dense slots.
+The row passed the paid filter. Its amount is missing. The sum ignores that amount while retaining the alignment of the next pair.
+
 </details>
 
 <details>
-<summary>Two workers independently assign slot 0 to different keys. Can their slot arrays be added directly?</summary>
+<summary>How many groups must the second update support in None?</summary>
 
-No. Re-intern keys in the destination and combine their corresponding states.
+Four. The unfiltered input contains four shops, even though the receipts selection is empty.
+
 </details>
 
 <details>
-<summary>What does an aggregate FILTER rejecting every row of a group do?</summary>
+<summary>What does Cancel catch that None cannot?</summary>
 
-The group still exists. Filtered SUM returns NULL and filtered COUNT returns zero. Unfiltered aggregates can still update.
+Cancel produces a present sum of zero. None produces only absent sums. The two must have different validity states.
+
 </details>
 
 <details>
-<summary>Is a vector scatter with duplicates automatically correct?</summary>
+<summary>Would a correct grand total rule out a misaligned ID vector?</summary>
 
-No. Conflicting destinations need a safe accumulation scheme; ordinary overwriting stores can drop updates.
+No. Moving a payment between shops preserves the grand total. Compare the result for every shop.
+
 </details>
-
-The takeaway: resolve group identity once, then update independently typed state columns using that mapping. The speed comes from amortized dispatch and potentially better locality, but scatter conflicts, cardinality and memory layout still determine the cost.
 
 ## Further reading
 
-- [DataFusion 50.0.0 grouped hash aggregation stream](https://github.com/apache/datafusion/blob/50.0.0/datafusion/physical-plan/src/aggregates/row_hash.rs)
-- [DataFusion 50.0.0 GroupsAccumulator API](https://github.com/apache/datafusion/blob/50.0.0/datafusion/expr-common/src/groups_accumulator.rs)
-- [DuckDB v1.4.0 aggregate hash table](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/aggregate_hashtable.cpp)
-- [Spark v3.5.8 HashAggregateExec](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/HashAggregateExec.scala)
+- [DataFusion 56.0.0 GroupsAccumulator](https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr-common/src/groups_accumulator.rs) defines the inputs to `update_batch`.
+- [DataFusion hash table updates](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/aggregate_hash_table/common.rs) include argument evaluation and ID compaction.
+- [Integer sum construction](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate/src/sum.rs) and [primitive group updates](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate-common/src/aggregate/groups_accumulator/prim_op.rs) show the path from SQL to indexed additions.
+- [DuckDB's FILTER documentation](https://duckdb.org/docs/2.0/sql/query_syntax/filter.html) describes the per-aggregate selection.
+- [Bitmaps and selection vectors](../../scans-and-pruning/bitmaps-and-selection-vectors-in-filters/) compares two ways to represent the same surviving positions.

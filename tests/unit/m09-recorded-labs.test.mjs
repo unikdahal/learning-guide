@@ -99,3 +99,18 @@ test('Local overlap determines the partial row count for fixed input', () => {
   assert.ok(phases[1].full.includes('P1: 1 | 1 | 20.0'));
   assert.ok(phases[2].full.includes('P1: 2 | NULL | NULL'));
 });
+
+import { cases as scatter } from '../../src/components/visuals/aggregation/scatter-data.mjs';
+
+test('Masked and compact updates agree even for duplicate destinations and unknown flags', () => {
+  complete(scatter, 5);
+  for (const c of scatter) {
+    assert.equal(c.full.match(/Masked sums: (.+)/)[1], c.full.match(/Compact sums: (.+)/)[1]);
+    assert.ok(c.full.includes('Batch 1: 4 groups'));
+  }
+  assert.ok(scatter[0].full.includes('Selected IDs: [0, 0]\nSelected amounts: [5, 7]'));
+  assert.ok(scatter[0].full.includes('Selected IDs: [2, 1]\nSelected amounts: [NULL, 4]'));
+  assert.ok(scatter[0].full.includes('[12, 4, NULL, NULL]'));
+  assert.equal(scatter[2].result, scatter[3].result);
+  assert.ok(scatter[4].full.includes('[0, NULL, NULL, NULL]'));
+});

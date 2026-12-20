@@ -32,3 +32,9 @@ Run these commands from `lab/`. The recorded outputs include versions and plans.
 - Run `cargo run -p m09-aggregation --example phases`. Local and Split both use four source partitions. DataFusion 56.0.0 emits four and eight partial rows. Spread uses three partitions and produces twelve partials. Even an all-NULL group carries its key. The four final means agree in every case.
 - Run `python3 crates/m09-aggregation/python/phases.py` for Spark 4.3.0 and DuckDB 2.0.1. Spark exposes sum then count in its partial output. DataFusion emits count then sum. No correctness discrepancy. Tracker not checked.
 - [Per-partition states](recordings/phases-56.txt) · [Companion plans](recordings/phases-other.txt)
+
+## 6. A selected NULL and a rejected amount take different paths
+
+- Run `cargo run -p m09-aggregation --example scatter`. Two DataFusion 56.0.0 grouped SUM accumulators agree using a Boolean mask or compacted inputs. Mixed retains group IDs [2, 1] with amounts [NULL, 4] in the second batch. Cancel yields a valid zero only for shop 1.
+- Run `python3 crates/m09-aggregation/python/scatter.py`. DuckDB 2.0.1 and Spark 4.3.0 agree on every result. The SQL plans alone do not identify the arrays consumed by a particular kernel. No discrepancy observed. Tracker not checked.
+- [Updates](recordings/scatter-56.txt) · [Companion plans](recordings/scatter-other.txt)
