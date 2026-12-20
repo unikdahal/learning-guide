@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { grTrace, grInMemory, grGrace, grDataFusion, grPostgres, grDuckdb } from '../../src/components/visuals/joins/grace-data.mjs';
 import { skTrace, skDups, skExplode, skParts, skDataFusionParts, skPostgres } from '../../src/components/visuals/joins/skew-data.mjs';
 import { naCases, naCorrelated, naMulti, naScale, naDataFusion, naDuckdb, naPostgres, naSubplan } from '../../src/components/visuals/joins/null-aware-data.mjs';
 import { jtTrace, jtScale, jtDataFusion } from '../../src/components/visuals/joins/hash-join-types-data.mjs';
@@ -418,4 +419,26 @@ test('duplicate keys and skew: mid-chain resume, duplicates, explosion, partitio
   const [withStats, without] = skPostgres.runs;
   assert.equal(withStats.batches, without.batches);
   assert.ok(withStats.tempWritten < without.tempWritten);
+});
+
+test('grace hash join: traced partitions, the cache effect, and engines under a memory limit', () => {
+  assert.match(grTrace.result, /agree$/);
+  assert.equal(grTrace.lines.filter((l) => l.startsWith('partition |')).length, 16);
+  for (const g of grGrace) {
+    assert.equal(g.writtenMiB, 320);
+    assert.ok(g.largestTableMiB < (grInMemory.tableMiB / g.partitions) * 1.25);
+  }
+  const g64 = grGrace.find((g) => g.partitions === 64);
+  assert.ok(g64.partitionMs + g64.joinMs < grInMemory.ms, 'partitioned beats one big table');
+  const g1024 = grGrace.find((g) => g.partitions === 1024);
+  assert.ok(g1024.partitionMs > g64.partitionMs, 'more streams cost more to write');
+  assert.equal(grDataFusion[0].outcome.startsWith('rows'), true);
+  assert.match(grDataFusion[1].outcome, /Resources exhausted/);
+  const smj = grDataFusion.filter((d) => d.join === 'SortMergeJoinExec');
+  assert.ok(smj.length === 2 && smj.every((d) => d.outcome.startsWith('rows') && d.spills[0] > 0));
+  assert.ok(grDataFusion.find((d) => d.label === 'hash join, 128 MiB limit').outcome.startsWith('rows'));
+  const one = grPostgres.find((p) => p.batches === 1);
+  const many = grPostgres.find((p) => p.batches === 32);
+  assert.ok(many.ms < one.ms && many.tempWritten > 0 && one.tempWritten === 0);
+  for (const d of grDuckdb) assert.equal(d.rows, grDuckdb[0].rows);
 });

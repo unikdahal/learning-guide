@@ -12,92 +12,190 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import GraceHashJoinLab from '@components/visuals/joins/GraceHashJoinLab.astro';
 
-<ArticleMeta module="08" slug="grace-hash-join" minutes={11} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="grace-hash-join" minutes={20} lab="m08-joins/examples/grace.rs" />
 
-An in-memory hash join assumes the entire build relation $R$ fits inside the operator's memory budget $M$. When $R$ is 8 GB and $M$ is 512 MB, building a single hash table either OOMs or thrashes virtual memory swap to a standstill.
+A hash join holds its whole build side in a hash table. When the build side is larger than the memory the join is
+allowed, that table cannot be built, and the join must either fail or find a way to work on one piece at a time. The
+Grace hash join, named after the GRACE database machine built at the University of Tokyo in the early 1980s, is the
+classic way: split both inputs into partitions small enough to fit, write them out, and join them one pair at a time.
 
-**Grace hash join** (named after the 1983 GRACE database machine) solves external hash joins with a classic divide-and-conquer insight: if you hash-partition *both* inputs $R$ and $S$ using the exact same hash function $h_1$ into $P$ disjoint disk partitions $(R_0, S_0), (R_1, S_1), \dots, (R_{P-1}, S_{P-1})$, then a row in $R_i$ can **only** match rows in $S_i$. Each partition pair can then be joined independently in memory using a standard in-memory hash join!
+This article builds a Grace hash join that really writes its partitions to files, measures it against an in-memory
+join, and runs the same join under a memory limit in DataFusion 56, PostgreSQL and DuckDB. The measurements contain a
+surprise: on this machine, partitioning made the join faster even though it reads and writes every row one extra time.
 
-## The two phases of Grace hash join
+## The question
 
-### Phase 1: Hash partitioning (spill both inputs)
+How can a hash join work when its build side doesn't fit in memory, what does that cost, and how small can the memory
+be?
 
-1. Choose the number of partitions $P$ so that each build partition's hash table fits comfortably inside memory budget $M$ (accounting for hash-table overhead fudge factor $F \approx 1.2\text{--}1.4$):
+**Prerequisites:** [hash join: build and probe](../hash-join-build-and-probe/) and
+[join hash table layout and cache behavior](../join-hash-table-layout-and-cache-behavior/).
 
-$$P \ge \left\lceil \frac{F \cdot |R|}{M} \right\rceil$$
+## The idea
 
-2. Allocate $P$ output page buffers in RAM (e.g., 64 KB–256 KB each).
-3. Stream $R$ once: for every row, compute $p = h_1(k) \bmod P$ and append to output buffer $p$. Whenever buffer $p$ fills, flush it sequentially to disk file `R_p`.
-4. Flush all remaining $R$ buffers, then stream $S$ with the exact same $h_1$ into disk files `S_0 .. S_{P-1}`.
+Rows with equal keys have equal hashes. So if both inputs are split by the same function of the key's hash into P
+partitions, a build row in partition i can only match probe rows in partition i. The join of the whole inputs is then
+the union of P smaller joins, one per partition, and none of them needs to see another partition's rows.
 
-### Phase 2: Per-partition in-memory build & probe
+1. **Partition.** Read the build input and write each row to the file of its partition. Do the same for the probe
+   input, with the same function.
+2. **Join.** For each partition i: read build file i into a hash table, then stream probe file i through it.
 
-For each partition $i \in \{0, \dots, P-1\}$:
-1. Read `R_i` from disk and build an in-memory hash table using an **independent second hash function $h_2$** (or independent bits of a 64-bit hash — never reuse the exact same bits as $h_1$, or every key in `R_i` would collide on the same bucket!).
-2. Stream `S_i` from disk, probe the hash table, and emit matching output rows.
-3. Drop the hash table and delete temp files `R_i` and `S_i` before moving to partition $i + 1$.
+Only one partition's hash table exists at a time, so the join needs memory for |build| / P rows plus the table's
+overhead, instead of all of it. The price is input and output: every row of both inputs is written once and read once
+more.
 
-## Interactive lab: size partitions and calculate spill I/O
+Two details matter in practice.
 
-Adjust the build size and memory budget below to see how many partitions Grace hash join requires and the total sequential disk I/O across both phases.
+- **Choose the partition and the bucket from different bits.** `grace.rs` takes the partition from the top bits of
+  the hash and the bucket inside a partition's table from the bits below them. If both came from the same bits, every
+  row of partition i would land in the buckets whose number ends in i, and each table would use one bucket in P.
+- **Partitioning needs memory too.** Writing P files one row at a time would be slow, so each partition gets an output
+  buffer (64 KiB here). Phase 1 therefore needs P buffers, and phase 2 needs a table for one partition. With a
+  build side of size R, a buffer of size B and memory M, the partitions fit when R / P ≤ M and the buffers fit when
+  P × B ≤ M. Both hold only if M is at least about √(R × B): the memory can shrink to the square root of the build
+  side, not further, in one pass. Below that, partitions themselves must be partitioned again, a second pass.
+
+## Worked example
+
+Eight build rows and eight probe rows, four partitions. Step through phase 1, as each row goes to its file, and then
+phase 2, as each pair of files is joined.
 
 <GraceHashJoinLab />
 
-## Memory constraint and the $M \ge \sqrt{F \cdot |R|}$ bound
+Partition 0 gets one build row and no probe rows, so its join produces nothing without looking at anything. Partition 3
+gets half of each input: with four partitions of eight rows, the split is uneven by chance. The six matches found
+across the four partitions are the six an in-memory hash join finds, which `grace.rs` checks.
 
-During Phase 1, you need at least 1 output buffer page per partition in RAM simultaneously, so $P \le M / B$ (where $B$ is the I/O buffer size, e.g., 64 KB). Combining this with $F \cdot |R| / P \le M$ yields the famous external hash-join memory bound:
+## Measured
 
-$$M \ge \sqrt{F \cdot |R| \cdot B}$$
+The lab's second panel joins 4,194,304 build rows (64 MiB as 16-byte rows) with 16,777,216 probe rows (256 MiB), on
+one thread. The in-memory join builds one 96 MiB table. The Grace join writes all 320 MiB to temporary files and reads
+it back. On this machine those files stayed in the operating system's page cache, so the extra pass cost copying, not
+waiting for a disk.
 
-Even with 256 KB write buffers and $F = 1.25$, a **512 MB** memory budget can partition a build relation of up to **~800 GB** in a single pass! If a single partition $R_i$ still exceeds $M$ due to hash skew, Phase 2 simply runs **recursive Grace partitioning** on $(R_i, S_i)$ using a fresh hash seed $h_3$.
+| Plan | Partition phase | Join phase | Total | Largest table | Write buffers |
+| --- | --- | --- | --- | --- | --- |
+| in memory | | 818 ms | 818 ms | 96 MiB | |
+| 4 partitions | 192 ms | 565 ms | 757 ms | 28 MiB | 0.25 MiB |
+| 16 partitions | 187 ms | 440 ms | 627 ms | 7.0 MiB | 1 MiB |
+| 64 partitions | 200 ms | 315 ms | 515 ms | 1.8 MiB | 4 MiB |
+| 256 partitions | 256 ms | 273 ms | 528 ms | 0.44 MiB | 16 MiB |
+| 1,024 partitions | 363 ms | 239 ms | 602 ms | 0.11 MiB | 64 MiB |
 
-## Why Grace is rarely used unmodified
+The Grace join beat the in-memory join at every partition count, and with 64 partitions it took 63% of the time
+while needing about 6 MiB of memory instead of 96. The reason is the one from the
+[cache layout article](../join-hash-table-layout-and-cache-behavior/): every probe into a 96 MiB table is a random
+access that misses the caches, while a 1.8 MiB table fits in this machine's 2 MiB L2 cache. Phase 1 reads and writes
+sequentially, which hardware does well. So partitioning turned 16.8 million cache misses into two sequential passes
+over the data plus cheap probes.
 
-Grace hash join's I/O cost is always exactly:
-- **Phase 1**: Read $(|R| + |S|)$, write $(|R| + |S|)$ to temp disk.
-- **Phase 2**: Read $(|R| + |S|)$ back from temp disk.
+The two phases pull in opposite directions as P grows. The join phase keeps getting faster as tables shrink, but the
+partition phase gets slower beyond about 64 partitions: 1,024 output streams, each with its own 64 KiB buffer, no
+longer fit in the caches, and each row written lands in a different, cold buffer. The total is lowest in the middle.
+The [radix-partitioned hash join](../radix-partitioned-hash-join/) is built on this trade-off: it partitions in memory,
+in passes, precisely to make each table cache-sized.
 
-Total temp disk I/O is **$2(|R| + |S|)$** — even if $|R|$ is only 10% larger than $M$! That rigid all-or-nothing spilling is what motivates **Hybrid Hash Join** in the very next article.
+With a real disk instead of the page cache, the extra pass would cost more: 640 MiB of temporary input and output at
+a few hundred MB/s is one to two seconds. The memory saving would be the same.
 
-## Check your understanding
+## In real engines
 
-<details>
-<summary>1. Why must Grace hash join use a *different* hash function (or different hash bits) $h_2$ in Phase 2 than $h_1$ in Phase 1?</summary>
+**DataFusion 56's `HashJoinExec` does not spill.** It reserves memory for its build side from the session's memory
+pool and fails when the reservation is refused. With a 64 MiB pool, the join above stopped with `Resources exhausted:
+Failed to allocate additional 48.0 MB for HashJoinInput`; with 128 MiB it fit (its table used 80 MiB) and took
+356 ms. Its sort-merge join can run where the hash join cannot, because its sorts spill: under 64 MiB it wrote 76 spill
+files (160 MiB) and finished in 1.6 s, four times slower than the hash join with enough memory. Partitioned mode
+doesn't help here, since every partition's table comes out of the same pool.
 
-Every row in partition $R_i$ already shares the exact same value of $h_1(k) \bmod P$. If Phase 2 indexed a power-of-two hash table with those same low bits, every single row in $R_i$ would collide into the same subset of buckets, destroying $O(1)$ lookup performance.
+**PostgreSQL 16** partitions in exactly this way. When the planner expects the table to exceed `work_mem` (times
+`hash_mem_multiplier`, which is 2), the Hash Join splits into *batches*, PostgreSQL's word for partitions, and writes
+the batches it isn't working on to temporary files. Batch 0 is never written out, which makes it a hybrid hash join,
+the subject of the [next article](../hybrid-hash-join/). Run on data of the same shape:
 
-</details>
+| work_mem | Batches | Hash table memory | Temp blocks written | Time |
+| --- | --- | --- | --- | --- |
+| 1 GB | 1 | 176 MiB | 0 | 12.6 s |
+| 64 MB | 2 | 104 MiB | 30,707 | 8.3 s |
+| 16 MB | 8 | 26 MiB | 53,765 | 8.9 s |
+| 4 MB | 32 | 6.5 MiB | 59,544 | 5.3 s |
+| 1 MB | 128 | 1.6 MiB | 61,092 | 3.8 s |
 
-<details>
-<summary>2. Why can partition $R_i$ never match any row in $S_j$ for $i \neq j$?</summary>
+The same effect, larger: with 128 batches, PostgreSQL wrote almost 500 MiB of temporary files and finished three
+times faster than with a single 176 MiB table. Its tuple-at-a-time probe suffers more from cache misses than the Rust
+loop, and so gains more from small tables. That doesn't make tiny `work_mem` a good setting: here the temporary files
+also stayed in the page cache, and a server running many queries can't count on that.
 
-Because equi-join requires $R.k = S.k$, and $h_1$ is deterministic: equal keys always satisfy $h_1(R.k) = h_1(S.k)$, guaranteeing they land in the exact same partition index $i$.
+**DuckDB 2.0.1** partitions its hash join's build side by radix as it collects it, and when the data doesn't fit its
+memory limit it writes partitions to its temporary directory and processes them a few at a time. The join finished at
+every limit tried: 0.89 s with 1 GB or more, 1.4 s at 256 MB, and 1.6 to 2.0 s at 128 and 64 MB.
 
-</details>
+## Costs and trade-offs
 
-<details>
-<summary>3. What is the total temp-disk I/O of Grace hash join on build size $|R|$ and probe size $|S|$?</summary>
+| | In-memory hash join | Grace hash join |
+| --- | --- | --- |
+| Memory | the whole build side's table | one partition's table, plus P write buffers |
+| Extra input/output | none | write and read both inputs once |
+| Smallest memory, one pass | the build side | about √(build size × buffer size) |
+| First output row | after the build | after both inputs have been partitioned |
+| Cache behavior | random access into one large table | sequential passes, then small tables |
+| Skew | none | one hot key makes one partition large, and no hash can split it |
 
-Phase 1 writes both full relations ($|R| + |S|$) and Phase 2 reads both full relations back ($|R| + |S|$), for $2(|R| + |S|)$ total spill I/O (or $3(|R| + |S|)$ counting the initial input scan).
+The last row is the Grace join's weak point. Partitioning by hash spreads distinct keys, but every row of a single
+key goes to the same partition, so a build side with one key repeated millions of times has a partition that never
+fits however large P is. [Spilling hash joins](../spilling-hash-joins/) deals with that case.
 
-</details>
+## In Rust
 
-<details>
-<summary>4. What happens if one partition $R_i$ is much larger than $M$ because of hash skew?</summary>
+Phase 1 and phase 2 of `grace.rs`, without the tracing and the measuring:
 
-Phase 2 detects that $|R_i|$ exceeds the memory budget and recursively partitions $(R_i, S_i)$ with an independent hash seed $h_3$ into sub-partitions until each fits in RAM (unless a single duplicate key itself exceeds $M$, which requires block-nested-loop fallback).
+```rust title="lab/crates/m08-joins/examples/grace.rs (simplified excerpt)"
+fn partition_of(h: u64, pbits: u32) -> usize {
+    (h >> (64 - pbits)) as usize                     // top bits: the partition
+}
 
-</details>
+// Phase 1: one buffered file per partition, for each input.
+for &(k, v) in rows {
+    let out = &mut writers[partition_of(hash(k), pbits)];
+    out.write_all(&k.to_le_bytes())?;
+    out.write_all(&v.to_le_bytes())?;
+}
 
-<details>
-<summary>5. What role does the fudge factor $F \approx 1.25$ play when sizing $P$?</summary>
+// Phase 2: build a table from one build file, stream the matching probe file through it.
+for i in 0..1 << pbits {
+    let t = Table::build(read_rows(&build_files[i]), pbits); // buckets from the bits below the partition bits
+    for (k, v) in read_rows(&probe_files[i]) {
+        t.probe(k, |b| emit(b, v));
+    }
+}
+```
 
-An in-memory hash table occupies more memory than the raw tuple bytes of $R_i$ due to bucket directory slots, load-factor slack ($\alpha \le 0.7$), and alignment overhead. Multiplying $|R|$ by $F$ prevents Phase 2 from overflowing RAM right as it builds the partition's hash table.
+From `lab/`:
 
-</details>
+```bash
+cargo run --release -p m08-joins --example grace
+python3 crates/m08-joins/python/grace_engines.py
+```
+
+## Check yourself
+
+<details><summary>1. Why can the Grace join treat partition 3 without ever looking at the rows of partition 1?</summary>Both inputs were split with the same function of the key's hash, and equal keys have equal hashes, so a probe row in partition 3 can only match build rows in partition 3.</details>
+
+<details><summary>2. Each partition's hash table chooses its bucket with the same bits that chose the partition. What goes wrong?</summary>All rows of partition i share those bits, so they all land in the buckets whose numbers match i: each table uses only one bucket in P, and its chains are P times longer.</details>
+
+<details><summary>3. The build side is 1 GiB and each partition needs a 64 KiB write buffer. Roughly what is the least memory for a one-pass Grace join?</summary>About √(1 GiB × 64 KiB) = 8 MiB: with 128 partitions, the buffers take 8 MiB and each partition's table is about 8 MiB of rows (plus table overhead, so a little more in practice).</details>
+
+<details><summary>4. On this machine the Grace join with 64 partitions beat the in-memory join, though it read and wrote 320 MiB more. Why?</summary>Its 1.8 MiB tables fit in the L2 cache, so its 16.8 million probes hit the cache, while every probe into the 96 MiB table missed it. The extra pass was sequential and the files stayed in the page cache.</details>
+
+<details><summary>5. DataFusion 56's hash join fails with a 64 MiB memory pool. What does it fall back on to finish under that limit?</summary>Nothing automatically: the query fails. Setting `prefer_hash_join = false` plans a sort-merge join instead, whose sorts spill to disk; it finished in 1.6 s against 0.36 s for the hash join with enough memory.</details>
 
 ## Further reading
 
-- [Masaru Kitsuregawa et al., *Application of Hash to Data Base Machine and Its Architecture* (New Generation Computing, 1983)](https://link.springer.com/article/10.1007/BF03037022)
-- [Leonard D. Shapiro, *Join Processing in Database Systems with Large Main Memories* (ACM TODS, 1986)](https://dl.acm.org/doi/10.1145/6314.6315)
-- [CMU 15-445 Lecture Notes: Grace Hash Join](https://15445.courses.cs.cmu.edu/)
+- Masaru Kitsuregawa, Hidehiko Tanaka and Tohru Moto-oka, "Application of Hash to Data Base Machine and Its
+  Architecture", New Generation Computing 1(1), 1983: the GRACE partitioning scheme.
+- Leonard D. Shapiro, "Join Processing in Database Systems with Large Main Memories", ACM TODS 11(3), 1986: simple,
+  GRACE and hybrid hash joins compared, with the √ memory bound.
+- PostgreSQL: [`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c),
+  where `ExecChooseHashTableSize` picks the number of batches.
+- DataFusion: [`hash_join/exec.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/hash_join/exec.rs),
+  where the build side's memory is reserved.

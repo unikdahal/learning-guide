@@ -1,55 +1,185 @@
 ---
 import { uniqueId } from '../../../lib/ids';
-import { graceHashJoinPlan } from './m08-join-models-ext.mjs';
+import { grTrace, grInMemory, grGrace, grDataFusion, grPostgres, grDuckdb } from './grace-data.mjs';
 
-const uid = uniqueId(Astro.locals, 'qe-grace-hj');
-const initial = graceHashJoinPlan({ buildMB: 4096, probeMB: 16384, memBudgetMB: 512 });
+type G = { partitions: number; writtenMiB: number; partitionMs: number; joinMs: number; buffersMiB: number; largestTableMiB: number; buildRowsMin: number; buildRowsMax: number };
+type Df = { label: string; join: string; outcome: string; tableMiB: number; spills: number[]; spilledMiB: number[]; ms: number | null };
+type Pg = { workMem: string; rows: number; batches: number; memoryKb: number; tempWritten: number; ms: number };
+type Dk = { limit: string; rows: number; ms: number };
+
+const uid = uniqueId(Astro.locals, 'qe-gr');
+const lines = (grTrace as { lines: string[] }).lines;
+const inmem = grInMemory as { rows: number; tableMiB: number; ms: number };
+const grace = grGrace as G[];
+const df = grDataFusion as unknown as Df[];
+const pg = grPostgres as Pg[];
+const duck = grDuckdb as Dk[];
+const fmt = (n: number) => n.toLocaleString('en-US');
+const ms = (n: number) => (n >= 100 ? fmt(Math.round(n)) : n.toFixed(1)) + ' ms';
+const mib = (n: number) => (n >= 10 ? n.toFixed(0) : n >= 1 ? n.toFixed(1) : n.toFixed(2)) + ' MiB';
+const outcome = (o: string) => o.startsWith('rows ') ? `${fmt(Number(o.slice(5)))} rows` : o.replace(/^error: /, 'failed: ').replace(/ with .*$/, '');
+const maxTotal = Math.max(inmem.ms, ...grace.map((g) => g.partitionMs + g.joinMs));
+const w = (x: number) => `${((x / maxTotal) * 100).toFixed(1)}%`;
+const build = [['b1', 11], ['b2', 4], ['b3', 23], ['b4', 8], ['b5', 15], ['b6', 42], ['b7', 16], ['b8', 30]];
+const probe = [['p1', 4], ['p2', 42], ['p3', 9], ['p4', 15], ['p5', 30], ['p6', 11], ['p7', 50], ['p8', 8]];
 ---
-<qe-grace-hj class="qe-lab not-content" data-uid={uid}>
-  <section class="qe-lab-part">
-    <p class="qe-lab-h">Grace Hash Join Partition &amp; Disk I/O Planner</p>
-    <p class="qe-lab-cap">Adjust build size and memory budget to calculate required hash partitions and total spill disk I/O.</p>
-    <div class="m8-ctrl" data-controls hidden>
-      <label for={`${uid}-b`}>Build size: <strong data-bv>4,096</strong> MB
-        <input id={`${uid}-b`} type="range" min="512" max="16384" step="512" value="4096" data-b />
-      </label>
-      <label for={`${uid}-m`}>Memory budget: <strong data-mv>512</strong> MB
-        <input id={`${uid}-m`} type="range" min="128" max="4096" step="128" value="512" data-m />
-      </label>
+<qe-grace class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="A Grace hash join, traced">
+    <p class="qe-lab-h">Partition both sides, then join each pair</p>
+    <p class="qe-lab-cap">grace.rs, traced, with 4 partitions chosen by the top two bits of each key's hash. Phase 1 writes every row to its partition's file; phase 2 joins build file i with probe file i, one partition at a time. The result matched an in-memory hash join.</p>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back</button>
+      <button type="button" class="qe-lab-btn" data-next>Next step</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
     </div>
-    <p class="qe-lab-sql" data-out aria-live="polite">
-      Partitions: {initial.partitions} ({initial.perPartBuildMB} MB build/partition) · Total spill write + read: {(initial.totalDiskWriteMB + initial.totalDiskReadMB).toLocaleString()} MB ({initial.ioAmplification}× input).
-    </p>
-    <noscript>
-      <p class="static-example">JavaScript is disabled. A 4 GB build + 16 GB probe under a 512 MB budget splits into 16 partitions (256 MB build each) and performs 40 GB of sequential spill I/O.</p>
-    </noscript>
+    <div class="gr-inputs">
+      <div><p class="gr-sub">build input</p><ol class="gr-row">{build.map((r) => <li data-row={r[0]}><b>{r[0]}</b> <code>{r[1]}</code></li>)}</ol></div>
+      <div><p class="gr-sub">probe input</p><ol class="gr-row">{probe.map((r) => <li data-row={r[0]}><b>{r[0]}</b> <code>{r[1]}</code></li>)}</ol></div>
+    </div>
+    <div class="gr-files">
+      {[0, 1, 2, 3].map((i) => (
+        <div class="gr-file" data-file={String(i)}>
+          <p class="gr-sub">partition {i}</p>
+          <p class="gr-small">build file</p><ol class="gr-row" data-bfile={String(i)}></ol>
+          <p class="gr-small">probe file</p><ol class="gr-row" data-pfile={String(i)}></ol>
+          <p class="gr-small" data-matches={String(i)}></p>
+        </div>
+      ))}
+    </div>
+    <p class="gr-note" data-note aria-live="polite">Press Next step.</p>
   </section>
-</qe-grace-hj>
+
+  <section class="qe-lab-part" aria-label="Grace hash join at scale, measured">
+    <p class="qe-lab-h">At scale: 64 MiB build, 256 MiB probe</p>
+    <p class="qe-lab-cap">4,194,304 build rows and 16,777,216 probe rows of (key, payload), 16 bytes each. The Grace runs write all 320 MiB to temporary files and read them back; this machine had the memory to keep those files in the operating system's page cache, so the times show the cost of the extra pass, not of a disk. One thread, medians across six runs.</p>
+    <div class="gr-bars" role="img" aria-label={`Total time: in memory ${ms(inmem.ms)}; ${grace.map((g) => `${g.partitions} partitions ${ms(g.partitionMs + g.joinMs)}`).join('; ')}`}>
+      <div class="gr-bar"><span class="gr-lab">in memory</span><span class="gr-track"><span class="gr-j" style={`width:${w(inmem.ms)}`}></span></span><span class="gr-val">{ms(inmem.ms)}</span></div>
+      {grace.map((g) => <div class="gr-bar"><span class="gr-lab">{g.partitions} partitions</span><span class="gr-track"><span class="gr-p" style={`width:${w(g.partitionMs)}`}></span><span class="gr-j" style={`width:${w(g.joinMs)}`}></span></span><span class="gr-val">{ms(g.partitionMs + g.joinMs)}</span></div>)}
+    </div>
+    <p class="gr-small"><span class="gr-key gr-p"></span> phase 1, partitioning both inputs to files &nbsp; <span class="gr-key gr-j"></span> building and probing hash tables</p>
+    <div class="gr-scroll" tabindex="0" role="region" aria-label="Grace hash join measurements">
+      <table class="gr-t">
+        <thead><tr><th scope="col">Plan</th><th scope="col">Phase 1</th><th scope="col">Phase 2</th><th scope="col">Write buffers</th><th scope="col">Largest table</th><th scope="col">Build rows per partition</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">in memory</th><td></td><td>{ms(inmem.ms)}</td><td></td><td>{mib(inmem.tableMiB)}</td><td>{fmt(4194304)}</td></tr>
+          {grace.map((g) => <tr><th scope="row">{g.partitions} partitions</th><td>{ms(g.partitionMs)}</td><td>{ms(g.joinMs)}</td><td>{mib(g.buffersMiB)}</td><td>{mib(g.largestTableMiB)}</td><td>{fmt(g.buildRowsMin)} to {fmt(g.buildRowsMax)}</td></tr>)}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="qe-lab-part" aria-label="Engines under a memory limit">
+    <p class="qe-lab-h">The same join under a memory limit</p>
+    <p class="gr-sub">DataFusion 56 under a memory pool (FairSpillPool) of 64 or 128 MiB; its sort-merge join needs two partitions</p>
+    <div class="gr-scroll" tabindex="0" role="region" aria-label="DataFusion under a memory limit">
+      <table class="gr-t">
+        <thead><tr><th scope="col">Run</th><th scope="col">Operator</th><th scope="col">Outcome</th><th scope="col">Hash table</th><th scope="col">Sort spills</th><th scope="col">Time</th></tr></thead>
+        <tbody>{df.map((d) => <tr><th scope="row">{d.label}</th><td><code>{d.join}</code></td><td class="gr-wrap">{outcome(d.outcome)}</td><td>{d.tableMiB ? `${d.tableMiB} MiB` : ''}</td><td>{d.spills.some((x) => x > 0) ? `${d.spills.join(' or ')} files, ${d.spilledMiB.join(' or ')} MiB` : ''}</td><td>{d.ms === null ? '' : ms(d.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+    <p class="gr-sub">PostgreSQL 16: its Hash Join splits into batches when the table would exceed work_mem (times hash_mem_multiplier, 2)</p>
+    <div class="gr-scroll" tabindex="0" role="region" aria-label="PostgreSQL batches by work_mem">
+      <table class="gr-t">
+        <thead><tr><th scope="col">work_mem</th><th scope="col">Batches</th><th scope="col">Hash table memory</th><th scope="col">Temp blocks written</th><th scope="col">Time</th></tr></thead>
+        <tbody>{pg.map((p) => <tr><th scope="row">{p.workMem}</th><td>{p.batches}</td><td>{p.memoryKb >= 10240 ? fmt(Math.round(p.memoryKb / 1024)) : (p.memoryKb / 1024).toFixed(1)} MiB</td><td>{fmt(p.tempWritten)}</td><td>{ms(p.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+    <p class="gr-sub">DuckDB 2.0.1 by memory_limit</p>
+    <div class="gr-scroll" tabindex="0" role="region" aria-label="DuckDB by memory limit">
+      <table class="gr-t">
+        <thead><tr><th scope="col">memory_limit</th><th scope="col">Rows</th><th scope="col">Time</th></tr></thead>
+        <tbody>{duck.map((d) => <tr><th scope="row">{d.limit}</th><td>{fmt(d.rows)}</td><td>{ms(d.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+  </section>
+</qe-grace>
+
 <script>
-  import { graceHashJoinPlan } from './m08-join-models-ext.mjs';
+  import { grTrace } from './grace-data.mjs';
   import { enhanceLab } from '../../../lib/lab-enhance';
-  class QeGraceHj extends HTMLElement {
+
+  const lines = (grTrace as { lines: string[] }).lines;
+
+  class QeGrace extends HTMLElement {
     connectedCallback() {
       if (this.dataset.ready) return;
       this.dataset.ready = 'true';
-      const b = this.querySelector<HTMLInputElement>('[data-b]')!;
-      const m = this.querySelector<HTMLInputElement>('[data-m]')!;
-      const render = () => {
-        const res = graceHashJoinPlan({ buildMB: Number(b.value), probeMB: Number(b.value) * 4, memBudgetMB: Number(m.value) });
-        this.querySelector('[data-bv]')!.textContent = Number(b.value).toLocaleString();
-        this.querySelector('[data-mv]')!.textContent = Number(m.value).toLocaleString();
-        this.querySelector('[data-out]')!.textContent =
-          `Partitions: ${res.partitions} (${res.perPartBuildMB} MB build/partition) · Total spill write + read: ${(res.totalDiskWriteMB + res.totalDiskReadMB).toLocaleString()} MB (${res.ioAmplification}× input).`;
+      let k = 0;
+      const q = <T extends Element = HTMLElement>(s: string) => this.querySelector<T>(s)!;
+      const li = (text: string, isNew: boolean) => {
+        const e = document.createElement('li');
+        e.textContent = text;
+        if (isNew) e.className = 'gr-new';
+        return e;
       };
-      [b, m].forEach((e) => e.addEventListener('input', render));
-      this.querySelector<HTMLElement>('[data-controls]')!.hidden = false;
+      const render = () => {
+        const done = lines.slice(0, k);
+        const cur = k > 0 ? lines[k - 1] : '';
+        const files: Record<string, { b: string[]; p: string[]; m: string[]; info: string }> = {};
+        for (let i = 0; i < 4; i++) files[i] = { b: [], p: [], m: [], info: '' };
+        let active = -1;
+        for (const l of done) {
+          let m = l.match(/^partition \| (b\d) = (\d+) goes to build file (\d)/);
+          if (m) files[m[3]].b.push(`${m[1]} ${m[2]}`);
+          m = l.match(/^partition \| (p\d) = (\d+) goes to probe file (\d)/);
+          if (m) files[m[3]].p.push(`${m[1]} ${m[2]}`);
+          m = l.match(/^join \| partition (\d): build table/);
+          if (m) active = Number(m[1]);
+          m = l.match(/^join \| partition (\d): probe key (\d+) matches build payload (\d+)/);
+          if (m) files[m[1]].m.push(`key ${m[2]}`);
+        }
+        const curRow = cur.match(/\| ([bp]\d) =/)?.[1];
+        this.querySelectorAll<HTMLElement>('[data-row]').forEach((e) => e.classList.toggle('gr-cur', e.dataset.row === curRow));
+        for (let i = 0; i < 4; i++) {
+          const f = files[i];
+          q(`[data-bfile="${i}"]`).replaceChildren(...f.b.map((x, j) => li(x, j === f.b.length - 1 && cur.includes(`build file ${i}`))));
+          q(`[data-pfile="${i}"]`).replaceChildren(...f.p.map((x, j) => li(x, j === f.p.length - 1 && cur.includes(`probe file ${i}`))));
+          q(`[data-matches="${i}"]`).textContent = active >= i ? `matches: ${f.m.length ? f.m.join(', ') : 'none'}` : '';
+          q(`[data-file="${i}"]`).classList.toggle('gr-active', active === i);
+        }
+        q('[data-note]').textContent = cur
+          ? (cur.startsWith('partition') ? 'Phase 1: ' + cur.replace(/^partition \| /, '') : 'Phase 2: ' + cur.replace(/^join \| /, '')) + '.'
+          : 'Press Next step.';
+        q<HTMLButtonElement>('[data-next]').disabled = k >= lines.length;
+        q<HTMLButtonElement>('[data-prev]').disabled = k <= 0;
+      };
+      const on = (sel: string, f: () => void) => q(sel).addEventListener('click', () => { f(); render(); });
+      on('[data-next]', () => { k = Math.min(lines.length, k + 1); });
+      on('[data-prev]', () => { k = Math.max(0, k - 1); });
+      on('[data-finish]', () => { k = lines.length; });
+      on('[data-reset]', () => { k = 0; });
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
       render();
       enhanceLab(this);
     }
   }
-  if (!customElements.get('qe-grace-hj')) customElements.define('qe-grace-hj', QeGraceHj);
+  if (!customElements.get('qe-grace')) customElements.define('qe-grace', QeGrace);
 </script>
-<style>
-  .m8-ctrl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.6rem; margin-bottom: 0.6rem; font-size: 0.82rem; }
-  .m8-ctrl label { display: grid; gap: 0.2rem; }
+
+<style is:global>
+  .gr-sub { font-size: 0.74rem; font-weight: 700; margin: 0.6rem 0 0.3rem; }
+  .gr-small { font-size: 0.68rem; margin: 0.25rem 0 0.15rem; }
+  .gr-inputs { display: grid; gap: 0.6rem; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 0.4rem; }
+  .gr-row { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.25rem; font-size: 0.72rem; min-height: 1.4rem; }
+  .gr-row li { border: 1px solid var(--sl-color-gray-5); border-radius: 4px; padding: 0.1rem 0.35rem; font-family: var(--sl-font-mono); }
+  .gr-row li.gr-cur { border: 2px solid var(--qe-pipe-probe); background: color-mix(in srgb, var(--qe-pipe-probe) 14%, transparent); }
+  .gr-row li.gr-new { border: 2px solid var(--qe-pipe-emit); }
+  .gr-files { display: grid; gap: 0.5rem; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 0.6rem; }
+  @media (max-width: 40rem) { .gr-files { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .gr-file { border: 1px dashed var(--sl-color-gray-4); border-radius: 6px; padding: 0.3rem 0.4rem; }
+  .gr-file.gr-active { border: 2px solid var(--qe-pipe-build); background: color-mix(in srgb, var(--qe-pipe-build) 10%, transparent); }
+  .gr-note { font-size: 0.8rem; margin: 0.5rem 0 0; min-height: 2.4rem; }
+  .gr-bars { margin: 0.6rem 0 0.2rem; display: grid; gap: 0.3rem; }
+  .gr-bar { display: grid; grid-template-columns: 7.5rem 1fr 4.5rem; gap: 0.5rem; align-items: center; font-size: 0.72rem; }
+  .gr-track { display: flex; height: 0.9rem; }
+  .gr-p, .gr-j { display: inline-block; height: 100%; }
+  .gr-p { background: color-mix(in srgb, var(--qe-warn) 55%, transparent); }
+  .gr-j { background: color-mix(in srgb, var(--qe-pipe-build) 55%, transparent); }
+  .gr-key { display: inline-block; width: 0.8rem; height: 0.6rem; vertical-align: middle; }
+  .gr-scroll { overflow-x: auto; }
+  .gr-t { border-collapse: collapse; font-size: 0.74rem; width: 100%; margin-bottom: 0.4rem; }
+  .gr-t th, .gr-t td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.25rem 0.45rem; text-align: left; white-space: nowrap; vertical-align: top; }
+  .gr-t td.gr-wrap { white-space: normal; min-width: 10rem; }
+  .gr-t tbody th { font-weight: 600; }
 </style>
