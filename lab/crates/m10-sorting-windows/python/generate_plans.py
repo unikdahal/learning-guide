@@ -22,6 +22,16 @@ def generate(program):
         assert all(fields[k] for k in ("before", "after", "physical", "result", "full"))
         cases.append(dict(name=name, sql=sql, **fields))
     companion = ""
+    if program == "bids":
+        companion = " and python/bids.py (DuckDB 2.0.1)"
+        version, *reports = (crate / "recordings/bids-other.txt").read_text().split("=== ")
+        assert version.strip() == "DuckDB 2.0.1"
+        for case, report in zip(cases, reports, strict=True):
+            sql, *lines = report.splitlines()
+            assert sql == case["sql"]
+            excerpt = [line for line in lines if re.search(r"Top N|Top:|Offset:|Limit:|Order By:", line)]
+            assert excerpt
+            case["full"] += "\n\nDuckDB (abridged)\n" + "\n".join(excerpt)
     if program == "spill":
         companion = " and python/spill.py (DuckDB 2.0.1)"
         version, *reports = (crate / "recordings/spill-other.txt").read_text().split("=== ")

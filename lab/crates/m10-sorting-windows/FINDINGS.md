@@ -54,3 +54,11 @@ across inputs but respects SQL. No claim about starvation on unbounded
 data. No tracker search. [DuckDB 2.0.1](recordings/tournament-other.txt)
 returned lane order on this grouped input with one thread. Reproduce with
 `python3 crates/m10-sorting-windows/python/tournament.py`.
+
+## 6. Top-K with heaps
+
+From lab/ run `cargo run -p m10-sorting-windows --example bids` and
+`python3 crates/m10-sorting-windows/python/bids.py`. Ordering eight bids by
+amount DESC, id ASC with LIMIT 5000 versus 5001 switches [DuckDB 2.0.1](recordings/bids-other.txt)
+from Top N to a separate Limit and Order By. [DataFusion 56.0.0](recordings/bids-56.txt)
+keeps TopK. The rows agree. Expected optimizer heuristic, no tracker search.

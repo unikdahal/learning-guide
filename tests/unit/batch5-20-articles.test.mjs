@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  topKHeapCompare,
   dynamicTopKFilter,
   parallelSortSplitters,
   windowSortSharing,
@@ -20,9 +19,6 @@ import {
 } from '../../src/components/visuals/memory/m11-memory-models.mjs';
 
 test('M10 models: Top-K, windows, frames, segtree, rank, nav', () => {
-  const tk = topKHeapCompare({ rows: 10_000_000, k: 100 });
-  assert.ok(tk.speedup > 5);
-
   const dyn = dynamicTopKFilter({ rowGroups: 100, k: 50, orderedness: 0.8 });
   assert.ok(dyn.skippedGroups > 50);
 

@@ -98,3 +98,22 @@ test('Only a winning path changes and tie handling depends on the key', () => {
   assert.match(tournament[2].full, /Default: \[0, 0, 0, 1, 1, 2, 2, 3\]/);
   assert.match(tournament[3].full, /Lane 1: \[\]/);
 });
+
+import { cases as bids } from '../../src/components/visuals/sorting/bids-data.mjs';
+
+test('Top-K uses the full key, retains the offset and differs at the DuckDB cutoff', () => {
+  complete(bids, 5);
+  for (const c of bids) {
+    const k = c.full.match(/^Keep (\d+)/)[1];
+    assert.ok(c.physical.includes('TopK(fetch=' + k + ')'));
+    const ids = [...c.result.matchAll(/^\| \d+ +\| (\d)/gm)].map(m => +m[1]);
+    assert.deepEqual(ids, JSON.parse(c.full.match(/Returned IDs: (.+)/)[1]));
+  }
+  assert.match(bids[0].full, /\(60,2\) \| replace \| 9\n\(60,8\) \| replace \| 8/);
+  assert.match(bids[1].physical, /GlobalLimitExec: skip=2, fetch=3\n  SortExec: TopK\(fetch=5\)/);
+  assert.match(bids[1].full, /Returned IDs: \[8, 9, 3\]/);
+  for (const c of bids.slice(2)) assert.equal(c.result, bids[2].result);
+  assert.match(bids[3].full, /Top: 5000/);
+  assert.match(bids[4].full, /Limit: 5001/);
+  assert.doesNotMatch(bids[4].full, /Top N/);
+});

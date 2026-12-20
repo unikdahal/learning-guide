@@ -1,13 +1,3 @@
-export function topKHeapCompare({ rows = 10_000_000, k = 100 }) {
-  const fullSortCmps = Math.round(rows * Math.log2(rows));
-  // Expected heap replacements for random order is O(k ln(n/k))
-  const replacements = Math.round(k * Math.log(Math.max(2, rows / k)));
-  const heapCmps = rows + Math.round(replacements * Math.log2(Math.max(2, k)));
-  const memSavedRatio = +(rows / Math.max(1, k)).toFixed(0);
-  const speedup = +(fullSortCmps / Math.max(1, heapCmps)).toFixed(1);
-  return { rows, k, fullSortCmps, heapCmps, memSavedRatio, speedup };
-}
-
 export function dynamicTopKFilter({ rowGroups = 100, k = 50, orderedness = 0.7 }) {
   // Higher orderedness tightens threshold faster, skipping more remaining row groups
   const warmGroups = Math.max(1, Math.round(rowGroups * 0.1));
