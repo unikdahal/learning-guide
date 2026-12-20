@@ -64,3 +64,18 @@ test('Both byte formats reproduce SQL order across a prefix and independent NULL
   assert.match(keys[1].full, /3 \| 0180000000 \| FF/);
   assert.match(keys[2].full, /3 \| 0180000000 \| 00/);
 });
+
+import { cases as spill } from '../../src/components/visuals/sorting/spill-data.mjs';
+
+test('A fixed SortExec spills the entire input even at the two-file boundary', () => {
+  complete(spill, 4);
+  assert.equal(new Set(spill.map(c => c.physical)).size, 1);
+  assert.equal(new Set(spill.map(c => c.result)).size, 1);
+  assert.match(spill[0].result, /1048575 \| 65535\nVerified 1048576 rows/);
+  for (const [i, c] of spill.entries()) {
+    assert.match(c.physical, /SortExec: expr=\[slot@0 ASC NULLS LAST\]/);
+    assert.equal(Number(c.full.match(/Spills: (\d+)/)[1]), [0, 2, 6, 8][i]);
+    assert.match(c.full, i ? /Spilled rows: 1048576/ : /Spilled rows: 0/);
+    assert.match(c.full, i < 2 ? /system.peak_temp_dir_size 0/ : /failed to pin block/);
+  }
+});

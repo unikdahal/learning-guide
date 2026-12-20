@@ -29,3 +29,15 @@ From lab/ run `cargo run -p m10-sorting-windows --example keys` and
 and [DuckDB 2.0.1](recordings/keys-other.txt) agree on all nine IDs in
 each case. Compare IDs 4 and 1 at the eight-byte boundary. Different end
 markers preserve the same order. Expected format difference. No tracker search.
+
+## 4. External merge sort
+
+From lab/ run `cargo run -p m10-sorting-windows --example spill` and
+`python3 crates/m10-sorting-windows/python/spill.py`. [DataFusion 56.0.0](recordings/spill-56.txt)
+spills the final buffered rows too. Increasing the merge reserve from 2 to 4 MiB
+in the same 8 MiB pool increased files from 6 to 8. [DuckDB 2.0.1](recordings/spill-other.txt)
+and [repeat](recordings/spill-repeat.txt) both failed to pin a 256.0 KiB block
+at 8 MiB on one thread. Reproduce with the script's 8 MiB case, sorting
+1,048,576 generated rows by slot. Both 16 MiB executions completed with different
+peaks. Spilling still needs working memory. No indication of wrong rows or an
+engine defect, no tracker search.

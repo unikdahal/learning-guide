@@ -1,10 +1,3 @@
-export function externalMergeSortPlan({ inputMB = 4096, memBudgetMB = 256, mergeFanIn = 16 }) {
-  const runs = Math.max(1, Math.ceil(inputMB / memBudgetMB));
-  const mergePasses = runs <= 1 ? 0 : Math.ceil(Math.log(runs) / Math.log(Math.max(2, mergeFanIn)));
-  const totalDiskIO_MB = runs <= 1 ? 0 : inputMB * 2 * (1 + mergePasses);
-  return { inputMB, memBudgetMB, runs, mergePasses, totalDiskIO_MB };
-}
-
 export function tournamentTreeMerge({ k = 32, totalRows = 1_000_000 }) {
   const heapCmpsPerRow = +(2 * Math.log2(Math.max(2, k))).toFixed(1);
   const loserCmpsPerRow = +(Math.log2(Math.max(2, k))).toFixed(1);
