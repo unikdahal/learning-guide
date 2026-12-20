@@ -1,12 +1,3 @@
-export function comparisonVsRadix({ rows = 4_000_000, keyBytes = 8 }) {
-  const cmpOps = Math.round(rows * Math.log2(rows));
-  const cmpMs = +((cmpOps * 1.6) / 1e6).toFixed(1);
-  const passes = Math.ceil(keyBytes / 1); // 8-bit radix passes
-  const radixMs = +((rows * passes * 2.1) / 1e6).toFixed(1);
-  const winner = radixMs < cmpMs ? 'LSB/MSB Radix Sort' : 'pdqsort (Comparison)';
-  return { rows, keyBytes, cmpMs, radixMs, passes, winner };
-}
-
 export function normalizedKeyEncode({ value = -42, desc = false }) {
   // Flip sign bit for signed 64-bit integer so unsigned memcmp matches signed order
   const unsigned = (BigInt.asUintN(64, BigInt(value)) ^ (1n << 63n));

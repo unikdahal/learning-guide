@@ -10,81 +10,232 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ComparisonVsRadixLab from '@components/visuals/sorting/ComparisonVsRadixLab.astro';
+import BytePassesLab from '@components/visuals/sorting/BytePassesLab.astro';
 
-<ArticleMeta module="10" slug="comparison-sorts-vs-radix-sort" minutes={12} lab="m10-sorting-windows/src/lib.rs" />
+<ArticleMeta module="10" slug="comparison-sorts-vs-radix-sort" minutes={10} lab="m10-sorting-windows/examples/digits.rs" />
 
-Computer science textbooks teach that sorting takes $\Omega(N \log N)$ comparisons. That lower bound applies **only to comparison-based sorts**. Inside a query engine, keys are fixed-width integers, timestamps, floats, or normalized byte strings — which means **non-comparison radix sort** runs in **$O(N \cdot k)$** time with **zero data-dependent branches**!
+Take a million integers in strictly decreasing order. Replace the second value with a copy of the first. The sequence still runs from large to small. In the Rust benchmark below, that single tie changed which sorting algorithm finished first on four-byte keys.
 
-Yet no production engine uses *only* radix sort, and no top-tier engine uses *only* quicksort. Understanding the exact hardware crossover between **pdqsort** (Pattern-Defeating Quicksort) and **MSB/LSB radix sort** explains why DuckDB, Velox, and ClickHouse combine both.
+The cost of sorting depends on what an implementation can learn from the input. A comparison sort can recognize a long run. A radix sort can use the bits of a key to find its destination without asking which of two keys is smaller.
 
-## Comparison sorts: why `pdqsort` beats textbook quicksort
+## The question
 
-Modern Rust (`slice::sort_unstable`) and C++ analytical engines use **pdqsort** (Orson Peters, 2015) or **vqsort** (SIMD-vectorized quicksort):
-- **Adaptive to existing order**: Detects already-sorted, reverse-sorted, or few-unique-key inputs in $O(N)$ time (common in time-series logs and dictionary columns!).
-- **Branchless partitioning (`BlockQuicksort`)**: Buffers swap indices in small 64-element L1-resident arrays so the inner partition loop has **zero unpredictable branches** — cutting branch-misprediction stalls by 3–4×!
-- **Worst-case $O(N \log N)$ guarantee**: Falls back to heapsort if pivot selection ever degrades.
+How can a sort put signed integers in order by looking at one byte at a time? When does that beat a comparison sort, and what would you need to know before applying the result to a SQL query?
 
-## Radix sort: zero branches, pure memory bandwidth
+Start with the distinction between sorting keys and sorting rows. The timed program sorts arrays of integers. A query engine may also have to carry a payload, the remaining columns that belong to each key. We will check the order against SQL and keep the timing experiment separate.
 
-An 8-bit **radix sort** sorts $N$ fixed-width keys of $k$ bytes in $k$ passes (e.g., 4 passes for `i32`, 8 passes for `i64`):
-- **LSB (Least-Significant-Byte) radix sort**: Starts at byte 0 and works up to byte $k-1$. Simple, stable, and skips any byte position where all $N$ keys share the same byte value (e.g., timestamps within the same week share the top 4 bytes → only **4 passes** instead of 8!).
-- **MSB (Most-Significant-Byte) radix sort** (e.g., DuckDB's `RadixSort` / `ska_sort`): Starts at the most significant byte, partitions into 256 buckets, and recurses on each bucket. Once a bucket shrinks below ~24–64 elements, it switches immediately to **insertion sort / pdqsort** — so it often finishes after inspecting only **2–3 bytes** of a 16-byte normalized key!
+## Ask which key is smaller
 
-## Interactive lab: find the key-width crossover
+A **comparison sort** learns about order by comparing pairs of keys. Give it a rule that orders any pair consistently and it can work on integers, timestamps or the [multi-column job queue](../sorting-in-query-engines/) from the previous article.
 
-Adjust key width (4 to 32 bytes) and row count below to compare `pdqsort` against radix sort and watch where wide keys flip the winner.
+Quicksort chooses a key called a pivot and partitions the input around it. Keys that belong before the pivot go to one side and keys that belong after it go to the other. The algorithm then sorts the smaller problems. Once each side is ordered, the partition boundary tells us how to put the results together.
 
-<ComparisonVsRadixLab />
+Balanced splits keep the number of partitioning levels small. Each level visits roughly the original number of elements across its pieces. Cutting the problem in half repeatedly gives the familiar order of growth `n log n` for an input of `n` keys.
 
-## Which algorithm wins for which key type?
+A pivot that keeps landing near an end gives a different picture. One side stays almost as large as the original. Repeating that mistake can make a simple quicksort do quadratic work. Duplicate keys deserve care as well. A partitioning rule that sends every equal key to the same side can keep producing badly uneven splits.
 
-| Key shape | Winner | Why |
-| --- | --- | --- |
-| **Fixed 4–8 byte keys (`i32`, `i64`, `Timestamp`, `f64`)**, $N > 100\text{K}$ | **MSB/LSB Radix Sort** (2–4× faster) | Zero branches; skips common high bytes; linear $O(N \cdot k)$ passes. |
-| **Normalized multi-column keys (`<= 16` bytes)** | **MSB Radix + Insertion/pdqsort hybrid** | Leading 2–3 bytes partition data into L1-sized buckets immediately. |
-| **Long variable-length strings (`VARCHAR`)** | **pdqsort / 3-way string quicksort** | Radix sort would require copying/inspecting too many byte passes; prefix-cached comparison sort wins. |
-| **Small batches (`N < 4,096`) or nearly sorted data** | **pdqsort / TimSort** | Histogram overhead (256 buckets) outweighs radix gains on tiny arrays; pdqsort detects pre-sorted runs in $O(N)$. |
+Pattern-defeating quicksort, or **pdqsort**, watches for poor partitions. The reference implementation rearranges a few elements after a badly unbalanced split to break up troublesome patterns. After too many bad splits it switches to heapsort, which bounds the remaining work. It also handles repeated pivot values specially.
 
-## Check your understanding
+The comparison baseline in this lab is Rust 1.97.0's `sort_unstable`. Its documented implementation is based on **ipnsort**. That distinction matters when tracking down a surprising measurement. The name “quicksort” alone tells us little about which inputs a production implementation recognizes immediately.
+
+## Give each byte a destination
+
+A **radix** is the number of possible digits in one position. A byte has 256 possible values. Our radix sort uses a byte as a digit and starts at the least significant end of each integer.
+
+One pass has three steps.
+
+1. Count the keys for each possible byte value. This array of frequencies is a histogram.
+2. Walk the counts from the smallest byte to the largest. Replace each count with the total number of keys in earlier buckets. That gives the first free output position for each bucket.
+3. Visit the input in its original order. Write each key to the next free position of its bucket and advance that position.
+
+The third step makes the pass **stable**. If two keys have the same digit, the one encountered first gets the earlier output slot. The engine can therefore use the next digit to refine the order without destroying everything it learned from the previous digit.
+
+Consider the positive keys 257 and 1. Both have a low byte of one. The first pass leaves them in their incoming relative order. The next byte is one for 257 and zero for 1. That pass moves 1 ahead of 257. On all higher bytes they tie, so stability keeps them in the right order.
+
+This gives a proof for an arbitrary number of bytes. After the first pass the keys are ordered by the low byte. Suppose they are already ordered by all the bytes processed so far. The next pass separates them by a more significant byte. Within each new bucket it preserves their previous order. Together those facts establish order by the entire processed part of the key.
+
+Without stability, a later pass over an identical byte could scramble the previously sorted keys. Even a SQL query that allows any order among equal **full keys** needs stable intermediate passes for this particular radix algorithm.
+
+## Make the sign bit sort correctly
+
+Reading a signed integer's bits as an unsigned integer puts the negative values after the nonnegative ones. In two's complement representation the negative values have the high bit set. We want that half of the range to come first.
+
+Flip the sign bit before extracting digits. This swaps the two halves while leaving the order inside each half intact. The smallest representable signed integer becomes the smallest unsigned key. Zero moves to the start of the upper half.
+
+Here is the digit function for four-byte keys.
+
+```rust
+    fn digit(self, pass: usize) -> usize {
+        let ordered = (self as u32) ^ (1 << 31);
+        ((ordered >> (8 * pass)) & 255) as usize
+    }
+```
+
+The shift moves the requested byte to the low end. The mask keeps only that byte. The function never negates a signed integer, so the most negative value needs no special arithmetic case.
+
+Only the bucket calculation sees this transformation. The program writes the original signed value into the destination. That is why the intermediate rows in the lab can still display negative numbers.
+
+## Worked example: watch the low bytes tie
+
+Select **Mixed** and follow the positions of 0, 256 and minus 256. Then follow 257 and 1. Each line after Input is the entire array after one byte pass.
+
+<BytePassesLab />
+
+Here is the recorded trace for Mixed (abridged).
+
+```text
+Input: 257 -1 0 256 -256 1
+Byte 0: 0 256 -256 257 1 -1
+Byte 1: 0 1 256 257 -256 -1
+Byte 2: 0 1 256 257 -256 -1
+Byte 3: -256 -1 0 1 256 257
+```
+
+The three multiples of 256 share a low byte of zero. They arrive in the order 0, 256, minus 256 and keep that order in the first bucket. Byte one separates them. Byte two makes no visible change. The high byte finally brings the negative values to the front.
+
+Select **Ordered**. The starting array is already correct, yet byte zero moves minus one to the end. That is legal. The intermediate invariant concerns only the bytes processed so far. The algorithm must complete the remaining passes to restore the full order.
+
+**Bounds** tests both ends of the signed range. **Repeats** shows an input whose low byte settles the entire order. This implementation still executes all four passes. Its loop has no test for whether later digits can change the result.
+
+The small trace uses signed 32-bit Rust integers. DataFusion 56.0.0 reads the SQL literals as signed 64-bit integers. Every value in the trace fits both types. The driver widens the Rust results and compares the full sequence against the SQL output.
+
+## In real engines
+
+### DataFusion 56.0.0 can sort row positions
+
+The SQL reference for Mixed is deliberately small.
+
+```sql
+SELECT k FROM (VALUES (257),(-1),(0),(256),(-256),(1)) AS t(k) ORDER BY k
+```
+
+The physical plan names the ordering (abridged).
+
+```text
+  SortExec: expr=[column1@0 ASC NULLS LAST], preserve_partitioning=[false]
+```
+
+The line does not identify the inner sorting algorithm. In DataFusion's sort code, `sort_batch` obtains a permutation from Arrow's `lexsort_to_indices`. A permutation lists the original row positions in the desired output order. The same sequence of positions can reorder every output column, keeping each payload attached to its key.
+
+Arrow 60.2.0's primitive index sort pairs valid positions with their values and passes a comparison function into `sort_impl`. The byte-array path can compare short prefixes before looking at full strings. A prefix can accelerate a comparison even when it cannot decide every pair. That is a different use of bytes from the lab's sequence of stable passes.
+
+### Spark 4.3.0 asks whether a prefix is sufficient
+
+The Python companion stores the six Mixed keys in a Spark `LONG` column and adds an input sequence number. It runs once with a single sort expression and once with the sequence number as a second expression. Each query runs with `spark.sql.sort.enableRadixSort` enabled and disabled.
+
+All four results kept the same keys and associated sequence numbers. The original row at position four, holding minus 256, came first. The row at position zero, holding 257, came last.
+
+Spark's `SortExec` checks the setting, requires exactly one sort expression and asks `SortPrefixUtils.canSortFullyWithPrefix` whether the prefix determines the order. The helper accepts a long integer. An arbitrary string can have a longer shared prefix, so the helper cannot make the same promise for a string.
+
+The one-key query with the setting enabled satisfies those eligibility checks. Adding the sequence number fails the expression-count check even though the six keys happen to be distinct. The plans and rows establish the requested ordering. They do not independently trace the low-level sorting routine.
+
+## Costs and trade-offs
+
+The release driver generated 1,048,576 keys per input. Mixed uses a repeatable sequence of bit patterns. Ordered sorts those values first. Reverse reverses the sorted values. Repeats cycles through eight keys. Two controls isolate a tie in an otherwise strictly decreasing sequence.
+
+The table reports median elapsed nanoseconds over 21 trials per method on an AMD EPYC 9V74 virtual machine. Rust 1.97.0 ran the two single-threaded kernels in alternating order. Input generation, copying into the working array, scratch allocation and checking the answer were outside the timer.
+
+| Input | Key bytes | Comparison (ns) | Radix (ns) |
+| --- | ---: | ---: | ---: |
+| Mixed | 4 | 15,187,705 | 5,596,962 |
+| Ordered | 4 | 284,940 | 5,282,006 |
+| Reverse | 4 | 14,764,807 | 5,762,522 |
+| Repeats | 4 | 3,012,790 | 4,786,718 |
+| Mixed | 8 | 15,078,732 | 11,920,457 |
+| Ordered | 8 | 289,006 | 12,159,107 |
+| Reverse | 8 | 446,334 | 12,083,692 |
+| Repeats | 8 | 3,085,676 | 9,573,766 |
+
+The radix loop makes one pass per byte. Every pass reads keys for the histogram and again for distribution. Doubling the key width also doubles the number of passes. The comparison baseline can instead exploit an existing order. The biggest puzzle in this table is why it handled the two reversed samples so differently.
+
+### One tie breaks a run
+
+The reversed four-byte sample had 131 adjacent equal pairs. The reversed eight-byte sample had none. Rust's `find_existing_run` recognizes a nondecreasing run in the forward direction, but requires a **strictly decreasing** run in the reverse direction. If that run covers the entire input, `ipnsort` can reverse it and return.
+
+The controls start with consecutive integers in descending order. One tie replaces the second integer with the first. Everything else stays in place.
+
+| Input | Key bytes | Comparison (ns) | Radix (ns) |
+| --- | ---: | ---: | ---: |
+| Strict | 4 | 371,631 | 11,821,292 |
+| One tie | 4 | 14,632,888 | 11,826,521 |
+| Strict | 8 | 444,600 | 17,858,977 |
+| One tie | 8 | 14,984,129 | 17,546,025 |
+
+A single equal neighbor rules out that early return. The control reproduces the sharp change at both widths. It does not isolate every hardware effect behind the measurements. In particular, the radix times also differ between the consecutive and mixed inputs.
+
+The lab radix implementation needs an extra array the size of its input. Rust's unstable comparison sort works in place. A query engine must account for memory and payload movement as well as time. These medians describe these two implementations on key arrays. They are not query timings for either database.
+
+## In Rust
+
+The histogram becomes an array of write positions in place. Keep the old frequency long enough to compute the start of the next bucket.
+
+```rust
+        let mut offset = 0;
+        for slot in &mut next {
+            let count = *slot;
+            *slot = offset;
+            offset += count;
+        }
+        for &key in src.iter() {
+            let pos = &mut next[key.digit(pass)];
+            dst[*pos] = key;
+            *pos += 1;
+        }
+        std::mem::swap(&mut src, &mut dst);
+```
+
+The swap exchanges references. Both supported key widths require an even number of passes, so the final result ends up in the original array. Supporting an odd number of passes would require returning the active buffer or copying the result back.
+
+Run from `lab/` with PySpark 4.3.0 and Java available for the companion.
+
+```sh
+cargo run -p m10-sorting-windows --example digits
+cargo run --release -p m10-sorting-windows --example digits -- --bench
+python3 crates/m10-sorting-windows/python/digits.py
+```
+
+The recorded benchmark used a temporary release driver calling the same `bench` function in `examples/common/digits.rs` to keep the build within the available disk space. Each trial checks the complete sorted array against a reference after stopping the clock.
+
+## Check yourself
 
 <details>
-<summary>1. Why does textbook quicksort suffer heavily on modern CPUs even when pivot choices are balanced?</summary>
+<summary>Why does 257 precede 1 after the first pass in Mixed?</summary>
 
-Comparing random keys against a pivot has a ~50% branch-taken rate — the worst possible case for the CPU's branch predictor, causing a ~15-cycle pipeline flush on every second element. Branchless `BlockQuicksort` (used inside `pdqsort`) eliminates those mispredictions.
+They have the same low byte. The stable pass preserves their input order. The next byte separates them.
 
 </details>
 
 <details>
-<summary>2. How can LSB radix sort sort 64-bit timestamps covering a single day in only 4 passes instead of 8?</summary>
+<summary>Why can the first pass disrupt an already sorted array?</summary>
 
-During the initial histogram pass (which computes all 8 byte histograms in a single scan of the data), the engine notices that the top 4 bytes are identical across all rows (one bucket has count $N$) and skips those 4 scatter passes completely!
-
-</details>
-
-<details>
-<summary>3. Why does DuckDB prefer **MSB** radix sort with a small-bucket `pdqsort` fallback for multi-column normalized keys?</summary>
-
-MSB radix sort splits on the most significant bytes first, rapidly shrinking buckets into L1-cache-sized pieces; once a bucket has fewer than ~24 rows, insertion sort finishes it immediately without ever inspecting the remaining trailing bytes of the key.
+It orders only the low byte. The more significant bytes restore their precedence on later passes.
 
 </details>
 
 <details>
-<summary>4. When does `pdqsort` beat radix sort on an integer column?</summary>
+<summary>What would happen without the sign-bit flip?</summary>
 
-On small arrays ($N < 2{,}048$, where 256-bucket histogram setup dominates) or on nearly-sorted / already-sorted inputs where `pdqsort` detects the run in a single linear pass ($O(N)$) without allocating a scratch buffer.
+The high byte would put the nonnegative half first. The negative keys would follow it in unsigned bit order.
 
 </details>
 
 <details>
-<summary>5. Why does radix sort require an $O(N)$ auxiliary output buffer (for LSB) whereas `pdqsort` sorts in-place?</summary>
+<summary>Why did a single tie matter in the descending control?</summary>
 
-LSB radix sort scatters elements from input into destination bucket offsets computed by prefix sums, requiring a ping-pong scratch buffer of size $N$. In-place MSB radix sort (`ska_sort` / American Flag Sort) avoids the extra buffer at the cost of slightly more complex cycle-swapping.
+Rust's reverse-run check requires every adjacent step to decrease strictly. The equal pair prevents the whole-array reversal shortcut.
+
+</details>
+
+<details>
+<summary>Does the Spark setting guarantee radix sorting for two expressions?</summary>
+
+No. The recorded version also checks that there is exactly one expression and that its prefix can determine the full order.
 
 </details>
 
 ## Further reading
 
-- [Orson Peters, *Pattern-Defeating Quicksort (pdqsort)*](https://arxiv.org/abs/2106.05123)
-- [DuckDB Blog: *Fast Sorting in DuckDB* (MSB Radix Sort)](https://duckdb.org/2021/08/27/external-sorting.html)
-- [Malte Skarupke, *I Wrote a Faster Sorting Algorithm (`ska_sort`)*](https://probablydance.com/2016/12/27/i-wrote-a-faster-sorting-algorithm/)
+- [Pattern-defeating quicksort](https://github.com/orlp/pdqsort/blob/master/readme.md) describes partition balance and fallback.
+- [Rust 1.97.0 unstable sorting](https://github.com/rust-lang/rust/blob/1.97.0/library/core/src/slice/sort/unstable/mod.rs) calls the [run detector](https://github.com/rust-lang/rust/blob/1.97.0/library/core/src/slice/sort/shared/mod.rs).
+- [DataFusion 56.0.0 sorting](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/sorts/sort.rs) uses [Arrow 60.2.0 sort indices](https://docs.rs/arrow-ord/60.2.0/src/arrow_ord/sort.rs.html).
+- [Spark 4.3.0 SortExec](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/SortExec.scala) and [SortPrefixUtils](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/SortPrefixUtils.scala) give the radix eligibility conditions.

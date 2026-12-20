@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  comparisonVsRadix,
   normalizedKeyEncode,
   externalMergeSortPlan,
   tournamentTreeMerge,
@@ -23,10 +22,7 @@ import {
   memoryPoolReservation,
 } from '../../src/components/visuals/memory/m11-memory-models.mjs';
 
-test('M10 models: radix vs cmp, normalized keys, external merge, loser tree, Top-K, windows, frames, segtree, rank, nav', () => {
-  const cr = comparisonVsRadix({ rows: 4_000_000, keyBytes: 8 });
-  assert.equal(cr.winner, 'LSB/MSB Radix Sort');
-
+test('M10 models: normalized keys, external merge, loser tree, Top-K, windows, frames, segtree, rank, nav', () => {
   const neg = normalizedKeyEncode({ value: -42, desc: false });
   const pos = normalizedKeyEncode({ value: 42, desc: false });
   assert.ok(neg.hex < pos.hex);

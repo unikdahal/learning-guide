@@ -28,3 +28,19 @@ test('Explicit NULL placement reconciles three queues and constant keys drop out
   assert.match(fixed.after, /Sort: jobs.priority/);
   assert.match(fixed.physical, /SortExec: expr=\[due@2 ASC NULLS LAST, job@0 ASC NULLS LAST\]/);
 });
+
+import { cases as digits } from '../../src/components/visuals/sorting/digits-data.mjs';
+
+test('Stable byte passes preserve ties and sort the full signed range', () => {
+  complete(digits, 5);
+  for (const c of digits) {
+    const passes = [...c.full.matchAll(/^Byte (\d): (.+)$/gm)];
+    assert.equal(passes.length, 4);
+    const input = c.full.split('\n')[0].slice(7).split(' ').map(Number);
+    assert.deepEqual(passes[3][2].split(' ').map(Number), input.sort((a, b) => a - b));
+    assert.match(c.full, /Both sorts match SQL/);
+    if (c.name !== 'Bounds') assert.equal(c.full.match(/\| [48] \| \d+ \| \d+/g).length, 2);
+  }
+  assert.match(digits[0].full, /Byte 0: 0 256 -256 257 1 -1/);
+  assert.match(digits[4].full, /Byte 3: -2147483648 -1 0 1 2147483647/);
+});

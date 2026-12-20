@@ -10,3 +10,13 @@ apply three different default NULL policies. The explicit queue agrees across al
 Filtering to priority 2 removes priority from the DataFusion physical ordering even though
 its optimized logical plan retains it. Spark retains it in the physical plan in this run.
 No suspected bug, tracker check or upstream report.
+
+## 2. Comparison sorts vs radix sort
+
+Run `cargo run -p m10-sorting-windows --example digits` for the [byte trace](recordings/digits-56.txt),
+`cargo run --release -p m10-sorting-windows --example digits -- --bench` for the [medians](recordings/digits-bench.txt)
+and `python3 crates/m10-sorting-windows/python/digits.py` for [Spark 4.3.0](recordings/digits-other.txt).
+The recorded release run used a temporary manifest importing the same common/digits.rs and calling bench()
+directly to fit the disk budget. Rust 1.97.0, AMD EPYC 9V74 VM. One equal neighbor breaks
+the strictly decreasing run recognized by Rust's sort_unstable. Both algorithms agree on every key.
+Spark's plan does not prove which kernel ran. No suspected bug, tracker check or report.
