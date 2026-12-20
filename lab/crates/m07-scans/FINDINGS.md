@@ -101,3 +101,10 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - DataFusion 56.0.0 returns 3 and 4 with reader filtering off, then 5 and 6 with it on. The latter plan can satisfy the limit entirely from a fully matching group. DuckDB 2.0.1 and Spark 4.3.0 return 3 and 4 in the recordings. All three return 3 and 4 with ORDER BY id.
 - The unordered query permits either pair. This is a behavior difference without a correctness failure. Tracker not checked.
 - [Rust trace](recordings/stop-56.txt) · [Companion runs](recordings/stop-other.txt)
+
+## 14. An empty equality probe reads as much as eight hits
+
+- From lab/ run `cargo run -p m07-scans --example scanner`, `cargo test -p m07-scans --example scanner --locked` and `python3 crates/m07-scans/python/scanner.py`. The companion uses a temporary Cargo manifest to build the same scanner in release mode without linking DataFusion.
+- Arrow Rust 60.2.0 delivers 65414 reader bytes and 2048 candidates for both the inclusive range 71000–71006 and the absent key 71001. The lookup falls inside a page of even keys. Results have eight and zero IDs respectively. The boundary case crosses two groups and excludes ID 65536 because its key is NULL.
+- DataFusion 56.0.0 agrees on every ID. DuckDB 2.0.1 agrees on counts and sums. Rust 1.97.0 medians cover 21 warm local passes per case, excluding SQL and fixture creation. No evidence of a bug. Tracker not checked.
+- [Plans and IDs](recordings/scanner-56.txt) · [Release samples and DuckDB](recordings/scanner-other.txt)

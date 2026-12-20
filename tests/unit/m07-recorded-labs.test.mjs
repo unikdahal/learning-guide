@@ -270,3 +270,22 @@ test('Unordered limits can substitute a fully matching group, ordered limits req
   assert.match(zero.physical, /EmptyExec/);
   assert.doesNotMatch(zero.full, /bytes_scanned/);
 });
+
+import { cases as scanner } from '../../src/components/visuals/scans/scanner-data.mjs';
+
+test('The recorded scanner agrees with SQL across projection, group and page selections', () => {
+  complete(scanner, 7);
+  for (const [i,c] of scanner.entries()) {
+    const candidates = [262144,262144,32768,2048,4096,2048,262144][i];
+    assert.ok(c.full.includes('Candidate rows: ' + candidates + '\n'));
+    assert.match(c.full, /Median ns: [1-9]\d*/);
+    assert.match(c.full, /Reader bytes: [1-9]\d*/);
+    const [, count, sum] = c.result.match(/\| (\d+) +\| (\d+) +\|/);
+    assert.ok(c.full.includes('Matched rows: ' + count + '\nID sum: ' + sum + '\n'));
+    if (i < 4) assert.equal(c.result, scanner[0].result);
+  }
+  assert.match(scanner[3].full, /Groups: \[2\]/);
+  assert.match(scanner[4].full, /65535, 65537/);
+  assert.match(scanner[5].full, /Verified IDs: \[\]/);
+  assert.match(scanner[6].full, /Matched rows: 262080/);
+});

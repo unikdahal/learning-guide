@@ -18,11 +18,13 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(batch: RecordBatch, props: WriterProperties) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let supplied = std::env::var_os("M07_DIR");
         let owned = supplied.is_none();
-        let dir = supplied
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("scan-{}", std::process::id())));
+        let dir = supplied.map(PathBuf::from).unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("scan-{}-{sequence}", std::process::id()))
+        });
         if owned {
             fs::create_dir(&dir)?;
         }

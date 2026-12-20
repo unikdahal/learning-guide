@@ -10,128 +10,229 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import ParquetScannerLab from '@components/visuals/scans/ParquetScannerLab.astro';
+import PrunedScanLab from '@components/visuals/scans/PrunedScanLab.astro';
 
-<ArticleMeta module="07" slug="lab-a-parquet-scanner-with-pruning" minutes={14} lab="m07-scans/src/lib.rs" />
+<ArticleMeta module="07" slug="lab-a-parquet-scanner-with-pruning" minutes={12} lab="m07-scans/examples/scanner.rs" />
 
-Every optimization in this module — columnar projection, row-group min/max pruning, Bloom filter probing, Parquet Page Index skipping, late materialization, and range coalescing — is easy to describe in isolation and surprisingly tricky to compose into a single scanner. In real engines (DataFusion, DuckDB, Velox), the scanner is a multi-stage funnel where each stage trims the set of byte ranges before the next stage issues I/O or decompresses pages.
+Looking up a key that doesn't exist cost our Parquet scanner exactly as many reader bytes as finding eight orders. Both searches kept one page. Only the last step, checking individual keys, could tell them apart.
 
-This lab puts the entire funnel together on a synthetic Parquet layout and lets you measure how **bytes read**, **HTTP/POSIX GET requests**, and **wall-clock scan time** shift across three classic query shapes: a wide analytical scan, a selective point lookup on a high-cardinality key, and a sorted time-range query.
+Build that scanner in Rust and check every returned ID against DataFusion. The most useful test crosses a row-group boundary. A small mistake in how you count skipped rows can send the reader to the wrong page.
 
-## The pruning funnel
+## The question
 
-A Parquet file's footer (read in a single tail `GET` of the last 64 KB–256 KB) describes every row group, its column chunk byte offsets, and per-column min/max statistics. Modern writers also append a **ColumnIndex** (per-page min/max bounds) and **OffsetIndex** (byte offset and first row index of every data page) just before the footer.
+How can a scanner read fewer columns and skip whole ranges of rows while returning exactly the IDs that satisfy this query?
 
-The scanner walks five stages in strict cheapest-first order:
+```sql
+SELECT count(*) AS n, coalesce(sum(id), 0) AS total
+FROM orders WHERE key_id BETWEEN 71000 AND 71006
+```
 
-1. **Projection pruning**: Discard every column chunk not referenced by the query's `SELECT`, `WHERE`, or `JOIN` clauses. On a 40-column fact table where a query touches 3 columns, this alone eliminates 90%+ of file bytes before inspecting a single statistic.
-2. **Row-group min/max & null-count pruning**: For each surviving row group, evaluate the predicate against `[min, max]` and `null_count`. A row group is dropped only if the predicate is *provably* false for every value in the range (for example, `id = 42` when `max < 42` or `min > 42`).
-3. **Bloom filter pruning**: For equality and `IN (...)` predicates on high-cardinality columns whose `[min, max]` spans the whole domain, fetch the small Split-Block Bloom filter byte range and test `might_contain(value)`. A negative result eliminates the entire row group's column chunks.
-4. **Page Index pruning**: Within surviving row groups, read the `ColumnIndex` and `OffsetIndex` to compute a `RowSelection` — a run-length encoded list of `Skip(n)` / `Select(n)` row ranges. Only data pages intersecting a `Select` range are scheduled for I/O.
-5. **Range coalescing & async prefetch**: Sort all surviving `(offset, length)` byte ranges across the needed columns, merge ranges separated by a gap smaller than `max_gap` (typically 64 KB–1 MB on object storage) without exceeding `max_chunk`, and dispatch coalesced `GET`s concurrently with bounded prefetch depth.
+The query reports a count and an ID sum. The program also asks DataFusion for the IDs in order. Different sets of IDs can have the same count and sum, so we compare the full lists too.
 
-## Interactive lab: trace bytes read and latency
+## Decide what the reader must produce
 
-Toggle each pruning stage and switch between query shapes to see how much work each stage actually eliminates — and where diminishing returns or coalescing trade-offs appear.
+The input is one uncompressed Parquet file of 38,838,877 bytes. The writer in `scanner.rs` builds 262,144 rows in order of increasing `id`, starting at zero. It disables dictionary encoding. Each row has three fields.
 
-<ParquetScannerLab />
+| Field | Construction | Why it matters |
+| --- | --- | --- |
+| `id` | A unique signed 64-bit integer | Identifies precisely which rows survived |
+| `key_id` | Round the ID down to an even number, then replace the key with NULL at every multiple of 4,096 | Creates repeated keys, missing keys and gaps |
+| `note` | The ID padded with leading zeros to 128 digits | Makes an unnecessary read visible in the byte count |
 
-## Implementation blueprint (`m07-scans/src/lib.rs`)
+Start with a scan that reads all three columns. For each row, keep its ID if the key is present and lies between the two bounds, including both endpoints. This is our baseline.
 
-The companion Rust crate in `lab/crates/m07-scans/src/lib.rs` implements the core planning primitives cleanly without pulling in a full Parquet parser:
+Now work backwards from the answer. The sum needs `id`. Counting qualifying rows requires knowing which rows passed, and the predicate needs `key_id`. Nothing depends on `note`. [Projection pushdown](../projection-pushdown/) lets the reader leave that column out entirely.
+
+Be careful with the other two columns. The query asks for keys up to 71006, yet ID 71007 belongs in the answer. It shares key 71006 with the previous row. Filtering the IDs directly would lose one match. Deduplicating the keys would lose several.
+
+## Give each skip a proof
+
+A row group holds a consecutive run of rows. Each column occupies its own chunk within that group. A chunk contains smaller units called pages. We can use [minimum and maximum values](../zone-maps-and-min-max-statistics/) at either scale.
+
+Suppose the query accepts keys in the closed interval `[lo, hi]`. A known minimum above `hi` rules out every non-NULL key. So does a known maximum below `lo`. NULL can't rescue either case because its comparison with a bound is unknown. SQL `WHERE` keeps only true.
+
+The function in `examples/common/prune.rs` expresses the condition for keeping a candidate.
 
 ```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ByteRange {
-    pub start: u64,
-    pub end: u64,
-}
-
-/// Merge adjacent or nearby byte ranges when the gap is <= max_gap
-/// and the merged span stays <= max_span.
-pub fn coalesce_byte_ranges(
-    mut ranges: Vec<ByteRange>,
-    max_gap: u64,
-    max_span: u64,
-) -> Vec<ByteRange> {
-    if ranges.is_empty() {
-        return Vec::new();
-    }
-    ranges.sort_by_key(|r| (r.start, r.end));
-    let mut out = Vec::with_capacity(ranges.len());
-    let mut cur = ranges[0].clone();
-    for next in ranges.into_iter().skip(1) {
-        let gap = next.start.saturating_sub(cur.end);
-        let merged_end = cur.end.max(next.end);
-        let merged_span = merged_end.saturating_sub(cur.start);
-        if gap <= max_gap && merged_span <= max_span {
-            cur.end = merged_end;
-        } else {
-            out.push(cur);
-            cur = next;
-        }
-    }
-    out.push(cur);
-    out
+fn possible(min: Option<&i64>, max: Option<&i64>, lo: i64, hi: i64) -> bool {
+    !min.is_some_and(|&v| v > hi) && !max.is_some_and(|&v| v < lo)
 }
 ```
 
-Notice the two invariants that prevent pathological behavior:
-- **Sorting by `(start, end)` first**: Column chunks for a single row group sit sequentially on disk, but predicates and late materialization may collect ranges in column order rather than physical file order. Sorting before coalescing guarantees monotonically increasing offsets.
-- **Capping `max_span`**: On S3/GCS, merging two 1 MB ranges across a 256 KB gap saves a ~40 ms round-trip; merging 500 ranges into a single 200 MB request destroys request-level parallelism and increases tail latency. Most cloud engines cap coalesced spans at 4 MB–16 MB.
+Read each negation as “we have no evidence to discard this range.” An absent minimum leaves the maximum usable. If neither bound exists, we keep the range. The same conservative choice works for an all-NULL page with no bounds, though it wastes work there.
 
-## Benchmark discipline: what to measure
+Try replacing `>` with `>=`. A page whose smallest key equals the upper endpoint could disappear. Once a page disappears, even a perfect row filter can't recover the lost matches.
 
-When benchmarking your scanner locally (`cargo test -p m07-scans`), never measure wall-clock time alone. Always record four counters per query shape:
+The reverse inference also fails. A page can span 71001 without containing that key. The scanner therefore applies the exact predicate to every candidate row. This last check is sometimes called a *residual filter*. It enforces the conditions left unresolved by pruning.
 
-| Counter | What it exposes |
-| --- | --- |
-| `row_groups_pruned / total` | Whether data clustering or sort order matches the filter predicate |
-| `pages_pruned / total` | Whether Page Index pruning is active and data has local order |
-| `bytes_read / file_bytes` | True I/O amplification (including coalescing gap waste) |
-| `io_requests` | Object-store round-trip count and per-request overhead |
+## Count rows in the reader's coordinate system
 
-A common trap in benchmarks is testing on warm OS page cache with a single NVMe SSD, where 100 tiny `pread()` calls look as fast as 2 coalesced calls. Simulate object-store RTT (e.g., 30 ms per request + 200 MB/s per-stream throughput) in your harness so the coalescing trade-off shows up clearly.
+Arrow Rust 60.2.0 accepts a list of row groups and a `RowSelection`. The latter describes which rows to read **within the concatenation of the retained groups**. Build the group list first, at least conceptually.
 
-## Check your understanding
+For each retained group, use two pieces of metadata for `key_id`. The column index gives page bounds. The offset index supplies the first row of each page within that group. The next start marks the exclusive end. The last page ends at the group's row count.
+
+Why translate pages to rows? A page number belongs to one column. A wide value can fill a page sooner than a narrow one. The ID reader needs the corresponding row positions even if its page boundaries differ.
+
+Work through the boundary test with the writer's 32,768 rows per group and 2,048 rows per key page. Number groups from zero. Keys 65532 through 65538 straddle groups 1 and 2. Group 0 has already been excluded. Here is the arithmetic for the two surviving pages.
+
+| Page | Original file rows, end excluded | Rows in the selection, end excluded |
+| --- | --- | --- |
+| Last of group 1 | `[63488, 65536)` | `[30720, 32768)` |
+| First of group 2 | `[65536, 67584)` | `[32768, 34816)` |
+
+Group 1 starts at zero in the selection. Group 2 starts at 32,768. It would be easy to advance by only 2,048, the number of candidates from group 1. But the reader still needs to count the rows skipped *inside* that group.
+
+Keep a running base. Advance it by the entire size of each retained group. Advance it by nothing for a discarded group. Add that base to each surviving page's start and end.
+
+If either index is absent, keep the whole retained group. The example also falls back when the page lists disagree in length or are empty. It assumes valid Parquet metadata and the three flat columns above. It doesn't validate arbitrary input schemas.
+
+## Worked example: find the missing order
+
+Start on **Scanner** and move from **Full** through **Project**, **Groups** and **Pages**. Each step adds one optimization to the custom reader. Watch the candidate count separately from the bytes. A candidate is a row delivered in a batch before the exact filter runs.
+
+<PrunedScanLab />
+
+The first four cases all return eight IDs with sum 568028. Projection changes the bytes without changing the candidate count. Group pruning keeps group 2. Page pruning keeps just 2,048 candidates inside it.
+
+Select **Gap**. The condition now asks for the single key 71001. ID 71001 exists, but its key is 71000. No row has an odd key. The scanner still receives 65,414 bytes and checks the same number of candidates as **Pages**. The empty sum becomes zero because the query uses `coalesce`.
+
+Now select **Boundary**. Before looking at the IDs, predict which one goes missing. The Rust recording shows the following (abridged).
+
+```text
+Groups: [1, 2]
+Candidate rows: 4096
+Matched rows: 7
+ID sum: 458748
+Verified IDs: [65532, 65533, 65534, 65535, 65537, 65538, 65539]
+```
+
+ID 65536 is divisible by 4096. Its key is NULL. The next ID still has key 65536, so we must keep the first page of group 2. The final ID, 65539, passes at the inclusive upper bound.
+
+Finally try **Broad**. Its bounds cover every non-NULL key. All 262,144 rows reach the filter, but just 262,080 qualify. The difference accounts for all 64 missing keys, including the one at ID zero.
+
+## In real engines
+
+Switch to **Logical**, **Optimized** and **Physical** to inspect the independent DataFusion 56.0.0 query. The first four cases change the Rust reader alone. The SQL and DataFusion settings stay fixed. That explains why the SQL plans repeat as the custom scanner does less work.
+
+For the narrow range, DataFusion's optimized plan contains these lines (abridged).
+
+```text
+    Projection: orders.id
+      Filter: orders.key_id >= Int64(71000) AND orders.key_id <= Int64(71006)
+        TableScan: orders projection=[id, key_id], partial_filters=[orders.key_id >= Int64(71000), orders.key_id <= Int64(71006)]
+```
+
+Read upwards. The scan has access to both columns. The comparisons remain above it, then the projection drops the key. In the physical plan, `FilterExec` carries the ID projection. The Parquet source also has a `pruning_predicate`. Search that expression for the maximum compared with the lower bound. This is the same exclusion test written as a condition for survival.
+
+DuckDB 2.0.1 displays the gap query differently. Here is the scan from its `EXPLAIN` output (abridged).
+
+```text
+│ Function: PARQUET_SCAN    │
+│ Projections: id           │
+│ Filters: key_id = 71001   │
+│ ~2 rows                   │
+```
+
+The scan displays one projected field and a filter using another. Reading only the projection line would hide the key dependency. The estimate of about two rows also illustrates the difference between an estimate and a proof. Executing the query returned zero rows.
+
+On the broad range, DuckDB still displays a filter (abridged).
+
+```text
+│ constant_or_null(true, key_id, 0) AND constant_or_null(true, key_id, 262143) │
+```
+
+Why keep any condition once the bounds cover every value? Dropping it outright would count the missing keys. The recorded counts and sums agree across DuckDB, DataFusion and the custom reader in all seven cases. Only the DataFusion comparison checks every ID.
+
+## Costs and trade-offs
+
+The companion program compiles the same scanner in release mode with Rust 1.97.0. These are local measurements on an AMD EPYC 9V74. Each case starts with a counted pass, followed by 21 timed scans without instrumentation. The median is the eleventh duration in sorted order.
+
+| Case | Candidate rows | Reader bytes | Median (ns) |
+| --- | ---: | ---: | ---: |
+| Full | 262,144 | 38,810,365 | 12,486,713 |
+| Project | 262,144 | 4,204,541 | 2,154,795 |
+| Groups | 32,768 | 529,149 | 221,785 |
+| Pages | 2,048 | 65,414 | 65,559 |
+| Boundary | 4,096 | 98,233 | 61,833 |
+| Gap | 2,048 | 65,414 | 54,202 |
+| Broad | 262,144 | 4,233,049 | 2,968,714 |
+
+The timer includes opening the file, reading metadata, building selections, scanning and collecting IDs. It excludes fixture creation, SQL execution and result comparison. The program never flushes the operating system cache. These warm measurements say little about a cold remote read.
+
+The byte counter wraps Arrow's `ChunkReader`. It sums bytes returned through `get_bytes` and streaming reads, including metadata. It can't see additional reads hidden by buffering. DataFusion's `bytes_scanned` measures ranges in its own Parquet reader. It reports 32,813 bytes for both the narrow and gap queries. Don't subtract the two counters to estimate wasted disk traffic.
+
+Even the local timings resist a simple rule. **Boundary** delivered more bytes than **Pages** but had a slightly lower median. These samples don't establish that reading two pages is faster. **Broad** also collects a much larger ID vector than **Project**. Their time difference can't isolate the cost of loading indexes.
+
+To measure that cost, add a control to `CASES` with the broad bounds and `Mode::Project`. Keep the file, predicate and output identical. Compare bytes first. Then repeat the timing with the cases in reversed order to check sensitivity to run order.
+
+## In Rust
+
+From `lab/`, run the SQL comparison and both regression tests. The companion command also needs Python with DuckDB 2.0.1 and a Rust toolchain. It builds the release scanner with a temporary Cargo manifest.
+
+```bash
+cargo run -p m07-scans --example scanner
+cargo test -p m07-scans --example scanner --locked
+python3 crates/m07-scans/python/scanner.py
+```
+
+Open `examples/common/prune.rs`. The critical handoff comes just after the loop that builds the intervals.
+
+```rust
+    builder = builder.with_row_groups(groups.clone());
+    if mode == Mode::Pages {
+        let selection = RowSelection::from_consecutive_ranges(intervals.into_iter(), base);
+        builder = builder.with_row_selection(selection);
+    }
+```
+
+The second argument to `from_consecutive_ranges` includes the skipped tail of the last retained group. Walk through the boundary case and check that `base` counts both full groups. Then find where the row loop tests `key.is_some_and`. This is where NULLs leave the answer.
+
+For a debugging exercise, make a local copy and move the base increment ahead of the group exclusion test. Adjust the interval calculation to use the previous base. Run the boundary test. Explain why counting the discarded first group would move both ranges, then restore the original code.
+
+The second test disables statistics and the offset index on an eight-row input. It checks that all eight rows reach the filter and only IDs 1, 2 and 3 survive. Keep this test when changing the fast path. Files without useful metadata still need correct answers.
+
+## Check yourself
 
 <details>
-<summary>1. Why must projection pruning happen before row-group and page pruning?</summary>
+<summary>Why does the scanner keep ID 71007 but find no match for key 71001?</summary>
 
-Projection pruning immediately eliminates column chunks whose statistics, Bloom filters, and Page Indexes are never needed. Even if a row group survives the filter, the scanner only reads metadata and data pages for the projected columns plus the filter columns — avoiding both metadata I/O and unnecessary decompression.
+ID 71007 has key 71006, exactly the upper endpoint. The generator produces only even keys and NULLs. ID 71001 has key 71000.
 
 </details>
 
 <details>
-<summary>2. When does Page Index pruning help even if zero row groups were pruned by min/max?</summary>
+<summary>A group has no minimum and a maximum below the lower bound. Must you read it?</summary>
 
-When a row group's overall `[min, max]` spans the query value — for example, a row group covering 1 million rows over a whole week when the query asks for a 5-minute window. If rows are locally sorted or clustered by timestamp inside the row group, 95%+ of the 1 MB data pages inside that row group have disjoint `[min, max]` ranges and can be skipped via `ColumnIndex` + `OffsetIndex`.
-
-</details>
-
-<details>
-<summary>3. Why can an overly aggressive `max_gap` during range coalescing hurt scan latency?</summary>
-
-Two reasons: first, bridging large gaps downloads and discards unprojected column bytes ("read amplification"), saturating network bandwidth; second, merging many ranges into a few huge requests reduces HTTP concurrency against object storage, which needs multiple parallel streams to reach peak throughput.
+No. The maximum alone excludes every non-NULL value. NULL can't satisfy the range.
 
 </details>
 
 <details>
-<summary>4. How does late materialization interact with `RowSelection` inside a Parquet scanner?</summary>
+<summary>Which rows contribute to the base for group 2 in Boundary?</summary>
 
-The scanner first fetches and decodes only the filter column's surviving pages to produce a precise row-level mask (`RowSelection` or selection vector). It then intersects that mask with the `OffsetIndex` of the remaining projected columns so that pages containing zero matching rows are never fetched or decoded at all.
+All 32,768 rows of group 1 count, even though just its last page survives. Group 0 contributes nothing because the reader excludes it before applying the selection.
 
 </details>
 
 <details>
-<summary>5. Why is a Bloom filter useless for a range predicate like `price > 100`?</summary>
+<summary>Could Broad return the file's row count without reading any keys?</summary>
 
-A Bloom filter hashes exact keys into bit positions and destroys order completely. It can only answer set membership (`x = k` or `x IN (k1, k2, ...)`); for open-ended inequalities like `price > 100`, there are infinitely many candidate values, so the scanner must rely on min/max statistics, Page Indexes, or dictionary page inspection instead.
+That count would include 64 NULLs. Exact null counts could help answer the count alone, but the query also needs the sum of the qualifying IDs.
+
+</details>
+
+<details>
+<summary>What does the gap query tell you about using result size to predict read cost?</summary>
+
+An empty answer can require the same reads as eight hits. The bounds admit a page in both cases. Only the row comparison discovers the gap.
 
 </details>
 
 ## Further reading
 
-- [Apache Parquet Format: Page Index Specification](https://github.com/apache/parquet-format/blob/master/PageIndex.md)
-- [Apache DataFusion `ParquetAccessPlan` and `RowSelection` Architecture](https://docs.rs/parquet/latest/parquet/arrow/arrow_reader/struct.RowSelection.html)
-- [DuckDB: Parquet Metadata and Filter Pushdown](https://duckdb.org/docs/data/parquet/overview)
+- [Arrow Rust 60.2.0 reader builder](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/arrow/arrow_reader/mod.rs) documents the order of group filtering and row selection.
+- [RowSelection implementation](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/arrow/arrow_reader/selection/mod.rs) converts consecutive ranges into skips and selections.
+- [Column index](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/file/page_index/column_index.rs) and [offset index](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/file/page_index/offset_index.rs) provide the two halves of page pruning.
+- [ChunkReader](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/file/reader.rs) defines the interface wrapped by the byte counter.
+- [DataFusion 56.0.0 Parquet reader](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/reader.rs) and [row-group filtering](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/row_group_filter.rs) show where to trace scan metrics and exclusions.
+- [DuckDB 2.0 Parquet overview](https://duckdb.org/docs/2.0/data/parquet/overview.html) describes filter and projection pushdown.

@@ -37,6 +37,13 @@ def generate(program):
             bench, = [case for case in other if case.startswith(name + "\n")]
             lines = bench.splitlines()
             fields["full"] = "\n".join([lines[1], lines[3], lines[5], "", fields["full"]])
+        if program == "scanner":
+            other = (source.parent / "scanner-other.txt").read_text().split("=== ")[1:]
+            run, = [case for case in other if case.startswith(name + "\n")]
+            metrics = run.splitlines()
+            lines = fields["full"].splitlines()
+            start = next(i for i, line in enumerate(lines) if line.startswith("Scanner mode:"))
+            fields["full"] = "\n".join(lines[start:] + [metrics[1], metrics[6], "", "DataFusion scan"] + lines[:start])
         if program == "ranges":
             other = (source.parent / "ranges-other.txt").read_text().split("=== ")[1:]
             label = "Capped" if name == "Default" else name

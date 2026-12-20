@@ -2,18 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  parquetScannerLab,
-} from '../../src/components/visuals/scans/m07-scan-models.mjs';
-import {
   joinTypesDemo,
   sortMergeJoinCost,
   hashJoinBuildProbe,
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
-
-test('M07 models: scanner', () => {
-  assert.equal(parquetScannerLab({ projection: true, rowGroupPrune: true, pagePrune: true }).reductionX, 16);
-});
 
 test('M08 models: join types, sort-merge, hash build/probe, chaining vs open addressing', () => {
   assert.equal(joinTypesDemo('semi').rows.length, 1);
