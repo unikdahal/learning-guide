@@ -1,55 +1,195 @@
 ---
 import { uniqueId } from '../../../lib/ids';
-import { vectorizedProbePipeline } from './m08-join-models-ext.mjs';
+import { vpTrace, vpSingle, vpPipeline, vpDataFusion } from './vectorized-probe-data.mjs';
 
-const uid = uniqueId(Astro.locals, 'qe-vec-probe');
-const initial = vectorizedProbePipeline({ batchSize: 2048, matchRate: 0.15, prefetchDist: 8 });
+type Stage = { stage: string; cells: string[] };
+type Single = { build: number; how: string; batch: number; ns: number; matches: number };
+type Pipe = { how: string; batch: number; ns: number };
+type Df = { batchSize: number; ns: number; totalMs: number };
+
+const uid = uniqueId(Astro.locals, 'qe-vp');
+const tr = vpTrace as { build: number[]; probe: number[]; stages: Stage[] };
+const single = vpSingle as Single[];
+const pipe = vpPipeline as Pipe[];
+const df = vpDataFusion as Df[];
+const fmt = (n: number) => n.toLocaleString('en-US');
+// Row labels for the stage table, and what each cell means.
+const label = (s: string) => {
+  if (s === 'hash') return 'bucket = key mod 8';
+  if (s === 'lookup') return 'candidate = heads[bucket]';
+  if (s.startsWith('compare')) return `compare, round ${s.split(' ')[1]}`;
+  if (s.startsWith('next')) return `candidate = next[candidate], round ${s.split(' ')[1]}`;
+  return 'matches (probe row : build row)';
+};
+const grid = tr.stages.filter((s) => s.stage !== 'matches');
+// compare cells look like "3:b4:match"; turn every stage into one cell per probe row.
+const cellsFor = (s: Stage) => {
+  if (!s.stage.startsWith('compare')) return s.cells.map((c) => (c === '-' ? '' : c));
+  const row = tr.probe.map(() => '');
+  for (const c of s.cells) {
+    const [i, b, r] = c.split(':');
+    row[Number(i)] = `${b} ${r === 'match' ? '✓' : '✗'}`;
+  }
+  return row;
+};
+const sizes = [...new Set(single.map((s) => s.build))];
+const hows = [...new Set(single.map((s) => s.how))];
+const maxSingle = Math.max(...single.map((s) => s.ns));
+const maxPipe = Math.max(...pipe.map((p) => p.ns));
+const maxDf = Math.max(...df.map((d) => d.ns));
+const pct = (x: number, m: number) => `${Math.max(1, (100 * x) / m).toFixed(1)}%`;
+const views = [
+  { key: 'single', label: 'One join' },
+  { key: 'pipe', label: 'Three joins in a row' },
+  { key: 'df', label: 'DataFusion batch size' },
+];
 ---
-<qe-vec-probe class="qe-lab not-content" data-uid={uid}>
-  <section class="qe-lab-part">
-    <p class="qe-lab-h">Vectorized Probe Pipeline &amp; Software Prefetch Simulator</p>
-    <p class="qe-lab-cap">Tune prefetch distance and match selectivity to see how memory-level parallelism hides DRAM latency during hash-table probing.</p>
-    <div class="m8-ctrl" data-controls hidden>
-      <label for={`${uid}-p`}>Prefetch distance: <strong data-pv>8</strong> rows
-        <input id={`${uid}-p`} type="range" min="0" max="16" step="2" value="8" data-p />
-      </label>
-      <label for={`${uid}-m`}>Match rate: <strong data-mv>15%</strong>
-        <input id={`${uid}-m`} type="range" min="1" max="100" step="1" value="15" data-m />
-      </label>
+<qe-vectorized-probe class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="One batch probed stage by stage">
+    <p class="qe-lab-h">One batch, one stage at a time</p>
+    <p class="qe-lab-cap">vectorized_probe.rs, traced: eight probe keys against a chained table of six build rows (b0 to b5, keys {tr.build.join(', ')}), with the toy hash <code>key mod 8</code>. Each stage runs over the whole batch before the next starts; only rows that still have a candidate take part in the next round.</p>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back</button>
+      <button type="button" class="qe-lab-btn" data-next>Next stage</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
     </div>
-    <p class="qe-lab-sql" data-out aria-live="polite">
-      Batch of 2,048 rows ({initial.matched} matched) · Tuple-at-a-time: {initial.tupleNsPerRow} ns/row vs. Vectorized: {initial.vecNsPerRow} ns/row ({initial.speedup}× speedup).
-    </p>
-    <noscript>
-      <p class="static-example">JavaScript is disabled. With prefetch distance 8 and 15% match rate, vectorized probing drops per-row latency from ~68 ns to ~15.1 ns (4.5× faster).</p>
-    </noscript>
+    <div class="vp-scroll" tabindex="0" role="region" aria-label="Stages of the probe">
+      <table class="vp-t">
+        <thead>
+          <tr><th scope="col">Stage</th>{tr.probe.map((k, i) => <th scope="col">row {i}<br /><code>{k}</code></th>)}</tr>
+        </thead>
+        <tbody>
+          {grid.map((s, r) => (
+            <tr data-row={r} class={r === 0 ? undefined : 'vp-future'}>
+              <th scope="row">{label(s.stage)}</th>
+              {cellsFor(s).map((c) => <td class={c.includes('✓') ? 'vp-hit' : c.includes('✗') ? 'vp-miss' : c === '' ? 'vp-off' : undefined}>{c}</td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    <p class="vp-out" data-out aria-live="polite"></p>
   </section>
-</qe-vec-probe>
+
+  <section class="qe-lab-part" aria-label="Row at a time against batch at a time, measured">
+    <p class="qe-lab-h">When batching pays</p>
+    <p class="qe-lab-cap">vectorized_probe.rs, 4,194,304 probe rows; medians across six runs on a 2-core VM. Nanoseconds per probe row.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Experiment">
+      {views.map((v, i) => <button type="button" data-view={v.key} aria-pressed={i === 0 ? 'true' : 'false'}>{v.label}</button>)}
+    </div>
+    <div data-panel="single">
+      {sizes.map((n) => (
+        <div>
+          <p class="vp-sub">One join, build side of {fmt(n)} rows{n > 1000000 ? ' (96 MiB: out of cache)' : ' (384 KiB)'}, half the probes match</p>
+          <ul class="vp-bars">
+            {hows.flatMap((h) => single.filter((s) => s.build === n && s.how === h)).map((s) => (
+              <li><span class="vp-label">{s.how}{s.batch > 1 ? `, batches of ${fmt(s.batch)}` : ''}</span><span class="vp-track"><span class={`vp-fill ${s.how.startsWith('compiled') ? 'vp-a' : s.how.startsWith('interpreted') ? 'vp-b' : s.how.includes('prefetch') ? 'vp-d' : 'vp-c'}`} style={`width:${pct(s.ns, maxSingle)}`}></span></span><span class="vp-val">{s.ns.toFixed(1)}</span></li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+    <div data-panel="pipe" hidden>
+      <p class="vp-sub">Three joins in a row, each against 4,194,304 build rows: each probe row's payload is the next join's key</p>
+      <ul class="vp-bars">
+        {pipe.map((p) => (
+          <li><span class="vp-label">{p.how}{p.batch > 1 ? `, batches of ${fmt(p.batch)}` : ''}</span><span class="vp-track"><span class={`vp-fill ${p.how.startsWith('compiled') ? 'vp-a' : p.how.includes('prefetch') ? 'vp-d' : 'vp-c'}`} style={`width:${pct(p.ns, maxPipe)}`}></span></span><span class="vp-val">{p.ns.toFixed(0)}</span></li>
+        ))}
+      </ul>
+    </div>
+    <div data-panel="df" hidden>
+      <p class="vp-sub">DataFusion 56 HashJoinExec, build side of 4,194,304 rows, join_time per probe row by datafusion.execution.batch_size</p>
+      <ul class="vp-bars">
+        {df.map((d) => (
+          <li><span class="vp-label">batch_size {fmt(d.batchSize)}</span><span class="vp-track"><span class="vp-fill vp-c" style={`width:${pct(d.ns, maxDf)}`}></span></span><span class="vp-val">{d.ns.toFixed(1)}</span></li>
+        ))}
+      </ul>
+    </div>
+  </section>
+</qe-vectorized-probe>
+
 <script>
-  import { vectorizedProbePipeline } from './m08-join-models-ext.mjs';
+  import { vpTrace } from './vectorized-probe-data.mjs';
   import { enhanceLab } from '../../../lib/lab-enhance';
-  class QeVecProbe extends HTMLElement {
+
+  type Stage = { stage: string; cells: string[] };
+  const tr = vpTrace as { stages: Stage[] };
+  const steps = tr.stages.filter((s) => s.stage !== 'matches').length;
+  const matches = tr.stages.find((s) => s.stage === 'matches')!.cells;
+
+  const notes = (s: Stage | undefined, k: number) => {
+    if (!s) return '';
+    if (s.stage === 'hash') return 'Stage 1: hash all eight keys. One tight loop, no branches.';
+    if (s.stage === 'lookup') return 'Stage 2: read the bucket head for all eight. Rows 1 and 4 hit empty buckets and drop out; their reads were independent of each other, so the CPU could overlap them.';
+    if (s.stage.startsWith('compare')) {
+      const hits = s.cells.filter((c) => c.endsWith('match')).length;
+      return `Compare round ${s.stage.split(' ')[1]}: ${s.cells.length} active candidates compared in one loop, ${hits} match${hits === 1 ? '' : 'es'}. Matches are appended to the output list as (probe row, build row) pairs.`;
+    }
+    if (s.stage.startsWith('next')) {
+      const left = s.cells.filter((c) => c !== '-').length;
+      return left ? `Follow next for every active row: ${left} still have a candidate.` : 'Every chain has ended.';
+    }
+    return '';
+  };
+
+  class QeVectorizedProbe extends HTMLElement {
     connectedCallback() {
       if (this.dataset.ready) return;
       this.dataset.ready = 'true';
-      const p = this.querySelector<HTMLInputElement>('[data-p]')!;
-      const m = this.querySelector<HTMLInputElement>('[data-m]')!;
+      let k = 1;
+      const q = <T extends Element = HTMLElement>(s: string) => this.querySelector<T>(s)!;
+      const grid = tr.stages.filter((s) => s.stage !== 'matches');
       const render = () => {
-        const res = vectorizedProbePipeline({ batchSize: 2048, matchRate: Number(m.value) / 100, prefetchDist: Number(p.value) });
-        this.querySelector('[data-pv]')!.textContent = String(res.prefetchDist);
-        this.querySelector('[data-mv]')!.textContent = `${m.value}%`;
-        this.querySelector('[data-out]')!.textContent =
-          `Batch of 2,048 rows (${res.matched} matched) · Tuple-at-a-time: ${res.tupleNsPerRow} ns/row vs. Vectorized: ${res.vecNsPerRow} ns/row (${res.speedup}× speedup).`;
+        this.querySelectorAll<HTMLElement>('[data-row]').forEach((r) => {
+          const i = Number(r.dataset.row);
+          r.classList.toggle('vp-future', i >= k);
+          r.classList.toggle('vp-cur', i === k - 1);
+        });
+        let text = notes(grid[k - 1], k);
+        if (k === steps) text += ` Output pairs: ${matches.join(', ')}. A final stage gathers each output column for all pairs at once.`;
+        q('[data-out]').textContent = text;
+        q<HTMLButtonElement>('[data-next]').disabled = k >= steps;
+        q<HTMLButtonElement>('[data-prev]').disabled = k <= 1;
       };
-      [p, m].forEach((e) => e.addEventListener('input', render));
-      this.querySelector<HTMLElement>('[data-controls]')!.hidden = false;
+      const on = (sel: string, f: () => void) => q(sel).addEventListener('click', () => { f(); render(); });
+      on('[data-next]', () => { k = Math.min(steps, k + 1); });
+      on('[data-prev]', () => { k = Math.max(1, k - 1); });
+      on('[data-finish]', () => { k = steps; });
+      on('[data-reset]', () => { k = 1; });
+      this.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => b.addEventListener('click', () => {
+        this.querySelectorAll('[data-view]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        this.querySelectorAll<HTMLElement>('[data-panel]').forEach((p) => (p.hidden = p.dataset.panel !== b.dataset.view));
+      }));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
       render();
       enhanceLab(this);
     }
   }
-  if (!customElements.get('qe-vec-probe')) customElements.define('qe-vec-probe', QeVecProbe);
+  if (!customElements.get('qe-vectorized-probe')) customElements.define('qe-vectorized-probe', QeVectorizedProbe);
 </script>
-<style>
-  .m8-ctrl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.6rem; margin-bottom: 0.6rem; font-size: 0.82rem; }
-  .m8-ctrl label { display: grid; gap: 0.2rem; }
+
+<style is:global>
+  .vp-scroll { overflow-x: auto; margin-top: 0.6rem; }
+  .vp-t { border-collapse: collapse; font-size: 0.72rem; width: 100%; }
+  .vp-t th, .vp-t td { border: 1px solid var(--sl-color-gray-5); padding: 0.25rem 0.35rem; text-align: center; white-space: nowrap; }
+  .vp-t tbody th { text-align: left; font-weight: 600; white-space: normal; min-width: 9rem; }
+  .vp-t td { font-family: var(--sl-font-mono); min-width: 3.2rem; }
+  .vp-t tr.vp-future td, .vp-t tr.vp-future th { color: transparent; background: var(--sl-color-gray-6); }
+  .vp-t tr.vp-cur th { box-shadow: inset 4px 0 0 var(--qe-pipe-probe); }
+  .vp-t td.vp-off { background: var(--sl-color-gray-6); }
+  .vp-t td.vp-hit { background: color-mix(in srgb, var(--qe-pipe-emit) 28%, transparent); }
+  .vp-t td.vp-miss { background: color-mix(in srgb, var(--qe-warn) 18%, transparent); }
+  .vp-out { font-size: 0.8rem; margin: 0.5rem 0 0; min-height: 2.4rem; }
+  .vp-sub { font-size: 0.74rem; font-weight: 700; margin: 0.6rem 0 0.3rem; }
+  .vp-bars { list-style: none; margin: 0; padding: 0; }
+  .vp-bars li { display: grid; grid-template-columns: minmax(10rem, 17rem) minmax(0, 1fr) 3rem; gap: 0.5rem; align-items: center; margin-bottom: 0.3rem; font-size: 0.74rem; }
+  @media (max-width: 30rem) { .vp-bars li { grid-template-columns: minmax(0, 1fr) 3rem; } .vp-track { grid-column: 1 / -1; grid-row: 2; } }
+  .vp-track { height: 0.7rem; background: var(--sl-color-gray-6); border-radius: 2px; overflow: hidden; }
+  .vp-fill { display: block; height: 100%; }
+  .vp-a { background: var(--qe-pipe-build); }
+  .vp-b { background: var(--sl-color-gray-3); }
+  .vp-c { background: var(--qe-pipe-probe); }
+  .vp-d { background: var(--qe-pipe-emit); }
+  .vp-val { text-align: right; }
 </style>

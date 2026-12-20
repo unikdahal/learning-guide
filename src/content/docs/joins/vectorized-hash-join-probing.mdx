@@ -11,83 +11,208 @@ sidebar:
 
 import ArticleMeta from '@components/ArticleMeta.astro';
 import VectorizedProbeLab from '@components/visuals/joins/VectorizedProbeLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="08" slug="vectorized-hash-join-probing" minutes={13} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="vectorized-hash-join-probing" minutes={24} lab="m08-joins/examples/vectorized_probe.rs" />
 
-A textbook hash join probes one row at a time: hash the row, index the bucket, walk the chain, compare the key, and copy the payload into the output buffer. When the build hash table exceeds L3 cache (anything larger than ~32 MB), that single-row loop executes **one dependent DRAM load per iteration** (~65–80 ns), stalling the CPU's out-of-order engine and leaving 85% of execution ports idle.
+The probes in the previous articles ran one row at a time: hash a key, walk its chain, emit its matches, then start the
+next row. A vectorized engine probes a *batch*: it hashes all the keys of a batch in one loop, looks up all their
+buckets in a second, compares all the candidates in a third, and so on, then gathers the output columns for all the
+matches at once. The same work, reorganized from rows into stages.
 
-Vectorized engines (MonetDB/X100, DuckDB, Velox, DataFusion) turn hash-table probing into a **staged, batch-oriented state machine** over 1,024–4,096 rows at a time. By separating hashing, directory lookup, key comparison, chain traversal, and payload gathering into tight loops, they unlock **memory-level parallelism (MLP)** and slash per-row probe cost by 4–6×.
+That reorganization is usually explained with two claims: it removes per-row interpretation overhead, and it lets the
+CPU overlap the cache misses of many probes. This article measures both, and finds that the second one is real but
+more conditional than it sounds: a single tight probe loop already overlaps its misses, and batching pays off when
+each row does more work between them.
 
-## The five tight loops of a vectorized probe
+## The question
 
-Instead of a single deeply nested loop per row, a vectorized probe processes an input batch `probe_batch` of `N` rows (e.g., `N = 2048`) through five flat passes:
+What does probing a batch in stages change, compared with probing one row at a time, and when does it make the join
+faster?
 
-1. **Batch hash (`hashes[0..N]`)**: Compute 64-bit hashes for all non-null probe keys into a stack-resident `u64` buffer. Zero branches, full SIMD throughput.
-2. **Prefetched bucket lookup (`candidates[0..N]`)**: Look up `bucket = hashes[i] & mask` and load `head[bucket]`. To hide DRAM latency, issue a software prefetch `_mm_prefetch(&head[hashes[i + D] & mask])` `D` rows ahead (typically `D = 8..16`), keeping 8–16 independent memory requests in flight simultaneously in the CPU's Line Fill Buffers (LFBs).
-3. **Active-list compaction (`active_idx[]`)**: Drop every probe row whose bucket was empty (`head == 0`) or whose 16-bit hash tag mismatched. On selective joins (where 80–95% of probe rows miss), this shrinks the working set dramatically before touching build-side keys.
-4. **Vectorized key compare & chain step**: Compare probe keys at `active_idx[k]` against build keys at `candidate[k]`.
-   - Matching pairs append `(probe_row, build_row)` into two small `u32` output index buffers (`probe_sel`, `build_sel`).
-   - Rows whose build chain has a `next[candidate[k]] != 0` stay in `active_idx` with `candidate[k] = next[candidate[k]]` for the next round of the loop.
-   - Because duplicate chains can produce more rows than `BATCH_SIZE`, the probe maintains a tiny **cursor state** so it can emit a full output batch and resume mid-chain on the next `poll()` / `next_batch()`.
-5. **Late payload gather**: Only once `probe_sel` and `build_sel` are finalized (for example, 2,048 matched pairs) does the operator invoke Arrow `take()` / `gather()` to materialize output columns from the probe batch and build container.
+**Prerequisites:** [hash join: build and probe](../hash-join-build-and-probe/),
+[join hash table layout and cache behavior](../join-hash-table-layout-and-cache-behavior/), and from Module 05
+[vectorized execution](../../execution-models/vectorized-execution/) and the
+[vectorization versus compilation](../../execution-models/vectorization-vs-compilation/) comparison.
 
-## Interactive lab: software prefetching and match selectivity
+## The idea: one stage at a time over the whole batch
 
-Adjust the software prefetch distance `D` and join match rate below to see how memory-level parallelism collapses DRAM stall latency and why late payload gathering dominates when selectivity is low.
+For a chained table, a vectorized probe of one batch of keys is a few tight loops:
+
+```text
+hash:     for i in batch:   bucket[i] = hash(key[i]) >> shift
+lookup:   for i in batch:   cand[i] = heads[bucket[i]];  if cand[i] != 0: active.push(i)
+repeat while active is not empty:
+  compare:  for i in active: if build_key[cand[i]] == key[i]: matches.push((i, cand[i]))
+  next:     for i in active: cand[i] = next[cand[i]];  keep i in active if cand[i] != 0
+gather:   for each output column: out[j] = column[matches[j]]   -- one take() per column
+```
+
+Three things distinguish it from the row loop:
+
+- **Each loop does one thing, for one type.** Hashing an `Int64` column is one loop specialized for `Int64`; the
+  engine picks it once per batch, not once per row. A generic row-at-a-time executor has to dispatch on the key's type
+  (or call through a function pointer) for every row.
+- **Rows that are done drop out.** The `active` list (a *selection vector*) holds only rows whose chain hasn't ended.
+  Rows that missed at the bucket lookup never reach the compare loop.
+- **Matches are positions first, values last.** The loop produces (probe row, build row) pairs. The output columns
+  are filled at the end, one column at a time, with a gather (`take`) that reads only the columns the query needs.
+
+## Worked example: eight keys in one batch
+
+Six build rows b0 to b5 with keys 12, 5, 20, 7, 4 and 13, eight probe keys, and the toy hash `key mod 8`. Step through
+the stages; `vectorized_probe.rs` printed each one.
 
 <VectorizedProbeLab />
 
-## Why staged loops beat fused per-row loops
+The hash stage maps the eight keys to buckets 5, 1, 4, 4, 3, 4, 5, 4. The lookup reads each bucket's head: rows 1 and 4
+land in empty buckets and are finished. The other six rows have candidates (b5 for keys in bucket 5, b4 for bucket 4,
+the most recently inserted rows), and the first compare round finds two matches: row 5 (key 4) with b4, and row 6 (key
+13) with b5. Following `next` gives every active row its second candidate; the second round finds row 0 (key 5) in b1
+and row 2 (key 20) in b2. Round three is down to four rows, and finds row 3 (key 12) in b0. Then every chain has ended.
 
-A common intuition is that "doing everything in one loop keeps data in registers." That holds when the hash table fits in L1 cache — and fails completely when probing a 500 MB DRAM table:
+The output is five (probe row, build row) pairs: (5, b4), (6, b5), (0, b1), (2, b2), (3, b0). They are not in probe row
+order, because rows finish in different rounds; an engine that wants its output in probe row order has to reorder
+the pairs before gathering, or walk the chains so that each row's matches come out together.
 
-- **Branch predictor relief**: In a fused loop, the `if (bucket_empty)` and `if (key == build_key)` branches alternate unpredictably on every row, causing ~15-cycle pipeline flushes. Compacting into `active_idx[]` isolates branchy compaction into one tiny loop while keeping hashing, key comparison, and payload gather branch-free.
-- **LFB saturation (MLP)**: Modern x86/ARM cores have 10–16 Line Fill Buffers per core. A tight loop that only does `candidates[i] = head[hashes[i] & mask]` lets the CPU's reorder buffer (ROB, 300–500 instructions deep) overlap 10+ independent cache misses automatically, even before explicit software prefetching.
-- **Zero wasted payload copies**: If 10% of probe rows match, gathering wide `VARCHAR` or `DECIMAL(38, 10)` columns at step 5 touches only 10% of the batch instead of fetching payload cache lines during comparison.
+## Measured: one join
 
-## Tuning the prefetch distance `D`
+Pick **One join** in the lab's second panel. `vectorized_probe.rs` probes a chained table with 4,194,304 keys, half of
+them matching, four ways:
 
-If `D` is too small (`D = 1..2`), the prefetched cache line hasn't arrived from DRAM by the time iteration `i + D` reads it. If `D` is too large (`D = 64+`), the prefetched line may be evicted from L1 before it is used, or you exhaust the hardware prefetch queues. In practice, `D = 8..16` (roughly `DRAM_latency / cycles_per_loop_iter`) hits the sweet spot across Intel, AMD, and Apple Silicon cores.
+- **Compiled, row at a time:** one monomorphic loop, as a query compiler or a hand-written operator for `u64` keys
+  would produce.
+- **Interpreted, row at a time:** the same loop, but hashing and comparing keys through a trait object for every row,
+  as a generic row-oriented executor does.
+- **Batch at a time:** the staged loops above, specialized for `u64`, with batches of 64, 1,024 and 8,192.
+- **Batch at a time, prefetching:** the same, with each stage first issuing prefetch instructions for the addresses
+  the next stage will read (*group prefetching*, Chen et al. 2004).
 
-## Check your understanding
+| Build side | Compiled, row | Interpreted, row | Batch of 1,024 | Batch of 1,024, prefetching |
+| --- | --- | --- | --- | --- |
+| 16,384 rows (384 KiB, in cache) | 12.8 ns | 18.1 ns | 19.3 ns | 20.5 ns |
+| 4,194,304 rows (96 MiB) | 59.3 ns | 103 ns | 72.6 ns | 68.4 ns |
 
-<details>
-<summary>1. Why does a tuple-at-a-time probe loop fail to saturate memory bandwidth on a DRAM-resident hash table?</summary>
+Per-row interpretation costs 40 to 75% here, with a single, perfectly predictable indirect call per row. That is the
+overhead that both vectorization and compilation exist to remove.
 
-Each row's hash lookup, key comparison, and payload copy form a long dependency chain that fills the CPU's reorder buffer with work for only 1–2 rows at a time, exposing the full ~65–80 ns DRAM round-trip sequentially instead of overlapping 10+ independent misses.
+The staged probe, though, is *slower* than the compiled row loop, in cache and out of it. The reason is that an
+out-of-order CPU already overlaps the probes of a tight row loop. Consecutive probes are independent, so while one
+probe waits for its bucket from memory, the CPU has already started the next few from its instruction window. The
+staged version gets the same overlap explicitly, but pays for writing and rereading its intermediate arrays (buckets,
+candidates, the active list, the pairs). Prefetching helped a little out of cache and not at all in cache.
 
-</details>
+## Measured: three joins in a row
 
-<details>
-<summary>2. What does the `active_idx[]` compaction step accomplish between bucket lookup and key comparison?</summary>
+The row loop's overlap has a limit: the CPU's window holds a few hundred instructions. If each row does more work
+between its misses, fewer rows fit in the window, and fewer misses overlap. A pipeline of joins is the common case:
+the probe of one join feeds the next, inside one pipeline.
 
-It filters out probe rows that hit an empty bucket (or failed a 16-bit hash-tag check), so the subsequent key-comparison and chain-walking loops only touch genuine candidates — dramatically reducing random memory loads into the build-side key buffer.
+Pick **Three joins in a row**. Each probe row looks up table 1, whose payload is the key into table 2, whose payload
+is the key into table 3; every table has 4,194,304 rows. A row's three lookups depend on each other.
 
-</details>
+| Strategy | ns per probe row |
+| --- | --- |
+| Compiled, row at a time | 410 |
+| Batch at a time, batches of 1,024 | 297 |
+| Batch at a time, batches of 1,024, prefetching | 276 |
 
-<details>
-<summary>3. Why must a vectorized probe operator save a mid-chain cursor when emitting output batches?</summary>
+Now the staged version is 1.4 to 1.5 times faster. The row loop spends its window on one row's chain of three
+dependent misses; the staged version looks up table 1 for a whole batch, so a thousand independent misses are
+available to overlap, then table 2 for the survivors, then table 3. This is the effect Kersten et al. measured in
+"Everything You Always Wanted to Know About Compiled and Vectorized Queries" (VLDB 2018): on join-heavy TPC-H queries,
+their vectorized engine beat their compiling one because its probe loops exposed more memory-level parallelism, while
+the compiling engine won on computation-heavy queries.
 
-A single batch of 2,048 probe rows can match 50,000 build rows if keys have duplicates. To keep downstream batches bounded at `BATCH_SIZE` (preserving L1/L2 cache residency), the probe pauses mid-batch/mid-chain once `probe_sel` hits `BATCH_SIZE`, emits the batch, and resumes from the saved cursor on the next pull.
+<Aside type="note" title="What 'vectorized' does not mean here">
+None of these loops uses SIMD instructions for the probe itself. "Vectorized" means batch at a time. SIMD can speed up
+the hash stage or a compare of many candidates, but the dominant cost of a large probe is waiting for memory, which
+SIMD doesn't change.
+</Aside>
 
-</details>
+## In real engines
 
-<details>
-<summary>4. How does software prefetching (`_mm_prefetch`) interact with `hashes[i + D] & mask`?</summary>
+**DataFusion 56** probes exactly this way. For each probe batch, `HashJoinExec` computes the key hashes with
+`create_hashes`, looks up candidate (build index, probe index) pairs in its join hash map, verifies the keys with a
+vectorized comparison of the key columns at those indices (`equal_rows_arr_with_normalized_left`), and builds the output batch with `take`
+on each column ([`hash_join/stream.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/hash_join/stream.rs)).
+It also caps how many pairs one lookup call produces (`get_matched_indices_with_limit_offset`), so that a key with
+many matches can't create a giant output batch.
 
-While the CPU is resolving bucket `i`, it issues a non-blocking memory load for the cache line of bucket `i + D`. By the time the loop advances `D` iterations, that cache line has already arrived in L1/L2 cache, turning a 70 ns DRAM stall into a ~4-cycle cache hit.
+Pick **DataFusion batch size**. On the same 4,194,304-row build side, its `join_time` per probe row was 68 ns with
+batches of 256 rows and 63 to 64 ns from 1,024 rows up: once the per-batch overhead is spread over a thousand rows,
+bigger batches change nothing. The default `datafusion.execution.batch_size` is 8,192. That is close to the hand-written
+compiled loop (59 ns) for a generic operator that handles any key types, NULLs, residual filters and every join type,
+and produces real output columns.
 
-</details>
+**DuckDB** does the same in its vectorized join hash table probe, on vectors of 2,048 rows: hashes for the vector, then
+a pointer per row, salt checks, key comparisons for the remaining candidates, and a selection vector of matches that
+the output is gathered through.
 
-<details>
-<summary>5. Why are payload columns gathered at the very end of the probe instead of alongside key comparison?</summary>
+**Compiling engines** (HyPer, Umbra, Spark's whole-stage code generation) generate the row-at-a-time loop for the
+whole pipeline. To get the memory-level parallelism back, a compiler can make the generated code stage or interleave
+probes too, at the price of the simplicity that made compilation attractive.
 
-In analytical joins, non-key payload columns (names, descriptions, timestamps, amounts) are often 5–10× wider than the join key. Gathering them only for the surviving `(probe_sel, build_sel)` index pairs avoids loading and copying payload cache lines for non-matching rows.
+## Costs and trade-offs
 
-</details>
+| | Row at a time (compiled) | Row at a time (interpreted) | Batch at a time |
+| --- | --- | --- | --- |
+| Per-row dispatch | none | one or more calls per row | one per batch per stage |
+| Intermediate state | registers | registers | arrays of hashes, candidates, pairs (a few KiB per batch) |
+| Overlap of cache misses | as many rows as fit in the CPU's window | fewer: more instructions per row | a whole batch per stage |
+| Best case | one tight probe per row | none | several probes per row, generic key types |
+| Output | values, row by row | values, row by row | positions, then one gather per column |
+
+Batch size has a sweet spot: small batches pay the per-batch setup too often (DataFusion at 256 rows), and very large
+ones push the intermediate arrays out of the L1 and L2 caches. Engines settle on about 1,000 to 10,000 rows.
+
+## In Rust
+
+The heart of the staged probe is the compare-and-advance loop over the active rows:
+
+```rust title="lab/crates/m08-joins/examples/vectorized_probe.rs (excerpt)"
+while !active.is_empty() {
+    let mut w = 0;
+    for x in 0..active.len() {
+        let i = active[x] as usize;            // a probe row that still has a candidate
+        let row = cur[i] as usize - 1;         // its current candidate build row
+        if t.keys[row] == chunk[i] {
+            matched.push(row as u32);
+        }
+        cur[i] = t.next[row];                  // advance its chain
+        if cur[i] != 0 {
+            active[w] = i as u32;              // keep it for the next round, compacting in place
+            w += 1;
+        }
+    }
+    active.truncate(w);
+}
+```
+
+The example also has the traced batch, the compiled and interpreted row loops, the prefetching variants, the three-join
+pipeline and the DataFusion runs, with assertions that every strategy finds the same matches. From `lab/`:
+
+```bash
+cargo run --release -p m08-joins --example vectorized_probe
+```
+
+## Check yourself
+
+<details><summary>1. In the worked example, why do rows 1 and 4 never reach a compare stage?</summary>Their keys hash to buckets 1 and 3, which are empty, so the lookup stage gives them no candidate and they are not added to the active list.</details>
+
+<details><summary>2. Why are the output pairs not in probe row order, and why might that matter?</summary>Rows finish in different rounds: a row whose match is the first candidate is emitted in round 1, one whose match is third in its chain in round 3. An operator that promises to preserve the probe side's order has to reorder the pairs before gathering.</details>
+
+<details><summary>3. With one join, the compiled row loop beat the staged batch loop. Why didn't batching help with cache misses?</summary>The out-of-order CPU already overlaps the misses of consecutive independent probes in a tight loop. Batching provides the same overlap explicitly but adds the cost of writing and reading intermediate arrays.</details>
+
+<details><summary>4. With three joins in a row, batching was about 1.4 times faster. What changed?</summary>Each row now has a chain of three dependent misses and more instructions, so fewer rows fit in the CPU's window and fewer misses overlap. Staging the lookups by table makes a whole batch of independent misses available at each stage.</details>
+
+<details><summary>5. What did the interpreted row loop measure, and which two designs remove that cost?</summary>The cost of dispatching through a trait object for every row: 40 to 75% here. Vectorization removes it by dispatching once per batch; compilation removes it by generating code for the concrete types.</details>
 
 ## Further reading
 
-- [S. Chen et al., *Improving Hash Join Performance through Prefetching* (ACM TODS 2007)](https://dl.acm.org/doi/10.1145/1272743.1272747)
-- [DuckDB Vectorized Hash Join Implementation](https://duckdb.org/2023/07/07/join-order-optimizer.html)
-- [Meta Velox `HashProbe` Operator Design](https://facebookincubator.github.io/velox/develop/operators.html)
+- Shimin Chen, Anastassia Ailamaki, Phillip Gibbons and Todd Mowry, "Improving Hash Join Performance through
+  Prefetching", ICDE 2004: group and software-pipelined prefetching.
+- Timo Kersten, Viktor Leis, Alfons Kemper, Thomas Neumann, Andrew Pavlo and Peter Boncz, "Everything You Always Wanted
+  to Know About Compiled and Vectorized Queries But Were Afraid to Ask", VLDB 2018.
+- Peter Boncz, Marcin Zukowski and Niels Nes, "MonetDB/X100: Hyper-Pipelining Query Execution", CIDR 2005.
+- DataFusion: [`hash_join/stream.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/hash_join/stream.rs).

@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { vpTrace, vpSingle, vpPipeline, vpDataFusion } from '../../src/components/visuals/joins/vectorized-probe-data.mjs';
 import { layoutProbe, layoutDataFusion, layoutDuckdb } from '../../src/components/visuals/joins/cache-layout-data.mjs';
 import { hashSpread, hashSpeed, hashJoinEffect, hashMulti } from '../../src/components/visuals/joins/hash-functions-data.mjs';
 import { tableTrace, tableLoad, tableHashbrown } from '../../src/components/visuals/joins/hash-tables-data.mjs';
@@ -310,4 +311,20 @@ test('cache layout: probe cost rises with table size, least for the one-line lay
   assert.equal(last.columnarBytes, 24 * 16_777_216);
   assert.ok(layoutDataFusion.at(-1).ns > 5 * layoutDataFusion[0].ns);
   assert.ok(layoutDuckdb.at(-1).ns > 5 * layoutDuckdb[0].ns);
+});
+
+test('vectorized probe: the traced batch and the measurements', () => {
+  const st = Object.fromEntries(vpTrace.stages.map((s) => [s.stage, s.cells]));
+  assert.deepEqual(st.lookup.map((c, i) => (c === '-' ? i : null)).filter((x) => x !== null), [1, 4]);
+  assert.deepEqual(st.matches, ['5:b4', '6:b5', '0:b1', '2:b2', '3:b0']);
+  const one = (build, how, batch) => vpSingle.find((s) => s.build === build && s.how === how && s.batch === batch).ns;
+  for (const b of [16384, 4194304]) {
+    assert.ok(one(b, 'interpreted, row at a time', 1) > 1.3 * one(b, 'compiled, row at a time', 1));
+    assert.ok(one(b, 'batch at a time', 1024) > one(b, 'compiled, row at a time', 1), 'one tight probe: the CPU already overlaps misses');
+  }
+  for (const s of vpSingle) assert.equal(s.matches, 2097152);
+  const row = vpPipeline.find((p) => p.how.startsWith('compiled')).ns;
+  const batch = vpPipeline.find((p) => p.how === 'batch at a time' && p.batch === 1024).ns;
+  assert.ok(row > 1.25 * batch, 'three dependent probes per row: batching wins');
+  assert.ok(vpDataFusion[0].ns > vpDataFusion[1].ns);
 });
