@@ -47,3 +47,19 @@ test('Ungrouped partials emit a row even for an empty partition', () => {
   assert.equal(grouped.result, having.result);
   assert.match(grouped.full, /AggregateExec: 0 rows/);
 });
+
+import { cases as groups } from '../../src/components/visuals/aggregation/hash-groups-data.mjs';
+
+test('Dense IDs follow encounter order while SQL results follow keys', () => {
+  complete(groups, 4);
+  const [first, reversed, positive, where] = groups;
+  assert.equal(first.result, reversed.result);
+  assert.ok(first.full.includes('Group IDs: [0, 1, 0, 2]'));
+  assert.ok(first.full.includes('Group IDs: [2, 0, 1, 3]'));
+  assert.ok(first.full.includes('Sums: 0 5 NULL'));
+  assert.ok(reversed.full.includes('Group IDs: [1, 2, 1, 0]'));
+  assert.ok(positive.full.includes('Sums: 12 5 3 NULL'));
+  assert.match(positive.result, /\| 7 +\| 1 \| +\|/);
+  assert.doesNotMatch(where.result, /\| 7 +\|/);
+  assert.match(where.physical, /FilterExec/);
+});

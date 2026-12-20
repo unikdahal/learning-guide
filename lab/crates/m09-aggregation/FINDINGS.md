@@ -14,3 +14,9 @@ Run these commands from `lab/`. The recorded outputs include versions and plans.
 - Run `cargo run -p m09-aggregation --example whole` and `python3 crates/m09-aggregation/python/whole.py`. DataFusion 56.0.0 produces three partial rows and one final row after an empty filter. Spark 4.3.0 shows an empty local relation. DuckDB 2.0.1 retains a filter over the values. All return (0, 0, NULL).
 - The Rust trace executes each operator subtree separately. To reproduce a harness mistake, omit `reset_plan_states` around `node.clone()` in a scratch copy. The grouped case then tries to consume an already used repartition channel. DataFusion 56.0.0 panicked with `partition not used yet`. Resetting before reuse completes successfully. This is a plan lifecycle constraint, not evidence of a wrong SQL result. Tracker not checked.
 - [Batch traces](recordings/whole-56.txt) · [Companion plans](recordings/whole-other.txt) · [Repartition channels](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/repartition/mod.rs)
+
+## 3. A group can survive without a single qualifying amount
+
+- Run `cargo run -p m09-aggregation --example hash_groups`. The example calls DataFusion 56.0.0 GroupValues separately and checks the states by key against SQL. Reversing two batches changes ID 0 from shop 9 to shop 2. Both sorted results agree.
+- Shop 7 has only a NULL amount. Filtering SUM to positive prices retains that shop with one transaction and a NULL sum. Putting the test in WHERE removes it. DuckDB 2.0.1 uses Perfect Hash Group By for the original. Spark 4.3.0 exchanges by key. Both agree with DataFusion.
+- Run `python3 crates/m09-aggregation/python/hash_groups.py`. [IDs and results](recordings/hash_groups-56.txt) · [Other engines](recordings/hash_groups-other.txt). No wrong result observed. Tracker not checked.
