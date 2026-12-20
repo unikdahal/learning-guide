@@ -1,6 +1,6 @@
 ---
 title: "Worst-case optimal joins"
-description: "Multi-way joins such as triangle queries, the AGM bound, and Leapfrog Triejoin in brief."
+description: "Why binary joins can blow up on cyclic queries, the AGM bound, and joining one variable at a time."
 level: E
 module: "08"
 status: published
@@ -12,103 +12,163 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import WcojTriangleLab from '@components/visuals/joins/WcojTriangleLab.astro';
 
-<ArticleMeta module="08" slug="worst-case-optimal-joins" minutes={13} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="worst-case-optimal-joins" minutes={20} lab="m08-joins/examples/wcoj.rs" />
 
-Every join algorithm we have studied so far is **binary**: it joins two relations at a time (`(R ⋈ S) ⋈ T`). For acyclic queries (like star and snowflake schemas), binary joins are optimal. For **cyclic multi-way joins** — most famously finding triangles in a graph — *every possible binary join plan* is provably suboptimal by a polynomial factor!
+Every join algorithm in this module joins two inputs at a time. For most queries that is fine: a chain or a star of
+tables, joined in a good order, never produces much more than its answer. Some queries are different. Finding triangles
+in a graph, `R(a, b) ⋈ S(b, c) ⋈ T(a, c)` on one edge table, is *cyclic*: the third relation closes a loop over
+variables the first two already bound. Any two of the three relations can be joined first, and on some data each of
+those choices produces far more rows than the final answer, rows that the third join then throws away.
 
-**Worst-Case Optimal Joins (WCOJ)** — led by Ngo, Porat, Ré, and Rudra (2012) and Veldhuizen's **Leapfrog Triejoin** (2014) — abandon pairwise joins and evaluate all participating relations **one variable (attribute) at a time**, achieving runtime proportional to the tight theoretical output bound.
+*Worst-case optimal* join algorithms avoid this by joining one variable at a time instead of one table at a time. This
+article explains the bound they meet, builds the simplest one, and measures it against binary plans in Rust, DataFusion,
+DuckDB and PostgreSQL on a graph with a few hubs.
 
-## Why binary joins blow up on the triangle query
+## The question
 
-Consider finding all triangles $(a, b, c)$ in a directed graph with $N$ edges:
+Why can every binary join plan for a cyclic query be much slower than the size of its result, and how does joining one
+variable at a time fix that?
+
+**Prerequisites:** [join ordering basics](../join-ordering-basics/) and [hash join: build and probe](../hash-join-build-and-probe/).
+
+## The triangle query
+
+Orient every edge from the smaller node id to the larger, so that each triangle a &lt; b &lt; c appears once:
 
 ```sql
-SELECT r.a, r.b, s.c
-FROM E AS r
-JOIN E AS s ON r.b = s.a
-JOIN E AS t ON s.c = t.a AND r.a = t.b;
+SELECT count(*) FROM e r
+JOIN e s ON r.dst = s.src
+JOIN e t ON t.src = r.src AND t.dst = s.dst;
 ```
 
-Construct an adversarial graph with $N$ edges: a "star" with $N/2$ edges `(0, 1), (0, 2), ..., (0, N/2)` and $N/2$ edges `(1, 0), (2, 0), ..., (N/2, 0)`.
-- **How many triangles exist?** At most $O(N)$ — in fact, **zero** if there are no cross-edges!
-- **What does ANY binary join do?** By symmetry, the first binary join must join two copies of `E` on one shared vertex (e.g., `r.b = s.a` at vertex `0`). That produces $(N/2) \times (N/2) = \mathbf{N^2 / 4}$ intermediate 2-paths — every single one of which is thrown away by the third table!
+A binary plan joins two of the three first. Joining r and s on `r.dst = s.src` produces every *wedge*, a path a → b → c
+of two edges, and the join with t then keeps the wedges whose ends are also connected. The number of wedges through a
+node b is its in-degree times its out-degree. On a random graph that is small. On a graph with a *hub*, a node with
+thousands of edges on each side, it is millions per hub, and almost none of them close into triangles. Starting with r
+and t instead (pairs of edges out of the same node) or with s and t (pairs into the same node) has the same problem at
+the same hubs.
 
-### The AGM Bound (Atserias–Grohe–Marx)
+## The AGM bound
 
-The **AGM theorem** proves a tight upper bound on the maximum possible output size of any conjunctive join query from a **fractional edge cover** of the query hypergraph. For the triangle query $R(a, b) \bowtie S(b, c) \bowtie T(c, a)$:
-- Give each relation weight $w_R = w_S = w_T = 1/2$. Every variable ($a, b, c$) is covered with total weight $1/2 + 1/2 = 1$.
-- Therefore the maximum number of triangles in *any* graph with $|R| = |S| = |T| = N$ edges is at most:
+How large can the answer itself be? Atserias, Grohe and Marx (2008) showed that for a join query the largest possible
+output is bounded by a product of the input sizes raised to exponents found by a small linear program, now called the
+*AGM bound*. For the triangle query with N rows in each relation, it is N<sup>1.5</sup>, and some graphs reach it.
 
-$$|R|^{1/2} \cdot |S|^{1/2} \cdot |T|^{1/2} = \mathbf{N^{1.5}}$$
+A binary plan's first join, though, can produce N<sup>2</sup> rows (a hub of degree N/2 on both sides gives N²/4
+wedges). So on some inputs every binary plan does asymptotically more work than the largest possible answer. An
+algorithm is *worst-case optimal* if its running time stays within the AGM bound (up to log factors) on every input.
 
-At $N = 10{,}000$ edges, the AGM bound is **$1{,}000{,}000$** while binary joins materialize up to **$100{,}000{,}000$** intermediates — a **100× asymptotic gap** that grows as $\sqrt{N}$!
+## One variable at a time
 
-## Interactive lab: compare binary join blowup vs. the AGM bound
+The *generic join* (Ngo, Ré and Rudra, 2013), like *leapfrog triejoin* (Veldhuizen, 2014) before it, binds the query's
+variables one at a time in a fixed order, here a, then b, then c:
 
-Scale the graph edge count $N$ below to watch the $\sqrt{N}$ gap between pairwise binary joins ($O(N^2)$) and Worst-Case Optimal Joins ($O(N^{1.5})$).
+1. For each a that has outgoing edges,
+2. for each b in out(a) (from R),
+3. every c in out(a) ∩ out(b) completes a triangle (c must be in out(b) for S and in out(a) for T).
+
+No wedge is ever materialized. For each pair (a, b), the work is an intersection of two sorted lists, and if it walks
+the shorter list and searches the longer one, its cost is bounded by the smaller degree. A hub's 4,096 neighbors are
+intersected only with each small neighbor list in turn, never paired with each other. That is what keeps the total
+within the AGM bound.
+
+## Worked example
+
+Seven edges, two triangles: 0-1-2 and 1-2-4. Step through the generic join in the lab.
 
 <WcojTriangleLab />
 
-## How Leapfrog Triejoin works in brief
+At a = 0, b = 1 the lists out(0) = {1, 2} and out(1) = {2, 3, 4} share 2: triangle 0-1-2. At a = 1, b = 2 the lists
+{2, 3, 4} and {4} share 4: triangle 1-2-4. The other five pairs share nothing. The binary plan for the same graph forms
+6 wedges and keeps 2.
 
-Instead of joining *table-by-table* (`(R ⋈ S) ⋈ T`), **Leapfrog Triejoin (LFTJ)** fixes a **global variable order** (say, $a \to b \to c$) and indexes every relation as a sorted **trie** following that variable order:
-- $R$ sorted by `(a, b)`
-- $T$ sorted by `(a, c)`
-- $S$ sorted by `(b, c)`
+## Measured
 
-Then LFTJ performs a nested **multi-way sorted intersection ("leapfrog")** one variable at a time:
-1. **Intersect on $a$**: Run a leapfrog merge over the top-level sorted keys of $R.a$ and $T.a$. For each common value $a^*$:
-2. **Intersect on $b$**: Descend into $R[a^*].b$ and $S.b$ and leapfrog-intersect them. For each common value $b^*$:
-3. **Intersect on $c$**: Descend into $S[b^*].c$ and $T[a^*].c$ and leapfrog-intersect them. Every common $c^*$ immediately emits a **confirmed triangle $(a^*, b^*, c^*)$**!
+The lab's second panel uses about a million random edges over 65,536 nodes, then the same graph with 4 hubs, each with
+4,096 smaller and 4,096 larger neighbors:
 
-### Why leapfrog intersection is fast
+| Graph | Triangles | Wedges (binary plan) | Binary plan (Rust) | Generic join (Rust) | DataFusion 56 | DuckDB 2.0.1 | PostgreSQL 16 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| random | 5,438 | 11.2 M | 500 ms | 122 ms | 0.92 s | 1.13 s | 6.0 s |
+| random plus 4 hubs | 64,104 | 71.3 M | 2,060 ms | 116 ms | 7.58 s | 1.43 s | 38.1 s |
 
-Given $k$ sorted iterators, the leapfrog step takes the largest current key `max_key` among the iterators and calls `seek(max_key)` (via galloping/exponential search) on the smallest iterator — "leapfrogging" over huge non-matching runs in $O(\min_i |L_i| \cdot \log(\max_i |L_i| / \min_i |L_i|))$ time! Every prefix $(a^*, b^*)$ is intersected against *all* relevant constraints simultaneously, guaranteeing total work is $\tilde{O}(N^{1.5})$ — **worst-case optimal**.
+- **The hubs added 3% more edges and 60 million wedges.** Each hub has 4,096 × 4,096 = 16.8 million paths through
+  it, and only a few thousand of them are closed by a third edge.
+- **The binary plans paid for the wedges.** The Rust binary plan became 4 times slower, DataFusion's 8 times, and
+  PostgreSQL's 6 times: 38 seconds for a graph of a million edges.
+- **The generic join did not notice.** Its work grew from 10.8 to 11.5 million list elements tested, and its time
+  stayed at about 120 ms, 18 times faster than the binary plan in the same language on the hub graph. Even on the random
+  graph it was 4 times faster, because sorted-list intersections touch memory more predictably than a hash set lookup
+  per wedge.
+- **DuckDB's time grew by only a quarter** although every binary order enumerates tens of millions of rows at the hubs.
+  This article did not investigate which plan and which of its join optimizations made that possible.
 
-## Where WCOJ lives in real engines
+## In real engines
 
-- **Graph & Datalog engines** (Kùzu, LogicBlox, Soufflé, Umbra's Free Join): rely on WCOJ / Leapfrog Triejoin for subgraph pattern matching, fraud-ring detection, and cyclic queries.
-- **General SQL engines** (Umbra, DuckDB research prototypes): use **Free Join** (Wang, Willsey, Suciu, SIGMOD 2023) to unify traditional binary hash joins and WCOJ into a single framework — running fast vectorized hash joins on acyclic parts and switching to multi-way trie/hash intersection only on cyclic cliques!
+**DataFusion 56, DuckDB 2.0.1 and PostgreSQL 16** all plan the triangle query as two binary joins; none of them has a
+worst-case optimal join operator. DataFusion planned the joins in the order written, with hash joins.
 
-## Check your understanding
+**Systems with worst-case optimal joins** include LogicBlox (leapfrog triejoin, over sorted trie indexes),
+EmptyHeaded, and the Umbra research database, which added a hash-trie variant built on the fly and uses it only when the
+optimizer predicts that binary joins would produce large intermediate results (Freitag and others, VLDB 2020). Graph
+databases such as Kùzu use worst-case optimal joins for cyclic patterns. For acyclic queries, binary joins in a good
+order (and semi-join reductions, as in Yannakakis's algorithm) are already optimal, so engines that add WCOJ keep binary
+joins as the default.
 
-<details>
-<summary>1. Why does every possible binary join plan take $\Omega(N^2)$ time on the triangle query in the worst case?</summary>
+## Costs and trade-offs
 
-Any binary plan must join two of the three edge relations first. In a star-shaped graph with $N$ edges, joining any two copies of `E` on a high-degree hub vertex produces $\Theta(N^2)$ intermediate 2-paths, even though the final triangle output is bounded by $O(N^{1.5})$ (and may be empty).
+| | Binary joins | Worst-case optimal join |
+| --- | --- | --- |
+| Unit of work | two tables at a time | one variable at a time, over all tables |
+| Intermediate results | can exceed the AGM bound on cyclic queries | none materialized |
+| Data structures | a hash table per join | each input indexed in the variable order (sorted tries or hash tries) |
+| Acyclic queries | optimal with a good order | no better, and the indexes cost extra |
+| Choice to make | join order | variable order |
+| Engine support | universal | research systems, a few databases and graph engines |
 
-</details>
+## In Rust
 
-<details>
-<summary>2. What does the AGM bound compute for a conjunctive join query?</summary>
+The generic join of `wcoj.rs`:
 
-It computes the tight worst-case upper bound on the number of output tuples of a multi-way join as a product of input sizes raised to fractional edge-cover weights (for a triangle, $|R|^{1/2} |S|^{1/2} |T|^{1/2} = N^{1.5}$).
+```rust title="lab/crates/m08-joins/examples/wcoj.rs (excerpt, tracing removed)"
+for (a, out_a) in out.iter().enumerate() {           // bind a
+    for &b in out_a {                                 // bind b: an edge a → b (R)
+        let out_b = &out[b as usize];
+        let (small, large) = if out_a.len() <= out_b.len() { (out_a, out_b) } else { (out_b, out_a) };
+        for &c in small {                             // bind c: c ∈ out(a) ∩ out(b) (T and S)
+            if large.binary_search(&c).is_ok() {
+                triangles += 1;
+            }
+        }
+    }
+}
+```
 
-</details>
+From `lab/`:
 
-<details>
-<summary>3. How does Leapfrog Triejoin differ fundamentally from binary hash/sort-merge joins?</summary>
+```bash
+cargo run --release -p m08-joins --example wcoj
+python3 crates/m08-joins/python/wcoj_engines.py
+```
 
-Binary joins evaluate one *relation* at a time, materializing full intermediate tuples. Leapfrog Triejoin evaluates one *join attribute (variable)* at a time across *all* relations that contain that attribute via multi-way sorted trie intersections.
+## Check yourself
 
-</details>
+<details><summary>1. A node b has 4,096 incoming and 4,096 outgoing edges. How many wedges through b does the binary plan R ⋈ S produce?</summary>4,096 × 4,096 = 16,777,216, one for every pair of an incoming and an outgoing edge, whether or not a third edge closes it.</details>
 
-<details>
-<summary>4. Why does the leapfrog intersection use galloping (exponential) search instead of linear scanning?</summary>
+<details><summary>2. What is the AGM bound for the triangle query with N edges in each relation, and why does it matter for binary plans?</summary>N to the power 1.5. A binary plan's first join can produce on the order of N² rows on some inputs, more than any triangle query's answer can ever be, so its work is not bounded by the size of the answer.</details>
 
-When intersecting a tiny neighbor list (say 5 edges) with a huge hub list (say 500,000 edges), linear scanning costs $O(500{,}000)$, whereas galloping `seek()` jumps past non-matching keys in $O(\min \cdot \log(\max / \min))$ — which is essential to achieve the AGM time bound!
+<details><summary>3. In the generic join, why does a hub not cause a blow-up?</summary>The hub's neighbors are never paired with each other. For each pair (a, b), the join intersects two adjacency lists, walking the shorter one, so a hub's long list costs only as much as the short list it is intersected with.</details>
 
-</details>
+<details><summary>4. Why don't engines replace binary joins with worst-case optimal joins altogether?</summary>For acyclic queries, which are most queries, binary joins in a good order are already optimal, while a WCOJ needs each input indexed in the chosen variable order. Systems that adopt WCOJ use it where binary joins would explode, mainly cyclic queries with skew.</details>
 
-<details>
-<summary>5. Why don't analytical SQL engines replace all binary hash joins with Leapfrog Triejoin?</summary>
-
-Most BI/OLAP queries (like TPC-H and star schemas) are acyclic, where vectorized binary hash joins have lower constant factors and avoid building sorted tries on every join key. Hybrid frameworks like Free Join use binary hash joins on acyclic subgraphs and WCOJ only on cyclic cliques.
-
-</details>
+<details><summary>5. The binary plan formed 6 wedges on the 7-edge example graph. Which of them closed into triangles?</summary>Two: 0 → 1 → 2 (closed by 0 → 2) and 1 → 2 → 4 (closed by 1 → 4). The other four, 0 → 1 → 3, 0 → 1 → 4, 0 → 2 → 4 and 1 → 3 → 5, have no closing edge.</details>
 
 ## Further reading
 
-- [Todd L. Veldhuizen, *Triejoin: A Simple, Worst-Case Optimal Join Algorithm* (ICDT 2014)](https://arxiv.org/abs/1210.0481)
-- [Hung Q. Ngo, Christopher Ré, Atri Rudra, *Skew Strikes Back: New Developments in the Theory of Join Algorithms* (SIGMOD Record 2014)](https://arxiv.org/abs/1310.3314)
-- [Yisu Remy Wang, Max Willsey, Dan Suciu, *Free Join: Unifying Worst-Case Optimal and Traditional Joins* (SIGMOD 2023)](https://arxiv.org/abs/2301.10841)
+- Albert Atserias, Martin Grohe and Dániel Marx, "Size Bounds and Query Plans for Relational Joins", FOCS 2008: the AGM
+  bound.
+- Hung Q. Ngo, Christopher Ré and Atri Rudra, "Skew Strikes Back: New Developments in the Theory of Join Algorithms",
+  SIGMOD Record 2013: the generic join, explained.
+- Todd L. Veldhuizen, "Leapfrog Triejoin: A Simple, Worst-Case Optimal Join Algorithm", ICDT 2014.
+- Michael Freitag, Maximilian Bandle, Tobias Schmidt, Alfons Kemper and Thomas Neumann, "Adopting Worst-Case Optimal
+  Joins in Relational Database Systems", PVLDB 13(11), 2020.

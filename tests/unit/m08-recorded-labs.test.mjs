@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { wcTrace, wcRuns, wcEngines } from '../../src/components/visuals/joins/wcoj-data.mjs';
 import { aoTrace, aoScale, aoDataFusion, aoEngines } from '../../src/components/visuals/joins/asof-data.mjs';
 import { bdTrace, bdBand, bdSemi, bdDataFusion, bdEngines } from '../../src/components/visuals/joins/band-data.mjs';
 import { joCounts, joOrders, joDataFusion, joEngines } from '../../src/components/visuals/joins/join-order-data.mjs';
@@ -540,4 +541,15 @@ test('as-of joins: the merge, hash and search, and dedicated operators against t
   assert.ok(df('rewrite', 65536).ms > 20 * df('ASOF JOIN', 65536).ms);
   const duck = aoEngines.filter((e) => e.engine.startsWith('Duck'));
   assert.ok(duck.find((e) => e.label === 'rewrite').ms > 10 * duck.find((e) => e.label === 'ASOF JOIN' && e.rows === 65536).ms);
+});
+
+test('worst-case optimal joins: triangles by generic join against binary plans', () => {
+  assert.match(wcTrace.result, /triangles 2 \| binary plan wedges 6/);
+  assert.equal(wcTrace.lines.length, 7);
+  const [rnd, hub] = wcRuns;
+  assert.ok(hub.wedges > 5 * rnd.wedges);
+  assert.ok(hub.genericWork < 1.2 * rnd.genericWork, 'the generic join does not notice the hubs');
+  assert.ok(hub.binaryMs > 10 * hub.genericMs);
+  assert.ok(hub.dataFusionMs > 4 * rnd.dataFusionMs);
+  assert.equal(wcEngines.length, 4);
 });
