@@ -157,6 +157,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Hybrid hash join | `cargo run --release -p m08-joins --example hybrid`, then `python3 crates/m08-joins/python/hybrid_engines.py` |
 | Radix-partitioned hash join | `cargo run --release -p m08-joins --example radix` |
 | Spilling hash joins | `cargo run --release -p m08-joins --example spill`, then `python3 crates/m08-joins/python/spill_engines.py` |
+| Join ordering basics | `cargo run --release -p m08-joins --example join_order`, then `python3 crates/m08-joins/python/join_order_engines.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

@@ -1,55 +1,105 @@
 ---
 import { uniqueId } from '../../../lib/ids';
-import { joinOrderCost } from './m08-join-models-ext.mjs';
+import { joCounts, joOrders, joDataFusion, joEngines } from './join-order-data.mjs';
 
-const uid = uniqueId(Astro.locals, 'qe-join-ord');
-const initial = joinOrderCost({ aRows: 1_000_000, bRows: 100_000, cRows: 1_000, selAB: 0.05, selBC: 0.01 });
+type O = { order: string; sizes: number[]; sum: number; ms: number };
+type E = { engine?: string; label: string; rows: number; joins: string; ms: number };
+const uid = uniqueId(Astro.locals, 'qe-jo');
+const counts = joCounts as { tables: number; leftDeep: string; bushy: string }[];
+const orders = (joOrders as O[]).slice().sort((x, y) => x.sum - y.sum);
+const df = joDataFusion as E[];
+const engines = joEngines as E[];
+const fmt = (n: number) => n.toLocaleString('en-US');
+const big = (s: string) => BigInt(s).toLocaleString('en-US');
+const ms = (n: number) => (n >= 100 ? fmt(Math.round(n)) : n.toFixed(1)) + ' ms';
+const maxSize = 4194304;
+const h = (n: number) => `${Math.max(2, Math.round((Math.log10(n + 1) / Math.log10(maxSize + 1)) * 100))}%`;
+const first = orders[0];
 ---
-<qe-join-ord class="qe-lab not-content" data-uid={uid}>
-  <section class="qe-lab-part">
-    <p class="qe-lab-h">3-Way Join Ordering Cost Explorer (`A ⋈ B ⋈ C`)</p>
-    <p class="qe-lab-cap">Change join selectivities on |A|=1M, |B|=100K, |C|=1K to see how intermediate cardinality swings by orders of magnitude.</p>
-    <div class="m8-ctrl" data-controls hidden>
-      <label for={`${uid}-ab`}>Selectivity(A ⋈ B): <strong data-abv>5%</strong>
-        <input id={`${uid}-ab`} type="range" min="1" max="50" step="1" value="5" data-ab />
-      </label>
-      <label for={`${uid}-bc`}>Selectivity(B ⋈ C): <strong data-bcv>1%</strong>
-        <input id={`${uid}-bc`} type="range" min="1" max="50" step="1" value="1" data-bc />
-      </label>
+<qe-join-order class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="Every join order of a star query, measured">
+    <p class="qe-lab-h">Twelve orders, one answer</p>
+    <p class="qe-lab-cap">join_order.rs: a fact table of 4,194,304 rows and dimensions a (1,024 rows, 1% pass its filter), b (65,536, 50%) and c (1,048,576, no filter). These are the twelve left-deep orders without a cross product. Each gives the same {fmt(first.sizes.at(-1)!)} rows, but the intermediate results on the way differ. Pick an order; the bars use a log scale. One thread, medians across six runs.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Join order">
+      {orders.map((o, i) => <button type="button" data-order={o.order} aria-pressed={i === 0 ? 'true' : 'false'}>{o.order.replaceAll(' ', ' ⋈ ')}</button>)}
     </div>
-    <p class="qe-lab-sql" data-out aria-live="polite">
-      (A ⋈ B) ⋈ C intermediate: {initial.abInter.toLocaleString()} rows · (C ⋈ B) ⋈ A intermediate: {initial.cbInter.toLocaleString()} rows · Winner: {initial.winner} ({initial.ratio}× cheaper).
-    </p>
-    <noscript>
-      <p class="static-example">JavaScript is disabled. Joining the selective small table C with B first produces 1,000 intermediate rows versus 50,000 rows for (A ⋈ B) first.</p>
-    </noscript>
+    {orders.map((o, i) => (
+      <figure class="jo-fig" data-fig={o.order} hidden={i !== 0}>
+        <div class="jo-bars" role="img" aria-label={`Intermediate results for ${o.order}: ${o.sizes.map(fmt).join(', ')}`}>
+          {o.sizes.map((s, j) => <div class="jo-bar"><span class="jo-num">{fmt(s)}</span><span class="jo-col" style={`height:${h(s)}`}></span><small>{j === 0 ? o.order.split(' ')[0] : '⋈ ' + o.order.split(' ')[j]}</small></div>)}
+        </div>
+        <figcaption>Sum of intermediate results {fmt(o.sum)} rows; {ms(o.ms)}.</figcaption>
+      </figure>
+    ))}
+    <div class="jo-scroll" tabindex="0" role="region" aria-label="All join orders">
+      <table class="jo-t">
+        <thead><tr><th scope="col">Order</th><th scope="col">Intermediate results</th><th scope="col">Sum</th><th scope="col">Time</th></tr></thead>
+        <tbody>{orders.map((o) => <tr data-row={o.order}><th scope="row">{o.order.replaceAll(' ', ' ⋈ ')}</th><td>{o.sizes.map(fmt).join(' → ')}</td><td>{fmt(o.sum)}</td><td>{ms(o.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
   </section>
-</qe-join-ord>
+
+  <section class="qe-lab-part" aria-label="What engines do with the order written">
+    <p class="qe-lab-h">Does the engine pick the order?</p>
+    <p class="jo-sub">DataFusion 56: its join order follows the query text</p>
+    <div class="jo-scroll" tabindex="0" role="region" aria-label="DataFusion join orders">
+      <table class="jo-t">
+        <thead><tr><th scope="col">Query written as</th><th scope="col">Dimensions joined, in order</th><th scope="col">Time</th></tr></thead>
+        <tbody>{df.map((d) => <tr><th scope="row">{d.label.replace('written ', '')}</th><td>{d.joins}</td><td>{ms(d.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+    <p class="jo-sub">PostgreSQL 16 and DuckDB 2.0.1, with the joins written as fact, c, b, a (on data of the same shape)</p>
+    <div class="jo-scroll" tabindex="0" role="region" aria-label="PostgreSQL and DuckDB join orders">
+      <table class="jo-t">
+        <thead><tr><th scope="col">Engine</th><th scope="col">Setting</th><th scope="col">Dimensions joined, in order</th><th scope="col">Time</th></tr></thead>
+        <tbody>{engines.map((e) => <tr><th scope="row">{e.engine}</th><td>{e.label}</td><td>{e.joins}</td><td>{ms(e.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+    <p class="jo-sub">How many orders there are</p>
+    <div class="jo-scroll" tabindex="0" role="region" aria-label="Number of join orders">
+      <table class="jo-t">
+        <thead><tr><th scope="col">Tables</th><th scope="col">Left-deep orders (n!)</th><th scope="col">Bushy trees ((2n − 2)! / (n − 1)!)</th></tr></thead>
+        <tbody>{counts.map((c) => <tr><th scope="row">{c.tables}</th><td>{big(c.leftDeep)}</td><td>{big(c.bushy)}</td></tr>)}</tbody>
+      </table>
+    </div>
+  </section>
+</qe-join-order>
+
 <script>
-  import { joinOrderCost } from './m08-join-models-ext.mjs';
   import { enhanceLab } from '../../../lib/lab-enhance';
-  class QeJoinOrd extends HTMLElement {
+
+  class QeJoinOrder extends HTMLElement {
     connectedCallback() {
       if (this.dataset.ready) return;
       this.dataset.ready = 'true';
-      const ab = this.querySelector<HTMLInputElement>('[data-ab]')!;
-      const bc = this.querySelector<HTMLInputElement>('[data-bc]')!;
-      const render = () => {
-        const res = joinOrderCost({ aRows: 1_000_000, bRows: 100_000, cRows: 1_000, selAB: Number(ab.value) / 100, selBC: Number(bc.value) / 100 });
-        this.querySelector('[data-abv]')!.textContent = `${ab.value}%`;
-        this.querySelector('[data-bcv]')!.textContent = `${bc.value}%`;
-        this.querySelector('[data-out]')!.textContent =
-          `(A ⋈ B) ⋈ C intermediate: ${res.abInter.toLocaleString()} rows · (C ⋈ B) ⋈ A intermediate: ${res.cbInter.toLocaleString()} rows · Winner: ${res.winner} (${res.ratio}× cheaper).`;
+      const show = (order: string) => {
+        this.querySelectorAll<HTMLElement>('[data-fig]').forEach((f) => (f.hidden = f.dataset.fig !== order));
+        this.querySelectorAll<HTMLElement>('[data-row]').forEach((r) => r.classList.toggle('jo-sel', r.dataset.row === order));
       };
-      [ab, bc].forEach((e) => e.addEventListener('input', render));
-      this.querySelector<HTMLElement>('[data-controls]')!.hidden = false;
-      render();
+      this.querySelectorAll<HTMLButtonElement>('[data-order]').forEach((b) => b.addEventListener('click', () => {
+        this.querySelectorAll('[data-order]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        show(b.dataset.order!);
+      }));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
+      show(this.querySelector<HTMLElement>('[data-order]')!.dataset.order!);
       enhanceLab(this);
     }
   }
-  if (!customElements.get('qe-join-ord')) customElements.define('qe-join-ord', QeJoinOrd);
+  if (!customElements.get('qe-join-order')) customElements.define('qe-join-order', QeJoinOrder);
 </script>
-<style>
-  .m8-ctrl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.6rem; margin-bottom: 0.6rem; font-size: 0.82rem; }
-  .m8-ctrl label { display: grid; gap: 0.2rem; }
+
+<style is:global>
+  .jo-sub { font-size: 0.74rem; font-weight: 700; margin: 0.7rem 0 0.3rem; }
+  .jo-fig { margin: 0.6rem 0; }
+  .jo-fig figcaption { font-size: 0.72rem; margin-top: 0.3rem; }
+  .jo-bars { display: flex; gap: 0.8rem; align-items: flex-end; height: 9rem; max-width: 30rem; border-bottom: 1px solid var(--sl-color-gray-4); }
+  .jo-bar { flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: stretch; text-align: center; }
+  .jo-col { display: block; background: color-mix(in srgb, var(--qe-pipe-build) 55%, transparent); border-radius: 2px 2px 0 0; }
+  .jo-num { font-size: 0.66rem; font-family: var(--sl-font-mono); }
+  .jo-bar small { font-size: 0.68rem; }
+  .jo-scroll { overflow-x: auto; }
+  .jo-t { border-collapse: collapse; font-size: 0.74rem; width: 100%; margin-bottom: 0.4rem; }
+  .jo-t th, .jo-t td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.25rem 0.45rem; text-align: left; white-space: nowrap; }
+  .jo-t tbody th { font-weight: 600; }
+  .jo-t tr.jo-sel { background: color-mix(in srgb, var(--qe-pipe-build) 12%, transparent); }
 </style>

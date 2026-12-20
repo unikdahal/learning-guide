@@ -1,6 +1,6 @@
 ---
 title: "Join ordering basics"
-description: "Why join order changes cost by orders of magnitude, left-deep vs bushy trees, with a pointer to the optimizer module."
+description: "Why the order of joins matters, how many orders there are, and which engines choose one."
 level: I
 module: "08"
 status: published
@@ -12,88 +12,164 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import JoinOrderingLab from '@components/visuals/joins/JoinOrderingLab.astro';
 
-<ArticleMeta module="08" slug="join-ordering-basics" minutes={11} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="join-ordering-basics" minutes={18} lab="m08-joins/examples/join_order.rs" />
 
-You can spend months optimizing a hash join with AVX-512 hashing, 16-bit hash tags, and software prefetching to gain a **2× speedup**. Picking the wrong join order on a 5-table query can easily make the exact same query **100× to 10,000× slower**.
+Every article so far in this module joined two tables. Real queries join many: a fact table with its dimensions, a
+chain of tables linked by foreign keys, a snowflake of both. Inner joins can be done in any order, since `(A ⋈ B) ⋈ C`
+and `A ⋈ (B ⋈ C)` return the same rows, so the query text doesn't settle the order. What it does settle is how big the
+results in the middle are, and those decide how much work the joins do.
 
-Because inner joins are both **commutative** ($A \bowtie B = B \bowtie A$) and **associative** ($(A \bowtie B) \bowtie C = A \bowtie (B \bowtie C)$), the execution engine can evaluate a multi-table join in many semantically identical parenthesizations — and the total work is dominated by the **sum of intermediate result sizes** materialized between joins.
+This article runs every sensible order of one four-table query, counts how many orders there are as tables are
+added, and checks which engines choose the order themselves and which take it from the query.
 
-## Why intermediate cardinality dominates cost
+## The question
 
-Consider joining three tables:
-- `A` (`lineitem`, 1,000,000 rows)
-- `B` (`orders`, 100,000 rows)
-- `C` (`customer WHERE nation = 'JP'`, 1,000 rows)
+Why does the order of a query's joins change its cost when it can't change its result, how many orders are there to
+choose from, and who chooses?
 
-Compare two plans for `A ⋈ B ⋈ C`:
-1. **Bad order `(A ⋈ B) ⋈ C`**: Joins 1M `lineitem` rows with 100K `orders` rows first, producing **500,000–1,000,000 intermediate rows**, only to throw 99% of them away when finally joining with the 1,000 Japanese customers!
-2. **Good order `(C ⋈ B) ⋈ A`**: Joins the 1,000 Japanese customers with `orders` first, producing only **~1,000 intermediate rows**, then probes that tiny 1,000-row build table with `lineitem` (even better: pushing a runtime Bloom filter from `C ⋈ B` straight down into the scan of `A`!).
+**Prerequisites:** [hash join: build and probe](../hash-join-build-and-probe/). This is an introduction; the
+optimizer module covers cardinality estimation and join enumeration in depth.
 
-## Interactive lab: compare intermediate cardinalities across join orders
+## Same answer, different work
 
-Adjust the selectivities of `A ⋈ B` and `B ⋈ C` below to see how drastically the intermediate row count and total join work swing between `(A ⋈ B) ⋈ C` and `(C ⋈ B) ⋈ A`.
+A *left-deep* plan joins tables one at a time: the first two, then that result with a third, and so on. Each join's
+output is the next join's input, so the sizes of these *intermediate results* add up to most of the work: every row
+of an intermediate result has to be produced, then looked up in the next hash table.
+
+Take a star schema. The fact table has 4,194,304 rows, each pointing at one row of three dimensions:
+
+- **a**, 1,024 rows, with a filter that keeps 1% of them;
+- **b**, 65,536 rows, with a filter that keeps 50%;
+- **c**, 1,048,576 rows, with no filter.
+
+Joining the fact table with a first keeps only the fact rows whose a-row passed: about 1% of them, 36,924. Joining with
+c first keeps all 4,194,304, because every fact row has a c-row and c has no filter. The final answer is the same
+18,418 rows either way, but the second order carries four million rows through two more joins before a finally cuts
+them down.
+
+A common measure of a plan's cost, often written C<sub>out</sub>, is simply the sum of its intermediate results'
+sizes. It ignores the cost of the operators themselves, but it ranks orders well because it tracks the rows that flow.
+
+## Worked example: every order
+
+The query has twelve left-deep orders that avoid cross products. (A cross product joins two tables with no condition
+between them, here two dimensions; it multiplies their sizes and is almost never worth it.) `join_order.rs` runs each
+with hash joins. Pick orders in the lab and compare.
 
 <JoinOrderingLab />
 
-## Left-deep, right-deep, and bushy join trees
-
-Join trees fall into three structural shapes:
-
-| Tree shape | Structure | Pros | Cons |
+| Order | Intermediate results | Sum | Time |
 | --- | --- | --- | --- |
-| **Left-deep** | `(((T1 ⋈ T2) ⋈ T3) ⋈ T4)` | One continuous streaming probe pipeline; small search space ($n!$ orders). | Forces every intermediate result to probe sequentially; misses parallel sub-joins. |
-| **Right-deep** | `(T1 ⋈ (T2 ⋈ (T3 ⋈ T4)))` | Builds all dimension hash tables in parallel, then streams one big fact probe (`T1`) through all of them without materializing intermediates! | All build tables (`T2, T3, T4`) must fit in memory simultaneously. |
-| **Bushy** | `(T1 ⋈ T2) ⋈ (T3 ⋈ T4)` | Unlocks the lowest possible intermediate sizes on snowflake/chain schemas and executes independent subtrees in parallel. | Largest search space ($\frac{(2n-2)!}{(n-1)!}$ trees) — requires dynamic programming (`DPccp`) or Cascades memoization. |
+| a ⋈ fact ⋈ b ⋈ c | 9 → 36,924 → 18,418 → 18,418 | 73,769 | 45 ms |
+| fact ⋈ a ⋈ b ⋈ c | 4,194,304 → 36,924 → 18,418 → 18,418 | 4,268,064 | 39 ms |
+| fact ⋈ b ⋈ a ⋈ c | 4,194,304 → 2,079,751 → 18,418 → 18,418 | 6,310,891 | 71 ms |
+| fact ⋈ c ⋈ b ⋈ a | 4,194,304 → 4,194,304 → 2,079,751 → 18,418 | 10,486,777 | 114 ms |
+| c ⋈ fact ⋈ b ⋈ a | 1,048,576 → 4,194,304 → 2,079,751 → 18,418 | 7,341,049 | 143 ms |
 
-In star schemas (one giant fact table `F` joined to 4 small dimension tables `D1..D4`), a **right-deep** (or left-deep with `F` as the outermost probe) plan is ideal: build 4 tiny hash tables on `D1..D4` in parallel, then stream `F` straight through all 4 probes in a single pipeline without ever writing an intermediate table!
+The best order took 39 ms and the worst 143 ms, 3.7 times longer, for the same answer. The rule that ranks them is the
+one a person would guess: join the most selective dimension first. Orders that start with a, the 1% filter, are fastest;
+orders that join c, which filters nothing, before a and b are slowest. (The table counts the first table read as the
+first intermediate result. Every order reads all 4,194,304 fact rows once, whether it starts there or probes them with a
+small dimension, which is why the two orders led by a cost about the same.)
 
-## Two golden rules before you reach the optimizer
+## How many orders
 
-Even before studying full cost-based join enumeration (`DPsub`, `DPccp`, and Cascades in **Module 13: Query Optimization**), two simple rules prevent 90% of catastrophic join plans:
-1. **Never introduce an accidental Cartesian product** unless no connected join edge exists (always follow edges of the join graph).
-2. **Filter early and build small**: push every single-table predicate down below the join first, and always place the smaller relation on the **build** side of each hash join.
+With four tables there were twelve sensible orders. The number grows fast:
 
-> **Pointer to Module 13 (Query Optimization)**: Finding the globally optimal bushy join tree requires accurate cardinality estimation (histograms, sketches, correlation handling) and dynamic programming over connected subgraphs (`DPccp`). We build that optimizer in full in Module 13.
+| Tables | Left-deep orders (n!) | All join trees, bushy included ((2n − 2)! / (n − 1)!) |
+| --- | --- | --- |
+| 4 | 24 | 120 |
+| 6 | 720 | 30,240 |
+| 8 | 40,320 | 17,297,280 |
+| 12 | 479,001,600 | 28,158,588,057,600 |
 
-## Check your understanding
+*Bushy* trees also join two intermediate results with each other, such as `(A ⋈ B) ⋈ (C ⋈ D)`; they include the
+left-deep ones. Not all of these orders are sensible, since many contain cross products, but the count shows why no
+optimizer tries them one by one past a handful of tables.
 
-<details>
-<summary>1. Why can two semantically identical join orders differ in runtime by 1,000×?</summary>
+Optimizers search this space in three main ways.
 
-Every join operator's CPU and memory cost scales with its input and output cardinalities. A poor order joins two large, unselective tables first — materializing millions of intermediate rows that a selective third table immediately discards — whereas a good order applies the most selective join first to shrink intermediates early.
+- **Dynamic programming.** System R (Selinger and others, 1979) found the best plan for every subset of tables, from
+  pairs upward, reusing the best plan for each subset when building larger ones. Modern versions (DPccp, DPhyp by
+  Moerkotte and Neumann) enumerate only connected subsets, so the work grows with the query's shape rather than with all
+  subsets.
+- **Heuristics and greedy search.** Repeatedly join the pair that gives the smallest result, or follow rules such as
+  "most selective dimension first".
+- **Randomized search** for very large queries, such as PostgreSQL's genetic optimizer.
 
-</details>
+All of them depend on estimating intermediate result sizes before running anything, which is the hard part: errors in
+those estimates, not the search, are the usual reason for a bad join order.
 
-<details>
-<summary>2. Why are outer joins (`LEFT JOIN`) *not* freely reorderable like `INNER JOIN`s?</summary>
+## In real engines
 
-`LEFT OUTER JOIN` is neither commutative nor freely associative with `INNER JOIN` or other `LEFT JOIN`s — reordering them can drop `NULL`-padded rows or turn `NULL`-padded rows into spurious matches unless specific null-rejection identities hold.
+The engines script and the example ran the same query written in the worst order, `fact JOIN c JOIN b JOIN a`.
 
-</details>
+**DataFusion 56 does not reorder joins by cost.** Its logical optimizer has no join enumeration; the physical
+`JoinSelection` rule only decides which side of each join to build. So the plan follows the query text: written as
+fact, a, b, c, the query took 25 ms; written as fact, c, b, a, it took 87 ms, 3.4 times longer. The one reordering it
+does is `EliminateCrossJoin`: for comma-separated tables with join conditions in `WHERE`, it orders the joins so that
+none is a cross product, taking the tables in the order listed as far as it can. Written as `a, b, c, fact`, that gave
+a, b, c, the good order, at 26 ms.
 
-<details>
-<summary>3. When does a bushy tree `(A ⋈ B) ⋈ (C ⋈ D)` beat every possible left-deep tree?</summary>
+**PostgreSQL 16** searches join orders with dynamic programming, up to `join_collapse_limit` tables (8 by default)
+at a time, and switches to its genetic optimizer (GEQO) at `geqo_threshold` (12) tables. It turned the worst written
+order into a, b, c and ran in 258 ms. With `join_collapse_limit = 1` it follows the text instead, and took 2.3 s, nine
+times longer.
 
-In snowflake or chain schemas where `A ⋈ B` is tiny and `C ⋈ D` is tiny, while joining `(A ⋈ B)` directly with `C` (or `D`) alone would produce a huge intermediate or a Cartesian product. A bushy plan shrinks both halves independently before joining them.
+**DuckDB 2.0.1** enumerates join orders with dynamic programming over the query graph (its implementation follows
+DPhyp) and falls back to a greedy method for very large queries. It also chose a, b, c, in 27 ms; with the join-order
+optimizer disabled (`SET disabled_optimizers = 'join_order'`) it followed the text and took 44 ms.
 
-</details>
+## Costs and trade-offs
 
-<details>
-<summary>4. What is the main memory trade-off of a right-deep hash join tree on a star schema?</summary>
+| Approach | Plans considered | Cost of optimizing | Risk |
+| --- | --- | --- | --- |
+| Follow the query text | one | none | the author's order, good or bad |
+| Heuristics, greedy | a few | very low | misses better orders |
+| Dynamic programming | all, implicitly | grows quickly with the number of tables | bad estimates still pick bad orders |
+| Randomized (GEQO) | a sample | bounded | may miss the best plan; can vary between runs |
 
-A right-deep tree lets the giant fact table stream through all dimension hash tables in one pipeline with zero intermediate materialization, but all dimension build hash tables must reside in RAM at the same time.
+## In Rust
 
-</details>
+How `join_order.rs` runs one order, once the fact table is in the intermediate result: every join is a lookup of each
+surviving fact row in a hash table built on the next dimension's filtered rows.
 
-<details>
-<summary>5. Why is the search space of bushy join trees so much larger than left-deep trees?</summary>
+```rust title="lab/crates/m08-joins/examples/join_order.rs (simplified excerpt)"
+let mut rows: Vec<u32> = (0..FACT as u32).collect();       // the fact table, or its join with the first dimension
+let mut sizes = vec![rows.len()];
+for &t in &order[pos..] {
+    let dim = t - 1;
+    let ids = IdSet::build(filtered(dim));                  // hash table on the dimension's filtered ids
+    let fk = &fact_keys[dim];
+    rows.retain(|&i| ids.contains(fk[i as usize]));         // keep fact rows with a matching dimension row
+    sizes.push(rows.len());                                 // the next intermediate result
+}
+```
 
-For $n$ tables, there are $n!$ left-deep trees, whereas bushy trees allow arbitrary binary parenthesizations — growing as $\frac{(2n-2)!}{(n-1)!}$ (for $n = 6$, $6! = 720$ left-deep plans vs. $665{,}280$ bushy plans), which is why optimizers use dynamic programming (`DPccp`) and restrict to connected subgraphs without cross products.
+From `lab/`:
 
-</details>
+```bash
+cargo run --release -p m08-joins --example join_order
+python3 crates/m08-joins/python/join_order_engines.py
+```
+
+## Check yourself
+
+<details><summary>1. Joining the fact table with c first produced 4,194,304 rows, with a first only 36,924. Why?</summary>Every fact row has a c-row and c has no filter, so nothing is removed. Only 1% of a's rows pass its filter, so only the fact rows that point at those survive.</details>
+
+<details><summary>2. How many left-deep orders do 8 tables have, and how many join trees in all?</summary>8! = 40,320 left-deep orders, and (2·8 − 2)! / 7! = 17,297,280 trees including bushy ones.</details>
+
+<details><summary>3. The query was written as fact, c, b, a. Which of DataFusion 56, PostgreSQL 16 and DuckDB 2.0.1 ran it in that order?</summary>Only DataFusion, which takes the join order from the query text. PostgreSQL and DuckDB reordered it to a, b, c; they followed the text only with join_collapse_limit = 1 or the join-order optimizer disabled.</details>
+
+<details><summary>4. Why is a cross product between two dimensions almost never a good join order in a star schema?</summary>The dimensions have no join condition between them, so the cross product has as many rows as the product of their sizes, and none of those rows is filtered until the fact table is joined.</details>
+
+<details><summary>5. An optimizer with a perfect search still picks a bad order. What is the likely cause?</summary>Wrong estimates of intermediate result sizes: the search ranks orders by estimated costs, so a misestimated filter or join selectivity makes a bad order look cheap.</details>
 
 ## Further reading
 
-- [Guido Moerkotte & Thomas Neumann, *Analysis of Two Existing and One New Dynamic Programming Algorithm for the Generation of Optimal Bushy Join Trees without Cross Products* (VLDB 2006)](https://www.vldb.org/conf/2006/p930-moerkotte.pdf)
-- [Viktor Leis et al., *How Good Are Query Optimizers, Really?* (VLDB 2015 — Join Order Benchmark)](https://www.vldb.org/pvldb/vol9/p204-leis.pdf)
-- [DuckDB Blog: Join Order Optimization](https://duckdb.org/2023/07/07/join-order-optimizer.html)
+- P. Griffiths Selinger, M. M. Astrahan, D. D. Chamberlin, R. A. Lorie and T. G. Price, "Access Path Selection in a
+  Relational Database Management System", SIGMOD 1979.
+- Guido Moerkotte and Thomas Neumann, "Dynamic Programming Strikes Back", SIGMOD 2008: DPhyp.
+- Viktor Leis, Andrey Gubichev, Atanas Mirchev, Peter Boncz, Alfons Kemper and Thomas Neumann, "How Good Are Query
+  Optimizers, Really?", VLDB 2015: cardinality estimates matter more than the search.
+- PostgreSQL documentation: [controlling the planner with explicit JOIN clauses](https://www.postgresql.org/docs/16/explicit-joins.html).

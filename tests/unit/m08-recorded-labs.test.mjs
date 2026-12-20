@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { joCounts, joOrders, joDataFusion, joEngines } from '../../src/components/visuals/joins/join-order-data.mjs';
 import { spTrace, spRuns, spPostgres, spDuckdb } from '../../src/components/visuals/joins/spill-data.mjs';
 import { rxTrace, rxRuns } from '../../src/components/visuals/joins/radix-data.mjs';
 import { hyTrace, hyRuns, hyUnder, hyPostgres } from '../../src/components/visuals/joins/hybrid-data.mjs';
@@ -494,4 +495,19 @@ test('spilling hash join: partition again, swap sides, chunk; and engines with a
   assert.match(spPostgres.find((p) => p.label.startsWith('one key')).builds, /probe input/);
   assert.match(spPostgres.find((p) => p.label === 'uniform').builds, /build input/);
   assert.equal(spDuckdb.length, 4);
+});
+
+test('join ordering: plan-space counts, every order of a star query, and who reorders', () => {
+  assert.equal(joCounts.find((c) => c.tables === 8).bushy, '17297280');
+  assert.equal(joOrders.length, 12);
+  assert.equal(new Set(joOrders.map((o) => o.sizes.at(-1))).size, 1, 'same answer');
+  const ms = (o) => joOrders.find((x) => x.order === o).ms;
+  assert.ok(ms('c fact b a') > 2.5 * ms('fact a b c'));
+  const df = Object.fromEntries(joDataFusion.map((d) => [d.label, d]));
+  assert.equal(df['written fact, c, b, a'].joins, 'c then b then a', 'DataFusion follows the text');
+  assert.ok(df['written fact, c, b, a'].ms > 2 * df['written fact, a, b, c'].ms);
+  for (const e of joEngines) {
+    const reorders = /default/.test(e.label);
+    assert.equal(e.joins, reorders ? 'a then b then c' : 'c then b then a');
+  }
 });
