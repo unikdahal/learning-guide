@@ -114,3 +114,14 @@ The left join requires different defaults for COUNT(*) and COUNT(kg). Lost is an
 [DuckDB 2.0.1 and Spark 4.3.0](recordings/routes-other.txt) agree. In a separate DuckDB test,
 adding the route ID to the final grouping enables automatic partial aggregation below the join.
 No suspected bug or tracker search.
+
+## 15. Skipping partial aggregation adaptively
+
+Run `cargo run -p m09-aggregation --example probe` and `python3 crates/m09-aggregation/python/probe.py` from lab/.
+[DataFusion 56.0.0](recordings/probe-56.txt) emitted 80 vs 20 partial rows after reversing batch order
+with a ten-row minimum. [Spark 4.3.0](recordings/probe-other.txt) local[2], adaptive execution off,
+two shuffle partitions, two identical input partitions of sensor IDs 0 through 9 followed by 30 zeros.
+Compare `SELECT sensor, count(*) FROM events GROUP BY sensor` with and without `ORDER BY sensor`.
+Expected ten result rows, got ten in both. Final HashAggregate numOutputRows changed from 10 to 20.
+Range partition sampling is a possible source of extra executions, not verified as the cause.
+Metric observation only. No tracker check or report.

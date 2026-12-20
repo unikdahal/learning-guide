@@ -10,85 +10,211 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import AdaptiveSkipPartialLab from '@components/visuals/aggregation/AdaptiveSkipPartialLab.astro';
+import ProbeRowsLab from '@components/visuals/aggregation/ProbeRowsLab.astro';
 
-<ArticleMeta module="09" slug="skipping-partial-aggregation-adaptively" minutes={10} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="skipping-partial-aggregation-adaptively" minutes={10} lab="m09-aggregation/examples/probe.rs" />
 
-Two-phase aggregation (**Partial** → **Hash Shuffle** → **Final**) is the standard parallel plan for `GROUP BY`. When 10 million rows collapse into 500 countries, Partial shrinks shuffle traffic by **20,000×**.
+A worker reads ten sensor readings from ten different sensors. Grouping them produces ten counts of one. The worker has paid for ten lookups without saving a single row on the way to the next stage.
 
-But what happens when a user runs `SELECT event_uuid, SUM(bytes) FROM logs GROUP BY event_uuid` where 95% of `event_uuid`s are unique? Without adaptation, the Partial operator:
-1. Hashes 10M UUIDs into a giant hash table that overflows L3 cache into DRAM.
-2. Allocates hundreds of megabytes of string keys and accumulators.
-3. Emits **9.5 million** partial rows anyway — achieving only a **1.05× reduction** — right before Final hashes all 9.5 million rows **all over again**!
+Suppose the next thirty readings all come from sensor zero. The decision to stop grouping after that first batch suddenly looks expensive. A local optimization depends on how well the first rows predict the rest of the stream.
 
-**Adaptive partial-aggregation skipping** (DataFusion's `SkipAggregationProbe`, Velox's `abandonPartialAggregation`, Trino's `PartialAggregationController`) detects this pathology at runtime and turns Partial into a **zero-overhead pass-through**!
+## The question
 
-## The runtime state machine
+How can an engine stop doing local aggregation partway through a query without losing any readings? Which rows does it use to make the decision, and can it change its mind?
 
-Every partial aggregation worker runs a tiny online monitor (`SkipAggregationProbe`) over two counters:
-- `input_rows`: total rows ingested into Partial so far.
-- `output_groups`: distinct groups currently in the partial hash table.
+The lab counts readings by sensor. Each of two input partitions contains exactly the same sequence. That makes it possible to work out the answer for one worker and check the combined counters.
 
-The probe transitions cleanly through three states:
+```sql
+SELECT sensor, count(*) AS readings FROM events GROUP BY sensor ORDER BY sensor
+```
 
-1. **Warm-up (`input_rows < min_probe_rows`, e.g., 65,536 rows)**: Always hash normally so you don't make a premature decision from a single small batch (for example, a sorted batch whose first 2,048 rows happen to be unique before duplicates appear).
-2. **Evaluate reduction ratio**: Once `input_rows >= min_probe_rows`, compute:
-   $$\text{cardinality\_ratio} = \frac{\text{output\_groups}}{\text{input\_rows}}$$
-   - If `cardinality_ratio < skip_threshold` (typically `0.75`–`0.85`): Partial is genuinely reducing rows! Stay in normal hashing mode.
-   - If `cardinality_ratio >= skip_threshold`: Partial is wasting CPU and RAM! **Flush** the existing partial hash table downstream, **drop** the hash table memory back to 0 bytes, and enter **Bypass Mode**.
-3. **Bypass Mode**: Every subsequent input batch is wrapped into trivial 1-row partial states (e.g., `(key, sum=val, count=1)`) with **zero hashing and zero table lookups**, streaming straight into the hash-partitioned Final operator!
+## Decide what a local count buys
 
-## Interactive lab: watch the bypass threshold trigger
+In [partial and final aggregation](../partial-and-final-aggregation/), each worker can combine rows with the same key before sending them to the worker responsible for that key. The first worker keeps a table of sensor IDs and counts. The final worker adds up the counts for each sensor.
 
-Slide the distinct group count on 5M rows below to see where the distinct/input ratio crosses `0.75` and how many millions of redundant hash insertions adaptive bypass eliminates.
+The partial table has two costs. Each incoming reading needs a lookup, and each new sensor needs space for a key and a count. The benefit is that repeated readings can share one outgoing row.
 
-<AdaptiveSkipPartialLab />
+For a worker still holding all its groups, divide the number of groups by the number of rows processed. The ratio answers a concrete question. If the worker emptied the table now, what fraction of the original row count would it send?
 
-## Avoiding the "sorted-input false alarm"
+A low ratio means many readings have combined. A ratio of one means every row has introduced a different key. On that input, a local count can even make the data wider. The receiver now needs the key and a count where the source supplied only the key.
 
-What if the input table is sorted by `user_id`, and each user has 50 rows, *except* the first 100,000 rows happen to be bot traffic with 1 row per `user_id`? If Partial permanently abandons hashing at row 65,536, it misses the 50× reduction on the remaining 9.9M rows!
+This ratio measures reduction in rows. It does not measure CPU time, memory pressure or bytes crossing a network. A local decision based on it is a heuristic, a practical rule that can make a poor choice on some inputs.
 
-Sophisticated engines (Trino and Velox) prevent permanent false alarms with **periodic re-probing** (or memory-flush backoff): after bypassing `N` batches (say, 1M rows), re-enable Partial briefly for 64K rows to test if the cardinality distribution shifted; if it's still near-unique, double the bypass window exponentially!
+## Change the work without changing the contract
 
-## Check your understanding
+The next operator expects partial states. A raw sensor ID alone would violate that contract. Fortunately a worker can construct a valid count state for a single reading directly. Keep the sensor and supply a count of one.
+
+A worker that decides to skip further grouping has two jobs. First it must empty the table it has already built. Then it must produce one valid state per subsequent input row. A key can occur in both parts of the output.
+
+To see why this works, pick one sensor. Its readings before the switch contribute to its saved count. Each later reading contributes a separate one. The final aggregation adds those contributions, including any from the other partition. Every input reading contributes exactly once. No step relies on a sensor appearing only once in the partial output.
+
+This also explains why the worker cannot simply forget the initial table when it switches. Those readings have already left the source. Conversely, emitting the table and then replaying the probe rows would count them twice.
+
+For other aggregates, the singleton state must encode the actual SQL semantics. A nullable `COUNT(value)` needs zero for a NULL value. An average needs enough information to combine sums and counts. For a distinct count, simply adding one per occurrence would count duplicates. The ability to bypass grouping depends on producing the state the final stage knows how to merge.
+
+## Choose a moment to decide
+
+A **probe** observes the stream while the worker performs ordinary aggregation. It needs a minimum amount of evidence and a rule for deciding that reduction is too small. These are separate choices.
+
+Checking too soon makes the decision sensitive to a short burst of new keys. Waiting longer gives repeated keys time to appear. It also spends more work on the table if the whole stream really is unique.
+
+A third choice is how often to reconsider. Imagine that the first batch combines well, but every later batch introduces fresh sensors. A single check would miss that change. Repeating the check can catch it. The reverse transition is harder to judge once the worker stops maintaining the table. It has given up the information that measured the number of groups.
+
+DataFusion 56.0.0 makes an asymmetric choice. It can keep checking while aggregation continues. Once it decides to skip, that decision sticks for the remainder of the partial stream.
+
+## Worked example: reverse the batches
+
+Compare **Burst** with **Quiet**. In each partition one batch contains sensor IDs zero through nine. Three more batches contain only zeros. Burst puts the varied batch first. Quiet puts it last.
+
+<ProbeRowsLab />
+
+The driver gives DataFusion two source partitions of four batches apiece. Each batch has ten rows. It keeps the default group ratio threshold of 0.8 and varies the minimum number of input rows for probing. The first four cases lower that minimum to ten so we can examine the decision by hand.
+
+In Burst the first batch creates ten groups from ten readings. The worker emits the ten counts it has built. All thirty remaining readings in that partition pass through as individual states. Across two workers that makes 60 skipped rows and 80 partial output rows.
+
+Quiet starts with one group in ten readings. After three batches it still has one group. At the end it has ten groups in forty readings. Each worker emits ten states. The two workers together send twenty rows to the next stage.
+
+Check the DataFusion result in both cases. Each partition contains one zero in the varied batch and thirty more in the constant batches. Sensor zero therefore receives 62 readings in total. Each other sensor has two. The switch affects how many pieces the final stage must combine.
+
+| Case | Minimum rows per partition | Skipped rows across workers | Partial output rows across workers |
+| --- | ---: | ---: | ---: |
+| Burst | 10 | 60 | 80 |
+| Quiet | 10 | 0 | 20 |
+| Boundary | 10 | 0 | 16 |
+| Late | 10 | 40 | 76 |
+| Wait | 11 | 0 | 20 |
+| Default | 100,000 | 0 | 20 |
+
+### A strict comparison and a second chance
+
+**Boundary** begins with eight different sensors in ten readings. That gives exactly 0.8. The probe checks for a ratio strictly greater than the setting. Aggregation continues. All remaining readings belong to sensor zero, so the local table finishes with eight groups.
+
+**Late** begins with the same batch. Its next batch contains ten entirely new sensors. The worker now has eighteen groups in twenty readings. That crosses the threshold. It emits eighteen saved states and converts the last twenty readings individually. Each worker emits 38 states, giving 76 overall.
+
+Notice that the second batch helped trigger the decision but is absent from the skipped counter. Its readings went through the table. The counter describes work avoided after the decision.
+
+### One extra row of patience
+
+**Wait** uses Burst's original order. Changing the minimum from ten to eleven means the first ten-row batch cannot trigger a decision. The next check happens after a whole second batch. By then there are still only ten groups, now spread over twenty readings. The worker continues grouping.
+
+The extra row in the setting changed which complete batches contributed evidence. It did not ask the worker to examine an eleven-row sample. This is why batch boundaries belong in a reproduction of a runtime decision.
+
+**Default** uses the normal minimum of 100,000 rows. Neither forty-row partition approaches it. The lab's early switch is an experiment with a reduced threshold. A reader running the same tiny table with default settings should expect ordinary partial aggregation.
+
+## In real engines
+
+### DataFusion 56.0.0 leaves the physical plan in place
+
+The following lines occur in both Burst and Quiet (abridged).
+
+```text
+      AggregateExec: mode=FinalPartitioned, gby=[sensor@0 as sensor], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=Hash([sensor@0], 2), input_partitions=2
+          AggregateExec: mode=Partial, gby=[sensor@0 as sensor], aggr=[count(Int64(1))]
+            DataSourceExec: partitions=2, partition_sizes=[4, 4]
+```
+
+Read upward. Each partial stream starts with four source batches. The repartition operator routes states by sensor. The final aggregate can now combine all pieces belonging to a sensor. The plan keeps the partial operator in both cases because that operator itself decides how to process later batches.
+
+`SkipAggregationProbe::update_state` adds the incoming batch size to the running input count. It replaces the group count with the current table's group count. Adding the group counts from consecutive batches instead would count a returning sensor more than once.
+
+Once the minimum is reached, the probe tests the ratio. It locks only on a decision to skip. In `PartialHashAggregateStream`, the method `skip_rest_of_aggregation` records each subsequent batch and calls `convert_batch_to_state`. That is the implementation of the singleton contract.
+
+The recorded `skipped_aggregation_rows` metric counts the converted rows. The ordinary output counter includes both those rows and the states emitted from the original table. Neither number alone tells you the final number of groups.
+
+### Spark 4.3.0 exposes a useful comparison
+
+The Python companion uses local Spark with two source partitions, two shuffle partitions and adaptive query execution disabled. It preserves each partition's sensor sequence. Spark controls its own internal batching. The driver collects the report and reads `numOutputRows` from each `HashAggregateExec`.
+
+The lower aggregate is recognizable by its partial count (abridged).
+
+```text
+   +- *(1) HashAggregate(keys=[sensor#0L], functions=[partial_count(1)], output=[sensor#0L, count#4L])
+```
+
+| Input | DataFusion partial rows with ten-row minimum | Spark partial rows without SQL sorting |
+| --- | ---: | ---: |
+| Burst | 80 | 20 |
+| Quiet | 20 | 20 |
+| Boundary | 16 | 16 |
+| Late | 76 | 36 |
+
+On these inputs Spark's lower counter matches the sum of the two local group counts. That observation is specific to this run. The settings and batch boundaries differ between engines.
+
+The companion repeats each query with `ORDER BY sensor`. In Burst the result still has ten rows. The upper Spark aggregate's output metric changes from ten to twenty. The lower metric remains twenty. The sorted plan adds a range exchange, which distributes keys by ordered intervals.
+
+Spark's `ShuffleExchangeExec` source describes a sampling job to choose range boundaries. Additional execution during sampling is a possible explanation for the higher counter. The recording does not establish that cause. Count the collected rows separately before interpreting an operator metric as the number delivered to a user.
+
+## Costs and trade-offs
+
+Burst is a poor prediction on purpose. It stops combining just before a long sequence of repeats. The final stage has to process four times as many states as in Quiet. That ratio describes rows alone. It cannot establish a fourfold difference in elapsed time.
+
+On a genuinely high-cardinality stream, avoiding further table growth may be worth sending singleton states. The benefit depends on the cost of the hash lookup, the width of the state and the work the receiving stage can absorb.
+
+A practical investigation should preserve the arrival order within each worker. Sampling random rows from the whole table can erase precisely the burst that triggered the decision. Record partition sizes, batch sizes, both thresholds and the partial counters alongside the plan.
+
+## In Rust
+
+The driver fixes the target parallelism and batch size. It changes the minimum on the execution configuration before creating each session.
+
+```rust
+        let mut config = SessionConfig::new()
+            .with_target_partitions(2)
+            .with_batch_size(10);
+        config
+            .options_mut()
+            .execution
+            .skip_partial_aggregation_probe_rows_threshold = threshold;
+```
+
+The distinct counts in the lab come from a separate set populated as the driver creates each batch. The skipped and partial output counts come from the executed operator. The browser replays those measurements.
+
+Run from `lab/` with PySpark 4.3.0 and Java available for the comparison.
+
+```sh
+cargo run -p m09-aggregation --example probe
+python3 crates/m09-aggregation/python/probe.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why does two-phase aggregation waste CPU when `distinct_groups / input_rows` is close to `1.0`?</summary>
+<summary>Why does Burst have 60 skipped rows but 80 output rows?</summary>
 
-Partial hashes, allocates, and inserts nearly every input row into a large DRAM-resident hash table, only to emit almost the same number of rows to Final — which must hash and insert them all a second time.
+Each worker first emits ten counts from the probe batch. It then converts thirty later readings individually. Only the latter count as skipped.
 
 </details>
 
 <details>
-<summary>2. What must the Partial operator output in Bypass Mode so the downstream Final operator stays 100% unchanged?</summary>
+<summary>Does a ratio of exactly 0.8 trigger skipping at the recorded threshold?</summary>
 
-It converts each raw input row directly into a valid 1-row **intermediate aggregate state** (e.g., `AVG` emits `(val, 1)` for non-null values and `(0, 0)` for `NULL`), preserving the exact schema expected by Final's `merge()` phase.
-
-</details>
-
-<details>
-<summary>3. Why does the monitor wait for a warm-up window (e.g., 64K rows) before deciding to bypass?</summary>
-
-A tiny first batch (1K–2K rows) often has artificially high uniqueness even when the overall dataset has only 10K distinct groups. Waiting for ~64K rows gives a statistically reliable estimate of true local reduction.
+No. The comparison is strict. Boundary continues to aggregate.
 
 </details>
 
 <details>
-<summary>4. How does bypassing Partial also protect against OOM crashes?</summary>
+<summary>How can Late start like Boundary and still switch?</summary>
 
-High-cardinality partial hash tables are one of the most common causes of worker memory pressure. Flushing and dropping the partial hash table immediately frees 100% of Partial's RAM and delegates spilling cleanly to the partitioned Final operator.
+Continuing after the first check leaves the probe active. The next batch brings the cumulative ratio to eighteen groups in twenty rows.
 
 </details>
 
 <details>
-<summary>5. Why is the skip threshold usually set around `0.75–0.85` rather than `0.99`?</summary>
+<summary>Why does a minimum of eleven change the outcome for Burst?</summary>
 
-Even at `0.80` (a 1.25× reduction), the CPU cost of maintaining a DRAM-thrashing hash table in Partial usually outweighs the 20% reduction in Final/shuffle work — especially on fast local networks or single-node multi-core execution.
+The first check moves to the end of the second batch. Ten groups now represent twenty rows, below the ratio threshold.
+
+</details>
+
+<details>
+<summary>Could you detect the switch by counting plan nodes?</summary>
+
+No. The recorded physical plans for Burst and Quiet match. The partial operator changes its behavior during execution.
 
 </details>
 
 ## Further reading
 
-- [Apache DataFusion `SkipAggregationProbe` Implementation](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/aggregates/struct.AggregateExec.html)
-- [Trino Blog: Adaptive Partial Aggregation](https://trino.io/blog/2020/10/20/adaptive-partial-aggregation.html)
-- [Meta Velox `abandonPartialAggregation` Design](https://facebookincubator.github.io/velox/develop/operators.html)
+- [DataFusion 56.0.0 probe](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/skip_partial.rs) implements the threshold and locking rules. [Execution configuration](https://github.com/apache/datafusion/blob/56.0.0/datafusion/common/src/config.rs) lists the defaults.
+- [DataFusion hash aggregation streams](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/hash_stream.rs) shows conversion and metric updates.
+- [Spark 4.3.0 HashAggregateExec](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/HashAggregateExec.scala) defines the counter. [ShuffleExchangeExec](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/exchange/ShuffleExchangeExec.scala) describes range sampling.

@@ -244,3 +244,19 @@ test('Early grouping preserves duplicate join matches and needs a left join corr
   assert.match(repaired.result, /C +\| 1 \| 0 +\| +\|/);
   assert.match(lost.result, /C +\| +\| +\| +\|/);
 });
+
+import { cases as probe } from '../../src/components/visuals/aggregation/probe-data.mjs';
+
+test('Batch boundaries, strict ratio comparisons and late skipping change partial output', () => {
+  complete(probe, 6);
+  const [burst, quiet, boundary, late, wait, defaults] = probe;
+  for (const c of probe) assert.match(c.physical, /mode=FinalPartitioned[\s\S]*mode=Partial/);
+  for (const c of [quiet, wait, defaults]) {
+    assert.equal(c.result, burst.result);
+    assert.equal(c.physical, burst.physical);
+  }
+  assert.deepEqual(probe.map(c => Number(c.full.match(/Skipped rows: (\d+)/)[1])), [60, 0, 0, 40, 0, 0]);
+  assert.deepEqual(probe.map(c => Number(c.full.match(/Partial output: (\d+)/)[1])), [80, 20, 16, 76, 20, 20]);
+  assert.match(boundary.full, /Distinct so far: \[8, 8, 8, 8\]/);
+  assert.match(late.full, /Distinct so far: \[8, 18, 18, 18\]/);
+});
