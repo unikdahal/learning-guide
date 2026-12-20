@@ -2,10 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  rustVecAggBench,
-} from '../../src/components/visuals/aggregation/m09-agg-models-ext.mjs';
-
-import {
   sortNullOrder,
   comparisonVsRadix,
   normalizedKeyEncode,
@@ -27,12 +23,6 @@ import {
   memoryManagementCompare,
   memoryPoolReservation,
 } from '../../src/components/visuals/memory/m11-memory-models.mjs';
-
-test('M09 ext models: Rust vec agg lab', () => {
-  const rb = rustVecAggBench({ rows: 2_000_000, groups: 10_000, vectorized: true });
-  const rbSlow = rustVecAggBench({ rows: 2_000_000, groups: 10_000, vectorized: false });
-  assert.ok(rb.totalMs < rbSlow.totalMs);
-});
 
 test('M10 models: sort NULLs, radix vs cmp, normalized keys, external merge, loser tree, Top-K, windows, frames, segtree, rank, nav', () => {
   const sn = sortNullOrder({ nullsFirst: true, desc: false });

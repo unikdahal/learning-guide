@@ -10,112 +10,256 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import RustVecAggLab from '@components/visuals/aggregation/RustVecAggLab.astro';
+import MeterMergeLab from '@components/visuals/aggregation/MeterMergeLab.astro';
 
-<ArticleMeta module="09" slug="lab-a-vectorized-hash-aggregate-in-rust" minutes={14} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="lab-a-vectorized-hash-aggregate-in-rust" minutes={12} lab="m09-aggregation/examples/vector.rs" />
 
-This capstone lab ties together every idea in Module 09: **decomposable `(sum, valid_count)` states**, **two-step vectorized key interning**, **dense columnar accumulator arrays (`Vec<AggState>`)**, **partial → final parallel merging**, and **cardinality-aware benchmarking**.
+Meter 7 reports a change of five units and then a change of minus five. Meter 3 sends a reading with no value. Both sums start at zero in memory. Only one of them should end up as zero in SQL.
 
-## Why two-step vectorized aggregation is 10× faster in Rust
+Build a hash aggregate that can tell those meters apart. Then split the input across partitions, give each partition its own table and merge the results. The example checks every output row against DataFusion.
 
-A first-draft Rust aggregator usually reaches for `HashMap<Option<i64>, Box<dyn Accumulator>>`. On every single row, that design:
-1. Hashes the key with `SipHash`.
-2. Probes a `HashMap` storing 24-byte fat pointers (`Box<dyn Accumulator>`).
-3. Chases a heap pointer and executes a vtable call (`acc.update(val)`).
+## The question
 
-Our companion crate `lab/crates/m09-aggregation/src/lib.rs` replaces that with the exact **two-step vectorized architecture** used in Apache DataFusion:
+What must a batch-oriented aggregate remember to preserve SQL semantics across batch and partition boundaries? How much work remains for the final merge as the number of different keys rises?
+
+The implementation targets one query over two nullable columns of signed 64-bit integers.
+
+```sql
+SELECT meter, count(delta) AS n, sum(delta) AS net
+FROM readings GROUP BY meter ORDER BY meter NULLS FIRST
+```
+
+A meter ID identifies the group. The delta is a change in the meter reading. A missing ID and a missing measurement have different effects. A missing ID belongs to a group with the other missing IDs. A missing measurement contributes to neither aggregate, but its meter still needs a group.
+
+## Step 1. Choose a state you can merge
+
+Start with the two pieces of information each group needs. The count records how many valid deltas arrived. The sum records their signed total. Both start at zero.
+
+When a valid delta arrives, increase the count and add the delta to the sum. For a missing delta, leave both fields alone. At output time, return the count as it stands. Return a NULL sum if the count is zero. Otherwise return the stored sum.
+
+There are three cases worth testing before you write a hash lookup.
+
+| Input for a meter | Does a group exist? | Count | Net |
+| --- | --- | ---: | --- |
+| No rows | No | No result | No result |
+| Only missing deltas | Yes | 0 | NULL |
+| Five and minus five | Yes | 2 | 0 |
+
+The difference between the first two cases lives in the presence of a key. The difference between the last two lives in the count. A table that stores only a sum cannot distinguish all three.
+
+To merge states for the same meter, add their counts and their sums separately. This works because each partition owns a disjoint collection of input rows. Every valid delta contributes once to one local sum. Adding those sums recovers the total, and adding the counts tells us whether any contribution existed.
+
+Keep the integer range in mind. The example uses checked addition and stops on overflow. The proof assumes the partial and final additions fit. A production implementation needs an explicit overflow policy and a way to return an error to the caller.
+
+## Step 2. Assign a compact address to each key
+
+A meter ID can be large, negative or missing. Using it directly as an array offset would force us to handle holes and special values. Instead the table assigns compact group IDs in order of first encounter. This is the [group lookup](../designing-the-aggregation-hash-table/) from the earlier articles.
+
+Open `examples/common/vector_kernel.rs`. The structure has five fields.
 
 ```rust
-pub fn vectorized_sum_count(
-    keys: &[Option<i64>],
-    values: &[Option<i64>],
-) -> Vec<(Option<i64>, AggState)> {
-    assert_eq!(keys.len(), values.len());
-    let mut dict: HashMap<Option<i64>, usize> = HashMap::new();
-    let mut unique_keys: Vec<Option<i64>> = Vec::new();
-    let mut group_ids: Vec<usize> = Vec::with_capacity(keys.len());
-
-    // Step 1: Intern batch keys into dense 0..G integer group_ids
-    for &k in keys {
-        let id = *dict.entry(k).or_insert_with(|| {
-            let next = unique_keys.len();
-            unique_keys.push(k);
-            next
-        });
-        group_ids.push(id);
-    }
-
-    // Step 2: Tight scatter-accumulate over contiguous Vec<AggState>
-    let mut states = vec![AggState::default(); unique_keys.len()];
-    for (&gid, &val) in group_ids.iter().zip(values.iter()) {
-        states[gid].add_row(val);
-    }
-    unique_keys.into_iter().zip(states).collect()
+#[derive(Default)]
+pub struct Groups {
+    ids: HashMap<Key, usize>,
+    keys: Vec<Key>,
+    counts: Vec<i64>,
+    sums: Vec<i64>,
+    scratch: Vec<usize>,
 }
 ```
 
-### Extending to Partial → Final parallel execution
+`Key` is `Option<i64>`. Rust's `None` represents a missing meter. The map translates a key into a local ID. The keys vector goes in the opposite direction so the merge can recover the actual meter. Counts and sums occupy separate arrays indexed by that ID.
 
-To run across $T$ worker threads:
-1. Slice the input into $T$ morsels; each thread runs `vectorized_sum_count` into its own thread-local `Vec<(Option<i64>, AggState)>` with zero locks.
-2. In the **Final** phase, merge all partial `(key, AggState)` outputs via `dst_state.merge(src_state)` (summing `sum`, `valid`, and `rows` with checked arithmetic).
-3. Call `finalize_sum()` (`None` if `valid == 0`, else `Some(sum)`) and `AVG = sum / valid` once per unique group.
+The method `intern` finds a key or assigns its first ID. Rust's entry API lets the method initialize the arrays only when a key is absent.
 
-## Interactive lab: compare vectorized vs. per-row `HashMap` throughput
+```rust
+    fn intern(&mut self, key: Key) -> usize {
+        *self.ids.entry(key).or_insert_with(|| {
+            let id = self.keys.len();
+            self.keys.push(key);
+            self.counts.push(0);
+            self.sums.push(0);
+            id
+        })
+    }
+```
 
-Switch between vectorized dense `group_id` arrays and naive per-row boxed `HashMap` updates across group cardinalities on 2M rows.
+After every insertion, the keys, counts and sums must have equal lengths. For each position, looking up the stored key must recover that position. Those two conditions are useful assertions if you extend the lab.
 
-<RustVecAggLab />
+The scratch vector has a different lifetime. Its length tracks the current batch's row count. It can contain the same ID many times. Clearing it between batches must leave the longer-lived map and accumulator arrays untouched.
 
-## Benchmark sweep to run locally
+## Step 3. Process an Arrow batch in two passes
 
-Run the crate's unit tests (`(cd lab && cargo test -p m09-aggregation)`) and then measure three regimes on 2M rows:
+An Arrow `RecordBatch` holds columns of equal length. The example fixes the first column as meter and the second as delta. It downcasts both to `Int64Array`. This narrow interface keeps type dispatch outside the update loops.
 
-| Regime | Groups (`G`) | What dominates |
-| --- | --- | --- |
-| **Low cardinality** | `G = 16` | Pure L1 cache scatter; replacing the hash map with a direct array hits ~500M rows/s. |
-| **Medium cardinality** | `G = 10,000` | L2/L3-resident hash table; vectorized interning + flat `Vec<AggState>` runs ~10× faster than `Box<dyn Accumulator>`. |
-| **High cardinality** | `G = 1,500,000` | DRAM cache misses during interning + `Vec` growth; adaptive partial-agg bypass and radix partitioning dominate. |
+```rust
+    pub fn update(&mut self, batch: &RecordBatch) {
+        let keys = column(batch, 0);
+        let values = column(batch, 1);
+        self.scratch.clear();
+        for key in keys {
+            let id = self.intern(key);
+            self.scratch.push(id);
+        }
+        for (row, value) in values.iter().enumerate() {
+            if let Some(v) = value {
+                self.add(self.scratch[row], 1, v);
+            }
+        }
+    }
+```
 
-## Check your understanding
+The first pass assigns an ID to every row, even when its delta is missing. Moving the key lookup inside the validity check would silently lose meters with no measurements.
+
+The second pass reads the delta column. A valid value updates the count and sum at the corresponding ID. The loop uses the original row position even when the previous value was NULL. Filtering out missing values before numbering the rows would shift later updates onto the wrong keys.
+
+This is vectorized execution in the sense of [batch-oriented updates](../vectorized-aggregate-updates/). The operator handles a column at a time and reuses the ID vector. The code makes no assumption that the processor can update several arbitrary array locations in one instruction. Repeated IDs create a dependency between updates to the same state.
+
+Separating the passes costs an extra write and read of each ID. It also lets another aggregate reuse the grouping decisions. If you add a second measurement column, its update loop can consume the same ID vector without repeating the hash lookups.
+
+## Step 4. Merge by key
+
+Each partition starts from an empty table. Its first key receives ID zero, whatever that key happens to be. Adding two partitions' count arrays position by position would silently combine unrelated meters.
+
+Instead, read the key from the partial table and look it up in the destination. Use the local ID to read the source arrays and the destination ID to update the final arrays.
+
+```rust
+    pub fn merge(&mut self, partial: &Self) {
+        for (local, &key) in partial.keys.iter().enumerate() {
+            let id = self.intern(key);
+            self.add(id, partial.counts[local], partial.sums[local]);
+        }
+    }
+```
+
+Even a local state with zero valid measurements goes through `intern`. This keeps a group whose measurements were missing in every partition. If another partition supplies a valid value later, it updates the existing state normally.
+
+The final table can now expose one row per key. The driver sorts those rows to match the SQL ordering. Sorting is a presentation step. The order in which a table happened to allocate IDs carries no meaning outside that table.
+
+## Worked example: catch a merge by position
+
+Select **Overlap**. Read ID zero in P0 and P1 before looking at the result. Predict what would happen to meter 7 if you added those two slots together.
+
+<MeterMergeLab />
+
+These are the Rust partial states for Overlap (abridged).
+
+```text
+P0 batches: 1
+  ID 0: key 7 | n 2 | net 0
+  ID 1: key 3 | n 0 | net NULL
+  ID 2: key NULL | n 1 | net 4
+P1 batches: 1
+  ID 0: key 3 | n 0 | net NULL
+  ID 1: key NULL | n 1 | net 2
+  ID 2: key 7 | n 1 | net 6
+  ID 3: key 1 | n 0 | net NULL
+```
+
+Meter 7 lives in slot zero of P0 and slot two of P1. Its first two measurements cancel. The third contributes six units. The final count is three and the sum is six. The unknown meter also totals six units, but its count is two.
+
+**Reverse** exchanges the partitions. The local numbering changes relative to the partition names. The final report stays identical. This catches an implementation that depends on which partition supplies the destination's first keys.
+
+**Batches** puts the original two batches in one partition. A second partition supplies a measured change of minus two for meter 1 and a missing reading for meter 7. Check that meter 1 now has a sum while meter 7's count stays at three.
+
+**Zero** isolates the difference between cancellation and missing measurements. **Empty** gives each partition a batch with no rows. No key is ever inserted. The correct grouped result has no rows, unlike the single result of an [ungrouped aggregate](../ungrouped-aggregation/) on empty input.
+
+## In real engines
+
+The example registers the same Arrow batches as a DataFusion 56.0.0 `MemTable`. It runs the SQL, collects the result and compares the ordered tuples with Rust's output. A check on the grand total alone could miss a merge that exchanged two meters.
+
+DataFusion's physical plan for Overlap includes the following operators (abridged).
+
+```text
+      AggregateExec: mode=FinalPartitioned, gby=[meter@0 as meter], aggr=[count(readings.delta), sum(readings.delta)]
+        RepartitionExec: partitioning=Hash([meter@0], 2), input_partitions=2
+          AggregateExec: mode=Partial, gby=[meter@0 as meter], aggr=[count(readings.delta), sum(readings.delta)]
+```
+
+The engine routes partial states by meter before the final aggregation. The lab kernel visits the local tables sequentially and merges into one destination. Both strategies bring the states for a given key together. The printed local IDs come from the lab kernel. DataFusion's plan does not expose those numbers.
+
+The Python companion runs the same reports in DuckDB 2.0.1. Its plans for the four nonempty cases show `Perfect Hash Group By`. The small integer range permits a direct representation. Our general hash map works for these keys without requiring advance knowledge of their range. All five DuckDB results agree with the Rust and DataFusion results.
+
+## Costs and trade-offs
+
+The release benchmark holds input size fixed and changes the number of keys. It processes 1,048,576 rows in four consecutive partitions. Each partition contains 32 batches of 8,192 rows. The meter cycles through the chosen key range. Every thirteenth row starting at index zero has a missing delta. Other deltas cycle from minus eight to eight.
+
+The driver constructs the Arrow arrays before timing. It first checks every group against an independent array indexed by meter. That reference works because the benchmark generator supplies dense, nonnegative keys. The smaller correctness cases exercise the nullable keys separately.
+
+Here is the release recording from a single thread on an AMD EPYC 9V74 virtual machine, using Rust 1.97.0 and Arrow 60.2.0.
+
+```text
+Rows: 1048576, partitions: 4, batch rows: 8192
+Groups | Partial rows | Median ns (21 trials)
+8 | 32 | 23195055
+1024 | 4096 | 24418961
+65536 | 262144 | 67244499
+262144 | 1048576 | 244590992
+```
+
+Each elapsed time covers building the local tables and merging them into a fresh destination. Input creation, validation, output sorting and destruction of the returned table are outside the interval. The driver reports the middle of 21 elapsed times in nanoseconds. The recording used a temporary Arrow-only release driver calling the same `bench` function to fit the build disk budget.
+
+Read the middle column before comparing times. With eight meters, each partition contributes eight partial states. With 262,144 meters, every input row in a partition introduces a different key. The local tables produce as many states as input rows. The final merge still has to recognize the same meters across partitions.
+
+That last case is worth revisiting after [adaptive skipping](../skipping-partial-aggregation-adaptively/). Our kernel always builds local tables. It pays for both lookups even when the first table achieves no reduction. The measurements include allocation, hashing, updates and merging together. They cannot tell us how much of the difference came from cache behavior or any single operation.
+
+## In Rust
+
+From `lab/`, run the example, its tests and the companion. The Python comparison needs DuckDB 2.0.1.
+
+```sh
+cargo run -p m09-aggregation --example vector
+cargo test -p m09-aggregation --example vector
+python3 crates/m09-aggregation/python/vector.py
+cargo run --release -p m09-aggregation --example vector -- --bench
+```
+
+The example entry point is `examples/vector.rs`. The table and measurement loop live in `examples/common/vector_kernel.rs`. The `--bench` path requires a release build. Expect local timings to differ.
+
+For an extension, add a row count alongside the valid count. Increment it for every row, including a missing measurement. Merge it by addition and compare against `COUNT(*)`. Start with Zero. The meter with a missing measurement should have a row count of one and a valid count of zero.
+
+Before adapting the code to arbitrary input, replace the fixed downcasts and overflow panics with explicit errors. The lab also has no memory reservation or spill path. A stream that keeps introducing new meters can keep growing both the lookup table and the state arrays.
+
+## Check yourself
 
 <details>
-<summary>1. Why does separating Step 1 (key interning to `group_ids: Vec<usize>`) from Step 2 (accumulating `states[gid]`) eliminate virtual dispatch overhead?</summary>
+<summary>Why insert a key before checking whether its delta is valid?</summary>
 
-Step 2 receives a contiguous slice of `group_ids` and a contiguous slice of typed values (`&[i64]`), so a single specialized loop updates all 2,048 rows for `SUM(i64)` in one call — reducing 2,048 virtual dispatches per batch to **1**.
+The group exists even if every measurement is NULL. Skipping insertion would erase that group from the result.
 
 </details>
 
 <details>
-<summary>2. Why does `AggState` store `sum` as `i128` when input values are `i64`?</summary>
+<summary>Can two local tables share a group ID for different meters?</summary>
 
-Summing millions of large `i64` values easily overflows `i64::MAX` (`~9.2e18`). Widening the accumulator to `i128` (and using `checked_add`) prevents silent wrap-around corruption while keeping `AggState` compact (32 bytes).
-
-</details>
-
-<details>
-<summary>3. What happens in `vectorized_sum_count` if a group's values are `[10, -10]` vs. `[None, None]`?</summary>
-
-For `[10, -10]`, `sum = 0` and `valid = 2`, so `finalize_sum()` returns `Some(0)`. For `[None, None]`, `valid = 0`, so `finalize_sum()` returns `None` (`NULL`), strictly matching SQL semantics.
+Yes. Overlap assigns ID zero to meter 7 in P0 and meter 3 in P1. The merge recovers the source key and looks it up again.
 
 </details>
 
 <details>
-<summary>4. How would you upgrade `dict: HashMap<Option<i64>, usize>` for production speed?</summary>
+<summary>Which field distinguishes a sum of zero from a missing sum?</summary>
 
-Replace `std::collections::HashMap` (which uses SipHash) with `hashbrown::raw::RawTable` + `ahash`/`wyhash` storing `(hash_u64, group_id_u32)`, and pre-hash the entire batch into a `Vec<u64>` before probing.
+The valid count. A positive count permits a numerical zero. A count of zero produces a NULL sum.
 
 </details>
 
 <details>
-<summary>5. Why does the Partial → Final merge test verify `sum / valid == 40` instead of averaging partial averages?</summary>
+<summary>What must survive when a second batch enters the same partition?</summary>
 
-Averaging partial averages `(15 + 90) / 2 = 52.5` is mathematically wrong whenever partitions have different non-null counts. Merging `(sum, valid)` pairs yields `(30 + 90) / (2 + 1) = 40`, matching single-pass execution identically.
+The map, keys, counts and sums survive. Only the row-to-ID scratch vector is cleared for the new batch.
+
+</details>
+
+<details>
+<summary>Why does the largest benchmark produce one partial state per input row?</summary>
+
+Each partition covers the full meter range exactly once. Repetition occurs across partitions, so only the final merge can combine those keys.
 
 </details>
 
 ## Further reading
 
-- [Apache DataFusion `GroupsAccumulator` Architecture](https://datafusion.apache.org/blog/2023/08/05/datafusion_fast_grouping/)
-- [Arrow-rs `RowConverter` for Multi-Column Grouping Keys](https://docs.rs/arrow-row/latest/arrow_row/)
-- [`hashbrown` SwissTable RawTable API](https://docs.rs/hashbrown/latest/hashbrown/raw/struct.RawTable.html)
+- [Arrow 60.2.0 RecordBatch](https://docs.rs/arrow-array/60.2.0/arrow_array/struct.RecordBatch.html) describes column and schema requirements.
+- [Rust hash map entries](https://doc.rust-lang.org/std/collections/hash_map/enum.Entry.html) documents `or_insert_with`.
+- [DataFusion 56.0.0 physical aggregation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/mod.rs) defines partial and final modes.
+- [DuckDB 2.0.1 aggregate planning](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/physical_plan/plan_aggregate.cpp) checks when perfect hashing is available.

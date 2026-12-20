@@ -177,6 +177,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | GROUPING SETS, ROLLUP and CUBE | `cargo run -p m09-aggregation --example subtotals` and `python3 crates/m09-aggregation/python/subtotals.py` |
 | Aggregation pushdown below joins | `cargo run -p m09-aggregation --example routes` and `python3 crates/m09-aggregation/python/routes.py` |
 | Skipping partial aggregation adaptively | `cargo run -p m09-aggregation --example probe` and `python3 crates/m09-aggregation/python/probe.py` |
+| Lab: a vectorized hash aggregate in Rust | `cargo run -p m09-aggregation --example vector` and `python3 crates/m09-aggregation/python/vector.py` and `cargo run --release -p m09-aggregation --example vector -- --bench` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

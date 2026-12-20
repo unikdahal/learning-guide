@@ -260,3 +260,23 @@ test('Batch boundaries, strict ratio comparisons and late skipping change partia
   assert.match(boundary.full, /Distinct so far: \[8, 8, 8, 8\]/);
   assert.match(late.full, /Distinct so far: \[8, 18, 18, 18\]/);
 });
+
+import { cases as vector } from '../../src/components/visuals/aggregation/vector-data.mjs';
+
+test('The meter kernel reconciles local IDs and separates zero, NULL and no group', () => {
+  complete(vector, 5);
+  const [overlap, reverse, batches, zero, empty] = vector;
+  assert.match(overlap.full, /ID 0: key 7 \| n 2 \| net 0[\s\S]*ID 2: key 7 \| n 1 \| net 6/);
+  assert.equal(overlap.result, reverse.result);
+  assert.match(batches.result, /1 +\| 1 \| -2/);
+  assert.match(zero.result, /3 +\| 0 \| +\|\n\| 7 +\| 2 \| 0/);
+  assert.equal(empty.result, 'No rows');
+  for (const [i, c] of vector.entries()) {
+    assert.ok(c.full.includes('SQL match: ' + [4, 4, 4, 3, 0][i] + ' groups'));
+    assert.match(c.physical, /mode=FinalPartitioned[\s\S]*mode=Partial/);
+    const timings = c.full.split('Median ns (21 trials)\n')[1].split('\n').map(row => row.split('|').map(Number));
+    assert.deepEqual(timings.map(([groups, rows]) => [groups, rows]),
+      [[8, 32], [1024, 4096], [65536, 262144], [262144, 1048576]]);
+    assert.ok(timings.every(([, , ns]) => ns > 0));
+  }
+});

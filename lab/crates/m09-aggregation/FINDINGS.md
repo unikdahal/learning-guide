@@ -125,3 +125,17 @@ Compare `SELECT sensor, count(*) FROM events GROUP BY sensor` with and without `
 Expected ten result rows, got ten in both. Final HashAggregate numOutputRows changed from 10 to 20.
 Range partition sampling is a possible source of extra executions, not verified as the cause.
 Metric observation only. No tracker check or report.
+
+## 16. Lab: a vectorized hash aggregate in Rust
+
+Run `cargo run -p m09-aggregation --example vector`, `cargo test -p m09-aggregation --example vector`
+and `python3 crates/m09-aggregation/python/vector.py` from lab/. The custom kernel,
+[DataFusion 56.0.0](recordings/vector-56.txt) and [DuckDB 2.0.1](recordings/vector-other.txt)
+agree on all five cases. No suspected bug or tracker search.
+
+Run `cargo run --release -p m09-aggregation --example vector -- --bench` for the
+[measurement loop](examples/common/vector_kernel.rs). To fit the workspace disk budget,
+the [recorded run](recordings/vector-bench.txt) used a temporary release binary with
+arrow-array 60.2.0 importing that same source file and calling bench() directly.
+Rust 1.97.0, AMD EPYC 9V74 VM, one thread. Times vary. Input creation, reference checks,
+sorting and destruction of the returned table are outside the timed interval.
