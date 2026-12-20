@@ -63,3 +63,19 @@ test('Dense IDs follow encounter order while SQL results follow keys', () => {
   assert.doesNotMatch(where.result, /\| 7 +\|/);
   assert.match(where.physical, /FilterExec/);
 });
+
+import { cases as runs } from '../../src/components/visuals/aggregation/runs-data.mjs';
+
+test('Declared order changes completed groups and a false guarantee splits them', () => {
+  complete(runs, 5);
+  const [unknown, full, prefix, control, invalid] = runs;
+  for (const c of [full, prefix, control]) assert.equal(c.result, unknown.result);
+  assert.match(unknown.physical, /SortExec/);
+  assert.doesNotMatch(full.physical, /SortExec/);
+  assert.match(full.physical, /group_clustering_mode=Full/);
+  assert.ok(full.full.includes('Output 0: (1,1)\nOutput 1: (1,2)'));
+  assert.ok(prefix.full.includes('Clustering: Partial([0])'));
+  assert.match(prefix.physical, /SortExec/);
+  assert.equal((invalid.result.match(/\| 1 +\| 1 +\| 1 \|/g) ?? []).length, 2);
+  assert.notEqual(invalid.result, control.result);
+});

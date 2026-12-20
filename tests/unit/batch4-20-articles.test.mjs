@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  sortBasedAggCost,
   aggHashTableLayout,
   cardinalityAdaptiveAgg,
   spillingAggSim,
@@ -10,10 +9,7 @@ import {
   groupingSetsExpand,
 } from '../../src/components/visuals/aggregation/m09-agg-models.mjs';
 
-test('M09 models: sort agg, hash layout, adaptive, spill, distinct, grouping sets', () => {
-  const sa = sortBasedAggCost({ rows: 2_000_000, groups: 200_000, preSorted: true });
-  assert.equal(sa.winner, 'Sort-based aggregation');
-
+test('M09 models: hash layout, adaptive, spill, distinct, grouping sets', () => {
   const ht = aggHashTableLayout({ groups: 250_000, keyWidth: 16, accumBytes: 24, loadFactor: 0.5 });
   assert.equal(ht.fitsL3, true);
 

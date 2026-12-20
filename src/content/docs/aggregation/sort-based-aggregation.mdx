@@ -1,6 +1,6 @@
 ---
 title: "Sort-based aggregation"
-description: "Aggregating sorted input with a running group, and when sorted input makes it free."
+description: "See when an ordered stream can release groups early and how a false ordering declaration splits a group."
 level: I
 module: "09"
 status: published
@@ -10,78 +10,229 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import SortBasedAggLab from '@components/visuals/aggregation/SortBasedAggLab.astro';
+import OrderedRunsLab from '@components/visuals/aggregation/OrderedRunsLab.astro';
 
-<ArticleMeta module="09" slug="sort-based-aggregation" minutes={11} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="sort-based-aggregation" minutes={10} lab="m09-aggregation/examples/runs.rs" />
 
-Hash aggregation is the default workhorse for `GROUP BY`, but **sort-based (streaming) aggregation** has a superpower hash aggregation can never match: when the input is already sorted on the grouping keys, sort-based aggregation runs in **$O(1)$ working memory** and **streams finished groups downstream immediately** without ever allocating a hash table or blocking until EOF!
+A shop closes its books for Monday as soon as the first Tuesday sale arrives. That works if sales arrive in date order. A late Monday refund would make the published total wrong.
 
-## How streaming sort-based aggregation works
+A query engine makes the same decision when it finishes a group early. In the lab, changing only the ordering information supplied to DataFusion turns five daily reports into seven rows.
 
-Because all rows sharing the same grouping key are contiguous in a sorted stream, the operator only ever holds **one active group** `(current_key, current_state)` at a time:
+## The question
 
-1. Read the next batch of sorted rows.
-2. Compare row `i`'s key against `current_key`:
-   - **Same key**: accumulate row `i` into `current_state`.
-   - **Key changed**: finalize and emit `(current_key, finalize(current_state))` into the output batch, reset `current_state = init()`, set `current_key = row[i].key`, and accumulate row `i`.
-3. At EOF, emit the final active group.
+What must an aggregate know before it can release a group's state while more input is still arriving?
 
-### Vectorizing boundary detection
+```sql
+SELECT shop, day, count(*) AS n, sum(amount) AS total
+FROM sales GROUP BY shop, day ORDER BY shop, day
+```
 
-In a columnar engine, you don't check `if key[i] != key[i - 1]` with a branchy scalar loop. Instead, compute a **group-boundary bitmask** across the entire batch in one SIMD pass (`boundaries[i] = (key[i] != key[i - 1])`), extract the run lengths `[len_0, len_1, ...]`, and run tight inner reductions over each contiguous slice `values[start..end]`. If a single group spans an entire 2,048-row batch (0 boundaries!), the whole batch reduces with an ungrouped SIMD sum!
+Each row represents a transaction. The two integers `shop` and `day` identify a daily report. Positive amounts are purchases, negative amounts are refunds and NULL marks an unknown amount. The query counts every transaction, including those missing a price.
 
-## Interactive lab: when sort-based beats hash aggregation
+Read the two clauses separately. `GROUP BY` describes which transactions belong together. `ORDER BY` asks for the finished reports in a particular sequence. Neither clause promises that the table already supplies rows in that sequence.
 
-Toggle pre-sorted input and sweep distinct group counts on 2M rows below to see when streaming sort-based aggregation dominates hash aggregation in both CPU work and RAM.
+## Find the end of a run
 
-<SortBasedAggLab />
+A *run* is a sequence of neighboring rows with the same grouping key. Suppose the input is sorted by shop, then by day within each shop. All rows for the same pair occupy a single run.
 
-## Four scenarios where sort-based aggregation wins
+Why? Imagine finding a different pair between two appearances of the same key. If that intervening pair sorts before the key, the first transition goes backwards. If it sorts after the key, the second transition goes backwards. Either transition would violate the ordering.
 
-1. **Pre-sorted storage or upstream order**: Data stored sorted by `(tenant_id, event_date)` in Parquet/Iceberg, read from a B-tree index, or produced by an upstream `SortMergeJoin` or `Window` operator makes sorting **free** — turning `GROUP BY` into a pure sequential scan.
-2. **Partially sorted ("lexicographic prefix") input**: Suppose the input is sorted by `region`, and the query asks for `GROUP BY region, product_id`. DataFusion and DuckDB support **partially ordered aggregation**: build a tiny hash table only for the *current* `region`, and flush + clear the entire hash table every time `region` changes! Peak memory drops from `O(#regions × #products)` to `O(#products_per_region)`.
-3. **Downstream `ORDER BY` on the grouping key**: If the query is `SELECT user_id, SUM(spend) FROM events GROUP BY user_id ORDER BY user_id`, hash aggregation produces unordered output and forces a post-aggregation sort, whereas sort-based aggregation satisfies `ORDER BY` for free.
-4. **High-cardinality spilling under tight memory**: External merge sort handles 100M distinct groups with predictable sequential disk runs and zero hash-skew cliffs, which is why Spark and DataFusion frequently use sort-based fallback when hash aggregation runs out of RAM.
+This gives a simple algorithm for a single stream.
 
-## Check your understanding
+1. Read the first row and start a group for its key.
+2. For each subsequent row, compare its key with the current key.
+3. If the key changes, emit the accumulated report and start a fresh group before applying the new row.
+4. At end of input, emit the current report if a group exists.
+
+There are two easy mistakes at the edges. An empty input has no first key, so there is no daily report to emit. A nonempty input always has a last run. Waiting for a different key to finish it would lose that final report.
+
+The comparison must use the same notion of equality as grouping. For example, if a grouping column allows NULL, two consecutive missing values can belong to one group. An ordinary SQL equality test between them returns unknown. This lab keeps the keys present so we can isolate ordering from missing-key handling.
+
+The essential property is *clustering*. Rows for each key must be contiguous. Sorting by the complete key establishes that property. Contiguity alone can also suffice for aggregation if the engine knows it holds. A sequence of complete runs in arbitrary order could still need a final sort to satisfy the report.
+
+## Carry the unfinished group across batches
+
+The Rust fixture has eight transactions in three Arrow batches. Each triple below gives shop, day and amount. These are the input lines from the **Full** recording (abridged).
+
+```text
+Input 0: (1,1,4) (1,1,NULL) (1,2,6)
+Input 1: (1,2,3) (2,1,8) (2,1,-2)
+Input 2: (2,2,NULL) (3,1,7)
+```
+
+Start with shop 1 on day 1. The first amount starts the sum at 4. The missing amount increments the row count without changing the sum. The third transaction belongs to day 2. That change proves the first report is complete.
+
+Now comes the dangerous boundary. The first batch ends with a day 2 sale for 6. The second batch starts with another sale for the same shop and day. Finishing the group at the batch boundary would produce two reports where SQL requires one.
+
+Instead, retain the key, count and sum. Add the next amount of 3. When shop 2 first appears, shop 1's day 2 report is complete with two transactions totaling 9.
+
+Shop 2 illustrates two more boundaries. Its day 1 purchase and refund total 6. Its day 2 has one transaction with no known amount. That report needs a count of one and a NULL sum. Shop 3 then starts the last group, which finishes only when the stream ends.
+
+A row-at-a-time implementation can emit on each transition. A batch implementation can identify several completed groups together and emit them in one batch. Either implementation must preserve the unfinished group across input batches.
+
+## Use a shorter ordering when available
+
+Imagine the source promises only that shop numbers increase or stay the same. The days for shop 1 can arrive in the sequence 1, 2, 1, 2. Seeing day 2 tells us nothing about whether day 1 is finished.
+
+Seeing shop 2 tells us something stronger. Every report for shop 1 is complete, whatever order its days arrived in. The engine can maintain a [hash table](../hash-aggregation/) for the days of the current shop and release those states when the shop changes.
+
+We call this *partial clustering*. A prefix is the leading part of an ordered list of keys. Here the prefix is `shop` in the requested order `(shop, day)`. It gives the engine a boundary at which to release several groups together.
+
+| Known input property | When can a report be closed? | What must stay available? |
+| --- | --- | --- |
+| Ordered by shop and day | The pair changes or input ends | The current pair's state |
+| Ordered by shop alone | The shop changes or input ends | States for days of the current shop |
+| No useful ordering guarantee | In general, only at end of input | Every group that could recur, possibly in spilled data |
+
+These are requirements for the grouping logic. Actual operators also hold batches, output buffers and bookkeeping. The first row of the table doesn't guarantee constant memory for an arbitrary aggregate. An exact median can retain many prices for one active group.
+
+## Worked example: change the promise without moving a row
+
+Start with **Unknown**. Then select **Full**. Compare the input lines before looking at the output. The rows and their batch boundaries are identical. Only the source's declared ordering changes.
+
+<OrderedRunsLab />
+
+The **Batches** view shows the keys emitted by the aggregate itself, before any final sort. The Rust program executes that subtree separately against the same fixed data. Input and output indices number batches independently. They aren't timestamps.
+
+With no declared order, DataFusion 56.0.0 returns all five group keys in one aggregate output batch. With full order, the trace ends like this (abridged).
+
+```text
+Output 0: (1,1)
+Output 1: (1,2)
+Output 2: (2,1) (2,2)
+Output 3: (3,1)
+```
+
+The last two outputs deserve attention. The last input batch introduces shop 2's second day and then shop 3. Both shop 2 reports can leave together. The final shop stays active until the input ends.
+
+Switch to **Prefix**. Two transactions in the first batch trade places. The shop numbers stay ordered. The first shop's day numbers now move backwards. The source advertises only the shop order. Both reports for shop 1 appear together in the first output batch.
+
+**Control** uses that same interleaved input with no order declared. Check that the final five rows agree with **Prefix**. Now try **Invalid**. This is a deliberate violation of the table provider's contract. The program claims both columns are ordered even though only the shop column is.
+
+The first four result rows now read as follows (abridged).
+
+```text
+| 1    | 1   | 1 | 4     |
+| 1    | 2   | 1 | 6     |
+| 1    | 1   | 1 |       |
+| 1    | 2   | 1 | 3     |
+```
+
+Each day appears twice. The first transition to day 2 allowed the operator to finish day 1 prematurely. The next day 1 transaction began another group. The result also violates the requested order.
+
+Adding up all the counts would still account for every input transaction. A test checking only that total would miss the problem. Check the uniqueness of each output key and compare the values per key.
+
+## In real engines
+
+Choose **Physical** for **Full**. The DataFusion 56.0.0 plan contains these adjacent operators (abridged).
+
+```text
+  AggregateExec: mode=Single, gby=[shop@0 as shop, day@1 as day], aggr=[count(Int64(1)), sum(sales.amount)], group_clustering_mode=Full
+    DataSourceExec: partitions=1, partition_sizes=[3], output_ordering=shop@0 ASC NULLS LAST, day@1 ASC NULLS LAST
+```
+
+The source supplies the order. The plan has no separate `SortExec`. In **Prefix**, `Partial([0])` identifies clustering on the first grouping expression. A sort remains above the aggregate to order the daily reports.
+
+The source for `ClusteredSingleAggregateStream` describes how DataFusion reuses aggregation machinery and releases completed groups after processing a batch. An engine can exploit sorted input without implementing the literal row loop described earlier.
+
+What if the SQL writer explicitly sorts a subquery? The companion program asks DuckDB 2.0.1 and Spark 4.3.0 for this variant.
+
+```sql
+SELECT shop, day, count(*) AS n, sum(amount) AS total
+FROM (SELECT * FROM sales ORDER BY shop, day) AS s
+GROUP BY shop, day ORDER BY shop, day
+```
+
+| Engine | What happened to the inner sort? | Grouping operator |
+| --- | --- | --- |
+| DuckDB 2.0.1 | The physical plan retains an Order By below grouping and another above it. | `Perfect Hash Group By` |
+| Spark 4.3.0 | The inner sort disappears from the optimized logical plan. | Partial and final `HashAggregate` |
+
+Spark's optimized plan shows the remaining sort above the aggregate (abridged).
+
+```text
+Sort [shop#31 ASC NULLS FIRST, day#32 ASC NULLS FIRST], true
++- Aggregate [shop#31, day#32], [shop#31, day#32, count(1) AS n#26L, sum(amount#33) AS total#27L]
+   +- LocalRelation [shop#31, day#32, amount#33]
+```
+
+Spark's `EliminateSorts` rule checks whether the aggregate expressions care about input order. Here we count rows and sum small integers. Rearranging the rows changes neither answer. Don't generalize that reasoning to a function that takes the first encountered value.
+
+Both engines return the same five reports with and without the inner sort. Neither SQL plan forces a streaming group implementation merely by requesting an ordered subquery.
+
+## Costs and trade-offs
+
+Consider two places to pay for sorting. Sorting before aggregation orders all the transactions. Sorting afterwards orders one row per group. If many transactions collapse into each report, the second sort can have far fewer rows to handle.
+
+Existing order changes the choice. In **Full** the source already satisfies the ordering requirement. The aggregate can release completed groups and preserve the requested sequence. It still reads the transactions, compares keys and updates the counts and sums.
+
+With partial clustering, the busiest shop matters. A single shop with many distinct days can require much more state than the others. Averages across shops can hide that peak. The recorded batch sizes demonstrate different emission behavior. They don't measure peak memory or establish a speedup.
+
+## In Rust
+
+Run the example from `lab/`. The Python comparison uses DuckDB 2.0.1 and PySpark 4.3.0.
+
+```bash
+cargo run -p m09-aggregation --example runs
+python3 crates/m09-aggregation/python/runs.py
+```
+
+The program creates the Arrow batches first. It then describes their ordering to the table provider.
+
+```rust
+            let sort = columns[..order]
+                .iter()
+                .map(|c| col(*c).sort(true, false))
+                .collect();
+            // Invalid deliberately violates the provider contract for a negative control.
+            table = table.with_sort_order(vec![sort]);
+```
+
+`with_sort_order` declares an existing property. It doesn't rearrange the rows. Its documentation explicitly warns that a false declaration can produce incorrect results.
+
+Try changing the chunk size in both places that call `chunks(3)`. Check the four valid results first. Then inspect how the output batch boundaries moved. A correct report should survive a change in how the same ordered stream is packaged.
+
+## Check yourself
 
 <details>
-<summary>1. Why is streaming sort-based aggregation *not* a pipeline breaker when its input is already sorted?</summary>
+<summary>What proves that shop 1's day 1 report is finished in Full?</summary>
 
-As soon as the grouping key changes from `k1` to `k2`, the operator knows with certainty that no more `k1` rows can ever appear later in the stream, so it can finalize and emit `k1` immediately without waiting for EOF.
+The next key is shop 1 on day 2. Returning to day 1 would violate the declared order within that shop.
 
 </details>
 
 <details>
-<summary>2. How much memory does sort-based aggregation need on a pre-sorted stream of 100 million distinct groups?</summary>
+<summary>Why must the total of 6 at the end of the first batch stay provisional?</summary>
 
-$O(1)$ memory — just a single active group's key and accumulator state plus one output batch buffer — regardless of whether there are 10 groups or 100 million groups.
-
-</details>
-
-<details>
-<summary>3. What is partially ordered aggregation (e.g., input sorted by `a`, query `GROUP BY a, b`)?</summary>
-
-Instead of sorting by `(a, b)` or holding all `(a, b)` groups globally in one huge hash table, the operator maintains a small hash table for `b` within the current value of `a`, and flushes/resets it whenever `a` changes — bounding memory to one `a`-slice at a time.
+The first row of the next batch contributes another 3 to the same key. A batch boundary says nothing about the end of a run.
 
 </details>
 
 <details>
-<summary>4. How do columnar engines vectorize sort-based aggregation over a batch of 2,048 rows?</summary>
+<summary>What can the operator release when shop 2 first appears in Prefix?</summary>
 
-They compute a vectorized comparison `key[i] != key[i - 1]` across the batch to find group boundaries, then reduce each contiguous slice with tight branchless SIMD loops (falling back to a full-batch ungrouped SIMD reduction when a batch has zero boundaries).
+Every group for shop 1. The promised shop order rules out any further appearance of that shop.
 
 </details>
 
 <details>
-<summary>5. Why does hash aggregation still win on unsorted inputs with low-to-medium group cardinality?</summary>
+<summary>Would sorting the seven erroneous result rows repair Invalid?</summary>
 
-Sorting $N$ unsorted rows costs $O(N \log N)$ comparisons and materializes the full input before merging, whereas hash aggregation runs in $O(N)$ time and keeps a small number of groups entirely inside L1/L2/L3 cache.
+No. It could put duplicate keys beside each other. Combining their counts and nullable sums would require another aggregation.
+
+</details>
+
+<details>
+<summary>Why might a sort above an aggregate be cheaper than a sort below it?</summary>
+
+The upper sort sees one row per completed group. The lower sort sees every input transaction. The difference depends on how many groups survive and the widths of those rows.
 
 </details>
 
 ## Further reading
 
-- [Apache DataFusion `InputOrderMode` (`Sorted` & `PartiallySorted` Aggregation)](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/aggregates/enum.InputOrderMode.html)
-- [Goetz Graefe, *Query Evaluation Techniques for Large Databases* (ACM Computing Surveys, 1993)](https://dl.acm.org/doi/10.1145/152610.152611)
-- [PostgreSQL `nodeAgg.c`: `AGG_SORTED` vs `AGG_HASHED`](https://github.com/postgres/postgres/blob/master/src/backend/executor/nodeAgg.c)
+- [DataFusion 56.0.0 MemTable](https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog/src/memory/table.rs) documents the ordering contract.
+- [Clustered single-stage aggregation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/clustered_single_stream.rs) explains completed groups and memory pressure.
+- [DataFusion AggregateExec](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/mod.rs) selects the execution stream.
+- [Spark 4.3.0 optimizer](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/Optimizer.scala) contains `EliminateSorts`.
+- [DuckDB 2.0.1 aggregate planning](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/physical_plan/plan_aggregate.cpp) checks eligibility for perfect hashing.

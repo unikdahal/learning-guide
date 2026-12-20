@@ -1,15 +1,5 @@
 // Remaining Module 09 simulation models.
 
-export function sortBasedAggCost({ rows = 2_000_000, groups = 200_000, preSorted = false }) {
-  const sortWork = preSorted ? 0 : Math.round(rows * Math.log2(Math.max(2, rows)));
-  const streamWork = rows;
-  const hashWork = Math.round(rows * (groups > 100_000 ? 4.5 : 1.8));
-  const sortTotal = sortWork + streamWork;
-  const winner = sortTotal <= hashWork ? 'Sort-based aggregation' : 'Hash aggregation';
-  const memoryKB = preSorted ? 64 : Math.round((rows * 16) / 1024);
-  return { rows, groups, preSorted, sortTotal, hashWork, winner, memoryKB };
-}
-
 export function aggHashTableLayout({ groups = 250_000, keyWidth = 16, accumBytes = 24, loadFactor = 0.5 }) {
   const slots = 1 << Math.ceil(Math.log2(Math.max(16, Math.ceil(groups / loadFactor))));
   const dirBytes = slots * 8; // 4B hash/tag + 4B group_id

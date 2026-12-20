@@ -20,3 +20,9 @@ Run these commands from `lab/`. The recorded outputs include versions and plans.
 - Run `cargo run -p m09-aggregation --example hash_groups`. The example calls DataFusion 56.0.0 GroupValues separately and checks the states by key against SQL. Reversing two batches changes ID 0 from shop 9 to shop 2. Both sorted results agree.
 - Shop 7 has only a NULL amount. Filtering SUM to positive prices retains that shop with one transaction and a NULL sum. Putting the test in WHERE removes it. DuckDB 2.0.1 uses Perfect Hash Group By for the original. Spark 4.3.0 exchanges by key. Both agree with DataFusion.
 - Run `python3 crates/m09-aggregation/python/hash_groups.py`. [IDs and results](recordings/hash_groups-56.txt) · [Other engines](recordings/hash_groups-other.txt). No wrong result observed. Tracker not checked.
+
+## 4. A false ordering declaration splits two groups
+
+- Run `cargo run -p m09-aggregation --example runs`. DataFusion 56.0.0 returns five rows in Control and Prefix. Invalid advertises (shop, day) order even though the first shop has days 1, 2, 1, 2. The same input then produces seven rows. Both days appear twice. The [provider documentation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog/src/memory/table.rs) warns about incorrect results on this contract violation. This is a negative control. No bug inferred or tracker checked.
+- Run `python3 crates/m09-aggregation/python/runs.py`. On an ordered subquery DuckDB 2.0.1 retains the inner sort and Spark 4.3.0 removes it. Both still use hash aggregation and return the same five correct rows.
+- [Ordering and batches](recordings/runs-56.txt) · [Companion plans](recordings/runs-other.txt)
