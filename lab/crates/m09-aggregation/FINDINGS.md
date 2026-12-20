@@ -62,3 +62,11 @@ state rows after pairing ledger entries. [DuckDB 2.0.1](recordings/overflow-othe
 reported a nonzero temporary directory peak for Split at 16 MiB and zero for Pairs.
 The exact DuckDB peak varied between runs. These counters have different scopes.
 All balance summaries agree. No suspected bug, tracker search or upstream report.
+
+## 10. DISTINCT aggregates
+
+From lab/, run `cargo run -p m09-aggregation --example receipts` and `python3 crates/m09-aggregation/python/receipts.py`.
+[DataFusion 56.0.0](recordings/receipts-56.txt) changes from one grouped aggregate to two when
+the mixed query casts buyer IDs to DOUBLE. The rule checks grouped accumulator support by type.
+[DuckDB 2.0.1 and Spark 4.3.0](recordings/receipts-other.txt) agree on all seven results.
+Count star and Triples are intentionally wrong SQL rewrites, not engine bugs. No tracker search or report.

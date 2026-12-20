@@ -160,3 +160,20 @@ test('Ledger order changes the spilled rows even with the same pool, plan and ba
   ]);
   for (const c of overflow.slice(1, 3)) assert.match(c.full, /Pool: 8 MiB/);
 });
+
+import { cases as receipts } from '../../src/components/visuals/aggregation/receipts-data.mjs';
+
+test('Distinct buyers, ordinary copies and distinct items need different keys', () => {
+  complete(receipts, 7);
+  const [buyers, pairs, star, mixed, both, triples, cast] = receipts;
+  assert.match(buyers.before, /DISTINCT sales.buyer/);
+  assert.match(buyers.after, /count\(alias1\)[\s\S]*sales.shop, sales.buyer AS alias1/);
+  assert.equal(buyers.result, pairs.result);
+  assert.match(pairs.result, /2 +\| 0 +\|/);
+  assert.match(star.result, /2 +\| 1 +\|/);
+  assert.match(mixed.after, /DISTINCT sales.buyer/);
+  assert.equal(mixed.result, cast.result);
+  assert.match(cast.after, /sum\(alias2\)[\s\S]*Float64[\s\S]*count\(Int64\(1\)\) AS alias2/);
+  assert.match(both.result, /1 +\| 2 +\| 2 +\| 5/);
+  assert.match(triples.result, /1 +\| 3 +\| 4 +\| 4/);
+});

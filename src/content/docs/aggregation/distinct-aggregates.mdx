@@ -10,99 +10,232 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import DistinctAggLab from '@components/visuals/aggregation/DistinctAggLab.astro';
+import ReceiptCountsLab from '@components/visuals/aggregation/ReceiptCountsLab.astro';
 
-<ArticleMeta module="09" slug="distinct-aggregates" minutes={12} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="distinct-aggregates" minutes={10} lab="m09-aggregation/examples/receipts.rs" />
 
-A query like `SELECT country, COUNT(DISTINCT user_id) FROM clicks GROUP BY country` looks innocent — just one extra keyword — yet it quietly breaks standard partial aggregation! You cannot sum partial distinct counts (`COUNT(DISTINCT)` on Worker 1 + `COUNT(DISTINCT)` on Worker 2 double-counts every user who clicked on both workers).
+A shop has three receipts from the same buyer. The sales report should count that person once and those receipts three times. Now add a count of different items sold. Which duplicates can the database safely discard?
 
-Even harder is a query with **multiple** distinct aggregates on different columns:
+`DISTINCT` inside an aggregate applies to the arguments of that aggregate. Different expressions in the same output row may disagree about whether two input rows are duplicates.
+
+## The question
+
+When can an optimizer replace `COUNT(DISTINCT buyer)` with an ordinary count over a smaller table? What else must that table preserve if the report includes other aggregates?
+
+Here is the full report from the lab. Each row of `sales` represents one receipt for one item. Two receipts can have identical values in all three recorded columns.
 
 ```sql
-SELECT country,
-       COUNT(DISTINCT user_id)    AS uniq_users,
-       COUNT(DISTINCT session_id) AS uniq_sessions,
-       SUM(revenue)               AS total_rev
-FROM clicks
-GROUP BY country;
+SELECT shop, count(DISTINCT buyer) AS buyers,
+       count(DISTINCT item) AS items, count(*) AS receipts
+FROM sales GROUP BY shop ORDER BY shop
 ```
 
-Naive execution collects a giant `HashSet` per `(country, distinct_column)` inside a single non-parallelized reducer — causing severe OOMs and single-core bottlenecks on high-cardinality keys. Production optimizers solve both single and multi-distinct queries with a clean relational rewrite: **two-level (and expand-based) aggregation**.
+The first shop has repeated purchases and an anonymous sale. At the second shop, every buyer is unknown. The third shop has a known buyer but no recorded item number. These cases separate missing values from missing groups.
 
-## Single `COUNT(DISTINCT)`: the two-level rewrite
+## Start with one set of values
 
-For a single distinct column `COUNT(DISTINCT x) ... GROUP BY g`:
+Focus on buyers. Within a given shop, two occurrences of the same known buyer should contribute one to the answer. A NULL buyer contributes nothing. The same person buying at another shop belongs in that shop's count too.
 
-1. **Level 1 (Deduplicate)**: Run a standard parallel `GROUP BY g, x` (with zero aggregates — pure deduplication!).
-   - Because `(g, x)` is a normal `GROUP BY`, every worker runs partial deduplication locally, shuffles by `hash(g, x)`, and eliminates duplicates across **all cores/nodes** (preventing a hot group like `country = 'US'` from funneling to a single worker!).
-2. **Level 2 (Count)**: Run `SELECT g, COUNT(x) FROM level_1 GROUP BY g`.
-   - Every `(g, x)` pair is now guaranteed unique, so `COUNT(x)` is a trivial decomposable aggregate (note: `COUNT(x)` automatically ignores `NULL` values of `x`, matching SQL `COUNT(DISTINCT x)` semantics!).
+One implementation keeps a set of buyer IDs for each shop. A set remembers membership and ignores repeated insertions. At the end, its size gives the distinct count if we left out NULL. We must create the shop's group even if we never insert a buyer into its set.
 
-## Multiple `COUNT(DISTINCT)` columns: the `EXPAND` rewrite
+There is another way to describe the same work using only grouping and counting.
 
-What if you have **two** distinct columns (`COUNT(DISTINCT user_id)` and `COUNT(DISTINCT session_id)`) plus a non-distinct aggregate (`SUM(revenue)`)? You cannot deduplicate by `(country, user_id, session_id)` because deduplicating pairs would distort `SUM(revenue)` and still leave duplicate `user_id`s across sessions!
+```sql
+SELECT shop, count(buyer) AS buyers
+FROM (SELECT shop, buyer FROM sales GROUP BY shop, buyer) AS pairs
+GROUP BY shop ORDER BY shop
+```
 
-Spark SQL, Trino, DataFusion, and Presto use the **Expand-then-Two-Level-Aggregate** rewrite:
+Read from the inside out. The inner query produces one row per different pair of shop and buyer. Every known buyer who visited a shop has exactly one such row there. Every pair in the output came from an actual receipt. Those two facts rule out both missing and invented buyers.
 
-1. **Expand**: Duplicate each input row $D + 1$ times (or $D$ times when folding non-distinct aggregates into tag `0`), tagging each copy with a tiny integer `gid`:
-   - `gid = 0`: `(country, user_id, NULL, NULL)` — carries `user_id` for distinct dedup
-   - `gid = 1`: `(country, NULL, session_id, NULL)` — carries `session_id` for distinct dedup
-   - `gid = 2`: `(country, NULL, NULL, revenue)` — carries raw `revenue` (or compute `SUM(revenue)` only on `gid = 0` after Level 1 if combined carefully!)
-2. **Level 1 (`GROUP BY country, gid, user_id, session_id`)**: Deduplicates `user_id` (under `gid = 0`) and `session_id` (under `gid = 1`) in parallel across the entire cluster while keeping `SUM(revenue)` intact under `gid = 2`.
-3. **Level 2 (`GROUP BY country`)**:
-   - `COUNT(user_id) FILTER (WHERE gid = 0)` → exact `COUNT(DISTINCT user_id)`!
-   - `COUNT(session_id) FILTER (WHERE gid = 1)` → exact `COUNT(DISTINCT session_id)`!
-   - `SUM(partial_rev) FILTER (WHERE gid = 2)` → exact `SUM(revenue)`!
+SQL grouping puts the NULL buyer entries for a given shop together. That produces one additional pair at any shop with anonymous sales. The outer `count(buyer)` skips that pair but still sees its shop. A shop with only anonymous sales therefore gets a row with zero buyers.
 
-## Interactive lab: compare per-group hash sets vs. two-level expand
+Two tempting edits break different parts of the proof.
 
-Adjust the number of distinct columns and distinct values per group below to compare peak memory footprint and row expansion trade-offs.
+- Change the outer expression to `count(*)`. The anonymous pair now counts as a buyer.
+- Discard anonymous receipts before the inner grouping. A shop that has only anonymous receipts disappears altogether.
 
-<DistinctAggLab />
+A second aggregation may look redundant when you read a plan. Check its keys. The lower operation establishes uniqueness at the level of individual buyers. The upper operation changes the unit of the result to shops.
 
-## When per-group hash sets still win
+## Preserve the receipts as well
 
-The `EXPAND` rewrite multiplies input rows by $D$ (e.g., 3× for 3 distinct columns). On a single-node engine (like DuckDB) where `ndv_per_group` is small or all data fits easily in RAM, DuckDB's **dedicated per-aggregate distinct hash tables** (sharing a single scan of the input table with zero row expansion) can beat `EXPAND` on CPU. In distributed engines (Spark, Trino) or when a single hot group (`country = 'US'`) has 50 million distinct users, `EXPAND` + two-level aggregation is the only plan that parallelizes the hot group across all workers and avoids OOM!
+Suppose the report asks for buyers and receipts. The previous inner query has already erased how many times each buyer visited. Keep that information as a count on each pair.
 
-## Check your understanding
+```sql
+SELECT shop, buyer, count(*) AS copies
+FROM sales GROUP BY shop, buyer ORDER BY shop, buyer NULLS LAST
+```
+
+The same table can answer both questions. Count its non-NULL buyer values to find the buyers. Sum its `copies` column to find the receipts. Every input receipt belongs to exactly one pair, including receipts assigned to the anonymous pair. Summing the sizes of those groups reconstructs the original row count.
+
+Do not use `count(buyer)` to compute the inner multiplicity, the number of copies a pair represents. That would give the anonymous pair zero copies. The outer buyer count would still look right while the receipt total fell short.
+
+One more detail matters when generalizing the rule. This query groups by shop. If there are no receipts at all, there are no shops to report. An [ungrouped aggregate](../ungrouped-aggregation/) still produces a row on empty input. The sum of an empty set of partial counts is NULL, while the original count should be zero. A rewrite that also handles that case needs a way to restore zero.
+
+## Why adding another key fails
+
+Now put the distinct item count back. Could the inner grouping use all three columns? The **Triples** query tries exactly that.
+
+```sql
+SELECT shop, count(buyer) AS buyers, count(item) AS items, count(*) AS receipts
+FROM (SELECT DISTINCT shop, buyer, item FROM sales) AS triples
+GROUP BY shop ORDER BY shop
+```
+
+Look at two ways that receipts at the same shop can differ. The same buyer can purchase different items. Those receipts are duplicates for counting buyers but separate contributions for counting items. Different buyers can also purchase the same item. Then the two tests give the opposite verdict.
+
+Keeping one copy of each triple removes fewer duplicates than either individual count may require. It also removes too many for the receipt count. Carrying the number of copies would fix receipts alone. Counting buyers and items still requires two separate tests for equality.
+
+A correct plan can keep two independent sets, build separate grouped tables or tag rows to say which test they belong to. The essential requirement is that a change in item cannot turn an existing buyer into a new buyer.
+
+## Worked example: account for every receipt
+
+Start with **Two sets**. Inspect shows all the input rows from a separate query. Switch to **Triples** and look for the row that disappeared. Then check which buyer and item still occur more than once.
+
+<ReceiptCountsLab />
+
+These are the first shop's rows from DataFusion 56.0.0 (abridged). Blank cells represent NULL.
+
+```text
+| 1    | 10    | 7    |
+| 1    | 10    | 7    |
+| 1    | 10    | 8    |
+| 1    | 20    | 7    |
+| 1    |       | 8    |
+```
+
+Buyer 10 appears on three receipts, two for item 7 and one for item 8. Buyer 20 also purchased item 7. The last receipt contributes an item and a receipt without introducing another known buyer.
+
+| Shop 1 query | Buyers | Items | Receipts |
+| --- | ---: | ---: | ---: |
+| Two sets | 2 | 2 | 5 |
+| Triples | 3 | 4 | 4 |
+
+Triples leaves two appearances of buyer 10 and one of buyer 20. Each of its four remaining rows has a known item. All three columns are wrong. The engines agree because they all execute the same incorrect alternative faithfully.
+
+Next compare **Buyers**, **Two levels** and **Count star**. The first two return buyer counts of 2, 0 and 1 in shop order. Count star returns 3, 1 and 1. The error at shop 2 is especially useful. There is one pair left for that shop, but no known buyer.
+
+Finally, compare **Mixed** and **Cast** under Optimized. Both ask for distinct buyers and ordinary receipts. The second converts buyer IDs to double precision. Both IDs in this data have exact representations in that type. The answers agree, yet the plans differ.
+
+## In real engines
+
+The Rust program used DataFusion 56.0.0 with one target partition. The companion ran the same queries against DuckDB 2.0.1 and Spark 4.3.0 in local mode. All seven ordered results matched across engines.
+
+### DataFusion checks the type of the distinct argument
+
+For Buyers, `SingleDistinctToGroupBy` produces the two levels from the proof. Here is the optimized logical plan around the aggregates (abridged).
+
+```text
+    Aggregate: groupBy=[[sales.shop]], aggr=[[count(alias1)]]
+      Aggregate: groupBy=[[sales.shop, sales.buyer AS alias1]], aggr=[[]]
+```
+
+The lower node has an empty aggregate list. Producing unique keys is its entire job. The alias carries the buyer value to the outer count.
+
+Mixed keeps `count(DISTINCT sales.buyer)` alongside the ordinary count. Here is the corresponding part of Cast (abridged).
+
+```text
+    Aggregate: groupBy=[[sales.shop]], aggr=[[count(alias1), sum(alias2)]]
+      Aggregate: groupBy=[[sales.shop, CAST(sales.buyer AS Float64) AS alias1]], aggr=[[count(Int64(1)) AS alias2]]
+```
+
+The second alias is the multiplicity. The projection above these nodes also handles the empty-sum case.
+
+Why does the cast matter? When an ordinary count accompanies a distinct aggregate, the rule consults `rewrite_pays_for_count`. The extra grouping level would keep counts for each pair. The rule looks for evidence that this cost will replace a less specialized way to maintain distinct state.
+
+For distinct count, `groups_accumulator_supported_for_types` reports support for the integer type in Mixed. A grouped accumulator manages the states of multiple groups together. The same check returns false for the floating-point argument in Cast. That opens the way to the rewrite.
+
+This is a useful diagnostic experiment. Keep identifiers in their intended type in a real report. Large integers can lose precision when converted to floating point. Two different identifiers could become the same value before the count sees them.
+
+### Spark makes three versions of a receipt
+
+For Two sets, Spark's `RewriteDistinctAggregates` separates the work with `Expand`. Here is the optimized logical plan line (abridged).
+
+```text
+      +- Expand [[shop#87, null, null, 0], [shop#87, item#89, null, 1], [shop#87, null, buyer#88, 2]], [shop#87, sales.item#97, sales.buyer#98, gid#96]
+```
+
+Read each bracket as a recipe for one output row. The final field, `gid`, identifies the recipe.
+
+| Tag | Values retained | Work done with that row |
+| ---: | --- | --- |
+| 0 | Shop | Count every original receipt |
+| 1 | Shop and item | Group equal items within a shop |
+| 2 | Shop and buyer | Group equal buyers within a shop |
+
+The first aggregate groups on shop, item, buyer and tag. Setting the unrelated fields to NULL prevents them from splitting a group. Keeping the tag prevents a real NULL from making two different recipes indistinguishable. The outer aggregate uses filters on the tag to pick up the appropriate results.
+
+### DuckDB builds branches and joins them
+
+DuckDB's Two sets plan contains two inner hash joins. `MultiStageAggregateRewriter` builds distinct branches with their own grouping keys. In the plan, the join conditions use `IS NOT DISTINCT FROM`. This comparison treats two NULL keys as matching.
+
+Why care when the fixture has no missing shop numbers? A general rewrite must also work for nullable grouping keys. A NULL shop can have its own group in each branch. Ordinary equality would fail to reunite those rows. Null-safe matching preserves the grouping convention.
+
+## Costs and trade-offs
+
+The number of shops alone tells you little about the memory required. A shop with many buyers needs many remembered values for exact distinct counting. If most receipts repeat a small set of buyers, grouping pairs early can remove much of the input before the next stage.
+
+Adding ordinary aggregates changes the calculation. A counter per shop is cheap compared with a counter per shop and buyer. That difference explains why an optimizer might leave a valid rewrite unused.
+
+Spark's expansion sends each receipt down several paths before reduction. Separate branches can avoid mixing those paths but need a way to combine the outputs. A plan comparison can reveal those differences. These small runs provide no timing evidence for choosing a winner.
+
+## In Rust
+
+Both drivers read `examples/receipts.sql`. The first line creates the data. The remaining lines are the seven queries in lab order.
+
+```rust
+    let mut queries = include_str!("receipts.sql").lines();
+    ctx.sql(queries.next().unwrap()).await?.collect().await?;
+```
+
+For each case the driver records the logical, optimized and physical plans and the ordered result. Inspect runs an additional SQL statement so you can check the reasoning independently of an engine's internal representation.
+
+Run from `lab/` with DuckDB 2.0.1, PySpark 4.3.0 and a compatible Java runtime for the companion.
+
+```sh
+cargo run -p m09-aggregation --example receipts
+python3 crates/m09-aggregation/python/receipts.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why does rewriting `SELECT g, COUNT(DISTINCT x) FROM t GROUP BY g` into `GROUP BY g, x` followed by `GROUP BY g` fix skew on a hot group like `g = 'US'`?</summary>
+<summary>Why does shop 2 survive Two levels with zero buyers?</summary>
 
-Shuffling by `hash(g)` sends 100% of `'US'` rows to one worker. Shuffling Level 1 by `hash(g, x)` spreads all `'US'` rows evenly across every worker in the cluster, deduplicates them in parallel, and sends only tiny partial counts to Level 2.
+Its anonymous receipts produce one pair with a NULL buyer. The outer grouping sees the shop and the count skips the NULL.
 
 </details>
 
 <details>
-<summary>2. Why must Level 2 use `COUNT(x)` rather than `COUNT(*)` after Level 1 `GROUP BY g, x`?</summary>
+<summary>Which information does Mixed need beyond the unique pairs?</summary>
 
-If group `g` contains rows where `x IS NULL`, Level 1 produces a `(g, NULL)` row. In SQL, `COUNT(DISTINCT x)` must **not** count `NULL`; `COUNT(x)` ignores `NULL` while `COUNT(*)` would wrongly count it as `1`!
-
-</details>
-
-<details>
-<summary>3. Why can't you answer `COUNT(DISTINCT a), COUNT(DISTINCT b)` with a single `GROUP BY g, a, b`?</summary>
-
-If `(a=1, b=10)` and `(a=1, b=20)` both appear, `GROUP BY g, a, b` outputs two rows containing `a=1`, so counting `a` in Level 2 would double-count `a=1`! Tagging with `gid` keeps `a`'s deduplication space completely separate from `b`'s.
+The number of receipts represented by each pair, including the anonymous pair. Adding those counts gives the receipt total.
 
 </details>
 
 <details>
-<summary>4. What happens to `SUM(revenue)` if you naively attach it to `gid = 0` (`user_id` deduplication) in an `EXPAND` rewrite?</summary>
+<summary>Why does buyer 10 still count twice in Triples?</summary>
 
-If you compute `SUM(revenue)` in Level 1 while grouping by `(g, gid, user_id)`, every `user_id` sums its own revenue cleanly without duplication — and Level 2 sums those partial sums with `FILTER (WHERE gid = 0)`, saving an extra `gid` copy of the input!
+One surviving row has item 7 and the other has item 8. The triples differ even though their buyer IDs agree.
 
 </details>
 
 <details>
-<summary>5. When should a user replace exact `COUNT(DISTINCT x)` with `APPROX_COUNT_DISTINCT(x)` (HyperLogLog)?</summary>
+<summary>Why is the tag necessary when Spark has already set unused fields to NULL?</summary>
 
-When ~1–2% relative error is acceptable on dashboards or multi-distinct analytical queries over billions of rows. HLL uses a fixed ~12 KB sketch per group, needs zero `EXPAND` row multiplication, and merges in one partial → final pass.
+A real receipt can have missing values. Without the tag, a missing buyer or item can produce the same grouping fields as the ordinary count path.
+
+</details>
+
+<details>
+<summary>Does the Cast plan prove a second grouping level is faster?</summary>
+
+No. The rule checks implementation support for the argument type. The recording shows its choice and the result, without a speed measurement.
 
 </details>
 
 ## Further reading
 
-- [Apache Spark Catalyst `RewriteDistinctAggregates` Optimizer Rule](https://github.com/apache/spark/blob/master/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/RewriteDistinctAggregates.scala)
-- [Trino: `OptimizeMixedDistinctAggregations` & Mark-Distinct Design](https://trino.io/docs/current/optimizer/statistics.html)
-- [DuckDB: Distinct Aggregates Implementation](https://duckdb.org/docs/sql/aggregates.html#distinct-modifier)
+- [DataFusion 56.0.0 SingleDistinctToGroupBy](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/single_distinct_to_groupby.rs) explains the count rewrite and its guard. [Count implementation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate/src/count.rs) lists the supported types.
+- [Spark 4.3.0 RewriteDistinctAggregates](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/RewriteDistinctAggregates.scala) walks through expansion and filtered recombination.
+- [DuckDB 2.0.1 multi-stage aggregate rewriting](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/multi_stage_aggregate_rewriter.cpp) constructs the branches and null-safe joins. [Aggregate functions](https://duckdb.org/docs/2.0/sql/functions/aggregates.html) covers NULL and DISTINCT.
