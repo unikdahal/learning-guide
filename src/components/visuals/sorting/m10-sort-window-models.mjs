@@ -1,10 +1,3 @@
-export function tournamentTreeMerge({ k = 32, totalRows = 1_000_000 }) {
-  const heapCmpsPerRow = +(2 * Math.log2(Math.max(2, k))).toFixed(1);
-  const loserCmpsPerRow = +(Math.log2(Math.max(2, k))).toFixed(1);
-  const savedCmps = Math.round(totalRows * (heapCmpsPerRow - loserCmpsPerRow));
-  return { k, heapCmpsPerRow, loserCmpsPerRow, savedCmps };
-}
-
 export function topKHeapCompare({ rows = 10_000_000, k = 100 }) {
   const fullSortCmps = Math.round(rows * Math.log2(rows));
   // Expected heap replacements for random order is O(k ln(n/k))

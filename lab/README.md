@@ -183,6 +183,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Comparison sorts vs radix sort | `cargo run -p m10-sorting-windows --example digits` and `python3 crates/m10-sorting-windows/python/digits.py` and `cargo run --release -p m10-sorting-windows --example digits -- --bench` |
 | Normalized keys and row formats for sorting | `cargo run -p m10-sorting-windows --example keys` and `python3 crates/m10-sorting-windows/python/keys.py` |
 | External merge sort | `cargo run -p m10-sorting-windows --example spill` and `python3 crates/m10-sorting-windows/python/spill.py` |
+| K-way merge with tournament trees | `cargo run -p m10-sorting-windows --example tournament` and `python3 crates/m10-sorting-windows/python/tournament.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

@@ -41,3 +41,16 @@ at 8 MiB on one thread. Reproduce with the script's 8 MiB case, sorting
 1,048,576 generated rows by slot. Both 16 MiB executions completed with different
 peaks. Spilling still needs working memory. No indication of wrong rows or an
 engine defect, no tracker search.
+
+## 5. K-way merge with tournament trees
+
+Run `cargo run -p m10-sorting-windows --example tournament` from lab/.
+[DataFusion 56.0.0](recordings/tournament-56.txt), Ties case. Give four
+partitions 3, 2, 2 and 1 copies of tick 2 respectively and order by tick.
+A literal rotation would visit all four before repeating. Actual lanes
+0,2,0,2,0,1,3,1. In sorts/merge.rs only the final match invokes handle_tie.
+The earlier matches prefer lower partition numbers. This limits fairness
+across inputs but respects SQL. No claim about starvation on unbounded
+data. No tracker search. [DuckDB 2.0.1](recordings/tournament-other.txt)
+returned lane order on this grouped input with one thread. Reproduce with
+`python3 crates/m10-sorting-windows/python/tournament.py`.

@@ -79,3 +79,22 @@ test('A fixed SortExec spills the entire input even at the two-file boundary', (
     assert.match(c.full, i < 2 ? /system.peak_temp_dir_size 0/ : /failed to pin block/);
   }
 });
+
+import { cases as tournament } from '../../src/components/visuals/sorting/tournament-data.mjs';
+
+test('Only a winning path changes and tie handling depends on the key', () => {
+  complete(tournament, 4);
+  for (const c of tournament) {
+    assert.match(c.physical, /SortPreservingMergeExec:.*\n  SortExec: .*preserve_partitioning=\[true\]/);
+    const output = [...c.result.matchAll(/^\| (\d) +\| (\d)/gm)];
+    const tree = [...c.full.matchAll(/^(\d) \| (\d) \|/gm)];
+    assert.deepEqual(output.map(m => m[1]), tree.map(m => m[1]));
+    assert.deepEqual(output.map(m => +m[2]), JSON.parse(c.full.match(/Default: (.+)/)[1]));
+    assert.deepEqual(tree.map(m => +m[2]), JSON.parse(c.full.match(/Input order: (.+)/)[1]));
+    assert.equal(+c.full.match(/exhaustion: (\d+)/)[1], 3 + 2 * output.length);
+  }
+  assert.match(tournament[0].full, /1 \| 0 \| 2 1 3\n2 \| 2 \| 1 0 3/);
+  assert.match(tournament[1].full, /Default: \[0, 2, 0, 2, 0, 1, 3, 1\]/);
+  assert.match(tournament[2].full, /Default: \[0, 0, 0, 1, 1, 2, 2, 3\]/);
+  assert.match(tournament[3].full, /Lane 1: \[\]/);
+});

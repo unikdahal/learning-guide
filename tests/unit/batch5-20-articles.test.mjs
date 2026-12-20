@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  tournamentTreeMerge,
   topKHeapCompare,
   dynamicTopKFilter,
   parallelSortSplitters,
@@ -20,10 +19,7 @@ import {
   memoryPoolReservation,
 } from '../../src/components/visuals/memory/m11-memory-models.mjs';
 
-test('M10 models: loser tree, Top-K, windows, frames, segtree, rank, nav', () => {
-  const tt = tournamentTreeMerge({ k: 32, totalRows: 1_000_000 });
-  assert.ok(tt.loserCmpsPerRow < tt.heapCmpsPerRow);
-
+test('M10 models: Top-K, windows, frames, segtree, rank, nav', () => {
   const tk = topKHeapCompare({ rows: 10_000_000, k: 100 });
   assert.ok(tk.speedup > 5);
 

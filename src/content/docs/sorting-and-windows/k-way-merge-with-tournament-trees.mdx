@@ -10,87 +10,214 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import TournamentTreeLab from '@components/visuals/sorting/TournamentTreeLab.astro';
+import MergePathsLab from '@components/visuals/sorting/MergePathsLab.astro';
 
-<ArticleMeta module="10" slug="k-way-merge-with-tournament-trees" minutes={11} lab="m10-sorting-windows/src/lib.rs" />
+<ArticleMeta module="10" slug="k-way-merge-with-tournament-trees" minutes={10} lab="m10-sorting-windows/examples/tournament.rs" />
 
-During Phase 2 of external merge sort (or when merging $K$ pre-sorted Parquet files / sorted partitions), the engine must repeatedly pick the smallest next row among $K$ sorted streams.
+Four lanes send events to one reader. Each lane already delivers events in time order. The reader emits the earliest event and asks that lane for another. Three lanes still have exactly the same event waiting. How much of the previous decision can the reader keep?
 
-Most first implementations reach for a standard **binary min-heap** (`std::collections::BinaryHeap`). It works — and it is **2× slower than necessary**! Every time you pop the minimum element and push the next element from that same run, a binary heap sifts down from the root, performing **2 comparisons per level** (first comparing the left child vs. right child, then comparing the smaller child against the new element) for **$2 \log_2 K$ comparisons per output row**.
+When every timestamp ties, the same mechanism decides which producer gets read next. In the DataFusion 56.0.0 recording, one lane delivers its entire queue before its nearest competitor gets a turn.
 
-A **Tournament Tree of Losers (Loser Tree)** cuts that comparison count strictly in half — to **exactly $\log_2 K$ comparisons per output row** — with simpler bottom-up traversal and better branch prediction!
+## The question
 
-## How a Loser Tree works
+How can a merge find the smallest of several sorted inputs without comparing every pair of candidates again? And what does its choice among ties mean for the query?
 
-A loser tree for $K$ sorted runs (rounded up to a power of two) is a complete binary tree stored in a tiny flat array `tree[0..K]`:
-- `tree[0]` holds the **overall winner** (the run index with the smallest current key).
-- Every internal node `tree[1..K]` holds the **loser** (the *larger* key) of the match played at that node!
+The **k** in a **k-way merge** counts the input sequences. They might be files from an [external merge sort](../external-merge-sort/) or streams from parallel operators. Here they are four partitions of an in-memory table. Each row contains a time called `tick` and a source called `lane`.
 
-### Advancing the winner in $\log_2 K$ comparisons
+The first query orders by time alone.
 
-When you emit the current smallest row from run `w = tree[0]` and pull the next row from run `w`:
-1. Start at `w`'s parent node `p = (K + w) / 2`.
-2. Walk straight up to the root (`while p > 0`):
-   - Compare `winner` (currently `w`) against the stored loser `tree[p]` — **only 1 comparison per level!**
-   - If `key[tree[p]] < key[winner]`, swap them (`std::mem::swap(&mut winner, &mut tree[p])`): the old loser advances as the new winner, and our old winner stays behind as the new loser!
-   - Move to `p /= 2`.
-3. Store the final surviving champion in `tree[0] = winner`.
+```sql
+SELECT tick,lane FROM events ORDER BY tick
+```
 
-Notice why this beats a **winner tree** and a **binary heap**:
-- In a **winner tree**, advancing up the tree requires looking up your *sibling* node (`p ^ 1`) at every level.
-- In a **loser tree**, the opponent you need to compare against is **already sitting right inside your parent node `tree[p]`**! You never touch a sibling, and you perform **exactly 1 comparison per tree level**.
+The lane column makes each decision visible. It also gives us a way to distinguish two valid results that would look identical if we selected just the timestamp.
 
-## Interactive lab: binary heap vs. loser tree comparisons
+## Reuse a match that still holds
 
-Scale the number of sorted runs $K$ below to see how many millions of key comparisons a loser tree eliminates per million merged rows.
+The next candidate from each lane is its **head**. A head precedes or ties every later event from the same lane. So a minimum among the heads is a minimum among all remaining events.
 
-<TournamentTreeLab />
+A simple implementation scans the heads from left to right, keeping the best candidate seen so far. After emitting the minimum it repeats the scan. This is easy to verify. The trouble is that the scan forgets every comparison except the identity of the winner.
 
-## Prefix-key caching inside the loser tree
+Arrange the comparisons as a **tournament tree** instead. A leaf represents an input. Each internal node represents a match between the winners of the two groups beneath it. The smaller timestamp wins. For the first trace, let the smaller lane number win equal timestamps.
 
-When sort keys are variable-length strings or multi-column normalized keys, even $\log_2 K$ full `memcmp` calls can be expensive. Production loser trees (like Goetz Graefe's *Offset-Value Coding* or DataFusion's `SortPreservingMergeStream`) store an **8-byte key prefix** directly inside each node alongside the run index:
-- 95%+ of tree-node comparisons resolve in a single **1-cycle 64-bit integer compare** without dereferencing the full string or Arrow batch!
-- Only when two 8-byte prefixes tie does the engine fall back to comparing the full normalized key.
+Here are the inputs printed by the Rust program for **Weave** (abridged).
 
-## Check your understanding
+```text
+Lane 0: [1, 9]
+Lane 1: [3, 7]
+Lane 2: [2, 6]
+Lane 3: [4, 8]
+```
+
+Pair lanes 0 and 1 on the left, lanes 2 and 3 on the right. Lane 0 beats lane 1. Lane 2 beats lane 3. Lane 0 wins the final because its tick 1 precedes tick 2.
+
+Emit the event at tick 1. The next event in lane 0 is at tick 9. Both contestants on the right still have the same heads. The result of their match is as reliable as it was before we emitted anything.
+
+Only two matches need attention. On the left, tick 3 beats tick 9. In the final, tick 2 beats tick 3. The answer has moved all the way to the other side of the tree without replaying that side’s match.
+
+## Store the opponent
+
+A **winner tree** stores the winner of each match. When a leaf changes, its parent can consult both children to find the new winner. A **loser tree** stores the opponent that lost each match and keeps the overall winner separately.
+
+Why would we want the losers? Consider the path the previous winner took. At every match along it, the other contestant was the best candidate from a group that did not change. The loser stored there is exactly the opponent needed for the rematch.
+
+Start with the new head of the winning lane. At its first match, compare it with the stored loser. Leave the worse candidate at that node and carry the better one upward. Repeat until the final. Save the surviving lane as the overall winner.
+
+This works even if the old winner loses immediately. The candidate we carry to the next level now represents the minimum of the repaired group. Its next opponent represents the minimum of the untouched group. Their match restores the same property one level higher. At the root that property covers the whole input.
+
+There is an important restriction on this shortcut. It assumes we advanced the overall winner. If a different lane changes its head, it may itself be a stored loser. Walking up from that lane could compare it with itself. A scheduler that replaces arbitrary inputs needs additional bookkeeping or a rebuild.
+
+## Distinguish a finished lane from a missing value
+
+An **exhausted** lane has no further event. It loses to every live lane. Once all lanes have exhausted their inputs, even the winner refers to a finished lane and the merge stops.
+
+The Rust trace represents an unavailable head with `None` and checks for it explicitly. Reserving the largest integer timestamp as an end marker would sacrifice a legal timestamp. Using SQL NULL as an end marker would also be wrong. A row with a missing timestamp is still a row and might belong first in the result.
+
+A stream that is waiting for another batch presents a third case. Its next key is unknown. The merger generally has to wait for that key or evidence that the lane has ended. Treating a temporarily empty lane as finished can let a later event escape too soon.
+
+A tournament reduces comparison work once the candidates are available. It leaves this dependency on the input streams intact.
+
+## Worked example: read the tree after each event
+
+Select **Weave** and open **Tree**. The first four lines are the inputs. Each following match record describes the tree just before it emits one row. The key is a timestamp. Every number after the first vertical bar is a lane index.
+
+<MergePathsLab />
+
+The first two decisions in the Rust trace are shown here (abridged).
+
+```text
+key | winner | final left right
+1 | 0 | 2 1 3
+2 | 2 | 1 0 3
+```
+
+Read the first line of numbers from the right. Lane 3 lost on the right, lane 1 lost on the left, and lane 2 lost the final. Lane 0 holds the winning timestamp. In the next line the right loser is still lane 3. The other two stored losers changed.
+
+Now advance lane 2 in your head. Its next tick is 6. The right opponent, lane 3, has tick 4. Lane 3 takes the right match but loses the final to lane 1 with tick 3. Check the next record for winner 1 and final loser 3.
+
+Choose **Empty**. Lane 1 starts with no events. Its index still appears in the left loser position. This tells us which input lost, even when that input had no timestamp to compare. The output contains five rows, including both events at tick 1.
+
+Finally select **Ties**. Every timestamp is 2. The instrumented Rust tree uses lane number throughout. Below its trace are two sequences from actual DataFusion executions. The result table shows the default execution. The difference between the sequences is the reason for keeping the two parts of the recording separate.
+
+## In real engines
+
+### DataFusion 56.0.0
+
+Here is the physical plan for **Ties**.
+
+```text
+SortPreservingMergeExec: [tick@0 ASC NULLS LAST]
+  SortExec: expr=[tick@0 ASC NULLS LAST], preserve_partitioning=[true]
+    DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+```
+
+The driver registers one batch per partition. It supplies sorted values without declaring an ordering guarantee. The local sort keeps the partitions separate. `SortPreservingMergeExec` combines their sorted streams. A plain concatenation could put a later tick from one lane before an earlier tick from another.
+
+In `sorts/merge.rs` the implementation stores the winning stream at position zero. `update_loser_tree` starts with that winner and walks up from its leaf. The code distinguishes the final match from the matches below it.
+
+That distinction explains these two runs (abridged).
+
+```text
+Default: [0, 2, 0, 2, 0, 1, 3, 1]
+Input order: [0, 0, 0, 1, 1, 2, 2, 3]
+```
+
+The default enables what the implementation calls a **round-robin tie breaker**. The aim is to spread consumption among inputs with equal keys. A literal rotation through four lanes would visit each one before returning to the first. The recorded sequence revisits lane 0 while lanes 1 and 3 are still waiting.
+
+Look at the lower matches first. The function `is_gt` compares the cursors, then the partition indices on equality. Lane 0 therefore keeps beating lane 1 while it has events. Lane 2 likewise keeps beating lane 3.
+
+Only the final match calls `handle_tie`. There the code can use counts of repeated selections for the same key. It can choose between the finalists. It cannot select a lane that already lost below them. That is why the first four events alternate between lanes 0 and 2.
+
+For **Input order** the program rebuilds just the merge operator over the same physical input, calling `with_round_robin_repartition(false)`. Lower partition indices now win ties throughout. The run consumes lane 0 before lane 1. This setting describes a physical stream preference. It gives no SQL guarantee about which rows upstream operators will place in which partition.
+
+### DuckDB 2.0.1
+
+The companion inserts the same eight tied events grouped by lane into one table and uses one thread. Its `Order By` for tick alone returned this sequence (abridged).
+
+```text
+[(2, 0), (2, 0), (2, 0), (2, 1), (2, 1), (2, 2), (2, 2), (2, 3)]
+```
+
+That agrees with the DataFusion input-order variant in this run. DuckDB documents that `ORDER BY` may use an unstable algorithm. An **unstable** sort can rearrange tied rows relative to their input order. We cannot infer stability or the presence of a particular merge tree from this output.
+
+To request the observed lane order in SQL, switch to **Explicit**.
+
+```sql
+SELECT tick,lane FROM events ORDER BY tick,lane
+```
+
+Both DataFusion policies and DuckDB now agree on the displayed pairs. Rows with identical tick and lane still tie. If those events carry different messages and their individual order matters, add a unique event identifier as the last key.
+
+## Costs and trade-offs
+
+For a full balanced tree with a power of two leaves, each level halves the number of remaining candidates. A replacement plays one match per level. That gives logarithmic work in the number of lanes, compared with linear work to scan all heads.
+
+The **Weave** driver reports 19 matches. Building the tree takes three. Each of the eight emissions triggers two more, including the final repair that discovers exhaustion. **Empty** reports 13 matches for five emissions. Those counts include matches against finished lanes. They measure visits in the Rust trace, not CPU instructions or DataFusion comparisons.
+
+A tree also needs storage for the lane indices and the input positions. For a small number of lanes a simple scan may be attractive. The counts above cannot settle a timing comparison. Reading batches and assembling output rows can dominate either selection method.
+
+Ties add a separate cost. Always draining the lowest lane first can leave other producers holding buffered batches. Spreading consumption can relieve that pressure. The observed final-match policy also shows why a promise about equal service across all producers would need a stronger argument.
+
+## In Rust
+
+The repair loop in `tournament.rs` keeps a candidate in `w`. When its opponent has a better live key, the swap stores the loser and promotes the opponent. Otherwise the existing loser stays in place.
+
+```rust
+            matches += 1;
+            if let Some(b) = key(other, pos)
+                && key(w, pos).is_none_or(|a| b < a)
+            {
+                std::mem::swap(&mut w, &mut lost[node]);
+            }
+            node /= 2;
+```
+
+The program checks the emitted ticks against the crate’s `loser_tree_merge` and both physical executions. The recorded-lab tests also check the lane sequences. Run from `lab/` with DuckDB 2.0.1 installed for Python.
+
+```bash
+cargo run -p m10-sorting-windows --example tournament
+python3 crates/m10-sorting-windows/python/tournament.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why does a standard binary min-heap perform $2 \log_2 K$ comparisons per merged row whereas a loser tree performs $\log_2 K$?</summary>
+<summary>Why does the first repair in Weave leave the right loser unchanged?</summary>
 
-When sifting a replacement element down from the root of a binary heap, each level requires 1 comparison to find the smaller of the two children and a 2nd comparison to check whether the sifting element is smaller than that child. A loser tree walks bottom-up from the replaced leaf and compares against only the single opponent stored at each parent node.
+Only lane 0 advanced. Lanes 2 and 3 still present ticks 2 and 4. Lane 3 still loses their match.
 
 </details>
 
 <details>
-<summary>2. Why is a *loser* tree preferred over a *winner* tree in query engines?</summary>
+<summary>What does a stored loser represent on the previous winner’s path?</summary>
 
-In a winner tree, climbing from a leaf to the root requires fetching the sibling node at each level (`idx ^ 1`) to find the opponent. In a loser tree, the opponent is already stored directly in the parent node `tree[p]`, halving index arithmetic and cache-line touches.
-
-</details>
-
-<details>
-<summary>3. How does a loser tree handle a run that hits EOF (exhausted stream)?</summary>
-
-An exhausted run is assigned a sentinel key $+\infty$ (larger than any real key). As it plays up the tree, it automatically loses every comparison and settles permanently into an internal node without shrinking or reallocating the tree.
+It is the best candidate from the other group at that match. None of that group’s heads changed, so the candidate is ready for the rematch.
 
 </details>
 
 <details>
-<summary>4. What is the total memory footprint of a loser tree merging $K = 64$ runs?</summary>
+<summary>Why does lane 1 wait even with the default tie breaker enabled?</summary>
 
-Just `64` run indices (256 bytes) plus 64 cached 8-byte key prefixes (512 bytes) — less than **1 KB total**, fitting completely inside the CPU's L1 data cache!
+It keeps losing to lane 0 at a lower match. The policy that considers poll counts can choose only between the two finalists.
 
 </details>
 
 <details>
-<summary>5. What happens when two runs have equal keys during a loser-tree merge — is tie-breaking deterministic?</summary>
+<summary>Does the Empty case perform 13 timestamp comparisons?</summary>
 
-Yes: if you break equal-key ties by smaller `run_id`, the merge is strictly deterministic (and stable across runs generated in input order).
+The trace counts 13 matches. Some involve an exhausted lane and need no comparison of timestamps.
+
+</details>
+
+<details>
+<summary>How can the SQL author require the smaller lane to win?</summary>
+
+Order by tick and then lane. Relying on a particular input layout would leave the choice among equal ticks unspecified.
 
 </details>
 
 ## Further reading
 
-- [Donald E. Knuth, *TAOCP Vol. 3*, §5.4.1 (Trees of Losers)](https://www-cs-faculty.stanford.edu/~knuth/taocp.html)
-- [Apache DataFusion `SortPreservingMergeStream` Loser Tree](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/sorts/sort_preserving_merge/struct.SortPreservingMergeExec.html)
-- [Goetz Graefe, *Offset-Value Coding for Fast Merging* (SIGMOD 2006)](https://dl.acm.org/doi/10.1145/1132960.1132964)
+- [DataFusion 56.0.0, loser tree updates and tie handling](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/sorts/merge.rs)
+- [DataFusion, SortPreservingMergeExec and its tie option](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/sorts/sort_preserving_merge.rs)
+- [DuckDB, order preservation and sorting](https://duckdb.org/docs/2.0/sql/dialect/order_preservation)
