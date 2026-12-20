@@ -10,94 +10,222 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import GroupingSetsLab from '@components/visuals/aggregation/GroupingSetsLab.astro';
+import SubtotalMaskLab from '@components/visuals/aggregation/SubtotalMaskLab.astro';
 
-<ArticleMeta module="09" slug="grouping-sets-rollup-and-cube" minutes={11} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="grouping-sets-rollup-and-cube" minutes={10} lab="m09-aggregation/examples/subtotals.rs" />
 
-BI dashboards and financial reports constantly ask for subtotals and grand totals alongside detailed rows — revenue by `(region, category)`, plus subtotals by `(region)`, plus the overall grand total `()`. Writing that with `UNION ALL` scans and aggregates the fact table three separate times.
+A shop report contains four rows with the same two blank labels. The quantities are 6, 10, 9 and 23 units. One row represents a sale with missing information. Another is the grand total. The other two are subtotals.
 
-SQL's **`GROUPING SETS`**, **`ROLLUP`**, and **`CUBE`** express all of those aggregation levels in a single query, letting the engine scan the input table **once** and compute every requested subtotal simultaneously.
+Looking at the labels alone, a reader cannot tell which row is which. An engine that grouped on those labels alone would have an even bigger problem. It would add the four rows together.
 
-## Semantics: `ROLLUP` and `CUBE` are shorthand for `GROUPING SETS`
+## The question
 
-Every `ROLLUP` and `CUBE` compiles directly into an explicit list of `GROUPING SETS`:
+How can one query compute several levels of detail and keep them separate, even when the input already contains NULLs? And what should be left of that report when the input is empty?
 
-- **`GROUP BY GROUPING SETS ((a, b), (a), ())`**: Aggregates by `(a, b)`, `(a)`, and the empty set `()` (grand total), setting omitted grouping columns to `NULL` in the output.
-- **`GROUP BY ROLLUP (a, b, c)`**: Hierarchical prefix subtotals — produces **$k + 1$** sets:
-  `(a, b, c)`, `(a, b)`, `(a)`, `()`.
-- **`GROUP BY CUBE (a, b, c)`**: Every subset (power set) of the columns — produces **$2^k$** sets:
-  `(a, b, c)`, `(a, b)`, `(a, c)`, `(b, c)`, `(a)`, `(b)`, `(c)`, `()`.
+Here is the first report in the lab. The expression called `mask` records which keys each row used. We will decode it from the results.
 
-Watch the exponential growth on `CUBE`: `CUBE(c1, ..., c10)` generates **$2^{10} = 1{,}024$ grouping sets**, multiplying every input row by 1,024×!
+```sql
+SELECT shop, aisle, 2 * grouping(shop) + grouping(aisle) AS mask,
+       count(*) AS n, sum(units) AS qty
+FROM sales
+GROUP BY GROUPING SETS ((shop,aisle),(shop),())
+ORDER BY mask, shop NULLS LAST, aisle NULLS LAST
+```
 
-## Distinguishing real `NULL`s from subtotal `NULL`s: `GROUPING()` and `GROUPING_ID()`
+## Ask for several reports at once
 
-Suppose `region` is nullable and actually contains rows where `region IS NULL` (unknown region). In `GROUP BY ROLLUP (region, category)`, **two completely different output rows** will show `(NULL, NULL)`:
-1. The detail/subtotal row for the real `NULL` region.
-2. The grand-total row where `region` was **aggregated away**!
+A **grouping set** is the list of expressions that determines which rows contribute to the same aggregate. Ordinary `GROUP BY shop, aisle` specifies one such list. To share a group, two sales must agree on both labels under SQL's grouping rules.
 
-SQL solves this ambiguity with **`GROUPING(col)`** and **`GROUPING_ID(c1, c2, ...)`**:
-- `GROUPING(col)` returns **`0`** if `col` is actively grouped in this set (so a `NULL` in `col` is a real data `NULL`), and **`1`** if `col` was rolled up (synthesized `NULL`).
-- `GROUPING_ID(a, b, c)` packs those bits into a single integer bitmask: for `ROLLUP(a, b, c)`, `(a, b, c)` has `gid = 0b000 = 0`, `(a, b)` has `gid = 0b001 = 1`, `(a)` has `gid = 0b011 = 3`, and `()` has `gid = 0b111 = 7`.
+The query above specifies three lists. Think of three independent reports on the same sales.
 
-Crucially, the execution engine **always includes `grouping_id` as a hidden extra grouping key** inside the hash aggregation! That guarantees `(NULL, NULL, gid=0)` (real NULL data) and `(NULL, NULL, gid=7)` (grand total) **never collide into the same hash bucket**.
+| Grouping set | Question | Keys that identify a result |
+| --- | --- | --- |
+| `(shop, aisle)` | How much sold in each aisle of each shop? | Shop and aisle |
+| `(shop)` | How much sold in each shop? | Shop alone |
+| `()` | How much sold altogether? | None |
 
-## Interactive lab: row expansion and `GROUPING_ID` bitmask width
+The last row deserves attention. An empty list of keys means there is nothing to distinguish one input row from another. It requests a single [global aggregate](../ungrouped-aggregation/). It does not cancel the request for an aggregate.
 
-Switch between `CUBE`, `ROLLUP`, and custom `GROUPING SETS` and vary the column count below to see how many grouping sets and expanded rows are generated.
+One way to implement the query is to compute each report, supply NULL for any omitted label and append the reports with `UNION ALL`. Give each report a constant identifying its grouping set. This describes the required result without committing the engine to three scans.
 
-<GroupingSetsLab />
+The word `ALL` matters. Every report contributes its own rows. Equal values in the output do not license removing a copy. Likewise, a repeated sale contributes to every report, even when its recorded values exactly match another sale.
 
-## Execution: Expand-then-Aggregate vs. Hierarchical Rollup
+To check the result, sum the quantities within one complete level at a time. At each level every input sale belongs to exactly one group. The sum of those groups therefore recovers the total units for this data. Adding several complete levels together would count the same sales repeatedly.
 
-### 1. Expand-then-Aggregate (Spark, DataFusion, Trino)
-The simplest and most general execution plan inserts a single `Expand` operator right below a standard `HashAggregate`:
-- For each input batch of $N$ rows and $S$ grouping sets, `Expand` emits $S$ projected batches — zeroing out (masking to `NULL`) the omitted columns for set $s$ and attaching constant column `__grouping_id = mask(s)`.
-- The downstream `HashAggregate` groups by `(c1, ..., ck, __grouping_id)` in a single pass!
-- **Optimization**: `Expand` doesn't copy data buffers for kept columns — it reuses the exact same Arrow `ArrayRef` pointers (zero-copy!) and substitutes a cheap `new_null_array` for masked columns.
+## Distinguish missing values from omitted keys
 
-### 2. Hierarchical Rollup (Decomposable Optimization)
-For `ROLLUP(a, b, c)` with decomposable aggregates (`SUM`, `COUNT`, `AVG`), you don't actually need to expand raw input rows 4×! You can aggregate `(a, b, c)` *once* from the raw 100M rows down to (say) 50K groups, and then roll up `(a, b)` from those 50K partial states, `(a)` from `(a, b)`, and `()` from `(a)` — cutting CPU work by nearly **4×**!
+Suppose someone recorded the quantity but left both location fields blank. The sale contributes to the detail group for an unknown shop and an unknown aisle. It also contributes to the subtotal for the unknown shop. Finally it contributes to the grand total.
 
-## Check your understanding
+In the detail row both NULLs come from data. In the subtotal the shop is still unknown, but the aisle is absent because we deliberately combined all aisles. At the grand total neither location matters.
+
+`GROUPING(column)` tells us whether a column was omitted from the current grouping set. It returns one for an omitted column and zero for a participating column. A participating column can have a NULL value. Testing `aisle IS NULL` would lose that distinction.
+
+The query packs the two answers into one integer, a **bit mask**. Multiplying the shop flag by two gives it the higher bit. The aisle flag occupies the lower bit. This is a grouping identifier for these four sets.
+
+| Mask | Shop omitted | Aisle omitted | Meaning |
+| ---: | --- | --- | --- |
+| 0 | No | No | Detail |
+| 1 | No | Yes | Shop subtotal |
+| 2 | Yes | No | Aisle subtotal across shops |
+| 3 | Yes | Yes | Grand total |
+
+When labeling the report, check the flag first. An omitted shop can be displayed as “All shops”. A participating shop whose value is NULL can be displayed as “Unknown shop”. Applying one replacement string to every NULL would mislabel one of them.
+
+The mask also belongs in the internal grouping decision when different levels share one stream. Two rows with the same visible keys but different masks must remain separate. Once the aggregates are complete, the user can choose whether to display the mask.
+
+## Choose the right collection of sets
+
+`ROLLUP(shop,aisle)` is shorthand for the three reports in the opening query. Start with the full list and drop one expression at a time from the right until the list is empty. This suits a hierarchy where each shop contains aisles.
+
+Reversing the arguments preserves the detail groups and grand total. It changes the intermediate report. `ROLLUP(aisle,shop)` drops shop first, placing sales from different shops together if they have the same aisle number. That report is useful only if aisle numbers mean something across shops.
+
+`CUBE(shop,aisle)` includes both intermediate reports. A cube requests every subset of its grouping expressions. Each expression can be present or absent independently. With two expressions the four masks above cover all the possibilities.
+
+A longer list makes the difference more consequential. For a list of distinct individual keys, a rollup adds one level per key to the grand total. A cube doubles the number of requested sets with every additional key. Explicit `GROUPING SETS` lets the report author pick just the combinations that answer a question.
+
+None of these clauses guarantees the presentation order of the rows. The lab orders by the computed mask and then by the locations. Keeping the bit expression fixed while reversing the rollup makes the results easier to compare.
+
+## Worked example: four identical pairs of labels
+
+Select **Sets** and inspect the source rows. Two sales of five units have identical locations. The other three have at least one missing label. Switch to **Rollup** and check that all seven result rows stay the same.
+
+<SubtotalMaskLab />
+
+Choose **Reverse**. The subtotal for aisle 2 now includes both five-unit sales and a four-unit sale whose shop was unknown. Its quantity is 14 units. The remaining aisle subtotal combines the three-unit and six-unit sales for 9 units.
+
+Now select **Cube**. The four rows with both labels blank have the following meanings in DataFusion 56.0.0. Each blank in the result table represents NULL.
+
+| Mask | Sales | Units | Which sales were counted? |
+| ---: | ---: | ---: | --- |
+| 0 | 1 | 6 | Both locations unknown |
+| 1 | 2 | 10 | Shop unknown, any aisle |
+| 2 | 2 | 9 | Aisle unknown, any shop |
+| 3 | 5 | 23 | All sales |
+
+The sale with both labels missing contributes to every row in this table. The four-unit sale contributes to the unknown-shop subtotal but has a known aisle. It stays out of the unknown-aisle subtotal. Following a single input row through each grouping set is a good way to check a confusing subtotal.
+
+The cube has nine output rows. Four belong to the detail level, two to each subtotal level and one to the grand total. There are fewer distinct shops than sales, so several contributions collapse into a single result. The number of grouping sets alone cannot tell us the result size.
+
+## In real engines
+
+### DataFusion 56.0.0 carries an extra key
+
+Select Physical under Sets. Here are the two aggregate operators (abridged).
+
+```text
+    AggregateExec: mode=Final, gby=[shop@0 as shop, aisle@1 as aisle, __grouping_id@2 as __grouping_id], aggr=[count(Int64(1)), sum(sales.units)]
+      AggregateExec: mode=Partial, gby=[(shop@0 as shop, aisle@1 as aisle), (shop@0 as shop, NULL as aisle), (NULL as shop, NULL as aisle)], aggr=[count(Int64(1)), sum(sales.units)]
+```
+
+Read the lower operator first. It lists three versions of the grouping keys. The second replaces aisle with NULL. The third replaces both keys. DataFusion's `PhysicalGroupBy` records which positions each set omits.
+
+The final operator groups by both visible columns and `__grouping_id`. That third field keeps the three meanings of a blank pair separate. Under Optimized you can also see the projection extracting bits from the identifier to compute the requested flags.
+
+### Spark 4.3.0 expands rows and DuckDB 2.0.1 combines branches
+
+Spark's `ResolveGroupingAnalytics` handles the grouping syntax during analysis. Its plan for Sets contains this line (abridged).
+
+```text
+   +- Expand [[shop#12, aisle#13, units#14, shop#20, aisle#21, 0], [shop#12, aisle#13, units#14, shop#20, null, 1], [shop#12, aisle#13, units#14, null, null, 3]], [shop#12, aisle#13, units#14, shop#23, aisle#24, spark_grouping_id#22L]
+```
+
+Each bracket describes a projection for one grouping set. Notice that the original columns survive alongside the projected keys. An aggregate may still need the original value of a column that the current grouping set omits. Dropping a key from the grouping decision must not erase the input to an aggregate.
+
+DuckDB's recorded Sets plan shows a Union with separate grouping branches. Its plan exposes another way to organize the work. All three engines returned the same ordered rows for Sets, Rollup, Reverse and Cube.
+
+### A grand total disappears on empty input
+
+Choose **Empty**. The filter removes all five sales. Detail and subtotal groups have no observed keys. The empty grouping set still asks for an ungrouped count and sum. The expected result has mask 3, count zero and a NULL sum.
+
+DataFusion and DuckDB produced that row. Spark returned no rows. **Control** runs the global aggregate directly. All three engines returned one row with a zero count and a NULL sum.
+
+The difference survives without the sales table. Here is **Minimal**.
+
+```sql
+SELECT count(*) AS n FROM (SELECT 1 AS k) t WHERE false GROUP BY ROLLUP(k)
+```
+
+Spark's documentation describes a rollup as grouping sets and the empty set as a global aggregate. The equivalent **Union** query spells out the two parts.
+
+```sql
+SELECT count(*) AS n FROM (SELECT 1 AS k) t WHERE false GROUP BY k
+UNION ALL
+SELECT count(*) AS n FROM (SELECT 1 AS k) t WHERE false
+```
+
+| Engine | Minimal | Union |
+| --- | --- | --- |
+| DataFusion 56.0.0 | One row with 0 | One row with 0 |
+| DuckDB 2.0.1 | One row with 0 | One row with 0 |
+| Spark 4.3.0 local mode | No rows | One row with 0 |
+
+Spark's optimized Minimal plan contains `LocalRelation <empty>` in the textual recording. The different answers appear inconsistent with the documented equivalence. The plan shows where the empty result is visible. It does not establish which rule caused it.
+
+## Costs and trade-offs
+
+Expansion lets several levels share an input stream. Each additional projection creates more contributions to group, even if many end up in the same total. Branches can use different grouping strategies, but their intermediate results still have to be produced and combined.
+
+Reusing a detailed report to compute subtotals is another possibility. Counts add across disjoint detail groups. A distinct buyer count does not. Someone who bought from two aisles belongs in both detail counts and only once in the shop total. Reuse requires enough [mergeable state](../partial-and-final-aggregation/) to preserve that distinction.
+
+For a report that must always display a total, test an empty reporting period as well as a period with unknown labels. The first tests whether a row exists. The second tests whether readers can identify it.
+
+## In Rust
+
+The Rust driver and the Python companion read the same SQL file. The first statement creates the five rows. The remaining statements run in lab order.
+
+```rust
+    let mut queries = include_str!("subtotals.sql").lines();
+    ctx.sql(queries.next().unwrap()).await?.collect().await?;
+```
+
+Run from `lab/` with DuckDB 2.0.1, PySpark 4.3.0 and Java for the companion.
+
+```sh
+cargo run -p m09-aggregation --example subtotals
+python3 crates/m09-aggregation/python/subtotals.py
+```
+
+The companion prints the ordered results and a comparison for each query. It continues after a difference so the explicit union runs even when the rollup disagrees.
+
+## Check yourself
 
 <details>
-<summary>1. How many grouping sets are produced by `ROLLUP(a, b, c, d)` vs. `CUBE(a, b, c, d)`?</summary>
+<summary>What does a NULL shop with mask 1 mean?</summary>
 
-`ROLLUP` over $k = 4$ columns produces $k + 1 = \mathbf{5}$ grouping sets (`(a,b,c,d)`, `(a,b,c)`, `(a,b)`, `(a)`, `()`). `CUBE` over $k = 4$ columns produces $2^k = \mathbf{16}$ grouping sets (every subset).
+Shop participates and aisle is omitted. The subtotal includes every aisle for sales whose shop is unknown.
 
 </details>
 
 <details>
-<summary>2. Why must the engine include `__grouping_id` as an internal grouping key during `Expand` + `HashAggregate`?</summary>
+<summary>Why is mask 2 absent from Rollup?</summary>
 
-Without `__grouping_id`, a real data row whose key is `(NULL, NULL)` would hash to the exact same bucket as the grand-total row `()` (whose masked keys are also `(NULL, NULL)`), silently corrupting both totals!
-
-</details>
-
-<details>
-<summary>3. What does `GROUPING(region) = 1` mean in an output row?</summary>
-
-It means `region` was *not* part of the grouping set for that row — the `NULL` displayed in `region` is a synthetic subtotal/grand-total placeholder rather than a real `NULL` value from the input table.
+Dropping keys from the right removes aisle first. No prefix keeps aisle alone. Reverse supplies that subtotal.
 
 </details>
 
 <details>
-<summary>4. How does a columnar Arrow engine avoid copying column memory inside an `Expand` operator?</summary>
+<summary>Why does the six-unit sale contribute to four blank pairs in Cube?</summary>
 
-For each grouping set, `Expand` passes the existing reference-counted `ArrayRef`s for active columns untouched (zero-copy) and swaps in lightweight constant-`NULL` arrays for omitted columns plus a constant `__grouping_id` scalar/array.
+Both original keys are NULL. Replacing either or both with a placeholder leaves the labels unchanged. The four masks keep the contributions separate.
 
 </details>
 
 <details>
-<summary>5. Why can't hierarchical rollup (aggregating `(a, b)` from the already-aggregated `(a, b, c)` output) be used for `COUNT(DISTINCT user_id)`?</summary>
+<summary>Can you obtain the grand total by adding every row in Cube?</summary>
 
-Because `COUNT(DISTINCT)` is holistic — summing distinct user counts across categories `c` within `(a, b)` double-counts users who bought from multiple categories. Holistic aggregates must aggregate directly from raw (or `Expand`-ed) input rows.
+That would include each sale once per grouping set. Sum one complete level or select the mask 3 row directly.
+
+</details>
+
+<details>
+<summary>What does Union establish about the missing Spark row?</summary>
+
+The global count works on empty input. The explicit union preserves its row while the recorded rollup loses it. The comparison isolates a difference between equivalent forms.
 
 </details>
 
 ## Further reading
 
-- [Jim Gray et al., *Data Cube: A Relational Aggregation Operator Generalizing Group-By, Cross-Tab, and Sub-Totals* (DMKD 1997)](https://www.microsoft.com/en-us/research/publication/data-cube-a-relational-aggregation-operator-generalizing-group-by-cross-tab-and-sub-totals/)
-- [DuckDB: `GROUPING SETS`, `ROLLUP`, and `CUBE` Reference](https://duckdb.org/docs/sql/query_syntax/grouping_sets.html)
-- [Apache DataFusion `GroupingSet` Physical Execution](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/aggregates/struct.PhysicalGroupBy.html)
+- [DuckDB grouping sets](https://duckdb.org/docs/2.0/sql/query_syntax/grouping_sets.html) explains omitted columns and grouping identifiers.
+- [Spark 4.3.0 GROUP BY](https://spark.apache.org/docs/4.3.0/sql-ref-syntax-qry-select-groupby.html) states the union equivalence. [Analyzer.scala](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/Analyzer.scala) contains `ResolveGroupingAnalytics`.
+- [DataFusion 56.0.0 physical grouping](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/mod.rs) defines the masks and internal grouping key.

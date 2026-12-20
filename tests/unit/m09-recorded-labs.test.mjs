@@ -213,3 +213,20 @@ test('The same insertion rank can conceal different millisecond errors', () => {
   assert.match(latency[3].full, /Absolute error: 2.5000000000545697 ms/);
   assert.match(latency[4].physical, /mode=Final[\s\S]*mode=Partial/);
 });
+
+import { cases as subtotals } from '../../src/components/visuals/aggregation/subtotals-data.mjs';
+
+test('Grouping masks preserve genuine NULLs and isolate the empty Spark rollup', () => {
+  complete(subtotals, 8);
+  const [sets, roll, reverse, cube, empty, control, minimal, union] = subtotals;
+  assert.equal(sets.result, roll.result);
+  assert.match(roll.physical, /__grouping_id/);
+  assert.match(reverse.result, /2 +\| 2 +\| 3 \| 14/);
+  const masks = [...cube.result.matchAll(/^\| +\| +\| (\d) +\|/gm)].map(m => m[1]);
+  assert.deepEqual(masks, ['0', '1', '2', '3']);
+  assert.match(empty.result, /3 +\| 0 \| +\|/);
+  assert.match(control.full, /Spark \[\(0, None\)\]/);
+  assert.equal(minimal.result, union.result);
+  assert.match(minimal.full, /DuckDB \[\(0,\)\]\nSpark \[\]/);
+  assert.match(union.full, /Spark \[\(0,\)\]/);
+});

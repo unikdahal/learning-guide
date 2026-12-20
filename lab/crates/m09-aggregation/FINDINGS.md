@@ -89,3 +89,19 @@ with two partitions. The sorted reference is 1010 ms. [DuckDB 2.0.1](recordings/
 also interpolated into the gap. Apache DataSketches 5.2.0 KLL selected both endpoints
 across trials on the neighboring Below input. These are approximation effects.
 No suspected bug or tracker search.
+
+## 13. GROUPING SETS, ROLLUP and CUBE
+
+Possible Spark 4.3.0 correctness issue. Run `python3 crates/m09-aggregation/python/subtotals.py`
+and `cargo run -p m09-aggregation --example subtotals` from lab/.
+
+```sql
+SELECT count(*) AS n FROM (SELECT 1 AS k) t WHERE false GROUP BY ROLLUP(k)
+```
+
+[Spark's documented expansion](https://spark.apache.org/docs/4.3.0/sql-ref-syntax-qry-select-groupby.html)
+includes the global aggregate, so expect one row with n = 0. [Spark local mode](recordings/subtotals-other.txt)
+returned no rows and optimized to an empty LocalRelation. An explicit UNION ALL of
+the keyed and global counts returned one zero. DuckDB 2.0.1 and
+[DataFusion 56.0.0](recordings/subtotals-56.txt) returned one zero for both forms.
+Also reproduced with the filtered sales table. Root cause unconfirmed. No tracker check or issue filed.
