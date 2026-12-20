@@ -2,16 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  cardinalityAdaptiveAgg,
   spillingAggSim,
   distinctAggRewrite,
   groupingSetsExpand,
 } from '../../src/components/visuals/aggregation/m09-agg-models.mjs';
 
-test('M09 models: adaptive, spill, distinct, grouping sets', () => {
-  const adLow = cardinalityAdaptiveAgg({ rows: 5_000_000, distinctGroups: 64, domainSpan: 100 });
-  assert.equal(adLow.perfectHashEligible, true);
-
+test('M09 models: spill, distinct, grouping sets', () => {
   const sp = spillingAggSim({ groups: 4_000_000, bytesPerGroup: 48, memBudgetMB: 64, partitions: 16 });
   assert.equal(sp.spills, true);
   assert.equal(sp.fitsPerPart, true);

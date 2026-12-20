@@ -1,23 +1,5 @@
 // Remaining Module 09 simulation models.
 
-export function cardinalityAdaptiveAgg({ rows = 5_000_000, distinctGroups = 64, domainSpan = 100 }) {
-  const perfectHashEligible = domainSpan <= 65_536 && distinctGroups <= domainSpan;
-  const reductionRatio = +(rows / Math.max(1, distinctGroups)).toFixed(1);
-  let strategy = 'Partitioned hash aggregation (spill-ready)';
-  let nsPerRow = 18.0;
-  if (perfectHashEligible && domainSpan <= 4096) {
-    strategy = 'Direct-indexed array (perfect hash, zero probing)';
-    nsPerRow = 2.1;
-  } else if (distinctGroups <= 100_000) {
-    strategy = 'L3-resident open-addressed hash table';
-    nsPerRow = 6.5;
-  } else if (reductionRatio < 2.0) {
-    strategy = 'Bypass partial aggregation → stream directly to partitioned final agg';
-    nsPerRow = 11.0;
-  }
-  return { rows, distinctGroups, domainSpan, perfectHashEligible, reductionRatio, strategy, nsPerRow };
-}
-
 export function spillingAggSim({ groups = 4_000_000, bytesPerGroup = 48, memBudgetMB = 64, partitions = 16 }) {
   const stateMB = +((groups * bytesPerGroup) / (1024 * 1024)).toFixed(1);
   const spills = stateMB > memBudgetMB;

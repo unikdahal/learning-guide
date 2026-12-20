@@ -10,86 +10,192 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import CardinalityAdaptiveLab from '@components/visuals/aggregation/CardinalityAdaptiveLab.astro';
+import DeskRangeLab from '@components/visuals/aggregation/DeskRangeLab.astro';
 
-<ArticleMeta module="09" slug="low-vs-high-cardinality-grouping" minutes={12} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="low-vs-high-cardinality-grouping" minutes={10} lab="m09-aggregation/examples/domain.rs" />
 
-Not all `GROUP BY` queries look alike. Grouping 50 million sales rows by `region` (5 distinct values) is a completely different hardware problem from grouping those same 50 million rows by `user_id` (40 million distinct values). A single static hash-aggregation plan performs poorly at one end or the other:
-- At **low cardinality** (10–4,096 groups), hashing and probing a general-purpose hash table wastes 80% of CPU cycles on hash computation and collision checks you never needed.
-- At **high cardinality** (millions of groups), a thread-local partial hash table overflows L3 cache, suffers DRAM misses on every row, and achieves almost **zero reduction** before shuffling everything anyway!
+A support team renumbers one desk. The same tickets go to the same people. A report counts tickets per desk, and suddenly the database chooses a different grouping algorithm.
 
-Modern analytical engines (DuckDB, ClickHouse, Velox, DataFusion) therefore run **adaptive cardinality-aware aggregation**, dynamically switching data structures at runtime based on observed key domain and reduction ratio.
+Two properties of the desk numbers matter here. How many desks actually receive tickets? How many places would you need in an array if the numbers themselves were addresses?
 
-## Regime 1: Low cardinality → Perfect Hashing (Direct-Indexed Array)
+## The question
 
-Suppose the grouping key is `status_code` (`INT16`, min `0`, max `599`), or a dictionary-encoded `country` column with 200 dictionary codes, or `(year, month)` whose bit-packed range spans only `20 * 12 = 240` values.
+When can a database use a key to go straight to a counter? When is it worth building a separate lookup table, even for a handful of groups?
 
-When the optimizer (or Parquet/dictionary metadata) knows `max_key - min_key <= 65_536`:
-- Allocate a flat array `states[domain_span + 1]` (the extra slot holds `NULL`).
-- Map every key directly via **`slot = (key - min_key) as usize`** — **zero hashing, zero collision checks, zero key comparisons!**
-- On 50M rows with 100 groups, `states[100]` sits permanently inside **L1 cache (4 KB)** and runs at ~1–2 ns/row (nearly the speed of an ungrouped `SUM`!).
+Start with this report. The inner query counts tickets by desk. The outer query gives us a short way to check what happened to the groups.
 
-DuckDB's `PerfectHashAggregate` automatically activates this path whenever the bit-width of the combined integer/dictionary grouping keys is $\le 16$ bits (up to 65,536 slots, easily fitting inside L2 cache).
+```sql
+SELECT count(*) AS groups_seen, min(n) AS smallest, max(n) AS largest, sum(n) AS tickets
+FROM (SELECT desk, count(*) AS n FROM queue GROUP BY desk) AS sizes
+```
 
-## Regime 2: Medium cardinality (4K – 200K groups) → L3-Resident Hash Table
+The smallest and largest counts matter. A report that checks only the total would miss a serious error. A broken lookup could credit every ticket to the first desk and still get the total right.
 
-Here the hash table no longer fits in L1/L2, or keys are arbitrary strings, but the full table (2–24 MB) still fits comfortably inside shared L3 cache. Standard open-addressed hashing with thread-local partial aggregation achieves a **10×–1,000× reduction ratio** (`rows_in / groups_out`), making two-phase partial → final aggregation a huge win.
+## Count occupied places and possible places separately
 
-## Regime 3: High cardinality (millions of groups) → Partial-Agg Bypass & Partitioning
+The **cardinality** of the grouping key is the number of different groups the input produces. In this report, each row of `sizes` represents one group. Duplicate desk numbers increase a counter without increasing cardinality.
 
-What happens if `GROUP BY request_id` has 45 million distinct values across 50 million rows (reduction ratio `1.1×`)?
-- **Naive two-phase hash aggregation**: Every worker hashes 50M rows into a giant DRAM-thrashing partial hash table, emits 45M partial rows, shuffles them, and then hashes all 45M rows **a second time** in the final aggregation — doing **2× the work** for almost zero reduction!
-- **Adaptive partial-agg bypass** (DataFusion `skip_partial`, Velox `abandonPartialAggregation`, Trino): After processing the first ~100K rows, each partial worker measures `reduction_ratio = rows_in / distinct_groups`. If `reduction_ratio < 1.5` (or `distinct_groups > partial_cap`), the worker **abandons partial hashing** and streams raw `(key, value)` batches straight into the hash-partitioned final aggregation!
+For an integer key, the **span** is the number of integers from the minimum through the maximum, inclusive. It counts gaps. You can change the span by moving a single label while preserving every group's membership.
 
-## Interactive lab: watch the engine switch strategies across cardinalities
+Consider the lab's first four queues. Each contains 4,096 tickets. Desk numbers start at zero and run through six, then come to one final number. The entire sequence repeats. The last number differs across queues, but it never collides with the first seven.
 
-Sweep distinct group counts on 5M input rows below to see the exact transition between direct-indexed perfect hashing, L3-resident hashing, and adaptive partial-aggregation bypass.
+That last condition gives a proof of what should stay the same. Two tickets with equal labels before renumbering still have equal labels afterwards. Two different labels remain different. Each original group therefore has exactly one counterpart containing the same tickets. All four columns of the report must agree.
 
-<CardinalityAdaptiveLab />
+This argument depends on what the report asks. If we printed the desk numbers, one label would change. If the report selected only desks below a cutoff, the tickets reaching the aggregate could change too. Renumbering a desk to a number already in use would merge two groups.
 
-## Handling dictionary-encoded grouping keys
+The distinction extends to missing values. A nullable desk column can produce a group for unassigned tickets. `COUNT(*)` counts those tickets. `COUNT(desk)` would give that group a count of zero. An implementation has to remember that the group exists even if its count is zero.
 
-Columnar formats (Parquet, Arrow) frequently encode string columns like `country`, `browser`, or `device_type` as a **DictionaryArray** (`keys: Int32Array`, `values: StringArray`). Grouping directly on the integer dictionary codes instead of decoding to strings unlocks perfect hashing automatically — and you only map surviving `group_id`s back to string labels once at `finalize()`!
+## Give every possible key a place
 
-## Check your understanding
+Imagine an array of counters. Subtract the minimum desk number from a ticket's number to obtain its offset. Equal numbers give equal offsets. Subtracting the same minimum from two different numbers preserves their difference, so their offsets cannot collide.
+
+This is a **perfect hash** for the chosen range. A hash maps keys to locations. A perfect hash assigns different keys in its domain different locations. Here we can write the mapping down directly, without searching for a free location.
+
+A production version needs a few more decisions.
+
+- **Missing keys.** Reserve a location for NULL and shift all ordinary offsets up by one. The minimum desk and an unassigned ticket now have different addresses.
+- **Gaps.** Remember which locations have received a row. Otherwise a scan of the array could emit a group for every unused desk number.
+- **Bounds.** Establish a range that covers the input. A prediction about how many desks are busy gives no safe upper bound on a desk number.
+
+For multiple columns, each column can supply part of the address. Give each offset enough binary digits, or bits, to fit. Put the fields side by side. The resulting address is unique because you can recover each field separately.
+
+The cost of that neat encoding is easy to miss. Adding another field gives every possible first key room for every possible second key. Suppose a desk belongs to just one office. Grouping by both office and desk may produce exactly as many groups as grouping by desk alone. A direct table can still reserve space for office and desk combinations that never occur.
+
+## Give only observed keys a number
+
+The [aggregation hash table](../designing-the-aggregation-hash-table/) offers another way to reach a counter. Store the actual key and assign it a compact group ID on first sight. On a repeat, look up the ID and reuse it.
+
+A general hash can send different keys to the same candidate location. The lookup has to distinguish keys before reusing an ID. Once that check succeeds, the update can index a dense array of counters just as before.
+
+Watch what happens to the eighth ticket in **Wide**. Its desk number is seven million. In a pass assigning IDs in encounter order, it needs only the next available ID after six. The following ticket goes back to desk zero. No ID has to be allocated for the millions of missing labels between those desks.
+
+This arrangement puts the cost of gaps in a different place. A larger integer still fits in the same fixed-width key. Adding genuinely new desks requires more stored keys and more counters. A wide range and a large group count now have quite different consequences.
+
+## Worked example: move one desk across a planning boundary
+
+Start with **Edge**, then select **Beyond**. Read the last line of Compare first. It comes from DuckDB's physical plan. The lines above it describe an independent run of DataFusion's group lookup on the same ticket sequence.
+
+<DeskRangeLab />
+
+The Rust driver creates a non-nullable column of signed 64-bit integers. It uses one Arrow batch, a collection of equal-length columns, and one target partition. The Python driver creates a fresh DuckDB table for each case. Both run the report above.
+
+| Queue | Largest desk | Groups | Tickets per group | DuckDB 2.0.1 operator | DataFusion 56.0.0 key storage |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Dense | 7 | 8 | 512 | Perfect Hash Group By | 5,496 bytes |
+| Edge | 4,093 | 8 | 512 | Perfect Hash Group By | 5,496 bytes |
+| Beyond | 4,094 | 8 | 512 | Hash Group By | 5,496 bytes |
+| Wide | 7,000,000 | 8 | 512 | Hash Group By | 5,496 bytes |
+| Unique | 4,095 | 4,096 | 1 | Hash Group By | 172,152 bytes |
+
+**Unique** changes the experiment. Now every ticket gets its own desk. The range shrinks sharply compared with Wide. The key store grows. Check the first ten IDs to see where reuse stops.
+
+The storage figures come from `GroupValues::size()` after a separate call to `intern`. The driver uses the same Arrow values for SQL and this second pass. The figures exclude the caller's output vector of IDs, the counters and the rest of the query. They give no measurement of DuckDB memory.
+
+## In real engines
+
+### DuckDB 2.0.1 counts bits in a particular integer
+
+Here is the Edge plan around the inner aggregate (abridged).
+
+```text
+╭─ Perfect Hash Group By ───────────╮
+│ Groups: #0                        │
+│ Aggregates: count_star()          │
+│ ~9 rows                           │
+```
+
+The tilde marks an estimate. The report counts eight actual groups. That estimate alone cannot tell you why the operator changes.
+
+Open `CanUsePerfectHashAggregate` in `plan_aggregate.cpp`. For these integer keys with bounds available, it subtracts the minimum from the maximum. It then adds two, allowing for the inclusive range and NULL. It passes the resulting integer to `RequiredBitsForValue`. That function counts how many right shifts it takes to reach zero.
+
+The recorded `perfect_ht_threshold` setting was 12 bits. Work through the two neighboring cases.
+
+| Case | Maximum minus minimum plus two | Bits to write that integer | Fits the setting? |
+| --- | ---: | ---: | --- |
+| Edge | 4,095 | 12 | Yes |
+| Beyond | 4,096 | 13 | No |
+
+There is a subtle difference between writing a count and writing the last index. With 12 bits you can address positions zero through 4,095. You could fit 4,096 positions. Writing the number 4,096 itself takes 13 bits. The planner counts the bits of the number itself. This explains the switch one step earlier than a calculation based on the last index would suggest.
+
+The implementation in `perfect_aggregate_hashtable.cpp` reserves a power of two of possible groups using the chosen bit count. It tracks occupied positions in `group_is_set`. For Edge, the 12-bit choice gives 4,096 positions for eight occupied groups. That is a consequence of the source calculation, separate from the measured byte column above.
+
+The threshold is only one test. The planner also checks key types and aggregate support. For example, the perfect hash check rejects distinct aggregates. Changing the SQL to count different customers could change the operator with exactly the same desk labels.
+
+### DataFusion 56.0.0 keeps the same visible operator
+
+Select Physical. All five recordings include this line (abridged).
+
+```text
+      AggregateExec: mode=Single, gby=[desk@0 as desk], aggr=[count(Int64(1))]
+```
+
+The other aggregate has an empty grouping list. It computes the single report row. Look for `desk` to find the operation under investigation.
+
+The plan names the aggregation mode and expressions. It leaves out the lookup's internal representation. The separate pass makes that choice inspectable. With this integer schema and no clustering, `new_group_values` selects the primitive implementation. It stores group indices and hashes and keeps the group values for comparison. The four equal storage figures now make sense. All four runs insert the same number of fixed-width values.
+
+## Costs and trade-offs
+
+A direct table saves lookup work, but initializing storage and finding occupied entries can involve many empty positions. Compare Dense and Edge. Both reach the same operator, yet the ranges call for different allocations. Counting plan nodes would miss that difference.
+
+For a general table, ask how often the next row will revisit a recently used counter. A CPU cache holds recently accessed blocks of memory close to the processor. Cycling through a few counters gives repeated opportunities to reuse those blocks. Touching a new counter on every row removes that particular source of reuse. Adjacent counters can still share a block. These runs measure neither cache misses nor elapsed time.
+
+Input order matters too. Sorting tickets by desk would place repeated updates next to each other without changing cardinality. Whether sorting pays for itself depends on its cost and on any ordering the input already provides.
+
+Finally, consider [partial aggregation](../partial-and-final-aggregation/). A worker that sees the entire Dense queue could send eight counts onward. In Unique, emitting a count per desk would send as many rows as arrived. A partial state may even be wider than an input row. An adaptive strategy can use the observed rate of new groups to reconsider local aggregation. That decision concerns rows saved in transit. The bit threshold above answers a different question about representing keys.
+
+## In Rust
+
+The driver changes the label at the end of each cycle. Setting `distinct` equal to the input length makes the last case a single cycle.
+
+```rust
+        let desks = (0..4096).map(|i| match i % distinct {
+            k if k == distinct - 1 => last,
+            k => k,
+        });
+```
+
+Run both programs from `lab/` with DuckDB 2.0.1 installed for Python.
+
+```sh
+cargo run -p m09-aggregation --example domain
+python3 crates/m09-aggregation/python/domain.py
+```
+
+To test the explanation, change only the final label in Beyond to 4,093 in both programs. Predict the operator and the four report columns before running them. Then try a label already in use. The second change breaks the one-to-one mapping that made the original comparison possible.
+
+## Check yourself
 
 <details>
-<summary>1. When can an aggregation operator replace a hash table with a direct-indexed perfect-hash array?</summary>
+<summary>Why can Wide have fewer stored keys than Unique?</summary>
 
-When the grouping key is an integer, date, or dictionary code (or bit-packed combination of small keys) whose known domain span `max - min + 1` is small enough to fit cleanly in L1/L2 cache (typically $\le 65{,}536$ slots).
+Only eight labels occur in Wide. Unique has a smaller span but every ticket introduces another key.
 
 </details>
 
 <details>
-<summary>2. Why does partial aggregation become *slower* than direct partitioned aggregation when cardinality is nearly unique (`GROUP BY uuid`)?</summary>
+<summary>Why does Beyond cross the threshold even though 12 bits can address 4,096 positions?</summary>
 
-When `rows_in / distinct_groups ≈ 1.0`, the partial hash table barely reduces row count, overflows CPU cache into DRAM random accesses, and forces the engine to hash and insert nearly every row *twice* (once in partial, once in final).
-
-</details>
-
-<details>
-<summary>3. How does runtime adaptive partial-aggregation bypass detect high cardinality without relying on stale table statistics?</summary>
-
-It monitors actual `distinct_groups / rows_processed` over the first few batches (or once partial memory hits a small threshold like 16 MB). If the observed reduction ratio falls below a threshold (e.g., `< 1.5×`), it flushes and switches to streaming pass-through mode.
+DuckDB counts the bits needed to write 4,096 itself. That takes 13 bits. The highest index, 4,095, would take only 12.
 
 </details>
 
 <details>
-<summary>4. How does dictionary encoding on a string column accelerate `GROUP BY country`?</summary>
+<summary>Would an array of zeroed counters alone be enough for COUNT(desk) with nullable desks?</summary>
 
-Instead of hashing and comparing variable-length strings for every row, the engine groups directly on the compact integer dictionary indices (often fitting in a direct-indexed array) and resolves dictionary strings only once per unique group at final output.
+An occupied NULL group and an unused location would both have zero counts. The implementation needs a separate way to recognize occupancy.
 
 </details>
 
 <details>
-<summary>5. Why does a 10-group `GROUP BY` still benefit from thread-local accumulators rather than one shared global array?</summary>
+<summary>Does the unchanged DataFusion plan prove the queues cost the same to process?</summary>
 
-Updating a single shared 10-element array from 16 threads would require atomic instructions or locks and cause extreme cache-line ping-pong (false sharing) on every single row. Thread-local arrays run lock-free at full L1 speed and merge 10 elements once at EOF.
+No. Even the same operator has to store more keys for Unique. Comparing elapsed time would require a separate measurement.
 
 </details>
 
 ## Further reading
 
-- [DuckDB: `PerfectHashAggregate` Implementation](https://duckdb.org/docs/sql/aggregates.html)
-- [Apache DataFusion: `SkipAggregationProbe` Adaptive Partial Bypass](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/aggregates/struct.AggregateExec.html)
-- [Meta Velox: `abandonPartialAggregation` Adaptive Strategy](https://facebookincubator.github.io/velox/develop/operators.html)
+- [DuckDB 2.0.1 aggregate planning](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/physical_plan/plan_aggregate.cpp) contains the bit calculation and eligibility checks.
+- [DuckDB's perfect aggregate hash table](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/perfect_aggregate_hashtable.cpp) shows address calculation and occupancy tracking.
+- [DataFusion 56.0.0 group representation selection](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/group_values/mod.rs) leads to the [primitive lookup and storage counter](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/group_values/single_group_by/primitive.rs).
+- [DuckDB aggregate functions](https://duckdb.org/docs/2.0/sql/functions/aggregates.html) describes the two counting conventions.

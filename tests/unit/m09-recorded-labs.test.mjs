@@ -130,3 +130,17 @@ test('Group storage, accumulator capacity and string scratch space can grow sepa
   assert.deepEqual(table[4].at(-1), [1024, 8, 16952, 128]);
   assert.equal(layout[3].result, layout[4].result);
 });
+
+import { cases as domain } from '../../src/components/visuals/aggregation/domain-data.mjs';
+
+test('Changing the domain can change the DuckDB operator without changing group count', () => {
+  complete(domain, 5);
+  for (const [i, c] of domain.entries()) {
+    assert.match(c.physical, /gby=\[desk@0 as desk\]/);
+    assert.equal(c.full.includes('Perfect Hash Group By'), i < 2);
+    assert.match(c.full, /Hash Group By/);
+    assert.ok(c.full.includes('Desk range: 0 through ' + [7, 4093, 4094, 7000000, 4095][i] + '\n'));
+    assert.ok(c.full.includes('Key storage: ' + (i === 4 ? 172152 : 5496) + ' bytes'));
+    assert.match(c.result, i === 4 ? /4096 +\| 1 +\| 1 +\| 4096/ : /8 +\| 512 +\| 512 +\| 4096/);
+  }
+});
