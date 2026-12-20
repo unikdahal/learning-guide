@@ -117,3 +117,22 @@ test('Top-K uses the full key, retains the offset and differs at the DuckDB cuto
   assert.match(bids[4].full, /Limit: 5001/);
   assert.doesNotMatch(bids[4].full, /Top N/);
 });
+
+import { cases as frontier } from '../../src/components/visuals/sorting/frontier-data.mjs';
+
+test('Statistics reorder Late, while Spread needs three groups for the same three scores', () => {
+  complete(frontier, 4);
+  assert.equal(new Set(frontier.map(c => c.result)).size, 1);
+  assert.match(frontier[0].result, /262143 .*\n.*262142 .*\n.*262141/);
+  assert.doesNotMatch(frontier[0].physical, /DynamicFilter/);
+  assert.match(frontier[1].full, /row_groups_scanned 4\nrows_scanned 8192[\s\S]+read_ahead_depth=0[\s\S]+row_groups_scanned 1\nrows_scanned 8192/);
+  for (const [i, c] of frontier.entries()) {
+    const skipped = [0, 31, 31, 29][i];
+    assert.ok(c.full.includes('row_groups_pruned_dynamic_filter: ' + skipped));
+    assert.ok(c.full.includes('Scan rows: ' + (32 - skipped) * 8192));
+    if (i) {
+      assert.match(c.physical, /DynamicFilter .*sort_order_for_reorder=.*reverse_row_groups=true.*dynamic_rg_pruning=eligible/);
+      assert.ok(c.full.includes('rows_scanned ' + (i === 1 ? 8192 : 262144)));
+    }
+  }
+});

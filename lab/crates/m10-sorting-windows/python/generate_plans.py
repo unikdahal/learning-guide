@@ -22,6 +22,19 @@ def generate(program):
         assert all(fields[k] for k in ("before", "after", "physical", "result", "full"))
         cases.append(dict(name=name, sql=sql, **fields))
     companion = ""
+    if program == "frontier":
+        companion = " and python/frontier.py (DuckDB 2.0.1)"
+        version, *reports = (crate / "recordings/frontier-other.txt").read_text().split("=== ")
+        control = reports.pop(0).splitlines()
+        assert control[0] == "NoAhead"
+        assert version.strip() == "DuckDB 2.0.1"
+        for case, report in zip(cases[1:], reports, strict=True):
+            name, groups, sql, *lines = report.splitlines()
+            assert name == case["name"] and sql == case["sql"]
+            assert groups.endswith("(32, 8192, 8192)")
+            case["full"] += "\n\nDuckDB\n" + "\n".join(lines[-5:])
+            if name == "Early":
+                case["full"] += "\n\nDuckDB read_ahead_depth=0\n" + "\n".join(control[-5:])
     if program == "bids":
         companion = " and python/bids.py (DuckDB 2.0.1)"
         version, *reports = (crate / "recordings/bids-other.txt").read_text().split("=== ")

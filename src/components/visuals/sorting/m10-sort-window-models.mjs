@@ -1,12 +1,3 @@
-export function dynamicTopKFilter({ rowGroups = 100, k = 50, orderedness = 0.7 }) {
-  // Higher orderedness tightens threshold faster, skipping more remaining row groups
-  const warmGroups = Math.max(1, Math.round(rowGroups * 0.1));
-  const skippedGroups = Math.min(rowGroups - warmGroups, Math.round((rowGroups - warmGroups) * orderedness * 0.9));
-  const scannedGroups = rowGroups - skippedGroups;
-  const ioReductionPct = Math.round((skippedGroups / rowGroups) * 100);
-  return { rowGroups, k, scannedGroups, skippedGroups, ioReductionPct };
-}
-
 export function parallelSortSplitters({ rows = 16_000_000, threads = 8, sampleRate = 0.001 }) {
   const sampleSize = Math.max(threads * 16, Math.round(rows * sampleRate));
   const splitters = threads - 1;

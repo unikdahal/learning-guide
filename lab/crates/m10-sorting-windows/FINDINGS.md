@@ -62,3 +62,15 @@ From lab/ run `cargo run -p m10-sorting-windows --example bids` and
 amount DESC, id ASC with LIMIT 5000 versus 5001 switches [DuckDB 2.0.1](recordings/bids-other.txt)
 from Top N to a separate Limit and Order By. [DataFusion 56.0.0](recordings/bids-56.txt)
 keeps TopK. The rows agree. Expected optimizer heuristic, no tracker search.
+
+## 7. Dynamic filters from top-K
+
+Run `cargo run -p m10-sorting-windows --example frontier` and
+`python3 crates/m10-sorting-windows/python/frontier.py` from lab/.
+[DataFusion 56.0.0](recordings/frontier-56.txt) skipped 31 of 32 groups even
+with the winners physically last. [DuckDB 2.0.1](recordings/frontier-other.txt)
+reported all rows scanned in Late. In Early its one-thread profile reports
+4 groups scanned alongside 8192 rows scanned, although each group contains
+8192 rows. The same counters appeared on repeat. ScheduleIO accounts for
+groups when registering reads. Do not infer that four complete groups were
+decoded. Setting read_ahead_depth=0 changed 4 to 1 while rows and bytes stayed fixed. Correct answers, no tracker search.

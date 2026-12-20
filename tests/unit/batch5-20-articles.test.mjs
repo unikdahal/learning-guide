@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  dynamicTopKFilter,
   parallelSortSplitters,
   windowSortSharing,
   windowFrameCompare,
@@ -18,10 +17,7 @@ import {
   memoryPoolReservation,
 } from '../../src/components/visuals/memory/m11-memory-models.mjs';
 
-test('M10 models: Top-K, windows, frames, segtree, rank, nav', () => {
-  const dyn = dynamicTopKFilter({ rowGroups: 100, k: 50, orderedness: 0.8 });
-  assert.ok(dyn.skippedGroups > 50);
-
+test('M10 models: parallel sort, windows, frames, segtree, rank, nav', () => {
   const ps = parallelSortSplitters({ rows: 16_000_000, threads: 8 });
   assert.equal(ps.splitters, 7);
 
