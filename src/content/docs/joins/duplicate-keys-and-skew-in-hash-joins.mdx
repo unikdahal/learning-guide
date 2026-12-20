@@ -12,89 +12,218 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import SkewDuplicateJoinLab from '@components/visuals/joins/SkewDuplicateJoinLab.astro';
 
-<ArticleMeta module="08" slug="duplicate-keys-and-skew-in-hash-joins" minutes={12} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="duplicate-keys-and-skew-in-hash-joins" minutes={20} lab="m08-joins/examples/skew.rs" />
 
-Benchmarks with uniform random keys make hash joins look effortless: every bucket holds 1–2 rows, every partition has identical size, and every CPU core finishes at the exact same millisecond. Real production tables are rarely uniform. A single sentinel key (`customer_id = 0`, `country = 'US'`, `tenant_id = 'default'`, or an uncleaned `''` string) often accounts for 10–40% of the entire table.
+Every measurement so far in this module used keys that were unique, or spread evenly. Real data is rarely like that.
+A few customers place most of the orders, one country holds half the users, and a NULL-ish placeholder such as `0` or
+`'unknown'` fills a fifth of a column. When one key value is much more frequent than the rest, the data is *skewed*,
+and a hash join meets it in three places: in its hash table, when duplicates pile up on one key; in its output, when a
+popular key on both sides multiplies; and in its parallelism, when the rows for one key all land on one thread.
 
-When that hot key appears on both sides of a join, three distinct failure modes hit at once: **hash-table chain collapse**, **quadratic output batch explosion**, and **parallel straggler skew**.
+This article measures each of the three with a join written from scratch and with DataFusion 56, and looks at what
+PostgreSQL, DuckDB and distributed engines do about them.
 
-## Failure mode 1: Build-side duplicate chains
+## The question
 
-Suppose 50,000 build rows share the exact same key `k = 0`.
-- **In naive open addressing**: all 50,000 copies spill linearly across 50,000 consecutive slots, turning unrelated neighboring key lookups into $O(50{,}000)$ linear scans.
-- **In flat-array chaining or hybrid pointer-chaining**: all 50,000 copies live on a single `next[]` chain off one bucket (or a dedicated overflow list attached to the unique key slot). Unrelated keys are unaffected unless they collide on the exact same bucket, and **16-bit hash tags** reject unrelated keys in 1 cycle without walking the 50,000-element chain!
+What happens inside a hash join when one key is far more frequent than the others, and which of the consequences can
+an engine avoid?
 
-## Failure mode 2: Quadratic output explosion & batch OOM
+**Prerequisites:** [hash join: build and probe](../hash-join-build-and-probe/) and
+[hash tables for joins](../hash-tables-for-joins-chaining-vs-open-addressing/).
 
-If 2,000 build rows share `k = 0` and a single probe batch of 2,048 rows contains 500 rows with `k = 0`, that *one* probe batch generates:
+## Duplicates in the hash table
 
-$$2{,}000 \times 500 = 1{,}000{,}000 \text{ output rows!}$$
+A join's build side is not a set: one key can appear in many build rows, and every one of them must be returned for a
+matching probe row. How a table stores those rows decides whether they cost anything to anyone else.
 
-If your probe operator tries to materialize all matches for an input batch into a single output `RecordBatch`, a 2,048-row input suddenly allocates hundreds of megabytes and triggers an immediate Out-Of-Memory (OOM) crash.
+- A **chained** table, like DataFusion's `JoinHashMap` and the one in this module's examples, links each build row into
+  its bucket's chain. D copies of a key make one bucket's chain D rows longer. A probe for that key walks D rows, which
+  it must do anyway to return D matches; a probe for any other key never sees them.
+- **Linear probing** with one slot per row puts the D copies in D consecutive slots. Inserting each new copy walks past
+  all the earlier ones, so building costs about D²/2 steps. And the run of slots is in the way of every other key whose
+  home slot falls inside it: a lookup that lands in the run walks to its end before it can say "not here".
 
-Production vectorized engines enforce a **strict output batch cap** (e.g., `max_output_rows = 4096`):
-- Maintain a lightweight probe state `(probe_row_idx, current_build_chain_node)`.
-- Stop emitting as soon as `probe_sel.len() == max_output_rows`, gather and emit that bounded batch, and resume from `(probe_row_idx, next_node)` on the next `next()` call.
-- Memory stays strictly $O(\text{max\_output\_rows})$ even on a 100-million-row Cartesian explosion.
+`skew.rs` builds both tables from 1,048,576 build rows in which one key appears D times, then probes 4,194,304 keys
+that aren't in the table:
 
-## Interactive lab: measure duplicate amplification and resume pressure
+| D | Build, chained | Build, linear probing | Missing keys, chained | Missing keys, linear probing |
+| --- | --- | --- | --- | --- |
+| 1 | 3.2 ms | 10 ms | 75 ms | 74 ms |
+| 1,024 | 3.2 ms | 10 ms | 74 ms | 76 ms |
+| 16,384 | 3.2 ms | 113 ms | 73 ms | 681 ms |
+| 65,536 | 3.2 ms | 1,524 ms | 76 ms | 8,664 ms |
 
-Increase hot-key concentration and adjust the output batch cap below to observe quadratic output blowup and when mid-chain stateful resumption becomes mandatory.
+The chained table doesn't notice. Linear probing becomes 150 times slower to build and over a hundred times slower to
+probe once one key has 65,536 copies: about 3% of all slots sit in the run, and each miss that lands there walks half
+of it on average. Finding all copies of the hot key costs both tables about a nanosecond per copy (82 µs chained,
+70 µs linear for 65,536), because that work is the output itself.
+
+Open-addressing tables used for joins avoid the problem by storing each distinct key once and hanging its rows off
+that entry, so duplicates never occupy slots of their own. Velox's join hash table and DuckDB's both keep duplicates
+out of the probing sequence in this way, and DataFusion's `JoinHashMap` stores one hashbrown entry per distinct hash
+with the rows in a `next` chain.
+
+## Output explosion
+
+When a key appears D times on the build side and P times on the probe side, the join must produce D × P rows for it.
+Nothing can make that smaller: it is the answer. What an engine controls is how much of it exists in memory at once.
+
+A vectorized probe takes a batch of probe rows and collects their matches as pairs of indices, then gathers the output
+columns. If it collects every match of the batch before emitting anything, the size of what it holds is unbounded:
+4,096 copies of a key on each side, all in one 8,192-row probe batch, make 16,777,216 pairs, 128 MiB of indices for one
+batch. So engines cap the output batch instead. The probe loop stops when the batch is full, emits it, and continues
+from where it stopped on the next call. Its whole state is a position: which probe row, and where in that row's chain.
+
+## Worked example: stopping mid-chain
+
+Six build rows, four of them with key 7, are probed by four rows with an output cap of 4. Step through the lab's first
+panel.
 
 <SkewDuplicateJoinLab />
 
-## Failure mode 3: Probe-side and partition-level skew
+- p1's chain holds four matches, exactly filling batch 1. Its chain is finished, so there is nothing to remember.
+- p2 adds one match and p3 three more, which fills batch 2 while p3 still has c1 left in its chain. The loop saves
+  (p3, at c1), emits the batch, and returns.
+- On the next call it resumes at c1 instead of p3's chain head, finishes p3, finds nothing for p4, and emits the last
+  batch of one row.
 
-In a parallel hash join (both single-node multi-core and distributed Spark/Trino/DataFusion):
-- **Single-node (morsel-driven)**: Because the build table is read-only during probing, probe-side skew is naturally absorbed by **morsel work-stealing** — all cores grab 100K-row chunks of the probe table regardless of key distribution, so no single core gets stuck with all `k = 0` probe rows!
-- **Hash-partitioned / distributed joins**: Partitioning both sides by `hash(k) % P` routes **100% of `k = 0` build and probe rows to the exact same partition `p`**. Core/Node `p` runs 10× slower (or OOMs) while the other `P - 1` workers sit idle.
+DataFusion 56's `HashJoinExec`, given the same data and `batch_size = 4`, emitted batches of 4, 4 and 1 rows. Its
+`JoinHashMap::get_matched_indices_with_limit_offset` takes the limit and returns a `ProbeOffset` that is either
+`AtRow { row }` or `MidChain { row, next }`, the same two kinds of position as the lab's.
 
-### Mitigation: Salting / Skew-Split Joins
+At scale the cap costs nothing:
 
-Distributed engines (Spark AQE Skew Join, Trino) detect oversized partitions at runtime from shuffle statistics and split the skewed partition into $S$ sub-partitions:
-- **Replicate** the smaller side's skewed partition $S$ times (broadcasting it to $S$ tasks).
-- **Split (salt)** the larger side's skewed partition randomly across those $S$ tasks.
-Every task computes the exact same join subset in parallel, eliminating the straggler without changing the query result.
+| Join of 4,096 × 4,096 rows on one key | Output batches | Biggest batch | Index buffer | Time |
+| --- | --- | --- | --- | --- |
+| collect every match of a probe batch | 512 | 16,777,216 rows | 128 MiB | 173 ms |
+| cap output batches at 8,192 rows | 2,048 | 8,192 rows | 64 KiB | 127 ms |
+| DataFusion 56 (`batch_size` 8,192) | 2,048 | 8,192 rows | | 142 ms |
+| DuckDB 2.0.1 (count only) | | | | 112 ms |
 
-## Check your understanding
+The capped version is faster, not slower: its 64 KiB buffer stays in the CPU caches, while the uncapped one writes
+128 MiB to memory and reads it back. Memory is the bigger point, though. A join that holds D × P pairs at once fails
+on skewed data with an out-of-memory error long before it gets slow.
 
-<details>
-<summary>1. Why does naive open addressing suffer far worse from build-side duplicates than hybrid unique-key + overflow chaining?</summary>
+## Skew across threads and machines
 
-Naive open addressing inserts all $D$ duplicate copies into $D$ consecutive table slots, creating a massive primary cluster that forces unrelated keys hashing nearby to scan past all $D$ entries. Storing one unique key entry in the hash table with a separate duplicate chain isolates unrelated keys completely.
+To use several cores, or several machines, a hash join is split into partitions. In DataFusion's `Partitioned` mode,
+both inputs are hash-partitioned on the join key, so partition i joins the build rows and probe rows whose key hashes to
+i. That is correct because equal keys always hash alike, and it is exactly why skew hurts: every row with the hot key
+goes to the same partition, and that partition's thread finishes last.
 
-</details>
+If a fraction f of the probe rows share one key and the rest spread evenly over N partitions, the hot partition gets
+f + (1 − f)/N of the rows, against 1/N on average. With N = 8, f = 30% gives 38.75% against 12.5%, 3.1 times the
+mean. The lab's last panel counts rows per partition: 1.70× the mean at f = 10%, 3.10× at 30%, and DataFusion's own
+metrics for its `Partitioned` mode show the same 3.10×.
 
-<details>
-<summary>2. How can a 2,048-row probe batch cause an OOM crash in a naive vectorized hash join?</summary>
+Two remedies appear in practice:
 
-If a hot key has $M$ duplicates on the build side and appears $P$ times in a single probe batch, materializing all $M \times P$ matches at once allocates an unbounded output batch. Capping output batches to a fixed row limit and saving a mid-chain cursor bounds memory to $O(\text{batch\_size})$.
+- **Don't partition the probe side by key.** DataFusion's `CollectLeft` mode builds one shared table from the whole
+  build side and splits the probe side by batches, round-robin. Every probe partition can look up every key, so hot keys
+  spread over all threads; the lab shows exactly 524,288 probe rows in each of the 8 partitions. The cost is one
+  table holding the whole build side, which is why DataFusion uses this mode only when the build side is small
+  (`hash_join_single_partition_threshold`, 4 MiB or 131,072 rows by default). Morsel-driven engines such as DuckDB
+  probe a shared table in the same way.
+- **Salting.** Split the hot key's probe rows over S partitions by a random salt, and copy its build rows into all S.
+  Every probe row still meets every build row with its key, once. With S = 8 the lab's partitions come out within 0.1%
+  of each other, at the price of seven extra copies of the hot key's build rows. Re-hashing with a different seed
+  does not help: equal keys still hash alike.
 
-</details>
+Distributed engines salt adaptively. Spark's adaptive query execution looks at the shuffle's partition sizes once the
+shuffle has run; a partition several times the median and above an absolute size (by default 5× and 256 MB) is split
+into pieces, each joined with a copy of the other side's matching partition.
 
-<details>
-<summary>3. Why does morsel-driven single-node probing handle probe-side skew effortlessly compared to partitioned joins?</summary>
+## In real engines
 
-In a shared-memory morsel-driven probe, all threads share the immutable build table and dynamically steal fixed-size slices of the probe input. Even if 50% of probe rows have the same key, those rows are distributed evenly across all cores instead of funneled to one partition owner.
+**DataFusion 56.** `JoinHashMap` maps each distinct hash to the head of a chain through the build rows, so duplicates
+lengthen one chain and nothing else. The probe emits at most `batch_size` rows per output batch (8,192 by default) and
+resumes from a `ProbeOffset`. For parallelism it chooses between `CollectLeft` (shared build, probe split evenly) and
+`Partitioned` (both sides hashed); only the second is sensitive to key skew, and DataFusion has no skew handling for it.
 
-</details>
+**DuckDB 2.0.1** keeps the build side as rows in a chained hash table and probes with a scan structure that remembers,
+for each probe row of the current vector, where in its chain it is, emitting at most one vector (2,048 rows) at a time.
+Its threads share one table, so probe-side skew is spread over them by its morsel scheduler.
 
-<details>
-<summary>4. How does Spark AQE's skew-join optimization resolve a skewed shuffle partition?</summary>
+**PostgreSQL 16** has a *skew optimization* for joins that spill. When a hash join needs several batches, rows in
+later batches are written to temporary files and read back. The Hash node looks at the probe side's most common values
+in the planner statistics and puts the build rows for those values into a small separate skew table that always stays
+in memory (up to 2% of `work_mem`), so probe rows with popular keys are joined at once instead of being written out
+(`ExecHashBuildSkewHash` in
+[`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c)). The engines
+script joins 1,048,576 build rows with 4,194,304 probe rows, 30% of them on key 7, at `work_mem = 1MB` (64 batches).
+Against a probe table with statistics, key 7 is the most common value and the join wrote 13,061 temporary blocks in
+901 ms. Against an identical table without statistics it wrote 16,752 blocks in 964 ms: 28% more spilling, which is what the
+skew table had kept in memory. [Spilling hash joins](../spilling-hash-joins/) returns to what happens when a single key is too
+big for memory on the *build* side, where no partitioning can split it.
 
-It identifies partitions whose size exceeds both a median multiple (e.g., 5×) and an absolute threshold (e.g., 256 MB), splits the skewed side's partition into $S$ smaller chunks, and replicates the matching partition from the other side $S$ times so $S$ parallel tasks process the hot key concurrently.
+## Costs and trade-offs
 
-</details>
+| Problem | Caused by | What engines do | What it costs |
+| --- | --- | --- | --- |
+| Long runs in the table | build-side duplicates in open addressing | store each key once, chain its rows | a pointer per row |
+| Huge output batches | duplicates on both sides | cap the output batch, resume mid-chain | a saved position |
+| One slow partition | key skew with hash partitioning | shared build table (`CollectLeft`, morsels) | the whole build side in one table |
+| | | salting / skew-join splitting | copies of the hot key's build rows |
+| Spilled probe rows | skew when the join spills | PostgreSQL's in-memory skew table | statistics, 2% of `work_mem` |
 
-<details>
-<summary>5. Why does recursive re-partitioning with a new hash seed fail to fix a single-key skew partition?</summary>
+## In Rust
 
-Because all rows sharing the exact same key `k = 0` will still produce the exact same hash under *any* deterministic hash function — they will simply all land together in a different partition! Only splitting/salting (or falling back to a block-nested loop / broadcast on that key) breaks single-key skew.
+The probe loop of the lab, with its saved position:
 
-</details>
+```rust title="lab/crates/m08-joins/examples/skew.rs (simplified excerpt)"
+let mut resume: Option<u32> = None;            // the next build row in the current probe row's chain
+while j < probe.len() {
+    let k = probe[j];
+    let mut c = resume.take().unwrap_or(t.heads[slot(k, t.bits)]);
+    while c != 0 {
+        let i = c as usize - 1;
+        if t.keys[i] == k {
+            out.push((j as u32, i as u32));
+            if out.len() == cap {
+                on_batch(&out);                // emit a full batch
+                out.clear();
+                if t.next[i] != 0 {
+                    resume = Some(t.next[i]);  // stop mid-chain: (j, next)
+                    break;
+                }
+            }
+        }
+        c = t.next[i];
+    }
+    if resume.is_none() {
+        j += 1;
+    }
+}
+```
+
+The example also holds the linear-probing table, the uncapped probe, the partition counts and the DataFusion runs.
+From `lab/`:
+
+```bash
+cargo run --release -p m08-joins --example skew
+python3 crates/m08-joins/python/skew_engines.py
+```
+
+## Check yourself
+
+<details><summary>1. A key appears 10,000 times among the build rows. Why does a chained table's probe for some other key not slow down, while linear probing's might?</summary>In a chained table the 10,000 rows lengthen one bucket's chain, which other keys never walk. Linear probing gives each copy its own consecutive slot, and any key whose home slot falls in that run must walk past it.</details>
+
+<details><summary>2. Why does capping the output batch at 8,192 rows not reduce the work of a join that produces 16.7 million rows?</summary>The rows are the answer and must all be produced. The cap bounds how many exist in memory at once (64 KiB of indices instead of 128 MiB); the work is the same, and here it was even faster.</details>
+
+<details><summary>3. What state must a probe loop keep to stop in the middle of a probe row's matches and resume later?</summary>The probe row, and the position in its chain of the next build row to check, as DataFusion's `ProbeOffset::MidChain { row, next }` does.</details>
+
+<details><summary>4. With 8 hash partitions and 30% of probe rows on one key, how much larger than average is the biggest partition, and why does DataFusion's CollectLeft mode not have this problem?</summary>0.3 + 0.7 / 8 = 38.75% of the rows against 12.5%, 3.1 times the mean. CollectLeft shares one build table and splits the probe side by batches, not by key, so the hot key's probe rows spread over every partition.</details>
+
+<details><summary>5. Why doesn't re-partitioning the hot partition with a new hash seed help, and what does salting do instead?</summary>Every row with the hot key has the same key, so it hashes to the same place under any seed. Salting adds a random number to the hot key's probe rows to spread them, and copies the matching build rows to every salt so each pair still meets.</details>
 
 ## Further reading
 
-- [Apache Spark Adaptive Query Execution (AQE): Optimizing Skew Joins](https://spark.apache.org/docs/latest/sql-performance-tuning.html#optimizing-skew-join)
-- [Viktor Leis et al., *Morsel-Driven Parallelism* (SIGMOD 2014)](https://db.in.tum.de/~leis/papers/morsels.pdf)
-- [Meta Velox `HashProbe` Output Batch Sizing & Overflow Handling](https://facebookincubator.github.io/velox/develop/operators.html)
+- DataFusion: [`join_hash_map.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/join_hash_map.rs),
+  the chained map and its `ProbeOffset`.
+- PostgreSQL: [`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c),
+  the comments above `ExecHashBuildSkewHash`.
+- Apache Spark: [optimizing skew join](https://spark.apache.org/docs/latest/sql-performance-tuning.html#optimizing-skew-join)
+  in adaptive query execution.
+- Viktor Leis, Peter Boncz, Alfons Kemper and Thomas Neumann,
+  ["Morsel-Driven Parallelism"](https://db.in.tum.de/~leis/papers/morsels.pdf), SIGMOD 2014: shared hash tables and
+  work stealing.

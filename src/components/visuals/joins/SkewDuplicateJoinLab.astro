@@ -1,55 +1,210 @@
 ---
 import { uniqueId } from '../../../lib/ids';
-import { skewAndDuplicateJoin } from './m08-join-models-ext.mjs';
+import { skTrace, skDups, skExplode, skParts, skDataFusionParts, skPostgres } from './skew-data.mjs';
 
-const uid = uniqueId(Astro.locals, 'qe-skew-join');
-const initial = skewAndDuplicateJoin({ buildRows: 10_000, hotKeyShare: 0.2, probeRows: 100_000, batchCap: 2048 });
+type Dup = { d: number; chainedBuild: number; linearBuild: number; chainedMiss: number; linearMiss: number; chainedHot: number; linearHot: number };
+type Ex = { label: string; rows: number; batches?: number; biggest?: number; mib?: number; ms: number };
+type Part = { how: string; hot: number; ratio: number; counts: number[] };
+type DfPart = { mode: string; ratio: number; counts: number[] };
+type Pg = { table: string; batches: number; tempRead: number; tempWritten: number; ms: number };
+
+const uid = uniqueId(Astro.locals, 'qe-sk');
+const tr = skTrace as unknown as { build: [string, number][]; probe: [string, number][]; cap: number; lines: string[]; datafusion: number[] };
+const dups = skDups as Dup[];
+const explode = skExplode as unknown as Ex[];
+const parts = skParts as Part[];
+const dfParts = skDataFusionParts as DfPart[];
+const pg = skPostgres as unknown as { mcv: string; runs: Pg[] };
+const fmt = (n: number) => n.toLocaleString('en-US');
+const ms = (n: number) => (n >= 100 ? fmt(Math.round(n)) : n.toFixed(1)) + ' ms';
+const hots = [...new Set(parts.map((p) => p.hot))];
+const maxCount = Math.max(...parts.map((p) => Math.max(...p.counts)), ...dfParts.map((p) => Math.max(...p.counts)));
+const bars = (counts: number[]) => counts.map((c, i) => ({ i, c, h: Math.round((c / maxCount) * 100) }));
+const pct = (h: number) => `${Math.round(h * 100)}%`;
 ---
-<qe-skew-join class="qe-lab not-content" data-uid={uid}>
-  <section class="qe-lab-part">
-    <p class="qe-lab-h">Duplicate-Key Amplification &amp; Batch-Resume Pressure</p>
-    <p class="qe-lab-cap">Increase hot-key concentration on a 10K × 100K join to see quadratic output explosion and when probe cursors must pause mid-chain.</p>
-    <div class="m8-ctrl" data-controls hidden>
-      <label for={`${uid}-s`}>Hot-key share: <strong data-sv>20%</strong>
-        <input id={`${uid}-s`} type="range" min="1" max="50" step="1" value="20" data-s />
-      </label>
-      <label for={`${uid}-b`}>Output batch cap: <strong data-bv>2,048</strong> rows
-        <input id={`${uid}-b`} type="range" min="512" max="8192" step="512" value="2048" data-b />
-      </label>
+<qe-skew class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="A probe that overflows its output batch, traced">
+    <p class="qe-lab-h">Stopping in the middle of a chain</p>
+    <p class="qe-lab-cap">skew.rs, traced. Four of six build rows share key 7, and the probe loop may put at most {tr.cap} rows in an output batch. When a batch fills up mid-chain, the loop emits it and remembers where it stopped: a probe row and a position in its chain. DataFusion 56's HashJoinExec with <code>batch_size = {tr.cap}</code> emitted batches of {tr.datafusion.join(', ')} rows for the same join.</p>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back</button>
+      <button type="button" class="qe-lab-btn" data-next>Next step</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
     </div>
-    <p class="qe-lab-sql" data-out aria-live="polite">
-      Hot key: {initial.hotBuildCount.toLocaleString()} build × {initial.hotProbeCount.toLocaleString()} probe → {initial.totalOutputRows.toLocaleString()} output rows ({initial.amplification}× amplification, {initial.outputBatches.toLocaleString()} batches) · Mid-chain resume state: {initial.needsResumeState ? 'REQUIRED' : 'not needed'}.
-    </p>
-    <noscript>
-      <p class="static-example">JavaScript is disabled. At 20% hot-key share on 10K × 100K rows, a single key produces 40M output rows, forcing stateful mid-chain batch yielding.</p>
-    </noscript>
+    <div class="sk-walk">
+      <div>
+        <p class="sk-sub">probe</p>
+        <ol class="sk-list">{tr.probe.map((r) => <li data-p={r[0]}><b>{r[0]}</b> <code>{r[1]}</code></li>)}</ol>
+      </div>
+      <div>
+        <p class="sk-sub">build (chain for 7: c6 → c4 → c3 → c1)</p>
+        <ol class="sk-list">{tr.build.map((r) => <li data-b={r[0]}><b>{r[0]}</b> <code>{r[1]}</code></li>)}</ol>
+      </div>
+      <div>
+        <p class="sk-sub" data-outh>Output batch being filled</p>
+        <ol class="sk-list sk-out" data-out></ol>
+        <p class="sk-small" data-resume>Saved position: none.</p>
+        <p class="sk-small" data-emitted>Batches emitted: none.</p>
+      </div>
+    </div>
+    <p class="sk-note" data-note aria-live="polite">Press Next step.</p>
   </section>
-</qe-skew-join>
+
+  <section class="qe-lab-part" aria-label="Duplicates in the hash table, measured">
+    <p class="qe-lab-h">One key repeated D times</p>
+    <p class="qe-lab-cap">1,048,576 build rows, D of them with the same key. A chained table puts the duplicates on one chain; linear probing gives each its own slot, so they fill a run of consecutive slots. "Miss probes" are 4,194,304 lookups of keys that aren't there; "hot lookup" finds all D duplicates. One thread, medians across six runs.</p>
+    <div class="sk-scroll" tabindex="0" role="region" aria-label="Duplicate keys in chained and linear-probing tables">
+      <table class="sk-t">
+        <thead><tr><th scope="col">D</th><th scope="col">Build, chained</th><th scope="col">Build, linear</th><th scope="col">Miss probes, chained</th><th scope="col">Miss probes, linear</th><th scope="col">Hot lookup, chained</th><th scope="col">Hot lookup, linear</th></tr></thead>
+        <tbody>{dups.map((d) => <tr><th scope="row">{fmt(d.d)}</th><td>{ms(d.chainedBuild)}</td><td>{ms(d.linearBuild)}</td><td>{ms(d.chainedMiss)}</td><td>{ms(d.linearMiss)}</td><td>{fmt(Math.round(d.chainedHot))} ns</td><td>{fmt(Math.round(d.linearHot))} ns</td></tr>)}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="qe-lab-part" aria-label="Output explosion, measured">
+    <p class="qe-lab-h">4,096 × 4,096 rows on one key</p>
+    <p class="qe-lab-cap">All 4,096 hot probe rows sit in the first 8,192-row probe batch, so that batch alone produces 16,777,216 output rows. The index buffer is the (probe row, build row) pairs a batch holds before it is emitted, at 8 bytes a pair.</p>
+    <div class="sk-scroll" tabindex="0" role="region" aria-label="Output explosion">
+      <table class="sk-t">
+        <thead><tr><th scope="col">Join</th><th scope="col">Output batches</th><th scope="col">Biggest batch</th><th scope="col">Index buffer</th><th scope="col">Time</th></tr></thead>
+        <tbody>{explode.map((e) => <tr><th scope="row">{e.label}</th><td>{e.batches !== undefined ? fmt(e.batches) : ''}</td><td>{e.biggest !== undefined ? fmt(e.biggest) + ' rows' : ''}</td><td>{e.mib !== undefined && e.biggest !== undefined ? (e.biggest * 8 >= 1 << 20 ? (e.biggest * 8) / (1 << 20) + ' MiB' : (e.biggest * 8) / 1024 + ' KiB') : ''}</td><td>{ms(e.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="qe-lab-part" aria-label="Partition skew">
+    <p class="qe-lab-h">Probe rows per partition</p>
+    <p class="qe-lab-cap">4,194,304 probe rows hash-partitioned 8 ways, with a fraction of them sharing one key. Pick the fraction, and whether the hot key is salted (its probe rows spread over all 8 partitions, its build row copied to each).</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Fraction of probe rows on the hot key">
+      {hots.map((h, i) => <button type="button" data-hot={String(h)} aria-pressed={i === hots.length - 1 ? 'true' : 'false'}>{pct(h)} on one key</button>)}
+    </div>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Salting">
+      <button type="button" data-how="hash" aria-pressed="true">hash partitioning</button>
+      <button type="button" data-how="salted" aria-pressed="false">salted</button>
+    </div>
+    {parts.map((p) => (
+      <figure class="sk-fig" data-fig={`${p.how}|${p.hot}`} hidden={!(p.how === 'hash' && p.hot === hots[hots.length - 1])}>
+        <div class="sk-bars" role="img" aria-label={`Rows per partition, ${p.how}, ${pct(p.hot)} on one key: ${p.counts.map(fmt).join(', ')}`}>
+          {bars(p.counts).map((b) => <div class="sk-bar"><span style={`height:${b.h}%`}></span><small>{b.i}</small></div>)}
+        </div>
+        <figcaption>Largest partition {p.ratio.toFixed(2)}× the mean{p.how === 'salted' ? '; 7 extra copies of the hot key\u2019s build row' : ''}.</figcaption>
+      </figure>
+    ))}
+    <p class="sk-sub">DataFusion 56, 8 partitions, 30% on one key: probe rows per partition from HashJoinExec's metrics</p>
+    <div class="sk-pair">
+      {dfParts.map((p) => (
+        <figure class="sk-fig">
+          <div class="sk-bars" role="img" aria-label={`DataFusion ${p.mode} mode, probe rows per partition: ${p.counts.map(fmt).join(', ')}`}>
+            {bars(p.counts).map((b) => <div class="sk-bar"><span style={`height:${b.h}%`}></span><small>{b.i}</small></div>)}
+          </div>
+          <figcaption><code>mode={p.mode}</code>: largest {p.ratio.toFixed(2)}× the mean.</figcaption>
+        </figure>
+      ))}
+    </div>
+    <p class="sk-sub">PostgreSQL 16 with work_mem = 1MB, 30% of 4,194,304 probe rows on key 7 (its most common value: {pg.mcv})</p>
+    <div class="sk-scroll" tabindex="0" role="region" aria-label="PostgreSQL skew optimization">
+      <table class="sk-t">
+        <thead><tr><th scope="col">Probe table</th><th scope="col">Batches</th><th scope="col">Temp blocks written</th><th scope="col">Time</th></tr></thead>
+        <tbody>{pg.runs.map((r) => <tr><th scope="row">{r.table === 'sp_stats' ? 'with statistics (skew table used)' : 'without statistics'}</th><td>{r.batches}</td><td>{fmt(r.tempWritten)}</td><td>{ms(r.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+  </section>
+</qe-skew>
+
 <script>
-  import { skewAndDuplicateJoin } from './m08-join-models-ext.mjs';
+  import { skTrace } from './skew-data.mjs';
   import { enhanceLab } from '../../../lib/lab-enhance';
-  class QeSkewJoin extends HTMLElement {
+
+  const tr = skTrace as unknown as { lines: string[]; cap: number };
+
+  class QeSkew extends HTMLElement {
     connectedCallback() {
       if (this.dataset.ready) return;
       this.dataset.ready = 'true';
-      const s = this.querySelector<HTMLInputElement>('[data-s]')!;
-      const b = this.querySelector<HTMLInputElement>('[data-b]')!;
+      let k = 0;
+      let hot = this.querySelector<HTMLElement>('[data-hot][aria-pressed="true"]')?.dataset.hot ?? '0';
+      let how = 'hash';
+      const q = <T extends Element = HTMLElement>(s: string) => this.querySelector<T>(s)!;
       const render = () => {
-        const res = skewAndDuplicateJoin({ buildRows: 10_000, hotKeyShare: Number(s.value) / 100, probeRows: 100_000, batchCap: Number(b.value) });
-        this.querySelector('[data-sv]')!.textContent = `${s.value}%`;
-        this.querySelector('[data-bv]')!.textContent = Number(b.value).toLocaleString();
-        this.querySelector('[data-out]')!.textContent =
-          `Hot key: ${res.hotBuildCount.toLocaleString()} build × ${res.hotProbeCount.toLocaleString()} probe → ${res.totalOutputRows.toLocaleString()} output rows (${res.amplification}× amplification, ${res.outputBatches.toLocaleString()} batches) · Mid-chain resume state: ${res.needsResumeState ? 'REQUIRED' : 'not needed'}.`;
+        const done = tr.lines.slice(0, k);
+        const cur = k > 0 ? tr.lines[k - 1] : '';
+        const p = cur.match(/\b(p\d)\b/)?.[1];
+        const c = cur.match(/\b(c\d)\b/)?.[1];
+        this.querySelectorAll<HTMLElement>('[data-p]').forEach((li) => li.classList.toggle('sk-cur', li.dataset.p === p));
+        this.querySelectorAll<HTMLElement>('[data-b]').forEach((li) => li.classList.toggle('sk-cur', li.dataset.b === c));
+        // Replay the trace to find the batch being filled, the batches emitted, and the saved position.
+        let fill: string[] = [];
+        let last: string[] = [];
+        const emitted: number[] = [];
+        let resume = 'none';
+        for (const l of done) {
+          const m = l.match(/^(p\d) matches (c\d)/);
+          if (m) fill.push(`${m[1]}, ${m[2]}`);
+          if (/is full: emit it|emit batch/.test(l)) { emitted.push(fill.length); last = fill; fill = []; }
+          const r = l.match(/remember \((p\d), at (c\d)\)/);
+          if (r) resume = `${r[1]}, at ${r[2]}`;
+          if (/^resume/.test(l)) resume = 'none (resumed)';
+        }
+        const justEmitted = /is full: emit it|emit batch/.test(cur);
+        const shown = justEmitted ? last : fill;
+        q('[data-outh]').textContent = justEmitted ? 'Output batch just emitted' : 'Output batch being filled';
+        q('[data-out]').replaceChildren(...shown.map((x, i) => {
+          const li = document.createElement('li');
+          li.textContent = x;
+          if (justEmitted || (i === shown.length - 1 && /matches c/.test(cur))) li.className = 'sk-new';
+          return li;
+        }));
+        q('[data-resume]').textContent = `Saved position: ${resume}.`;
+        q('[data-emitted]').textContent = `Batches emitted: ${emitted.length ? emitted.map((n) => `${n} row${n === 1 ? '' : 's'}`).join(', ') : 'none'}.`;
+        q('[data-note]').textContent = cur
+          ? (/^[a-z][0-9]/.test(cur) ? cur : cur.charAt(0).toUpperCase() + cur.slice(1)) + '.'
+          : 'Press Next step.';
+        q<HTMLButtonElement>('[data-next]').disabled = k >= tr.lines.length;
+        q<HTMLButtonElement>('[data-prev]').disabled = k <= 0;
+        this.querySelectorAll<HTMLElement>('[data-fig]').forEach((f) => (f.hidden = f.dataset.fig !== `${how}|${hot}`));
       };
-      [s, b].forEach((e) => e.addEventListener('input', render));
-      this.querySelector<HTMLElement>('[data-controls]')!.hidden = false;
+      const on = (sel: string, f: () => void) => q(sel).addEventListener('click', () => { f(); render(); });
+      on('[data-next]', () => { k = Math.min(tr.lines.length, k + 1); });
+      on('[data-prev]', () => { k = Math.max(0, k - 1); });
+      on('[data-finish]', () => { k = tr.lines.length; });
+      on('[data-reset]', () => { k = 0; });
+      const chips = (attr: string, set: (v: string) => void) => this.querySelectorAll<HTMLButtonElement>(`[${attr}]`).forEach((b) => b.addEventListener('click', () => {
+        set(b.getAttribute(attr)!);
+        this.querySelectorAll(`[${attr}]`).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        render();
+      }));
+      chips('data-hot', (v) => { hot = v; });
+      chips('data-how', (v) => { how = v; });
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
       render();
       enhanceLab(this);
     }
   }
-  if (!customElements.get('qe-skew-join')) customElements.define('qe-skew-join', QeSkewJoin);
+  if (!customElements.get('qe-skew')) customElements.define('qe-skew', QeSkew);
 </script>
-<style>
-  .m8-ctrl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.6rem; margin-bottom: 0.6rem; font-size: 0.82rem; }
-  .m8-ctrl label { display: grid; gap: 0.2rem; }
+
+<style is:global>
+  .sk-walk { display: grid; gap: 0.8rem; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 0.6rem; }
+  @media (max-width: 34rem) { .sk-walk { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .sk-walk > div:last-child { grid-column: 1 / -1; } }
+  .sk-sub { font-size: 0.74rem; font-weight: 700; margin: 0.6rem 0 0.3rem; }
+  .sk-list { list-style: none; margin: 0; padding: 0; font-size: 0.76rem; }
+  .sk-list li { border: 1px solid var(--sl-color-gray-5); border-radius: 4px; padding: 0.2rem 0.4rem; margin-bottom: 0.25rem; display: flex; gap: 0.4rem; align-items: center; }
+  .sk-list li.sk-cur { border: 2px solid var(--qe-pipe-probe); background: color-mix(in srgb, var(--qe-pipe-probe) 14%, transparent); }
+  .sk-out li { font-family: var(--sl-font-mono); font-size: 0.72rem; }
+  .sk-out li.sk-new { border: 2px solid var(--qe-pipe-emit); }
+  .sk-small { font-size: 0.72rem; margin: 0.3rem 0 0; }
+  .sk-note { font-size: 0.8rem; margin: 0.5rem 0 0; min-height: 2.4rem; }
+  .sk-scroll { overflow-x: auto; }
+  .sk-t { border-collapse: collapse; font-size: 0.74rem; width: 100%; margin-bottom: 0.4rem; }
+  .sk-t th, .sk-t td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.25rem 0.45rem; text-align: left; white-space: nowrap; }
+  .sk-t tbody th { font-weight: 600; }
+  .sk-fig { margin: 0.5rem 0; }
+  .sk-fig figcaption { font-size: 0.72rem; margin-top: 0.2rem; }
+  .sk-bars { display: flex; gap: 0.35rem; align-items: flex-end; height: 7rem; border-bottom: 1px solid var(--sl-color-gray-4); }
+  .sk-bar { flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: stretch; }
+  .sk-bar span { display: block; background: color-mix(in srgb, var(--qe-pipe-probe) 55%, transparent); border-radius: 2px 2px 0 0; }
+  .sk-bar small { font-size: 0.62rem; text-align: center; }
+  .sk-pair { display: grid; gap: 1rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (max-width: 34rem) { .sk-pair { grid-template-columns: minmax(0, 1fr); } }
 </style>

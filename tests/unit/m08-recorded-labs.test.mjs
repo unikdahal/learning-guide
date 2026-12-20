@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { skTrace, skDups, skExplode, skParts, skDataFusionParts, skPostgres } from '../../src/components/visuals/joins/skew-data.mjs';
 import { naCases, naCorrelated, naMulti, naScale, naDataFusion, naDuckdb, naPostgres, naSubplan } from '../../src/components/visuals/joins/null-aware-data.mjs';
 import { jtTrace, jtScale, jtDataFusion } from '../../src/components/visuals/joins/hash-join-types-data.mjs';
 import { vpTrace, vpSingle, vpPipeline, vpDataFusion } from '../../src/components/visuals/joins/vectorized-probe-data.mjs';
@@ -394,4 +395,27 @@ test('null-aware anti join: the four cases, scopes, tuples, and what NULLs cost'
   const sub = (n, l) => naSubplan.find((x) => x.n === n && x.label === l);
   assert.equal(sub(16384, 'NOT IN').plan, 'NOT (SubPlan)');
   assert.ok(sub(16384, 'NOT IN').ms > 3 * sub(8192, 'NOT IN').ms, 'quadratic');
+});
+
+test('duplicate keys and skew: mid-chain resume, duplicates, explosion, partitions', () => {
+  assert.ok(skTrace.lines.some((l) => /remember \(p3, at c1\)/.test(l)));
+  assert.deepEqual(skTrace.datafusion, [4, 4, 1]);
+  const d = Object.fromEntries(skDups.map((x) => [x.d, x]));
+  assert.ok(d[65536].linearBuild > 50 * d[1].linearBuild, 'quadratic build');
+  assert.ok(d[65536].linearMiss > 50 * d[1].linearMiss);
+  assert.ok(d[65536].chainedMiss < 1.3 * d[1].chainedMiss, 'chained table does not notice');
+  assert.ok(d[65536].chainedBuild < 1.5 * d[1].chainedBuild);
+  const [mat, cap, df] = skExplode;
+  assert.equal(mat.biggest, 16777216);
+  assert.equal(cap.biggest, 8192);
+  assert.equal(df.biggest, 8192);
+  for (const e of skExplode) assert.equal(e.rows, 4096 * 4096);
+  const p = (how, hot) => skParts.find((x) => x.how === how && x.hot === hot).ratio;
+  assert.ok(Math.abs(p('hash', 0.3) - (0.3 + 0.7 / 8) * 8) < 0.05);
+  assert.ok(p('salted', 0.3) < 1.01);
+  const m = Object.fromEntries(skDataFusionParts.map((x) => [x.mode, x.ratio]));
+  assert.ok(m.Partitioned > 3 && m.CollectLeft < 1.01);
+  const [withStats, without] = skPostgres.runs;
+  assert.equal(withStats.batches, without.batches);
+  assert.ok(withStats.tempWritten < without.tempWritten);
 });
