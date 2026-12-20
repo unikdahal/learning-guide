@@ -1,55 +1,114 @@
 ---
 import { uniqueId } from '../../../lib/ids';
-import { spillHashJoinSim } from './m08-join-models-ext.mjs';
+import { spTrace, spRuns, spPostgres, spDuckdb } from './spill-data.mjs';
 
-const uid = uniqueId(Astro.locals, 'qe-spill-hj');
-const initial = spillHashJoinSim({ buildMB: 2048, memBudgetMB: 512, partitions: 16, skewFactor: 2.0 });
+type R = { label: string; rows: number; depth: number; inMemory: number; reversed: number; chunked: number; chunks: number; probeReread: number; copied: number; largestTable: number; ms: number; unlimitedMs: number };
+type Pg = { label: string; rows: number; builds: string; batches: number; memoryKb: number; tempWritten: number; ms: number };
+type Dk = { label: string; limit: string; rows: number; ms: number };
+
+const uid = uniqueId(Astro.locals, 'qe-sp');
+const tr = spTrace as { lines: string[]; result: string };
+const keys = (prefix: string) => JSON.parse(tr.lines.find((l) => l.startsWith(prefix))!.slice(prefix.length)) as number[];
+const bkeys = keys('build keys ');
+const pkeys = keys('probe keys ');
+const steps = tr.lines.filter((l) => l.startsWith('all'));
+const runs = spRuns as R[];
+const pg = spPostgres as Pg[];
+const duck = spDuckdb as Dk[];
+const fmt = (n: number) => n.toLocaleString('en-US');
+const ms = (n: number) => (n >= 100 ? fmt(Math.round(n)) : n.toFixed(1)) + ' ms';
+const kind = (l: string) => (/partition both sides again/.test(l) ? 'split' : /swap sides/.test(l) ? 'swap' : /chunks/.test(l) ? 'chunk' : 'mem');
+const nice = (l: string) => l.replace('1048576', '1,048,576').replace('one level of recursion', 'one level of partitioning allowed');
+const depth = (l: string) => (l.split(':')[0].match(/\./g) ?? []).length;
 ---
-<qe-spill-hj class="qe-lab not-content" data-uid={uid}>
-  <section class="qe-lab-part">
-    <p class="qe-lab-h">Spilling Hash Join: Victim Selection &amp; Recursive Re-Partitioning</p>
-    <p class="qe-lab-cap">Adjust memory pressure and partition skew to see how many partitions must be evicted and when a skewed partition triggers recursive spilling.</p>
-    <div class="m8-ctrl" data-controls hidden>
-      <label for={`${uid}-m`}>Memory budget: <strong data-mv>512</strong> MB
-        <input id={`${uid}-m`} type="range" min="128" max="2048" step="64" value="512" data-m />
-      </label>
-      <label for={`${uid}-s`}>Max partition skew: <strong data-sv>2.0×</strong>
-        <input id={`${uid}-s`} type="range" min="1" max="8" step="0.5" value="2" data-s />
-      </label>
+<qe-spill class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="A spilling hash join's decisions, traced">
+    <p class="qe-lab-h">Partition again, swap, or chunk</p>
+    <p class="qe-lab-cap">spill.rs, traced, with a budget of 4 build rows per hash table. Build keys: <code>{bkeys.join(', ')}</code>. Probe keys: <code>{pkeys.join(', ')}</code>. Each line is one partition and what the join did with it; partition names show the path, so <code>all.0.8</code> is sub-partition 8 of partition 0.</p>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back</button>
+      <button type="button" class="qe-lab-btn" data-next>Next step</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
     </div>
-    <p class="qe-lab-sql" data-out aria-live="polite">
-      16 partitions (avg {initial.avgPartMB} MB, hottest {initial.hottestPartMB} MB) · Spill {initial.partitionsToSpill}/16 partitions ({initial.spilledBuildMB} MB) · Recursive re-partition: {initial.needsRecursiveSpill ? 'REQUIRED (hottest > budget)' : 'not needed'}.
-    </p>
-    <noscript>
-      <p class="static-example">JavaScript is disabled. Under a 512 MB budget with 2 GB build across 16 partitions, 13 partitions spill; if one partition is skewed 4.5× (576 MB), it requires recursive re-partitioning with a new hash seed.</p>
-    </noscript>
+    <ol class="sp-tree">
+      {steps.map((l, i) => <li data-step={String(i)} data-kind={kind(l)} style={`margin-left:${depth(l) * 1.2}rem`}><code>{l.split(':')[0]}</code> {l.slice(l.indexOf(':') + 2)}</li>)}
+    </ol>
+    <p class="sp-small"><span class="sp-key" data-kind="split"></span> partitioned again &nbsp; <span class="sp-key" data-kind="mem"></span> joined in memory &nbsp; <span class="sp-key" data-kind="swap"></span> sides swapped &nbsp; <span class="sp-key" data-kind="chunk"></span> joined in chunks</p>
+    <p class="sp-small">{tr.result.replace(/^RESULT rows /, 'Output: ').replace(' | ', ' rows, which ')}.</p>
   </section>
-</qe-spill-hj>
+
+  <section class="qe-lab-part" aria-label="Spilling at scale, measured">
+    <p class="qe-lab-h">At scale, budget 262,144 build rows per table</p>
+    <p class="qe-lab-cap">4,194,304 build rows and 16,777,216 probe rows, 16 of them with the hot key. Partitioning happens in memory; "rows copied" is what a spilling join would write to disk. One thread, medians across six runs.</p>
+    <div class="sp-scroll" tabindex="0" role="region" aria-label="Spilling hash join at scale">
+      <table class="sp-t">
+        <thead><tr><th scope="col">Build side</th><th scope="col">Depth</th><th scope="col">In memory</th><th scope="col">Swapped</th><th scope="col">Chunked</th><th scope="col">Rows copied</th><th scope="col">Probe rows re-read</th><th scope="col">Largest table</th><th scope="col">Time</th><th scope="col">No budget</th></tr></thead>
+        <tbody>{runs.map((r) => <tr><th scope="row">{nice(r.label)}</th><td>{r.depth}</td><td>{r.inMemory}</td><td>{r.reversed}</td><td>{r.chunked ? `${r.chunked} (${r.chunks} chunks)` : 0}</td><td>{fmt(r.copied)}</td><td>{fmt(r.probeReread)}</td><td>{fmt(r.largestTable)} rows</td><td>{ms(r.ms)}</td><td>{ms(r.unlimitedMs)}</td></tr>)}</tbody>
+      </table>
+    </div>
+    <p class="sp-sub">PostgreSQL 16, work_mem = 4MB</p>
+    <div class="sp-scroll" tabindex="0" role="region" aria-label="PostgreSQL with a hot key">
+      <table class="sp-t">
+        <thead><tr><th scope="col">Build side</th><th scope="col">Hash node built on</th><th scope="col">Batches</th><th scope="col">Memory</th><th scope="col">Temp blocks written</th><th scope="col">Time</th></tr></thead>
+        <tbody>{pg.map((p) => <tr><th scope="row">{nice(p.label)}</th><td>{p.builds}</td><td>{p.batches}</td><td>{(p.memoryKb / 1024).toFixed(1)} MiB</td><td>{fmt(p.tempWritten)}</td><td>{ms(p.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+    <p class="sp-sub">DuckDB 2.0.1</p>
+    <div class="sp-scroll" tabindex="0" role="region" aria-label="DuckDB with a hot key">
+      <table class="sp-t">
+        <thead><tr><th scope="col">Build side</th><th scope="col">memory_limit</th><th scope="col">Rows</th><th scope="col">Time</th></tr></thead>
+        <tbody>{duck.map((d) => <tr><th scope="row">{nice(d.label)}</th><td>{d.limit}</td><td>{fmt(d.rows)}</td><td>{ms(d.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+  </section>
+</qe-spill>
+
 <script>
-  import { spillHashJoinSim } from './m08-join-models-ext.mjs';
   import { enhanceLab } from '../../../lib/lab-enhance';
-  class QeSpillHj extends HTMLElement {
+
+  class QeSpill extends HTMLElement {
     connectedCallback() {
       if (this.dataset.ready) return;
       this.dataset.ready = 'true';
-      const m = this.querySelector<HTMLInputElement>('[data-m]')!;
-      const s = this.querySelector<HTMLInputElement>('[data-s]')!;
+      const items = [...this.querySelectorAll<HTMLElement>('[data-step]')];
+      let k = 0;
+      const q = <T extends Element = HTMLElement>(s: string) => this.querySelector<T>(s)!;
       const render = () => {
-        const res = spillHashJoinSim({ buildMB: 2048, memBudgetMB: Number(m.value), partitions: 16, skewFactor: Number(s.value) });
-        this.querySelector('[data-mv]')!.textContent = m.value;
-        this.querySelector('[data-sv]')!.textContent = `${Number(s.value).toFixed(1)}×`;
-        this.querySelector('[data-out]')!.textContent =
-          `16 partitions (avg ${res.avgPartMB} MB, hottest ${res.hottestPartMB} MB) · Spill ${res.partitionsToSpill}/16 partitions (${res.spilledBuildMB} MB) · Recursive re-partition: ${res.needsRecursiveSpill ? 'REQUIRED (hottest > budget)' : 'not needed'}.`;
+        items.forEach((it, i) => {
+          it.classList.toggle('sp-off', i >= k);
+          it.classList.toggle('sp-cur', i === k - 1);
+        });
+        q<HTMLButtonElement>('[data-next]').disabled = k >= items.length;
+        q<HTMLButtonElement>('[data-prev]').disabled = k <= 0;
       };
-      [m, s].forEach((e) => e.addEventListener('input', render));
-      this.querySelector<HTMLElement>('[data-controls]')!.hidden = false;
+      const on = (sel: string, f: () => void) => q(sel).addEventListener('click', () => { f(); render(); });
+      on('[data-next]', () => { k = Math.min(items.length, k + 1); });
+      on('[data-prev]', () => { k = Math.max(0, k - 1); });
+      on('[data-finish]', () => { k = items.length; });
+      on('[data-reset]', () => { k = 0; });
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
       render();
       enhanceLab(this);
     }
   }
-  if (!customElements.get('qe-spill-hj')) customElements.define('qe-spill-hj', QeSpillHj);
+  if (!customElements.get('qe-spill')) customElements.define('qe-spill', QeSpill);
 </script>
-<style>
-  .m8-ctrl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.6rem; margin-bottom: 0.6rem; font-size: 0.82rem; }
-  .m8-ctrl label { display: grid; gap: 0.2rem; }
+
+<style is:global>
+  .sp-sub { font-size: 0.74rem; font-weight: 700; margin: 0.6rem 0 0.3rem; }
+  .sp-small { font-size: 0.7rem; margin: 0.4rem 0 0; }
+  .sp-tree { list-style: none; margin: 0.6rem 0 0; padding: 0; font-size: 0.76rem; }
+  .sp-tree li { border-left: 4px solid var(--sl-color-gray-4); padding: 0.2rem 0.5rem; margin-bottom: 0.25rem; border-radius: 3px; }
+  .sp-tree li.sp-off { opacity: 0.25; }
+  .sp-tree li.sp-cur { outline: 2px solid var(--qe-pipe-probe); }
+  .sp-tree [data-kind='split'], .sp-key[data-kind='split'] { border-left-color: var(--qe-warn); background: color-mix(in srgb, var(--qe-warn) 10%, transparent); }
+  .sp-tree [data-kind='mem'], .sp-key[data-kind='mem'] { border-left-color: var(--qe-pipe-build); }
+  .sp-tree [data-kind='swap'], .sp-key[data-kind='swap'] { border-left-color: var(--qe-pipe-probe); background: color-mix(in srgb, var(--qe-pipe-probe) 10%, transparent); }
+  .sp-tree [data-kind='chunk'], .sp-key[data-kind='chunk'] { border-left-color: var(--qe-pipe-emit); background: color-mix(in srgb, var(--qe-pipe-emit) 10%, transparent); }
+  .sp-key { display: inline-block; width: 0.8rem; height: 0.7rem; border-left: 4px solid; vertical-align: middle; }
+  .sp-scroll { overflow-x: auto; }
+  .sp-t { border-collapse: collapse; font-size: 0.74rem; width: 100%; margin-bottom: 0.4rem; }
+  .sp-t th, .sp-t td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.25rem 0.45rem; text-align: left; white-space: nowrap; }
+  .sp-t tbody th { font-weight: 600; }
 </style>

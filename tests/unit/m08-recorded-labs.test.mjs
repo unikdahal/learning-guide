@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { spTrace, spRuns, spPostgres, spDuckdb } from '../../src/components/visuals/joins/spill-data.mjs';
 import { rxTrace, rxRuns } from '../../src/components/visuals/joins/radix-data.mjs';
 import { hyTrace, hyRuns, hyUnder, hyPostgres } from '../../src/components/visuals/joins/hybrid-data.mjs';
 import { grTrace, grInMemory, grGrace, grDataFusion, grPostgres, grDuckdb } from '../../src/components/visuals/joins/grace-data.mjs';
@@ -476,4 +477,21 @@ test('radix-partitioned hash join: count and scatter, and where partitioning pay
   assert.ok(r(256).total < 0.75 * one.total);
   assert.ok(r(16384).partitionMs > 1.2 * r(256).partitionMs, 'fan-out costs');
   for (const x of rxRuns) assert.ok(x.largestTableMiB <= one.largestTableMiB);
+});
+
+test('spilling hash join: partition again, swap sides, chunk; and engines with a hot key', () => {
+  const steps = spTrace.lines.filter((l) => l.startsWith('all'));
+  assert.ok(steps.some((l) => /^all\.\d+: .*partition both sides again/.test(l)), 'recursive partitioning');
+  assert.ok(steps.some((l) => /swap sides/.test(l)));
+  assert.ok(steps.some((l) => /join 2 chunks/.test(l)));
+  assert.match(spTrace.result, /agrees with a nested loop/);
+  const [uni, hot, shallow] = spRuns;
+  assert.equal(uni.reversed + uni.chunked, 0);
+  assert.equal(hot.reversed, 1);
+  assert.ok(shallow.chunked === 1 && shallow.probeReread > 0);
+  assert.equal(hot.rows, shallow.rows);
+  for (const r of spRuns) assert.ok(r.largestTable <= 262144);
+  assert.match(spPostgres.find((p) => p.label.startsWith('one key')).builds, /probe input/);
+  assert.match(spPostgres.find((p) => p.label === 'uniform').builds, /build input/);
+  assert.equal(spDuckdb.length, 4);
 });

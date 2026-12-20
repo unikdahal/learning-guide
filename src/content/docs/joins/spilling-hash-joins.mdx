@@ -1,6 +1,6 @@
 ---
 title: "Spilling hash joins"
-description: "Detecting memory pressure, choosing what to spill, and reading partitions back."
+description: "Recursive partitioning, role reversal and chunked joins when a partition still doesn't fit."
 level: A
 module: "08"
 status: published
@@ -12,90 +12,164 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import SpillHashJoinLab from '@components/visuals/joins/SpillHashJoinLab.astro';
 
-<ArticleMeta module="08" slug="spilling-hash-joins" minutes={12} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="spilling-hash-joins" minutes={18} lab="m08-joins/examples/spill.rs" />
 
-In textbook diagrams, a hash join knows its exact memory budget and input size ahead of time. In a real multi-tenant query engine running 50 concurrent queries — each with multiple joins, sorts, and aggregations sharing a single memory pool — **memory pressure arrives mid-execution**, often because another operator in the same query just requested 200 MB.
+The [Grace](../grace-hash-join/) and [hybrid](../hybrid-hash-join/) hash joins assume that partitioning works: split
+the build side P ways, and each partition is about 1/P of it. Two things break that assumption. The build side can be
+so much larger than memory that even its partitions don't fit, and the build side can be skewed, so that one partition
+is far larger than the rest. The first is solved by partitioning again. The second is harder, because when the large
+partition is one key repeated many times, no amount of hashing will split it.
 
-Building a production **spilling hash join** (like Velox's `HashBuild`/`HashProbe`, DuckDB's buffer-managed join, or DataFusion's `MemoryPool` + `DiskManager`) is therefore a systems-engineering problem with three pillars: **memory accounting**, **victim partition selection**, and **safe spill-file serialization and replay**.
+A join that has to work with any data needs a way out of each case. This article builds one with three moves,
+partitioning again, swapping sides and joining in chunks, measures it on uniform and skewed data, and compares what
+PostgreSQL, DuckDB and DataFusion do.
 
-## Pillar 1: Memory pools and reservation triggers
+## The question
 
-Never wait for the OS OOM killer (or `malloc` returning `NULL`) to start spilling! Production engines wrap every large operator allocation in a **MemoryPool** (or **MemoryReservation**):
+What does a spilling hash join do with a partition that is still larger than its memory, and in particular with one
+made of a single key?
 
-- Before growing the build row container or hash directory by `delta_bytes`, the operator calls `reservation.try_grow(delta_bytes)`.
-- If the pool has room, execution proceeds at full in-memory speed.
-- If the pool rejects the request (because total query or node memory hit its soft limit, e.g., 75% of RAM), the pool invokes a **spill callback** on spillable operators (choosing the largest spillable consumer first) to reclaim `reclaim_bytes` before retrying.
+**Prerequisites:** [Grace hash join](../grace-hash-join/), [hybrid hash join](../hybrid-hash-join/) and
+[duplicate keys and skew](../duplicate-keys-and-skew-in-hash-joins/).
 
-Crucially, the join must **reserve headroom** for its own spill write buffers (e.g., 16 × 128 KB = 2 MB) *before* memory is completely exhausted — otherwise trying to allocate a spill buffer triggers a deadlock!
+## Three ways out
 
-## Pillar 2: Choosing what to spill (partition victim selection)
+`spill.rs` gives every hash table a budget, counted in build rows, and treats each partition the same way.
 
-Modern spilling hash joins pre-partition incoming build rows into $P$ logical partitions (typically $P = 16, 32,$ or $64$ using top hash bits) right from the first batch:
+1. **It fits.** Build the table and probe it. This is the normal case.
+2. **Partition again.** Split the partition's build rows and probe rows 16 ways by the *next* 4 bits of the hash, and
+   treat each sub-partition the same way. Rows with different keys almost always differ somewhere in their hashes, so a
+   large partition made of many keys shrinks by about 16 at every level.
+3. **Partitioning can't help.** If every build row in the partition has the same key, every one of them has the same
+   hash, and splitting again puts them all in one sub-partition: the recursion makes no progress. Engines detect this
+   (all rows equal, a split that moved everything or nothing, or a depth limit) and stop partitioning. Then:
+   - **Swap sides.** If the probe rows of this partition fit within the budget, build the table on them instead and
+     stream the build rows through it. The join's result is the same pairs; only which side was hashed changes. Outer,
+     semi and anti joins must also swap which side they preserve.
+   - **Join in chunks.** Otherwise, cut the build rows into chunks that fit, and for each chunk build a table and read
+     the partition's probe rows through it. This is a block nested loop join at the level of tables: correct, bounded in
+     memory, and it reads the probe rows once per chunk.
 
-1. **Freezing the directory**: While all $P$ partitions fit in RAM, you can build one unified hash table or $P$ small per-partition tables.
-2. **Picking victims**: When memory pressure triggers, pick the **largest currently resident partition(s)** (or highest-index partitions) until freed memory exceeds the target.
-3. **Flushing to disk**: Write each victim partition's build batches to a sequential temporary file (often LZ4/Zstd-compressed Arrow IPC or compact row-format blocks), drop its in-memory buffers, and mark `partition_state[p] = Spilled`.
-4. **Probing with mixed state**: During the probe phase, probe rows targeting `Resident` partitions join immediately; probe rows targeting `Spilled` partitions append to small write buffers and flush to `probe_spill_p`.
+## Worked example
 
-## Interactive lab: simulate victim spilling and skew-triggered recursion
-
-Adjust the memory budget and maximum partition skew below to see how many partitions must be evicted and when a skewed partition forces recursive re-spilling on reload.
+The lab traces a budget of 4 build rows per table on 18 build rows: key 7 six times, key 2 five times, five keys that
+happen to share a partition, and two others. Step through the decisions.
 
 <SpillHashJoinLab />
 
-## Pillar 3: Reading partitions back cleanly (and avoiding spill traps)
+- The whole input is 18 rows, over budget: partition it.
+- Partition 0 holds the five keys that share a partition, still more than 4: partition it again with the next bits.
+  Its five rows land in five different sub-partitions, and each is joined in memory.
+- Partition 3 holds key 2 five times. No split can separate them, but its probe side has a single row, so the table is
+  built on that row and the five build rows are probed against it.
+- Partition 5 holds key 7 six times, and its probe side has five rows, more than the budget too. The six build rows are
+  joined in two chunks of at most four, each against all five probe rows.
 
-Once the in-memory partitions finish probing and are freed, the operator loops over each spilled partition `p`:
-1. Read `build_spill_p` from disk into a fresh in-memory hash table.
-2. **What if `build_spill_p` itself hits the memory limit while loading?** Trigger **recursive spilling**: partition `build_spill_p` (and subsequently `probe_spill_p`) using the *next* slice of hash bits (e.g., bits `56..60` instead of `60..64`), up to a strict depth cap (typically 3–4 levels).
-3. Stream `probe_spill_p` through the rebuilt hash table and emit output batches.
-4. Immediately **unlink / delete** both spill files to reclaim temp SSD space as soon as partition `p` finishes — never wait until query end to clean up temp files, or disk space peaks at 2× the working set.
+The 38 output rows agree with a nested loop join over the same inputs.
 
-### Three subtle production bugs to avoid
+## Measured
 
-- **Forgetting `RIGHT`/`FULL` outer match bits**: If a partition was spilled *after* probing started (mid-probe spill), you must also persist its `matched` bitset or never spill a partition once probing has begun. Most engines forbid spilling during probe by reserving probe-phase memory up front.
-- **Uncompressed spill I/O**: Writing raw Arrow buffers with wide strings wastes SSD bandwidth; wrapping spill streams in **LZ4** (at ~2–4 GB/s per core) typically cuts SSD write volume by 2–3× while costing negligible CPU.
-- **Tiny spill writes**: Flushing 4 KB chunks thrashes NVMe IOPS and syscall overhead; always buffer at least 64 KB–256 KB per partition before calling `write()`.
+The lab's second panel uses a budget of 262,144 build rows per table (4 MiB of 16-byte rows) for 4,194,304 build rows
+and 16,777,216 probe rows. Partitioning happens in memory here, so the times are the work of the algorithm rather than
+of a disk; the "rows copied" column is what a real spilling join would write out and read back.
 
-## Check your understanding
+| Build side | Depth | Joined in memory | Swapped | Chunked | Rows copied | Probe rows re-read | Time | No budget |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| uniform | 2 | 136 | 0 | 0 | 31.5 M | 0 | 892 ms | 1,296 ms |
+| one key 1,048,576 times | 4 | 60 | 1 | 0 | 25.4 M | 0 | 1,050 ms | 962 ms |
+| same, one level of partitioning allowed | 1 | 15 | 0 | 1, in 5 chunks | 21.0 M | 5.2 M | 1,016 ms | 942 ms |
 
-<details>
-<summary>1. Why do query engines use a `MemoryPool` reservation system instead of waiting for OS `malloc` to fail?</summary>
+- **Uniform keys** needed a second level for some partitions: 16 partitions of about 262,000 rows each sit right at
+  the budget, and those slightly over it were split again. The partitioned join beat the single unbudgeted table, for
+  the cache reasons of the last three articles.
+- **The hot key** kept its partition too large at every level, because the other keys in it thinned out by 16 each time
+  while the 1,048,576 copies of key 7 stayed together. At the depth limit of 4, its probe side had shrunk to a few hundred
+  rows (the 16 hot probe rows plus the few other keys sharing those hash bits), so the join swapped sides and finished
+  with a table of a few hundred rows instead of a million.
+- **With only one level of partitioning allowed**, the hot partition's probe side still had about a million rows, too
+  many to swap, so the join used five chunks and read those probe rows five times. That cost little here, since it all
+  happened in memory, but on disk it means reading a partition file five times.
 
-On Linux with memory overcommit, `malloc` rarely returns `NULL` — instead the OS OOM-kills the entire database process abruptly, aborting all concurrent queries. A `MemoryPool` tracks allocations per operator and proactively triggers controlled spilling at a safe threshold (e.g., 75–80% of RAM).
+## In real engines
 
-</details>
+**PostgreSQL 16** partitions into batches and doubles their number when the table outgrows `work_mem`. When a doubling
+moves none or all of a batch's rows to the new batch, which is what a single hot key causes, it turns further growth
+off for that join (`growEnabled = false` in `ExecHashIncreaseNumBatches`, in
+[`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c)) and lets that
+batch exceed `work_mem` rather than loop forever. It has no chunked fallback.
 
-<details>
-<summary>2. Why should a spilling hash join pre-partition build rows into $P$ logical partitions even before any spill occurs?</summary>
+Its planner tries to avoid that situation in the first place. It estimates the size of the largest bucket from the most
+common values in the statistics (`estimate_hash_bucket_stats`), and charges for long chains. With the hot key in the
+4,194,304-row table and `work_mem = 4MB`, it chose to build the hash table on the 16,777,216-row table instead, 128 batches
+of a uniform input, and finished in 4.7 s. With a uniform 4,194,304-row table it built on that, as usual. Choosing the
+build side by its skew as well as its size is role reversal decided in advance.
 
-If all rows were dumped into one unpartitioned slab, spilling would require scanning and re-partitioning the entire in-memory table while already out of memory. Pre-partitioning into $P$ logical partitions lets the operator evict whole partitions in $O(1)$ bookkeeping with zero extra memory overhead.
+**DuckDB 2.0.1** finished the hot-key join at every memory limit tried: 0.66 s with 4 GB and 1.8 s with 64 MB, against
+0.81 s and 1.2 s for the uniform build side.
 
-</details>
+**DataFusion 56's** `HashJoinExec` doesn't spill at all (see the [Grace article](../grace-hash-join/#in-real-engines)),
+so none of these questions arise: its build side fits in the memory pool, or the query fails. Its operators that do spill,
+such as sorts, take memory from the same pool through *reservations*: each operator asks the pool for bytes before it
+allocates them, and an operator that is refused spills what it holds and tries again.
 
-<details>
-<summary>3. Why must spill files be deleted as each spilled partition completes rather than at query end?</summary>
+## Costs and trade-offs
 
-Deleting `build_spill_p` and `probe_spill_p` immediately frees temp SSD capacity while recursive sub-partitions or downstream operators (like a final `ORDER BY` or `GROUP BY`) may still need scratch disk space.
+| Situation | Move | What it costs |
+| --- | --- | --- |
+| Partition over budget, many keys | partition again with new bits | one more write and read of the partition |
+| One key, small probe partition | swap sides | nothing extra; outer and anti joins must swap what they preserve |
+| One key, large probe partition | join in chunks | the probe partition read once per chunk |
+| One key, and the engine has no fallback | exceed the memory budget | the risk of running out of memory |
+| Planner knows the skew | build on the other input | needs statistics with the hot value |
 
-</details>
+## In Rust
 
-<details>
-<summary>4. Why does LZ4 compression on spill files usually *speed up* spilling joins even on fast NVMe SSDs?</summary>
+The decision at the heart of `spill.rs`:
 
-LZ4 compresses at 2–4 GB/s per core (faster than typical per-query SSD write budgets) and typically shrinks analytical row blocks by 2–3×, cutting both disk write and subsequent read wall-clock time in half.
+```rust title="lab/crates/m08-joins/examples/spill.rs (simplified excerpt)"
+if build.len() <= budget {
+    return join_in_memory(build, probe);
+}
+let single_key = build.iter().all(|r| r.0 == build[0].0);
+if depth < max_depth && !single_key {
+    for (b, p) in split(build, depth).iter().zip(&split(probe, depth)) {
+        spill_join(b, p, depth + 1, max_depth, budget);   // the next 4 bits of the hash
+    }
+    return;
+}
+if probe.len() <= budget {
+    return join_in_memory(probe, build);                  // swap sides
+}
+for chunk in build.chunks(budget) {
+    join_in_memory(chunk, probe);                         // one pass over the probe rows per chunk
+}
+```
 
-</details>
+From `lab/`:
 
-<details>
-<summary>5. What happens if a spilled partition `build_spill_p` still exceeds the memory budget when read back?</summary>
+```bash
+cargo run --release -p m08-joins --example spill
+python3 crates/m08-joins/python/spill_engines.py
+```
 
-The operator recursively partitions `build_spill_p` and `probe_spill_p` using a fresh set of hash bits into smaller sub-partitions, repeating up to a maximum depth cap (after which single-key skew falls back to block-nested loop).
+## Check yourself
 
-</details>
+<details><summary>1. Why does partitioning again with new hash bits shrink a partition of many keys, but not a partition of one key?</summary>Different keys have hashes that differ in some bits, so the new bits spread them over 16 sub-partitions. Copies of one key have identical hashes, so they all go to the same sub-partition at every level.</details>
+
+<details><summary>2. A partition has 6 copies of a key on the build side and 1 matching row on the probe side, with a budget of 4. What does the join do?</summary>Swap sides: build the table on the single probe row and stream the 6 build rows through it, producing the same 6 pairs.</details>
+
+<details><summary>3. In the chunked fallback, how many times is the probe partition read, and why is the result still correct?</summary>Once per chunk, so ⌈build rows / budget⌉ times. Every build row is in exactly one chunk and meets every probe row once, so every matching pair is produced exactly once.</details>
+
+<details><summary>4. What does PostgreSQL do when doubling the number of batches moves none of a batch's rows?</summary>It stops increasing the number of batches for that join and keeps the oversized batch in memory, exceeding work_mem, since further doubling could never help.</details>
+
+<details><summary>5. PostgreSQL built its hash table on the 16,777,216-row input instead of the 4,194,304-row one. Why?</summary>The smaller input had one key repeated 1,048,576 times. The planner's estimate of the largest bucket, from the most common values in its statistics, made a table on that input look far more expensive than a larger table of uniform keys.</details>
 
 ## Further reading
 
-- [Meta Velox: Spilling Architecture & Memory Arbitrator](https://facebookincubator.github.io/velox/develop/spilling.html)
-- [Apache DataFusion `MemoryPool` & Spillable Operators](https://docs.rs/datafusion-execution/latest/datafusion_execution/memory_pool/trait.MemoryPool.html)
-- [DuckDB: Out-of-Core Execution with Buffer Manager](https://duckdb.org/2024/03/29/external-aggregation.html)
+- Goetz Graefe, "Query Evaluation Techniques for Large Databases", ACM Computing Surveys 25(2), 1993: hash join overflow
+  handling, recursive partitioning and role reversal.
+- PostgreSQL: [`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c)
+  (`ExecHashIncreaseNumBatches`) and [`selfuncs.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/utils/adt/selfuncs.c)
+  (`estimate_hash_bucket_stats`).
+- DataFusion: the [memory pool](https://docs.rs/datafusion-execution/56.0.0/datafusion_execution/memory_pool/index.html)
+  and its reservations.
