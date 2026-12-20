@@ -1,6 +1,6 @@
 ---
 title: "Radix-partitioned hash join"
-description: "Partitioning to cache-sized pieces first, multi-pass radix partitioning, and when it beats a non-partitioned join."
+description: "Partitioning in memory so that every hash table fits in the CPU caches."
 level: A
 module: "08"
 status: published
@@ -12,86 +12,178 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import RadixPartitionLab from '@components/visuals/joins/RadixPartitionLab.astro';
 
-<ArticleMeta module="08" slug="radix-partitioned-hash-join" minutes={13} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="radix-partitioned-hash-join" minutes={18} lab="m08-joins/examples/radix.rs" />
 
-Even when the build table fits completely in DRAM (say 256 MB on a 64 GB server), probing a 256 MB hash table directly suffers a **cache miss AND a TLB miss** on almost every random lookup. At 80 ns per DRAM miss, a single core stalls at ~12M probes/sec despite having 40+ GB/s of sequential memory bandwidth sitting unused.
+The last two articles partitioned a hash join to save memory, and found something else: on a machine with fast
+storage, the partitioned join was faster than the in-memory one, because each partition's table fit in the CPU cache.
+The *radix-partitioned hash join* takes that observation as its whole purpose. It partitions in memory, with no files
+at all, choosing the number of partitions so that each partition's hash table fits in a cache, and then joins
+partition by partition.
 
-**Radix-partitioned hash join** (Manegold et al., 2002; Balkesen et al., 2013) applies Grace hash join's partitioning idea *entirely inside RAM*: instead of partitioning to fit DRAM, you partition both $R$ and $S$ into tiny **L2-cache-sized partitions** (~128–256 KB each) using radix bits of the hash. Once each partition fits inside a core's private L2 cache, building and probing its mini hash table runs at **L1/L2 cache speed (~3–5 ns/probe)** with zero DRAM random accesses!
+Whether that is worth doing has been argued for twenty-five years, with careful papers on both sides. This article
+builds the partitioning step, measures where it pays on one machine, and explains why most real engines still build
+one table.
 
-## The TLB trap and multi-pass radix partitioning
+## The question
 
-Suppose $R$ has 16M rows (256 MB) and you want 1,024 partitions of 250 KB each (10 radix bits: `hash >> 54`). Can you scatter all 16M rows into 1,024 output buffers in a single pass?
+Can partitioning both inputs in memory, before any hash table exists, make a hash join faster than building one large
+table, and how many partitions should there be?
 
-**No — because of the CPU's L1 Data TLB (dTLB)!**
-A typical CPU core has only **64 L1 dTLB entries** (mapping 64 active 4 KB virtual pages). Writing randomly into 1,024 distinct output buffers simultaneously overflows the 64-entry dTLB by 16×, triggering a hardware page-table walk (20–40 cycles) on almost every single row written!
+**Prerequisites:** [join hash table layout and cache behavior](../join-hash-table-layout-and-cache-behavior/) and
+[Grace hash join](../grace-hash-join/).
 
-The classic fix is **multi-pass radix partitioning** (with optional software write-combining buffers):
-- **Pass 1**: Partition on the top 5 radix bits → **32 partitions** ($32 < 64$ dTLB entries — zero TLB thrashing!).
-- **Pass 2**: Partition each of those 32 partitions on the next 5 radix bits → **$32 \times 32 = 1{,}024$ L2-resident partitions**!
+## Partitioning without files
 
-Each pass is a simple two-step **histogram → prefix-sum → scatter** loop:
-1. Count rows per radix bucket into a tiny stack array `hist[32]`.
-2. Compute exclusive prefix sums `offset[0..32]` into one contiguous output array.
-3. Scatter rows into `out[offset[b]++]` (optionally buffering 64-byte cache lines in a software write-combining array before issuing non-temporal stores `_mm256_stream_si256` to bypass cache pollution).
+A probe into a hash table much larger than the caches costs a cache miss, and often a TLB miss for the page it lands
+on, almost every time. Article 8 measured this: lookups got several times slower once the table outgrew the L2 and L3
+caches. If both inputs are first split by the same bits of the key's hash, partition i of the probe side only needs
+partition i's table, and that table can be made as small as wanted by making the partitions numerous.
 
-## Interactive lab: balance L2 cache fit against dTLB fanout
+Partitioning in memory is usually done in two passes over the input, which is where "radix" comes from: the partition
+is a digit of the hash, as in a radix sort.
 
-Adjust total radix bits and L2 cache size below to see when a partition shrinks into L2 cache and when single-pass fanout crosses the 64-entry dTLB cliff into 2-pass radix partitioning.
+1. **Histogram.** Count how many rows fall into each partition.
+2. **Prefix sum.** Turn the counts into start offsets: partition 0 starts at 0, partition 1 where partition 0 ends, and
+   so on.
+3. **Scatter.** Read the input again and copy each row to its partition's next free slot, then advance that slot.
+
+The result is one array in which each partition's rows are contiguous, with no linked lists and no reallocation,
+because the counts said exactly how much room each partition needed.
+
+## Worked example
+
+Eight rows, four partitions chosen by the top two bits of the hash. Step through the count and the scatter.
 
 <RadixPartitionLab />
 
-## When radix-partitioned beats non-partitioned (and when it loses!)
+The histogram is [1, 2, 1, 4], so the partitions start at slots 0, 1, 3 and 4. The scatter then puts r3 at slot 0, r2
+and r5 at slots 1 and 2, r8 at slot 3 and the four rows of partition 3 at slots 4 to 7, in the order they were read.
 
-In the famous 2013–2015 VLDB/SIGMOD main-memory join debates (Balkesen et al. vs. Blanas et al. vs. Leis et al.), researchers found a sharp crossover:
+## Measured
 
-| Regime | Winner | Why |
+The lab's second panel joins 4,194,304 build rows with 16,777,216 probe rows, all in memory, on one thread:
+
+| Partitions | Partitioning both inputs | Join | Total | Largest table |
+| --- | --- | --- | --- | --- |
+| one table | | 779 ms | 779 ms | 96 MiB |
+| 4 | 279 ms | 472 ms | 751 ms | 28 MiB |
+| 64 | 274 ms | 250 ms | 523 ms | 1.8 MiB |
+| 256 | 262 ms | 206 ms | 467 ms | 0.44 MiB |
+| 1,024 | 284 ms | 194 ms | 479 ms | 0.11 MiB |
+| 16,384 | 393 ms | 182 ms | 575 ms | under 0.1 MiB |
+| 16,384, two passes | 518 ms | 181 ms | 699 ms | under 0.1 MiB |
+
+- **The join phase gets four times faster.** 779 ms with one table, 182 to 206 ms once the tables are a few hundred
+  KiB or less: the probes stop missing the caches.
+- **Partitioning costs about 270 ms**, roughly the same whatever the number of partitions up to about a thousand. It
+  reads both inputs twice and writes them once, 320 MiB each time, sequentially.
+- **The total is best at 256 partitions**, 467 ms, 60% of the single table. Past a thousand partitions the scatter
+  gets slower: each partition is a separate place being written to, and 16,384 of them no longer have their current
+  cache lines, or the TLB entries of their pages, resident while the scatter jumps between them.
+- **Two passes didn't help here.** The textbook remedy for a large fan-out is to partition in two passes of fewer bits
+  each, 128 × 128 instead of 16,384 at once, so that each pass writes to few enough places. On this machine the extra
+  pass over 320 MiB cost more than the faster scatter saved. Where the crossover lies depends on the CPU's TLB and
+  caches, which is why papers on radix joins tune the number of bits and passes per machine.
+
+## Why most engines build one table anyway
+
+The measurement above is the best case for partitioning: two columns per row, every probe row looked up, a single
+join, and a single thread. Several things in real queries erode the gain.
+
+- **Partitioning materializes both inputs.** The probe side can no longer stream through the join; it has to be
+  copied into partitions first. A pipeline of several joins, where each probe row flows through one hash table after
+  another without being copied, loses that property. The [pipelines article](../../execution-models/pipelines-and-pipeline-breakers/)
+  explains why engines value it.
+- **Rows are wider than 16 bytes.** Partitioning copies every column that the join's output needs; a probe into a
+  table touches only the key and the matching row. Wide rows make partitioning more expensive without making probing
+  cheaper.
+- **Many joins are selective.** If most probe rows have been filtered out earlier, or most find no match, the probes
+  are fewer and the time spent copying is a larger share.
+- **Skew.** One frequent key makes one partition large, and no choice of bits can split it.
+
+Two well-known studies reached opposite conclusions on this. Balkesen and others (ICDE 2013) found radix joins
+clearly faster on multi-core machines once tuned to the hardware. Bandle, Giceva and Neumann ("To Partition, or Not to
+Partition, That is the Join Question in a Real System", SIGMOD 2021) implemented radix partitioning inside the Umbra
+database system and found that across realistic queries it rarely beat a well-built non-partitioned join, and lost when
+the conditions above applied, so Umbra builds one table.
+
+## In real engines
+
+**DataFusion 56** builds one hash table per join, or one per partition in its `Partitioned` mode, where the
+partitions exist to spread the join over threads, not to fit caches; each partition's table is still as large as its
+share of the build side. Its probe streams batch by batch without copying the probe input.
+
+**DuckDB 2.0.1** radix-partitions the build side while it collects it, which lets it build the table in parallel and
+spill whole partitions when memory runs short (see the [Grace article](../grace-hash-join/#in-real-engines)). When the
+build side fits, it builds one table and probes it with unpartitioned, streaming probe rows.
+
+**Research systems** built for this question, such as the radix-join implementations of Balkesen and others, add
+software write-combining: each partition gets a cache-line-sized buffer, rows are collected there, and a full buffer is
+written to the partition's array in one go with non-temporal stores, so the scatter touches far fewer cache lines and
+pages at a time.
+
+## Costs and trade-offs
+
+| | One hash table | Radix-partitioned |
 | --- | --- | --- |
-| **Small build (`<= L3 cache`, e.g., `< 32 MB`)** | **Non-partitioned** | Build table already fits in L3; radix partitioning wastes 2 full memory copies of both $R$ and $S$. |
-| **Narrow tuples (16B key+rid), huge build (`> 256 MB`), many NUMA sockets** | **Radix-partitioned** | Eliminates remote-NUMA DRAM random probes; every probe hits private L2 cache. |
-| **Wide payloads (100+ bytes/row) or selective probe (far fewer outer rows than inner rows)** | **Non-partitioned + prefetch + Bloom filter** | Copying wide $S$ tuples twice during radix passes costs more bandwidth than probing with prefetch + runtime Bloom filters. |
-| **Heavy key skew** | **Non-partitioned (morsel-driven)** | Skewed radix partitions still exceed L2 and create per-core stragglers; shared-table morsel probing balances automatically. |
+| Probe cost | a cache miss per probe once the table is large | cache hits, if each table fits |
+| Extra work | none | two reads and one write of both inputs |
+| Extra memory | none | a copy of both inputs (or of the columns needed) |
+| Probe side | streams | materialized first |
+| Choice to tune | none | number of bits and passes, per machine |
+| Skew | longer chains | one oversized partition |
 
-That is why modern production engines (DuckDB, HyPer, Umbra, DataFusion) default to **non-partitioned morsel-driven hash joins with late materialization, prefetching, and runtime Bloom filters** for in-memory joins — and reserve radix partitioning for **out-of-core spilling** or **NUMA-local huge-to-huge joins**!
+## In Rust
 
-## Check your understanding
+The partitioning pass of `radix.rs`:
 
-<details>
-<summary>1. Why does single-pass 1,024-way radix partitioning perform terribly even though it only reads the input once?</summary>
+```rust title="lab/crates/m08-joins/examples/radix.rs (excerpt, tracing removed)"
+fn partition_pass(rows: &[Row], shift: u32, bits: u32) -> (Vec<Row>, Vec<usize>) {
+    let p = 1usize << bits;
+    let mut hist = vec![0usize; p];
+    for &(k, _) in rows {
+        hist[radix(k, shift, bits)] += 1;          // pass 1: count
+    }
+    let mut start = vec![0usize; p + 1];
+    for i in 0..p {
+        start[i + 1] = start[i] + hist[i];         // prefix sum: where each partition starts
+    }
+    let mut next = start[..p].to_vec();
+    let mut out = vec![(0i64, 0i64); rows.len()];
+    for &r in rows {
+        let q = radix(r.0, shift, bits);
+        out[next[q]] = r;                          // pass 2: scatter
+        next[q] += 1;
+    }
+    (out, start)
+}
+```
 
-A CPU core's L1 dTLB typically holds only 64 active page translations. Scattering into 1,024 destination streams simultaneously causes constant TLB misses and cache-line evictions; splitting into two 32-way passes stays comfortably inside the 64-entry dTLB.
+From `lab/`:
 
-</details>
+```bash
+cargo run --release -p m08-joins --example radix
+```
 
-<details>
-<summary>2. How does the histogram + prefix-sum scatter avoid dynamic memory allocation during radix partitioning?</summary>
+## Check yourself
 
-Pass A counts how many rows belong to each of the $F$ buckets (`hist[0..F]`). Prefix-summing `hist` gives the exact starting index of every partition inside a single pre-allocated contiguous array, so Pass B scatters rows directly into their final slots with zero `Vec` reallocations.
+<details><summary>1. Why does radix partitioning read its input twice?</summary>The first pass counts each partition's rows so that the second pass knows where every partition starts and can write each row straight to its final place in one array, without growing lists.</details>
 
-</details>
+<details><summary>2. With 256 partitions the join phase took 206 ms against 779 ms for one table. Where did the difference go?</summary>Into cache misses: each 0.44 MiB table fits in the 2 MiB L2 cache, so probes hit it, while probes into the 96 MiB table miss the caches almost every time.</details>
 
-<details>
-<summary>3. Why do huge-page allocations (2 MB pages) increase the safe single-pass radix fanout?</summary>
+<details><summary>3. Why did partitioning get slower at 16,384 partitions, though the amount of data copied was the same?</summary>Each partition is a separate stream of writes. With 16,384 of them, their current cache lines and the TLB entries for their pages no longer stay resident, so the scatter's writes miss.</details>
 
-With 2 MB huge pages, each dTLB entry covers 512× more memory, and a single contiguous output array can span dozens of partitions inside one TLB entry — reducing dTLB pressure dramatically.
+<details><summary>4. What does a pipeline of three joins lose if each join radix-partitions its probe side?</summary>Streaming: probe rows can no longer flow through all three tables one after another; each join must first copy its whole probe input into partitions, materializing every intermediate result.</details>
 
-</details>
-
-<details>
-<summary>4. Why does a non-partitioned hash join often beat radix-partitioned join on real SQL queries with wide rows?</summary>
-
-Radix partitioning must read and rewrite the entire probe table $S$ (often 10× larger than $R$) one or two times before joining. If $S$ has wide columns or a selective join filter, a non-partitioned join with software prefetching and a runtime Bloom filter skips 90% of probe work without ever copying $S$.
-
-</details>
-
-<details>
-<summary>5. What hardware advantage does radix partitioning unlock on multi-socket NUMA servers?</summary>
-
-Once each `(R_i, S_i)` partition pair is placed on a single NUMA socket's local memory, its mini hash table is built and probed exclusively by cores on that socket — eliminating expensive cross-socket UPI/Infinity Fabric random memory traffic.
-
-</details>
+<details><summary>5. A study inside the Umbra system concluded that radix partitioning rarely pays in a real system. Name two properties of real queries that work against it.</summary>Any two of: wide rows (more to copy), selective joins (fewer probes to speed up), pipelines of several joins (materialization), and skew (an oversized partition).</details>
 
 ## Further reading
 
-- [Cagri Balkesen et al., *Main-Memory Hash Joins on Multi-Core CPUs: Tuning to the Underlying Hardware* (ICDE 2013)](https://www.systems.ethz.ch/sites/default/files/file/icde2013_balkesen.pdf)
-- [Stefan Manegold et al., *Optimizing Main-Memory Join on Modern Hardware* (IEEE TKDE 2002)](https://ir.cwi.nl/pub/14746)
-- [Stefan Schuh et al., *An Experimental Comparison of Thirteen Relational Equi-Joins in Main Memory* (SIGMOD 2016)](https://infosys.uni-saarland.de/publications/p1961-schuh.pdf)
+- Peter A. Boncz, Stefan Manegold and Martin L. Kersten, "Database Architecture Optimized for the New Bottleneck:
+  Memory Access", VLDB 1999: radix clustering, and multiple passes to stay within the TLB.
+- Cagri Balkesen, Jens Teubner, Gustavo Alonso and M. Tamer Özsu, "Main-Memory Hash Joins on Multi-Core CPUs: Tuning
+  to the Underlying Hardware", ICDE 2013.
+- Spyros Blanas, Yinan Li and Jignesh M. Patel, "Design and Evaluation of Main Memory Hash Join Algorithms for
+  Multi-core CPUs", SIGMOD 2011: the case for not partitioning.
+- Maximilian Bandle, Jana Giceva and Thomas Neumann, "To Partition, or Not to Partition, That is the Join Question in a
+  Real System", SIGMOD 2021.

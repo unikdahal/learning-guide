@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { rxTrace, rxRuns } from '../../src/components/visuals/joins/radix-data.mjs';
 import { hyTrace, hyRuns, hyUnder, hyPostgres } from '../../src/components/visuals/joins/hybrid-data.mjs';
 import { grTrace, grInMemory, grGrace, grDataFusion, grPostgres, grDuckdb } from '../../src/components/visuals/joins/grace-data.mjs';
 import { skTrace, skDups, skExplode, skParts, skDataFusionParts, skPostgres } from '../../src/components/visuals/joins/skew-data.mjs';
@@ -463,4 +464,16 @@ test('hybrid hash join: resident partitions, bytes written, dynamic destaging, P
   const [two, many] = hyPostgres.batch0;
   assert.ok(Math.abs(two.tempWritten / many.tempWritten - 0.5) < 0.02, 'batch 0 is half with two batches');
   assert.ok(hyPostgres.under.batches > hyPostgres.under.originally);
+});
+
+test('radix-partitioned hash join: count and scatter, and where partitioning pays', () => {
+  assert.ok(rxTrace.lines.includes('histogram | [1, 2, 1, 4]'));
+  assert.ok(rxTrace.lines.includes('offsets | [0, 1, 3, 4]'));
+  assert.match(rxTrace.result, /r3 r2 r5 r8 r1 r4 r6 r7/);
+  const one = rxRuns.find((r) => r.partitions === 1);
+  const r = (p, passes = 1) => rxRuns.find((x) => x.partitions === p && x.passes === passes);
+  assert.ok(r(256).joinMs * 3 < one.joinMs, 'cache-sized tables');
+  assert.ok(r(256).total < 0.75 * one.total);
+  assert.ok(r(16384).partitionMs > 1.2 * r(256).partitionMs, 'fan-out costs');
+  for (const x of rxRuns) assert.ok(x.largestTableMiB <= one.largestTableMiB);
 });
