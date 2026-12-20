@@ -105,3 +105,12 @@ returned no rows and optimized to an empty LocalRelation. An explicit UNION ALL 
 the keyed and global counts returned one zero. DuckDB 2.0.1 and
 [DataFusion 56.0.0](recordings/subtotals-56.txt) returned one zero for both forms.
 Also reproduced with the filtered sales table. Root cause unconfirmed. No tracker check or issue filed.
+
+## 14. Aggregation pushdown below joins
+
+From lab/ run `cargo run -p m09-aggregation --example routes` and `python3 crates/m09-aggregation/python/routes.py`.
+[DataFusion 56.0.0](recordings/routes-56.txt) preserves duplicate matches when grouping parcels first.
+The left join requires different defaults for COUNT(*) and COUNT(kg). Lost is an intentionally wrong rewrite.
+[DuckDB 2.0.1 and Spark 4.3.0](recordings/routes-other.txt) agree. In a separate DuckDB test,
+adding the route ID to the final grouping enables automatic partial aggregation below the join.
+No suspected bug or tracker search.

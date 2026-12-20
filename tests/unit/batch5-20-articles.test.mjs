@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  aggPushdownCost,
   adaptiveSkipPartial,
   rustVecAggBench,
 } from '../../src/components/visuals/aggregation/m09-agg-models-ext.mjs';
@@ -30,11 +29,7 @@ import {
   memoryPoolReservation,
 } from '../../src/components/visuals/memory/m11-memory-models.mjs';
 
-test('M09 ext models: agg pushdown, adaptive skip partial, Rust vec agg lab', () => {
-  const pd = aggPushdownCost({ factRows: 10_000_000, groups: 50_000, dimRows: 100_000 });
-  assert.equal(pd.paysOff, true);
-  assert.ok(pd.speedup > 1.5);
-
+test('M09 ext models: adaptive skip partial, Rust vec agg lab', () => {
   const sk = adaptiveSkipPartial({ rows: 5_000_000, distinctGroups: 4_000_000, threshold: 0.75 });
   assert.equal(sk.skipped, true);
   assert.ok(sk.savedOps > 0);

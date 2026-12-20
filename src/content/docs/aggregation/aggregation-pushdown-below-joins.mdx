@@ -10,88 +10,230 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import AggPushdownLab from '@components/visuals/aggregation/AggPushdownLab.astro';
+import RouteTotalsLab from '@components/visuals/aggregation/RouteTotalsLab.astro';
 
-<ArticleMeta module="09" slug="aggregation-pushdown-below-joins" minutes={12} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="aggregation-pushdown-below-joins" minutes={10} lab="m09-aggregation/examples/routes.rs" />
 
-Consider a classic star-schema analytical query:
+A parcel report joins each package to its delivery route, then adds the kilograms by zone. If many packages take the same route, the join repeats the same lookup. We could weigh the whole route first and join one subtotal instead.
+
+There is a catch. One route appears twice in the route table. Another has no packages at all. A rewrite that preserves mass can still get both counts wrong.
+
+## The question
+
+Which information must survive if we move part of an aggregation below a join? When does the smaller join justify the extra grouping step?
+
+The report counts joined rows, counts known weights and adds those weights. It starts with an inner join.
 
 ```sql
-SELECT s.region, SUM(f.revenue)
-FROM fact_sales f
-JOIN dim_store s ON f.store_id = s.id
-GROUP BY s.region;
+SELECT zone, count(*) AS n, count(kg) AS known, sum(kg) AS mass
+FROM routes JOIN parcels ON id = route
+GROUP BY zone ORDER BY zone
 ```
 
-In a naive plan, the engine joins **100 million** `fact_sales` rows against `dim_store` first, and only *then* aggregates down to 5 regions. Yet `fact_sales` has only 1,000 distinct `store_id`s! If we **push a partial aggregation down below the join** — computing `SUM(f.revenue) GROUP BY f.store_id` first — we collapse 100M fact rows into **1,000 rows** before touching the join at all, slashing join probe work and distributed shuffle volume by **100,000×**!
+Here `id` belongs to the route table and `route` belongs to the parcel table. The join compares them for equality. A NULL parcel weight means the package was recorded without a measurement.
 
-This optimization, formalized by Yan and Larson (1994/1995), is called **Eager Aggregation** (or **Aggregation Pushdown**).
+## Identify rows that make the same matches
 
-## When is eager aggregation mathematically valid?
+Take two parcels with equal non-NULL route numbers. For any particular row of the route table, the equality test gives the same result for both parcels. Either both match or neither does. That observation is the reason we can combine them before the join.
 
-You cannot push `GROUP BY` below an arbitrary join without checking three strict preconditions:
+The lower aggregate groups by parcel route. It stores three quantities per key.
 
-1. **The aggregate must be decomposable (split-able)** (`SUM`, `COUNT`, `MIN`, `MAX`, `AVG` via `(sum, count)`):
-   - Pushing `SUM(f.revenue)` below the join computes `partial_sum = SUM(f.revenue)` per `f.store_id`, joins on `store_id`, and then computes `SUM(partial_sum)` per `s.region`.
-2. **All aggregated columns come from one side (`f`)**, and the pushed-down `GROUP BY` includes **all join keys of `f`** (`f.store_id`) plus any final grouping columns from `f`.
-3. **Multiplicity scaling on the other side (`s`)**:
-   - **PK/FK join (`s.id` is unique)**: Each `f.store_id` matches **at most 1** row of `s`, so `partial_sum` is never multiplied — eager aggregation is immediately valid!
-   - **Many-to-many join (`s.id` has duplicates)**: If `s.id = 7` appears $k = 3$ times in `s`, then in the original query every row of `f` with `store_id = 7` would be counted **3 times**. Pushing `SUM(f.revenue)` down *still* works (since $3 \cdot \sum r_i = \sum 3 r_i$!), and `COUNT(*)` works if you multiply by `s`'s multiplicity — **but `MIN`/`MAX` are unaffected, whereas `COUNT(DISTINCT)` is completely invalid to push down blindly!**
-   - **Outer joins (`LEFT JOIN`)**: Pushing aggregation onto the *preserved* (left) side is valid only if you handle unmatched `NULL`s properly; pushing onto the *null-supplying* (right) side can break `COUNT(*)` (which counts a `NULL`-padded row as `1`, whereas `COUNT(right_col)` counts it as `0`).
+| State | SQL | What one summary row represents |
+| --- | --- | --- |
+| `copies` | `count(*)` | All parcels in the group |
+| `measured` | `count(kg)` | Parcels with known weights |
+| `subtotal` | `sum(kg)` | Total known mass, or NULL if none was measured |
 
-## Interactive lab: when does eager pushdown pay off?
+Each matching route row receives one copy of that summary. The upper aggregate groups the matches by zone. It adds each column of state. This is **aggregation pushdown**, also called eager aggregation. The join sits between the two aggregation steps.
 
-Adjust the number of distinct `store_id` groups on a 10M-row fact table below to see where eager aggregation wins massively and where high cardinality makes pushing it down counterproductive.
+```sql
+SELECT zone, sum(copies) AS n, sum(measured) AS known, sum(subtotal) AS mass
+FROM routes JOIN (SELECT route, count(*) AS copies, count(kg) AS measured, sum(kg) AS subtotal
+  FROM parcels GROUP BY route) p ON id = route
+GROUP BY zone ORDER BY zone
+```
 
-<AggPushdownLab />
+The final grouping is still necessary. Several routes can serve one zone. Also, route numbers alone do not tell us which zone a package belongs to. The early grouping uses the information available on the parcel side and keeps the key the join will need.
 
-## When eager pushdown actually *hurts*
+A parcel with no matching route contributes nothing in either formulation. The early aggregate may spend time building its summary, only for the join to discard it. The same holds for a NULL route number under ordinary SQL equality. Combining NULL keys during grouping does not make them match through `=`.
 
-Never apply eager aggregation unconditionally as a blind heuristic rule!
-- **High-cardinality join key**: If `fact_sales` joins on `order_id` (9.5M distinct values out of 10M rows), pre-aggregating adds a full 9.5M-group hash aggregation *before* the join for only a 1.05× reduction!
-- **Selective join filter**: If `dim_store` has a selective filter `WHERE region = 'APAC'` matching only 1% of stores, joining first (with a runtime Bloom filter pushed into `fact_sales`!) immediately eliminates 99% of fact rows, whereas eager aggregation wastes CPU aggregating 99% of stores that the join immediately throws away.
+## Prove it with a duplicate match
 
-That is why cost-based optimizers (Oracle, SQL Server, DuckDB, Spark Catalyst) treat eager aggregation as a **costed transformation** — triggering it only when `fact_rows / ndv(join_key)` is large and the join is not highly selective.
+Route 1 serves zone A. It has two identical entries in the route table. Three parcels take that route. Two weigh 5 kg each and one has no recorded weight.
 
-## Check your understanding
+In the original join, each parcel finds both route entries. The six resulting rows carry four known weights for a total of 20 kg. In the early version, one summary holds three parcels, two measurements and 10 kg. Joining that summary twice gives exactly those same contributions.
+
+This is the general argument. For each route row, replace all its matching parcels with their combined state. That replacement preserves the contribution of that particular route row. Adding the preserved contributions within each zone gives the original answer. The argument still holds when several matching route rows belong to different zones.
+
+A unique key on the route table would simplify the reasoning about output size. The additive rewrite here works without one. Removing repeated route entries would make a different change to the report. Whether those entries are a data quality problem is a separate question for whoever owns the data.
+
+Now change the join condition. Suppose each route row also imposes a weight limit and we join only packages below that limit. Two packages with the same route number might now match different rows. Their combined mass and counts do not tell us which packages qualify. The proof fails at its first step.
+
+The same problem arises if the final report needs a parcel attribute that the summary discarded. Grouping by route alone cannot later produce totals by route and parcel category. Keeping that category in the lower key can restore the information, at the cost of more groups.
+
+## Account for a row manufactured by a left join
+
+Switch to `routes LEFT JOIN parcels`. The left side is preserved. A route without any matching parcel now produces one joined row with NULLs in the parcel columns.
+
+On that row, `count(*)` gets one contribution. `count(kg)` gets none. The mass has no contributing value either. These distinctions matter for zone C, which contains only an unmatched route.
+
+A left join against an early summary also produces one row for the unmatched route. Now the three **state columns** are NULL. Summing the missing counts gives NULL for zone C. Neither count is correct.
+
+The solution is to reconstruct the contribution of each unmatched row before the upper aggregation.
+
+```sql
+SELECT zone, sum(coalesce(copies,1)) AS n,
+       sum(coalesce(measured,0)) AS known, sum(subtotal) AS mass
+FROM routes LEFT JOIN (SELECT route, count(*) AS copies, count(kg) AS measured, sum(kg) AS subtotal
+  FROM parcels GROUP BY route) p ON id = route
+GROUP BY zone ORDER BY zone
+```
+
+`COALESCE` selects the first non-NULL argument. Both counts in a real lower group are defined, even if every weight is missing. A NULL count here therefore identifies an absent summary. Substitute one joined row and zero measurements. Leave the mass alone. A zero mass would claim a numerical total where the original sum had no values.
+
+The position of the correction matters. A zone could contain both matched and unmatched routes. Applying a default only after the sum would miss the unmatched contributions whenever any real count was present.
+
+## Worked example: look between the join and the final sum
+
+Select **Inner**, then **Early**. Joined shows a separate query that uses the same join and lists its output before grouping by zone. Find route 1 and follow its two summary rows into the result.
+
+<RouteTotalsLab />
+
+Here are the recorded row counts. The first column of numbers measures the output of the diagnostic join query. It excludes the final grouping by zone.
+
+| DataFusion 56.0.0 case | Joined rows | Zone A rows represented | Zone C rows represented |
+| --- | ---: | ---: | --- |
+| Inner | 8 | 7 | No group |
+| Early | 4 | 7 | No group |
+| Left | 9 | 7 | 1 |
+| Lost | 5 | 7 | NULL |
+| Repaired | 5 | 7 | 1 |
+
+Zone A also contains route 2, which has one parcel weighing 3 kg. Together with the two contributions from route 1, that gives seven joined rows, five measurements and 23 kg.
+
+Now compare **Lost** and **Repaired**. Their joined summaries are identical. These are the recorded rows just before the final aggregation (abridged). Blank cells mean NULL.
+
+```text
+| id | zone | copies | measured | subtotal |
++----+------+--------+----------+----------+
+| 1  | A    | 3      | 2        | 10       |
+| 1  | A    | 3      | 2        | 10       |
+| 2  | A    | 1      | 1        | 3        |
+| 3  | B    | 1      | 0        |          |
+| 4  | C    |        |          |          |
+```
+
+Route 3 and route 4 are a useful pair. Route 3 has a real parcel with no measurement. Route 4 lacks any parcel. The count columns tell them apart even though both mass cells are blank.
+
+After the repair, zones B and C happen to have the same reported numbers. The report counts joined rows. If the business wants the number of actual parcels instead, count a parcel column guaranteed present on a match. That is a different specification.
+
+## In real engines
+
+### DataFusion 56.0.0 and Spark 4.3.0
+
+DataFusion's optimized Inner plan groups above the join. The Early query explicitly introduces a second grouping on the parcel side. Here is the join in its physical plan (abridged).
+
+```text
+      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(route@0, id@0)], projection=[zone@5, copies@1, measured@2, subtotal@3]
+```
+
+Follow the projected fields. The join now supplies counts and a subtotal to the upper aggregate. In Inner, the projected fields are just zone and weight. Looking at the columns makes it easier to distinguish this change from ordinary [partial and final aggregation](../partial-and-final-aggregation/) above a join.
+
+Spark's extended explanation of Inner also places the logical aggregate above the join (abridged).
+
+```text
++- Aggregate [zone#14], [zone#14, count(1) AS n#8L, count(kg#20) AS known#9L, sum(kg#20) AS mass#10L]
+   +- Project [zone#14, kg#20]
+      +- Join Inner, (id#13 = route#19)
+```
+
+DataFusion, Spark and DuckDB 2.0.1 agreed on the values of all five reports. That includes Lost. A plausible-looking but incorrect rewrite can run successfully everywhere. Comparing against the original query is essential. The experiment compares values on small integer inputs. A production rewrite should also check result types and overflow behavior when replacing counts with sums.
+
+### DuckDB 2.0.1 can introduce the lower aggregate itself
+
+The Python companion creates another database with eight routes and 800 parcels weighing 2 kg each. Parcels cycle evenly across routes. The zone is the remainder of the route ID divided by two.
+
+The driver asks only for total mass and changes the final grouping keys. It runs each query again with `partial_aggregate_pushdown` disabled. The physical plans give a surprising result.
+
+| Final keys | Default plan | Rule disabled | Result in both runs |
+| --- | --- | --- | --- |
+| Zone | Aggregate above join | Aggregate above join | 800 kg per zone |
+| Route ID and zone | Additional aggregate below join | Aggregate above join | 200 kg per route |
+
+Adding a key to the output made the lower grouping appear. DuckDB's `PassesLowerGroupHeuristic` requires fewer grouping expressions below the join than above it. One lower route key cannot improve on one upper zone key by this test. It can improve on two upper expressions. Other eligibility tests still apply.
+
+The enabled two-key plan shows `sum(#1) EXPORT_STATE` below the join and `combine_aggr(#2)` above it. This is the engine carrying intermediate state across the join. The SQL for that experiment contains only one sum.
+
+## Costs and trade-offs
+
+Early grouping pays for an extra lookup and state update per input parcel. It can save join work when many parcels share a route. In the small inner example, the join emits half as many rows. Those rows are wider because they carry three state values. The row count alone cannot establish a speedup.
+
+A selective join can reverse the calculation. If most routes are excluded, joining first may discard most parcels before any aggregation. An eager plan can build summaries for keys the report will never use. The unmatched parcel on route 9 and the parcel with a NULL route illustrate that wasted work.
+
+To evaluate a candidate, measure distinct lower keys, rows surviving the join and the width of the state. Check the size of both grouping tables under the available memory budget. A new lower aggregate that [spills](../spilling-aggregation/) may cost more than the join work it avoids.
+
+## In Rust
+
+The report and the inspection query share a SQL fragment. The driver takes the text from the outer `FROM` through the end of the join.
+
+```rust
+        let source = sql
+            .split_once(" FROM ")
+            .unwrap()
+            .1
+            .split_once(" GROUP BY zone")
+            .unwrap()
+            .0;
+```
+
+This works for the fixed statements in `examples/routes.sql`. It depends on their formatting. The diagnostic query executes separately, so its displayed rows explain the SQL semantics without claiming to trace individual internal batches.
+
+Run from `lab/` with DuckDB 2.0.1, PySpark 4.3.0 and Java for the companion.
+
+```sh
+cargo run -p m09-aggregation --example routes
+python3 crates/m09-aggregation/python/routes.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why must the pushed-down `GROUP BY` include the join key (`f.store_id`) even though the user's query only groups by `s.region`?</summary>
+<summary>Why does route 1 contribute 20 kg when its subtotal is 10 kg?</summary>
 
-The join operator above the partial aggregate still needs `f.store_id` to match each pre-aggregated row against `dim_store.id` and look up its `s.region`. Dropping `f.store_id` before the join would make the join impossible to evaluate.
+The summary finds two matching route entries. Both copies contribute to zone A, just as each original parcel did.
 
 </details>
 
 <details>
-<summary>2. What happens to `AVG(f.revenue)` if you push it down below a join?</summary>
+<summary>Why does Early sum the copies column instead of counting summary rows?</summary>
 
-You cannot push `AVG` directly — you split it into `SUM(f.revenue)` and `COUNT(f.revenue)` below the join, then merge `SUM(partial_sum) / SUM(partial_count)` above the join.
-
-</details>
-
-<details>
-<summary>3. Why can eager aggregation *hurt* performance when the dimension table has a highly selective filter (`WHERE country = 'JP'`)?</summary>
-
-Joining first (especially with a hash-join runtime Bloom filter) eliminates 99% of fact rows before aggregation. Eagerly aggregating the entire unfiltered fact table first wastes CPU building partial states for 99% of keys that the join immediately discards.
+A summary row represents all parcels for one route. Counting the summaries would lose the number of parcels each represents.
 
 </details>
 
 <details>
-<summary>4. Does eager pushdown of `SUM(f.x)` stay valid if the dimension side `s` has duplicate join keys?</summary>
+<summary>Why do the two counts need different defaults for route 4?</summary>
 
-Yes, by distributivity of multiplication over addition: if a key appears $k$ times in `s`, joining the pre-aggregated `partial_sum` produces $k$ copies whose final sum is $k \cdot \sum x_i = \sum (k \cdot x_i)$, identical to joining first and summing afterward.
+The left join creates one row without a measured weight. That contributes one to the row count and zero to the weight count.
 
 </details>
 
 <details>
-<summary>5. Why is eager aggregation especially valuable in distributed engines like Spark and Trino?</summary>
+<summary>Can a parcel weight limit in the join invalidate the rewrite?</summary>
 
-Because a distributed join requires shuffling the fact table across the network. Collapsing 100M fact rows into 10K pre-aggregated rows *before* the shuffle can cut network traffic by 1,000×–10,000× and eliminate join skew simultaneously.
+Yes. Packages grouped together can pass different match tests. The summary cannot identify which weights to include.
+
+</details>
+
+<details>
+<summary>Did the DuckDB rule choose the same plan for both final key lists?</summary>
+
+No. Only the two-key query showed the lower exported aggregate state. The one-key query failed the strict comparison of grouping key counts.
 
 </details>
 
 ## Further reading
 
-- [Weipeng P. Yan & Per-Åke Larson, *Eager Aggregation and Lazy Aggregation* (VLDB 1995)](https://www.vldb.org/conf/1995/P345.PDF)
-- [Surajit Chaudhuri & Kyuseok Shim, *Including Group-By in Query Optimization* (VLDB 1994)](https://www.vldb.org/conf/1994/P354.PDF)
-- [SQL Server / CockroachDB Optimizer: Eager Aggregation Pushdown](https://www.cockroachlabs.com/docs/stable/cost-based-optimizer.html)
+- [DuckDB 2.0.1 partial aggregate pushdown](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/partial_aggregate_pushdown.cpp) contains the eligibility tests and state combination.
+- [DuckDB join semantics](https://duckdb.org/docs/2.0/sql/query_syntax/from.html) describes preserved rows. [Aggregate functions](https://duckdb.org/docs/2.0/sql/functions/aggregates.html) covers the different treatments of NULL.
+- [DataFusion 56.0.0 HashJoinExec](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/hash_join/exec.rs) defines the physical join and projection.

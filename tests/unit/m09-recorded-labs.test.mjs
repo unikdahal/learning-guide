@@ -230,3 +230,17 @@ test('Grouping masks preserve genuine NULLs and isolate the empty Spark rollup',
   assert.match(minimal.full, /DuckDB \[\(0,\)\]\nSpark \[\]/);
   assert.match(union.full, /Spark \[\(0,\)\]/);
 });
+
+import { cases as routes } from '../../src/components/visuals/aggregation/routes-data.mjs';
+
+test('Early grouping preserves duplicate join matches and needs a left join correction', () => {
+  complete(routes, 5);
+  const [inner, early, left, lost, repaired] = routes;
+  assert.deepEqual(routes.map(c => Number(c.full.match(/Joined rows: (\d+)/)[1])), [8, 4, 9, 5, 5]);
+  assert.equal(inner.result, early.result);
+  assert.match(early.physical, /AggregateExec[\s\S]*HashJoinExec[\s\S]*AggregateExec/);
+  assert.equal(early.full.match(/^\| 1 +\| A +\| 3 +\| 2 +\| 10/gm).length, 2);
+  assert.equal(left.result, repaired.result);
+  assert.match(repaired.result, /C +\| 1 \| 0 +\| +\|/);
+  assert.match(lost.result, /C +\| +\| +\| +\|/);
+});
