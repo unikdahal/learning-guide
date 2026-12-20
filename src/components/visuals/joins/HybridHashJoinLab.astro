@@ -1,55 +1,181 @@
 ---
 import { uniqueId } from '../../../lib/ids';
-import { hybridHashJoinPlan } from './m08-join-models-ext.mjs';
+import { hyTrace, hyRuns, hyUnder, hyInMemory, hyPostgres } from './hybrid-data.mjs';
 
-const uid = uniqueId(Astro.locals, 'qe-hybrid-hj');
-const initial = hybridHashJoinPlan({ buildMB: 1024, probeMB: 4096, memBudgetMB: 512 });
+type R = { plan: string; budget: number; resident: number; writtenMiB: number; phase1: number; phase2: number; total: number; peakMiB: number };
+const uid = uniqueId(Astro.locals, 'qe-hy');
+const runs = hyRuns as R[];
+const under = hyUnder as { budget: number; estimate: number; resident: number; writtenMiB: number; peakMiB: number };
+const inmem = hyInMemory as number;
+const pg = hyPostgres as unknown as {
+  batch0: { workMem: string; batches: number; tempWritten: number; ms: number }[];
+  under: { estimated: number; actual: number; batches: number; originally: number; tempWritten: number; ms: number };
+};
+const fmt = (n: number) => n.toLocaleString('en-US');
+const ms = (n: number) => (n >= 100 ? fmt(Math.round(n)) : n.toFixed(1)) + ' ms';
+const budgets = [...new Set(runs.map((r) => r.budget))];
+const statics = runs.filter((r) => r.plan === 'static');
+const first = statics[0];
+const build = [['b1', 11], ['b2', 4], ['b3', 23], ['b4', 8], ['b5', 15], ['b6', 42], ['b7', 16], ['b8', 30]];
+const probe = [['p1', 4], ['p2', 42], ['p3', 9], ['p4', 15], ['p5', 30], ['p6', 11], ['p7', 50], ['p8', 8]];
+const maxWritten = Math.max(...statics.map((r) => r.writtenMiB));
 ---
-<qe-hybrid-hj class="qe-lab not-content" data-uid={uid}>
-  <section class="qe-lab-part">
-    <p class="qe-lab-h">Hybrid Hash Join: In-Memory Resident Partition vs. Grace</p>
-    <p class="qe-lab-cap">See how keeping Partition 0 resident in RAM avoids spilling a large fraction of both build and probe inputs compared to pure Grace hash join.</p>
-    <div class="m8-ctrl" data-controls hidden>
-      <label for={`${uid}-b`}>Build size: <strong data-bv>1,024</strong> MB
-        <input id={`${uid}-b`} type="range" min="256" max="4096" step="128" value="1024" data-b />
-      </label>
-      <label for={`${uid}-m`}>Memory budget: <strong data-mv>512</strong> MB
-        <input id={`${uid}-m`} type="range" min="128" max="2048" step="64" value="512" data-m />
-      </label>
+<qe-hybrid class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="A hybrid hash join, traced">
+    <p class="qe-lab-h">One partition never leaves memory</p>
+    <p class="qe-lab-cap">hybrid.rs, traced: the Grace join of the previous article's lab, except that partition 3 is kept in memory. Its build rows go straight into a hash table and its probe rows are joined the moment they are read; only partitions 0 to 2 go through files. The result matched an in-memory join.</p>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back</button>
+      <button type="button" class="qe-lab-btn" data-next>Next step</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
     </div>
-    <p class="qe-lab-sql" data-out aria-live="polite">
-      Resident Partition 0: {Math.round(initial.residentFraction * 100)}% in RAM · Spilled: {initial.spilledMB.toLocaleString()} MB · Saved vs. Grace: {initial.savedDiskMB.toLocaleString()} MB disk I/O ({initial.partitions} partitions).
-    </p>
-    <noscript>
-      <p class="static-example">JavaScript is disabled. With a 1,024 MB build and 512 MB budget, Hybrid Hash Join keeps ~38% in Partition 0 and avoids ~3,800 MB of disk I/O vs. pure Grace.</p>
-    </noscript>
+    <div class="hy-inputs">
+      <div><p class="hy-sub">build input</p><ol class="hy-row">{build.map((r) => <li data-row={r[0]}><b>{r[0]}</b> <code>{r[1]}</code></li>)}</ol></div>
+      <div><p class="hy-sub">probe input</p><ol class="hy-row">{probe.map((r) => <li data-row={r[0]}><b>{r[0]}</b> <code>{r[1]}</code></li>)}</ol></div>
+    </div>
+    <div class="hy-files">
+      {[0, 1, 2, 3].map((i) => (
+        <div class={i === 3 ? 'hy-file hy-mem' : 'hy-file'} data-file={String(i)}>
+          <p class="hy-sub">partition {i}{i === 3 ? ' (in memory)' : ''}</p>
+          <p class="hy-small">{i === 3 ? 'hash table' : 'build file'}</p><ol class="hy-row" data-bfile={String(i)}></ol>
+          <p class="hy-small">{i === 3 ? 'probe rows joined at once' : 'probe file'}</p><ol class="hy-row" data-pfile={String(i)}></ol>
+        </div>
+      ))}
+    </div>
+    <p class="hy-note" data-note aria-live="polite">Press Next step.</p>
   </section>
-</qe-hybrid-hj>
+
+  <section class="qe-lab-part" aria-label="Memory budget against bytes written, measured">
+    <p class="qe-lab-h">How much stays in memory</p>
+    <p class="qe-lab-cap">4,194,304 build rows and 16,777,216 probe rows in 64 partitions of about 1.6 MiB of table each. Pick a memory budget: the static plan keeps as many partitions in memory as fit beside the write buffers of the rest; dynamic destaging starts with all of them and writes the largest out whenever it runs over. One thread, medians across six runs; the files stayed in the page cache.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Memory budget">
+      {budgets.map((b, i) => <button type="button" data-budget={String(b)} aria-pressed={i === 0 ? 'true' : 'false'}>{b} MiB</button>)}
+    </div>
+    <div class="hy-grid" data-grid role="img" aria-label={`${first.resident} of 64 partitions in memory`}>
+      {Array.from({ length: 64 }, (_, i) => <span class={i < first.resident ? 'hy-in' : ''} data-cell={String(i)}></span>)}
+    </div>
+    <p class="hy-small" data-gridcap>{first.resident} of 64 partitions in memory, {first.writtenMiB} MiB written.</p>
+    <div class="hy-scroll" tabindex="0" role="region" aria-label="Hybrid hash join by memory budget">
+      <table class="hy-t">
+        <thead><tr><th scope="col">Budget</th><th scope="col">In memory</th><th scope="col">Written</th><th scope="col"></th><th scope="col">Phase 1</th><th scope="col">Phase 2</th><th scope="col">Total</th><th scope="col">Dynamic: in memory, total</th></tr></thead>
+        <tbody>
+          {statics.map((r) => {
+            const d = runs.find((x) => x.plan === 'dynamic' && x.budget === r.budget)!;
+            return <tr data-budgetrow={String(r.budget)}><th scope="row">{r.budget} MiB</th><td>{r.resident}</td><td>{r.writtenMiB} MiB</td><td class="hy-barcell"><span class="hy-bar" style={`width:${((r.writtenMiB / maxWritten) * 100).toFixed(0)}%`}></span></td><td>{ms(r.phase1)}</td><td>{ms(r.phase2)}</td><td>{ms(r.total)}</td><td>{d.resident} resident, {ms(d.total)}</td></tr>;
+          })}
+        </tbody>
+      </table>
+    </div>
+    <p class="hy-small">For comparison, one in-memory table of all 4,194,304 rows: {ms(inmem)}. A static plan made from an estimate of {fmt(under.estimate)} build rows (four times too few) keeps all {under.resident} partitions in memory under the {under.budget} MiB budget and peaks at {under.peakMiB} MiB.</p>
+  </section>
+
+  <section class="qe-lab-part" aria-label="PostgreSQL's hybrid hash join">
+    <p class="qe-lab-h">PostgreSQL 16: batch 0 stays in memory</p>
+    <div class="hy-scroll" tabindex="0" role="region" aria-label="PostgreSQL batches">
+      <table class="hy-t">
+        <thead><tr><th scope="col">Run</th><th scope="col">Batches</th><th scope="col">Temp blocks written</th><th scope="col">Time</th></tr></thead>
+        <tbody>
+          {pg.batch0.map((b) => <tr><th scope="row">work_mem {b.workMem}</th><td>{b.batches}</td><td>{fmt(b.tempWritten)}</td><td>{ms(b.ms)}</td></tr>)}
+          <tr><th scope="row">work_mem 4MB, misestimated build side</th><td>{pg.under.batches} (originally {pg.under.originally})</td><td>{fmt(pg.under.tempWritten)}</td><td>{ms(pg.under.ms)}</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="hy-small">The misestimated build side was planned at {fmt(pg.under.estimated)} rows and turned out to have {fmt(pg.under.actual)}.</p>
+  </section>
+</qe-hybrid>
+
 <script>
-  import { hybridHashJoinPlan } from './m08-join-models-ext.mjs';
+  import { hyTrace, hyRuns } from './hybrid-data.mjs';
   import { enhanceLab } from '../../../lib/lab-enhance';
-  class QeHybridHj extends HTMLElement {
+
+  const lines = (hyTrace as { lines: string[] }).lines;
+  const runs = hyRuns as { plan: string; budget: number; resident: number; writtenMiB: number }[];
+
+  class QeHybrid extends HTMLElement {
     connectedCallback() {
       if (this.dataset.ready) return;
       this.dataset.ready = 'true';
-      const b = this.querySelector<HTMLInputElement>('[data-b]')!;
-      const m = this.querySelector<HTMLInputElement>('[data-m]')!;
-      const render = () => {
-        const res = hybridHashJoinPlan({ buildMB: Number(b.value), probeMB: Number(b.value) * 4, memBudgetMB: Number(m.value) });
-        this.querySelector('[data-bv]')!.textContent = Number(b.value).toLocaleString();
-        this.querySelector('[data-mv]')!.textContent = Number(m.value).toLocaleString();
-        this.querySelector('[data-out]')!.textContent =
-          `Resident Partition 0: ${Math.round(res.residentFraction * 100)}% in RAM · Spilled: ${res.spilledMB.toLocaleString()} MB · Saved vs. Grace: ${res.savedDiskMB.toLocaleString()} MB disk I/O (${res.partitions} partitions).`;
+      let k = 0;
+      let budget = runs[0].budget;
+      const q = <T extends Element = HTMLElement>(s: string) => this.querySelector<T>(s)!;
+      const li = (text: string, isNew: boolean) => {
+        const e = document.createElement('li');
+        e.textContent = text;
+        if (isNew) e.className = 'hy-new';
+        return e;
       };
-      [b, m].forEach((e) => e.addEventListener('input', render));
-      this.querySelector<HTMLElement>('[data-controls]')!.hidden = false;
+      const render = () => {
+        const done = lines.slice(0, k);
+        const cur = k > 0 ? lines[k - 1] : '';
+        const files: Record<string, { b: string[]; p: string[] }> = { 0: { b: [], p: [] }, 1: { b: [], p: [] }, 2: { b: [], p: [] }, 3: { b: [], p: [] } };
+        let active = -1;
+        for (const l of done) {
+          let m = l.match(/^build (b\d) = (\d+) is partition (\d)/);
+          if (m) files[m[3]].b.push(`${m[1]} ${m[2]}`);
+          m = l.match(/^probe (p\d) = (\d+) is partition (\d): (to probe file|joined at once, (.*))/);
+          if (m) files[m[3]].p.push(m[5] ? `${m[1]} ${m[2]}: ${m[5]}` : `${m[1]} ${m[2]}`);
+          m = l.match(/^partition (\d) from its files/);
+          if (m) active = Number(m[1]);
+        }
+        const curRow = cur.match(/^(?:build|probe) ([bp]\d)/)?.[1];
+        this.querySelectorAll<HTMLElement>('[data-row]').forEach((e) => e.classList.toggle('hy-cur', e.dataset.row === curRow));
+        const curPart = cur.match(/is partition (\d)/)?.[1];
+        for (let i = 0; i < 4; i++) {
+          const f = files[i];
+          q(`[data-bfile="${i}"]`).replaceChildren(...f.b.map((x, j) => li(x, j === f.b.length - 1 && cur.startsWith('build') && curPart === String(i))));
+          q(`[data-pfile="${i}"]`).replaceChildren(...f.p.map((x, j) => li(x, j === f.p.length - 1 && cur.startsWith('probe') && curPart === String(i))));
+          q(`[data-file="${i}"]`).classList.toggle('hy-active', active === i);
+        }
+        q('[data-note]').textContent = cur ? cur.charAt(0).toUpperCase() + cur.slice(1) + '.' : 'Press Next step.';
+        q<HTMLButtonElement>('[data-next]').disabled = k >= lines.length;
+        q<HTMLButtonElement>('[data-prev]').disabled = k <= 0;
+        const r = runs.find((x) => x.plan === 'static' && x.budget === budget)!;
+        this.querySelectorAll<HTMLElement>('[data-cell]').forEach((c) => c.classList.toggle('hy-in', Number(c.dataset.cell) < r.resident));
+        q('[data-grid]').setAttribute('aria-label', `${r.resident} of 64 partitions in memory`);
+        q('[data-gridcap]').textContent = `${r.resident} of 64 partitions in memory, ${r.writtenMiB} MiB written.`;
+        this.querySelectorAll<HTMLElement>('[data-budgetrow]').forEach((t) => t.classList.toggle('hy-sel', Number(t.dataset.budgetrow) === budget));
+      };
+      const on = (sel: string, f: () => void) => q(sel).addEventListener('click', () => { f(); render(); });
+      on('[data-next]', () => { k = Math.min(lines.length, k + 1); });
+      on('[data-prev]', () => { k = Math.max(0, k - 1); });
+      on('[data-finish]', () => { k = lines.length; });
+      on('[data-reset]', () => { k = 0; });
+      this.querySelectorAll<HTMLButtonElement>('[data-budget]').forEach((b) => b.addEventListener('click', () => {
+        budget = Number(b.dataset.budget);
+        this.querySelectorAll('[data-budget]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        render();
+      }));
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
       render();
       enhanceLab(this);
     }
   }
-  if (!customElements.get('qe-hybrid-hj')) customElements.define('qe-hybrid-hj', QeHybridHj);
+  if (!customElements.get('qe-hybrid')) customElements.define('qe-hybrid', QeHybrid);
 </script>
-<style>
-  .m8-ctrl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.6rem; margin-bottom: 0.6rem; font-size: 0.82rem; }
-  .m8-ctrl label { display: grid; gap: 0.2rem; }
+
+<style is:global>
+  .hy-sub { font-size: 0.74rem; font-weight: 700; margin: 0.6rem 0 0.3rem; }
+  .hy-small { font-size: 0.68rem; margin: 0.25rem 0 0.15rem; }
+  .hy-inputs { display: grid; gap: 0.6rem; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 0.4rem; }
+  .hy-row { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.25rem; font-size: 0.72rem; min-height: 1.4rem; }
+  .hy-row li { border: 1px solid var(--sl-color-gray-5); border-radius: 4px; padding: 0.1rem 0.35rem; font-family: var(--sl-font-mono); }
+  .hy-row li.hy-cur { border: 2px solid var(--qe-pipe-probe); background: color-mix(in srgb, var(--qe-pipe-probe) 14%, transparent); }
+  .hy-row li.hy-new { border: 2px solid var(--qe-pipe-emit); }
+  .hy-files { display: grid; gap: 0.5rem; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 0.6rem; }
+  @media (max-width: 40rem) { .hy-files { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .hy-file { border: 1px dashed var(--sl-color-gray-4); border-radius: 6px; padding: 0.3rem 0.4rem; }
+  .hy-file.hy-mem { border: 2px solid var(--qe-pipe-build); }
+  .hy-file.hy-active { background: color-mix(in srgb, var(--qe-pipe-build) 10%, transparent); border-style: solid; }
+  .hy-note { font-size: 0.8rem; margin: 0.5rem 0 0; min-height: 2.4rem; }
+  .hy-grid { display: grid; grid-template-columns: repeat(16, 1fr); gap: 3px; max-width: 26rem; margin: 0.6rem 0 0.2rem; }
+  .hy-grid span { aspect-ratio: 1; border: 1px solid var(--sl-color-gray-4); border-radius: 2px; }
+  .hy-grid span.hy-in { background: color-mix(in srgb, var(--qe-pipe-build) 60%, transparent); border-color: var(--qe-pipe-build); }
+  .hy-scroll { overflow-x: auto; }
+  .hy-t { border-collapse: collapse; font-size: 0.74rem; width: 100%; margin-bottom: 0.4rem; }
+  .hy-t th, .hy-t td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.25rem 0.45rem; text-align: left; white-space: nowrap; }
+  .hy-t tbody th { font-weight: 600; }
+  .hy-t tr.hy-sel { background: color-mix(in srgb, var(--qe-pipe-build) 12%, transparent); }
+  .hy-barcell { width: 6rem; }
+  .hy-bar { display: block; height: 0.7rem; background: color-mix(in srgb, var(--qe-warn) 55%, transparent); }
 </style>

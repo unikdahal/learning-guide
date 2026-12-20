@@ -1,6 +1,6 @@
 ---
 title: "Hybrid hash join"
-description: "Keeping one partition in memory while spilling the others, and recursive partitioning."
+description: "Keeping part of the build side in memory while spilling the rest."
 level: A
 module: "08"
 status: published
@@ -12,86 +12,183 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import HybridHashJoinLab from '@components/visuals/joins/HybridHashJoinLab.astro';
 
-<ArticleMeta module="08" slug="hybrid-hash-join" minutes={12} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="hybrid-hash-join" minutes={18} lab="m08-joins/examples/hybrid.rs" />
 
-Grace hash join has a painful cliff: if your memory budget is 512 MB and your build side is 510 MB, you do **0 MB** of disk spill; if the build side grows to 520 MB, pure Grace spills **100% of both the build and probe tables** to disk — turning a 100 ms join into a multi-second I/O stall.
+The [Grace hash join](../grace-hash-join/) writes every row of both inputs to a partition file, even when the build side
+is only a little larger than memory. That is wasteful: if the memory holds 90% of the build side, there is no reason
+to write 100% of it out. The *hybrid hash join* (DeWitt and others, 1984) keeps some partitions in memory the whole
+time. Their build rows go straight into a hash table, their probe rows are joined the moment they are read, and only
+the other partitions go through files. When the build side fits, nothing is written at all; when it doesn't, only the
+part that doesn't fit is.
 
-**Hybrid hash join** (DeWitt et al., 1984) eliminates that cliff completely. Its key idea is to **keep Partition 0 resident in an in-memory hash table** throughout Phase 1, using only the remaining fraction of RAM as output buffers for the spilled partitions $1 \dots P-1$. Any build or probe row that hashes to Partition 0 is joined **immediately in RAM and never touches disk**.
+This article measures how the bytes written fall as memory grows, compares a plan fixed in advance with one that adapts
+while it runs, and shows PostgreSQL doing both.
 
-## How Hybrid hash join allocates memory
+## The question
 
-Suppose your memory budget is $M$, you need $P - 1$ spilled partitions on disk, and each spilled partition needs an output write buffer of size $B$:
+How much input and output can a spilling hash join avoid by keeping part of its build side in memory, how does it
+decide which part, and what happens when the size of the build side was guessed wrong?
 
-1. **Reserve write buffers**: $(P - 1) \cdot B$ bytes of RAM go to the spilled partition output buffers.
-2. **Dedicate the rest to Partition 0**: The remaining $M_0 = M - (P - 1) \cdot B$ bytes hold the live in-memory hash table for Partition 0!
-3. **Partitioning & immediate probing**:
-   - While scanning build input $R$: rows with $h_1(k) = 0$ are inserted straight into the resident hash table; rows with $h_1(k) \in \{1, \dots, P-1\}$ are buffered and flushed to disk files `R_1 .. R_{P-1}`.
-   - While scanning probe input $S$: rows with $h_1(k) = 0$ **probe the resident hash table immediately and emit output rows**! Rows with $h_1(k) > 0$ are written to `S_1 .. S_{P-1}`.
-4. **Spilled partition pass**: Once $S$ finishes, drop Partition 0's hash table (freeing $M_0$) and process each spilled pair $(R_1, S_1), \dots, (R_{P-1}, S_{P-1})$ one by one just like Grace hash join.
+**Prerequisites:** [Grace hash join](../grace-hash-join/).
 
-## Interactive lab: quantify I/O saved by keeping Partition 0 in RAM
+## Partitions that stay
 
-Adjust the build size and memory budget below to see what fraction stays resident in Partition 0 and how many megabytes of disk spill Hybrid avoids compared to pure Grace.
+A hybrid hash join splits the inputs into P partitions as Grace does, and marks some of them *resident*.
+
+1. **Build.** A build row of a resident partition is inserted into that partition's in-memory hash table. Any other
+   build row is written to its partition's file.
+2. **Probe.** A probe row of a resident partition is looked up at once and its matches emitted. Any other probe row is
+   written to its partition's file.
+3. **The rest.** The resident tables are dropped, and each written partition is joined from its two files, as in
+   Grace.
+
+With memory M, k resident partitions of build size R / P each, and an output buffer B for each of the others, the
+plan must satisfy k × R/P + (P − k) × B ≤ M. Every resident partition is a fraction 1/P of both inputs that is never
+written or read back. With k = 0 this is the Grace join; with k = P it is an in-memory join that happens to use P
+tables.
+
+## Worked example
+
+The lab's first panel is the Grace example from the previous article with partition 3, the busiest, kept in memory.
+Step through it: b1, b4, b6 and b7 go into partition 3's hash table, and p2, p6, p7 and p8 are joined as they arrive,
+three of them with a match. Only partitions 0 to 2 are written, 128 bytes instead of 256, and phase 2 has three
+partitions to read back instead of four.
 
 <HybridHashJoinLab />
 
-## Dynamic Hybrid Hash Join (avoiding bad cardinality guesses)
+## Measured: memory against bytes written
 
-Classical Hybrid hash join relies on the optimizer knowing $|R|$ up front to decide how big Partition 0 should be. When cardinality estimates are off by 10× (an everyday occurrence after complex filters), classical Hybrid either under-allocates Partition 0 or overflows RAM mid-build.
+The lab's second panel runs the join of the Grace article, 4,194,304 build rows and 16,777,216 probe rows, with 64
+partitions of about 1.6 MiB of table each, under budgets from 6 to 128 MiB:
 
-Modern engines (PostgreSQL, DuckDB, DataFusion, SQL Server) use **Dynamic Hybrid Hash Join** (also called **Dynamic Destaging**):
-1. Start with **all** $P$ partitions resident in memory (0% spilled — identical to an in-memory hash join when $R$ fits!).
-2. Whenever total memory hits budget $M$, pick the largest (or highest-index) in-memory partition $p$, **destage (spill)** its already-accumulated build rows to disk file `R_p`, and mark partition $p$ as `SPILLED`.
-3. Future build rows for `SPILLED` partitions go straight to `R_p`; future build rows for still-resident partitions stay in RAM.
-4. During the probe pass, probe rows targeting resident partitions join immediately in RAM, while probe rows targeting `SPILLED` partitions spill to `S_p`.
+| Budget | Resident partitions | Written | Phase 1 | Phase 2 | Total |
+| --- | --- | --- | --- | --- | --- |
+| 6 MiB | 1 of 64 | 315 MiB | 252 ms | 291 ms | 542 ms |
+| 16 MiB | 7 | 285 MiB | 376 ms | 266 ms | 641 ms |
+| 32 MiB | 17 | 235 MiB | 513 ms | 216 ms | 729 ms |
+| 64 MiB | 38 | 130 MiB | 774 ms | 126 ms | 900 ms |
+| 96 MiB | 58 | 30 MiB | 916 ms | 27 ms | 943 ms |
+| 128 MiB | 64 | 0 | 941 ms | 0 | 941 ms |
 
-This adapts gracefully with **zero reliance on upfront cardinality estimates**: if $R$ fits in RAM, zero bytes spill; if $R$ exceeds RAM by 15%, only ~15–20% of partitions spill!
+The bytes written fall in a straight line with the memory: 64 MiB keeps 38 of 64 partitions resident and writes 130 MiB
+instead of 315, and 128 MiB writes nothing. That is exactly what the hybrid join promises.
 
-## Recursive partitioning & role reversal
+The time does not fall. On this machine it rose from 542 ms to 941 ms as more partitions stayed in memory. Two
+things in this setup work against the hybrid join, and both are worth knowing:
 
-When a spilled partition `R_p` is read back in Phase 2 and turns out to still exceed $M$ (due to hash skew or bad initial fanout):
-- **Role reversal**: If `|S_p| < |R_p|` (even though globally `|R| < |S|`), flip roles for partition `p` and build the hash table on `S_p` instead! (Remember to adjust `LEFT`/`RIGHT` outer semantics when swapping.)
-- **Recursive partitioning**: If both `|R_p|` and `|S_p|` exceed $M$, re-partition `(R_p, S_p)` using a fresh hash seed $h_2$ (limiting recursion depth to 3–4 levels so a single massive duplicate key doesn't loop infinitely before falling back to block-nested loop).
+- **Writing was cheap here.** The partition files never left the operating system's page cache, and in a quick test
+  with `dd`, writing straight to this machine's disk ran at about 1.6 GB/s. Saving 315 MiB of writes and reads saved little time.
+- **Resident partitions are probed in random order.** A probe row that belongs to a resident partition is joined
+  immediately, so with 38 resident partitions the probe phase jumps between 38 tables, 60 MiB in all, and misses the
+  caches on most lookups. The written partitions are joined later one at a time, each from a table that fits in the
+  2 MiB L2 cache. The [Grace article](../grace-hash-join/#measured) measured the same effect from the other side.
 
-## Check your understanding
+On slower storage the balance flips. At 200 MB/s, a common figure for network-attached cloud disks, writing and
+reading back 315 MiB would take about 3.3 seconds on its own, and the 6 MiB plan would be the slowest by far. The
+hybrid join is designed for that case, which is why its I/O saving is what the literature measures. Where storage
+is fast and caches are the bottleneck, engines go further in the other direction and partition data that would fit in
+memory anyway, which is the subject of the [radix-partitioned hash join](../radix-partitioned-hash-join/).
 
-<details>
-<summary>1. Why does Hybrid hash join eliminate the performance cliff of Grace hash join when $|R|$ barely exceeds $M$?</summary>
+## When the size is a guess
 
-Grace spills 100% of both $R$ and $S$ the moment $|R| > M$. Hybrid keeps as much of $R$ as possible in resident Partition 0, so when $|R|$ exceeds $M$ by only 10%, ~85–90% of both $R$ and $S$ join directly in memory without ever touching disk.
+A static plan picks k before the build starts, from the optimizer's estimate of the build side. Estimates after
+filters and joins are often wrong by large factors, and a hybrid join planned on a bad estimate goes wrong in both
+directions: too low, and its resident partitions overflow the memory; too high, and it writes partitions it could have
+kept.
 
-</details>
+**Dynamic destaging** decides while building. It starts with every partition resident. Whenever the memory in use
+exceeds the budget, it picks a resident partition (`hybrid.rs` picks the largest), writes the build rows it has
+collected so far to that partition's file, and from then on sends that partition's build rows to the file too. When the
+build input ends, whatever is still resident is resident.
 
-<details>
-<summary>2. How does Dynamic Hybrid Hash Join work without needing an accurate upfront estimate of $|R|$?</summary>
+In the lab, dynamic destaging ended with the same resident partitions and the same bytes written as the static plan at
+every budget, without knowing the build side's size, and stayed within the budget (peaking at exactly the budget as
+it destaged). A static plan made from an estimate four times too low kept all 64 partitions resident under the 32 MiB
+budget and peaked at 104 MiB, more than three times its budget.
 
-It begins with all $P$ partitions in memory and lazily spills ("destages") individual partitions to disk only when actual memory usage reaches budget $M$, leaving the remaining partitions resident in RAM.
+## In real engines
 
-</details>
+**PostgreSQL 16** runs exactly this algorithm and calls the partitions *batches*. Batch 0 is resident: its build rows
+stay in the in-memory table and its probe rows are joined as the outer input is first read. Every other batch is written
+to a temporary file. On data of the lab's shape, with 2 batches the join wrote 30,707 blocks; with 128 batches it wrote
+61,092. Two batches write half of what 128 do, because with two batches half the data belongs to batch 0.
 
-<details>
-<summary>3. What is "role reversal" during Phase 2 of a spilled hash join?</summary>
+PostgreSQL also adapts at run time, by doubling. The planner chooses the number of batches from its estimate, and if the
+table outgrows `work_mem` while it is being built, the Hash node doubles the number of batches and moves the rows that
+now belong to later batches out to their files (`ExecHashIncreaseNumBatches` in
+[`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c)). With a filter the
+planner cannot estimate (`k % 3 = v % 3`), it expected 20,972 build rows and got 1,397,861. `EXPLAIN ANALYZE` reported
+`Batches: 16 (originally 1)`: the join was planned to fit in memory and grew to 16 batches as the rows arrived, writing
+52,160 temporary blocks.
 
-Even when table $R$ is globally smaller than $S$, skew can make a specific partition $S_p$ smaller than $R_p$. Role reversal builds the Phase-2 hash table on whichever of $R_p$ or $S_p$ is smaller on disk, avoiding unnecessary recursive spills.
+**DuckDB 2.0.1** partitions its build side by radix while collecting it. When the partitions don't fit within the
+memory limit, it keeps as many as fit and writes the others out, then processes those in later rounds.
 
-</details>
+**DataFusion 56's** `HashJoinExec` does not spill (see the [Grace article](../grace-hash-join/#in-real-engines)), so it
+has no hybrid mode: its build side is either entirely in memory or the query fails.
 
-<details>
-<summary>4. Why must recursive partitioning enforce a maximum recursion depth?</summary>
+## Costs and trade-offs
 
-If a partition exceeds memory because millions of rows share the exact same key value `k`, rehashing with new seeds will always route all copies of `k` into the same sub-partition. A depth cap stops infinite recursion and switches to a block-nested-loop fallback for that partition.
+| | Grace | Static hybrid | Dynamic hybrid |
+| --- | --- | --- | --- |
+| Written | both inputs, entirely | the non-resident fraction | the non-resident fraction |
+| Build side fits | still writes everything | writes nothing, if the estimate says so | writes nothing |
+| Depends on the estimate | for P only | for P and k | for P only |
+| Wrong estimate | partitions too big | overflows memory, or writes too much | adapts |
+| Probe-phase cache behavior | one small table at a time | random across all resident tables | same as static |
 
-</details>
+## In Rust
 
-<details>
-<summary>5. Can Hybrid hash join emit output rows *before* reading any spilled partitions back from disk?</summary>
+Phase 1 of `hybrid.rs`, with dynamic destaging, without the tracing:
 
-Yes! During the Phase-1 probe scan of $S$, every probe row that hashes to a resident partition immediately probes the in-memory hash table and streams matching rows downstream, lowering time-to-first-row.
+```rust title="lab/crates/m08-joins/examples/hybrid.rs (simplified excerpt)"
+for &row in build {
+    let q = partition_of(hash(row.0), pbits);
+    if resident[q] {
+        mem[q].push(row);
+        used += table_bytes(1);
+        while used + buffers > budget {
+            // Destage: write out the largest resident partition and stop keeping it.
+            let victim = (0..p).filter(|&j| resident[j]).max_by_key(|&j| mem[j].len()).unwrap();
+            resident[victim] = false;
+            buffers += BUF as u64;
+            for &r in &mem[victim] { build_files.write(victim, r); }
+            used -= table_bytes(mem[victim].len());
+            mem[victim] = Vec::new();
+        }
+    } else {
+        build_files.write(q, row);
+    }
+}
+// Then: tables for the resident partitions, probe rows joined at once or written,
+// and a Grace pass over the written partitions.
+```
 
-</details>
+From `lab/`:
+
+```bash
+cargo run --release -p m08-joins --example hybrid
+python3 crates/m08-joins/python/hybrid_engines.py
+```
+
+## Check yourself
+
+<details><summary>1. With 64 partitions and 38 of them resident, what fraction of the probe input is written to files?</summary>26 / 64, about 41%: each partition holds about 1/64 of the probe rows, and only those of the 26 written partitions go to files. The lab wrote 130 of 315 MiB.</details>
+
+<details><summary>2. Why did the hybrid join get slower on this machine as more partitions stayed resident?</summary>The files it avoided were cheap (page cache, fast disk), while probes into resident partitions are random lookups across many tables, up to 104 MiB, that miss the caches. Written partitions are later joined one cache-sized table at a time.</details>
+
+<details><summary>3. What does dynamic destaging need to know before the build starts, that a static hybrid plan needs too?</summary>Only the number of partitions P. The static plan also needs k, the number of resident partitions, which depends on the build side's size; dynamic destaging discovers it.</details>
+
+<details><summary>4. PostgreSQL reported `Batches: 16 (originally 1)`. What happened during the build?</summary>The planner expected the build side to fit, so it planned one batch. As rows arrived the table exceeded work_mem, and the Hash node doubled the number of batches four times, each time moving the rows of the new later batches to temporary files.</details>
+
+<details><summary>5. Why do PostgreSQL's 2-batch and 128-batch runs differ by a factor of two in temporary blocks written?</summary>Batch 0 is never written. With 2 batches it holds half the data, so half is written; with 128 batches it holds 1/128, so nearly everything is.</details>
 
 ## Further reading
 
-- [David J. DeWitt et al., *Implementation Techniques for Main Memory Database Systems* (SIGMOD 1984)](https://dl.acm.org/doi/10.1145/602259.602261)
-- [PostgreSQL `nodeHash.c`: Dynamic Batch Doubling in Hybrid Hash Join](https://github.com/postgres/postgres/blob/master/src/backend/executor/nodeHash.c)
-- [DuckDB: Out-of-Core Dynamic Hash Join](https://duckdb.org/2024/03/29/external-aggregation.html)
+- David J. DeWitt, Randy H. Katz, Frank Olken, Leonard D. Shapiro, Michael R. Stonebraker and David A. Wood,
+  "Implementation Techniques for Main Memory Database Systems", SIGMOD 1984: the hybrid hash join.
+- Masaya Nakayama, Masaru Kitsuregawa and Mikio Takagi, "Hash-Partitioned Join Method Using Dynamic Destaging Strategy",
+  VLDB 1988.
+- PostgreSQL: [`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c)
+  (`ExecChooseHashTableSize`, `ExecHashIncreaseNumBatches`) and
+  [`nodeHashjoin.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHashjoin.c).

@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { hyTrace, hyRuns, hyUnder, hyPostgres } from '../../src/components/visuals/joins/hybrid-data.mjs';
 import { grTrace, grInMemory, grGrace, grDataFusion, grPostgres, grDuckdb } from '../../src/components/visuals/joins/grace-data.mjs';
 import { skTrace, skDups, skExplode, skParts, skDataFusionParts, skPostgres } from '../../src/components/visuals/joins/skew-data.mjs';
 import { naCases, naCorrelated, naMulti, naScale, naDataFusion, naDuckdb, naPostgres, naSubplan } from '../../src/components/visuals/joins/null-aware-data.mjs';
@@ -441,4 +442,25 @@ test('grace hash join: traced partitions, the cache effect, and engines under a 
   const many = grPostgres.find((p) => p.batches === 32);
   assert.ok(many.ms < one.ms && many.tempWritten > 0 && one.tempWritten === 0);
   for (const d of grDuckdb) assert.equal(d.rows, grDuckdb[0].rows);
+});
+
+test('hybrid hash join: resident partitions, bytes written, dynamic destaging, PostgreSQL batches', () => {
+  assert.match(hyTrace.result, /written 128 bytes \| agree$/);
+  assert.equal(hyTrace.lines.filter((l) => /joined at once/.test(l)).length, 4);
+  const st = hyRuns.filter((r) => r.plan === 'static');
+  for (let i = 1; i < st.length; i++) {
+    assert.ok(st[i].resident >= st[i - 1].resident);
+    assert.ok(st[i].writtenMiB <= st[i - 1].writtenMiB);
+  }
+  assert.equal(st.at(-1).writtenMiB, 0);
+  for (const d of hyRuns.filter((r) => r.plan === 'dynamic')) {
+    const s = st.find((x) => x.budget === d.budget);
+    assert.equal(d.resident, s.resident);
+    assert.equal(d.writtenMiB, s.writtenMiB);
+    assert.ok(d.peakMiB <= d.budget + 0.01);
+  }
+  assert.ok(hyUnder.peakMiB > 3 * hyUnder.budget);
+  const [two, many] = hyPostgres.batch0;
+  assert.ok(Math.abs(two.tempWritten / many.tempWritten - 0.5) < 0.02, 'batch 0 is half with two batches');
+  assert.ok(hyPostgres.under.batches > hyPostgres.under.originally);
 });
