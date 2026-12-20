@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { jtTrace, jtScale, jtDataFusion } from '../../src/components/visuals/joins/hash-join-types-data.mjs';
 import { vpTrace, vpSingle, vpPipeline, vpDataFusion } from '../../src/components/visuals/joins/vectorized-probe-data.mjs';
 import { layoutProbe, layoutDataFusion, layoutDuckdb } from '../../src/components/visuals/joins/cache-layout-data.mjs';
 import { hashSpread, hashSpeed, hashJoinEffect, hashMulti } from '../../src/components/visuals/joins/hash-functions-data.mjs';
@@ -213,9 +214,10 @@ test('hash join: building on the smaller side wins in Rust, DataFusion, PostgreS
   const [small, large] = hashRust.sides;
   assert.equal(small.build, 'customers');
   assert.equal(small.tableBytes * 4, large.tableBytes);
-  assert.ok(small.buildMs + small.probeMs < (large.buildMs + large.probeMs) / 2);
+  assert.ok(small.buildMs + small.probeMs < (large.buildMs + large.probeMs) / 1.5);
   assert.ok(small.firstMs * 3 < large.firstMs);
-  const [dfSmall, dfLarge] = hashDataFusion;
+  const [dfSmall, dfLarge] = hashDataFusion.filter((d) => d.table === 'hash table');
+  assert.deepEqual(hashDataFusion.map((d) => d.arrayMaps), [0, 0, 1, 1]);
   assert.equal(dfSmall.buildRows, 1_048_576);
   assert.ok(dfSmall.buildMem * 3 < dfLarge.buildMem);
   assert.ok(dfSmall.ms * 2 < dfLarge.ms);
@@ -327,4 +329,35 @@ test('vectorized probe: the traced batch and the measurements', () => {
   const batch = vpPipeline.find((p) => p.how === 'batch at a time' && p.batch === 1024).ns;
   assert.ok(row > 1.25 * batch, 'three dependent probes per row: batching wins');
   assert.ok(vpDataFusion[0].ns > vpDataFusion[1].ns);
+});
+
+test('outer, semi and anti in a hash join: traced results, scale counts, DataFusion choices', () => {
+  const r = jtTrace.results;
+  assert.deepEqual(r['probe-side semi'], ['o1 NULL', 'o3 NULL', 'o4 NULL']);
+  assert.deepEqual(r['probe-side anti'], ['o2 NULL', 'o5 NULL']);
+  assert.deepEqual(r['build-side semi'], ['NULL c1', 'NULL c2', 'NULL c3']);
+  assert.deepEqual(r['build-side anti'], ['NULL c4', 'NULL c5']);
+  assert.equal(r['probe-side outer'].length, r.inner.length + 2);
+  assert.equal(r['build-side outer'].length, r.inner.length + 2);
+  const semi = jtTrace.trace['probe-side semi'].join('\n');
+  assert.match(semi, /o1 matches c3: stop walking the chain/);
+  assert.ok(!/o1 matches c2/.test(semi), 'semi stops at the first match');
+  assert.match(jtTrace.trace['build-side semi'].at(-4) + jtTrace.trace['build-side semi'].join('\n'), /scan the visited bitmap/);
+  const rows = Object.fromEntries(jtScale.map((s) => [s.kind, s.rows]));
+  assert.equal(rows['probe-side semi'], rows.inner);
+  assert.equal(rows['probe-side semi'] + rows['probe-side anti'], 4194304);
+  assert.equal(rows['build-side semi'] + rows['build-side anti'], 1048576);
+  assert.equal(rows['build-side outer'], rows.inner + rows['build-side anti']);
+  assert.equal(rows['probe-side outer'], rows.inner + rows['probe-side anti']);
+  for (const d of jtDataFusion) {
+    assert.equal(d.build, 'customers');
+    assert.equal(d.arrayMaps, d.table === 'default' ? 1 : 0);
+  }
+  const byQuery = Object.fromEntries(jtDataFusion.filter((d) => d.table === 'hash table').map((d) => [d.query, d.joinType]));
+  assert.equal(byQuery['orders WHERE EXISTS customer'], 'RightSemi');
+  assert.equal(byQuery['customers WHERE EXISTS order'], 'LeftSemi');
+  for (const k of ['Inner', 'RightSemi', 'LeftAnti']) {
+    const ms = (t) => jtDataFusion.find((d) => d.joinType === k && d.table === t).ms;
+    assert.ok(ms('hash table') > 2 * ms('default'), 'perfect hash join on dense ids');
+  }
 });

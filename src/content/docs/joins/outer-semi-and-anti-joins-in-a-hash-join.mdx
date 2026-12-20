@@ -11,101 +11,214 @@ sidebar:
 
 import ArticleMeta from '@components/ArticleMeta.astro';
 import HashOuterSemiAntiLab from '@components/visuals/joins/HashOuterSemiAntiLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="08" slug="outer-semi-and-anti-joins-in-a-hash-join" minutes={11} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="outer-semi-and-anti-joins-in-a-hash-join" minutes={20} lab="m08-joins/examples/hash_join_types.rs" />
 
-Implementing an `INNER` hash join is straightforward: probe each row, emit every matching `(probe, build)` pair, and stop when the probe stream ends. Extending that exact same hash join engine to support `LEFT OUTER`, `RIGHT OUTER`, `FULL OUTER`, `SEMI`, and `ANTI` joins requires three carefully coordinated mechanisms: **probe-side miss tracking**, **build-side match bitsets**, and **early-exit chain stopping**.
+The [join types](../join-types-inner-outer-semi-anti-mark/) article defined outer, semi and anti joins by what they
+return. A hash join implements all of them with the same build and probe; what changes is one small decision in the
+probe loop, and, for some types, a bitmap and a final pass. Which of the two a join type needs depends on one question:
+are the rows it might return on the *probe* side or on the *build* side?
 
-## Probe-side variants (`LEFT OUTER`, `LEFT SEMI`, `LEFT ANTI`)
+This article runs seven join types through one hash join loop, checks each against DataFusion 56, and measures what
+the bitmap and the final pass cost.
 
-Assume the **left** relation is the probe side and the **right** relation is the build side. All three probe-side variants require **zero** extra state on the build hash table — every decision is made locally per probe row during the probe pass:
+## The question
 
-- **`LEFT OUTER`**: Walk the entire collision chain for probe row `p`, emitting `(p, b)` for every match. Track a boolean `matched` per probe row in the current batch; if `matched == false` after the chain finishes, emit `(p, NULL)`.
-- **`LEFT SEMI`**: Walk the chain and **stop immediately on the first match** (even if the build side has 100 duplicate rows with that key!), emitting `p` once. Stopping early avoids both duplicate output rows and wasted chain traversals.
-- **`LEFT ANTI`**: Walk the chain; if *any* match is found, stop early and suppress `p`. If the chain ends with zero matches, emit `p`.
+How does a hash join produce rows that *didn't* match, or each matching row only once, and what does it change when
+those rows come from the side that was put into the hash table?
 
-### Watch out for residual (non-equi) join filters!
+**Prerequisites:** [join types](../join-types-inner-outer-semi-anti-mark/) and
+[hash join: build and probe](../hash-join-build-and-probe/).
 
-Suppose the query is:
-```sql
-SELECT * FROM orders o
-LEFT JOIN shipments s
-  ON o.id = s.order_id AND s.shipped_at > o.created_at;
-```
-A key match (`o.id = s.order_id`) is **not** enough to mark `o` as matched or to early-exit a `SEMI`/`ANTI` join! You must evaluate the residual predicate (`s.shipped_at > o.created_at`) *before* setting `matched = true`. If `o.id` matches 3 shipments and all 3 fail `shipped_at > created_at`, a `LEFT OUTER` join must still emit `(o, NULL)`.
+## Two families
 
-## Interactive lab: trace outer, semi, and anti state transitions
+Let the build side be B and the probe side P. Every join type returns some combination of matched pairs, unmatched P
+rows and unmatched B rows, or P or B rows filtered by whether they matched.
 
-Switch between `LEFT OUTER`, `RIGHT OUTER`, `FULL OUTER`, `LEFT SEMI`, and `LEFT ANTI` on the same fixture to see exact emitted rows, early-exit counts, and whether a build-side match bitset is required.
+**Probe-side types** decide everything about a P row while probing it: after walking the row's chain, the loop knows
+whether it matched.
+
+- *Probe-side outer* (P LEFT JOIN B): emit each match; if there was none, emit the P row padded with NULLs.
+- *Probe-side semi* (P WHERE EXISTS B): emit the P row once, at its first match, and stop walking the chain.
+- *Probe-side anti* (P WHERE NOT EXISTS B): walk until the first match (then drop the row) or the end of the chain
+  (then emit it).
+
+**Build-side types** return B rows, and whether a B row matched is only known when *every* P row has been probed. So
+the join keeps one *visited* bit per build row, sets it when the row matches, and reads the bitmap in a final pass after
+the probe input ends.
+
+- *Build-side outer* (B LEFT JOIN P): emit matches during the probe; at the end, emit every B row whose bit is 0,
+  padded with NULLs.
+- *Build-side semi* (B WHERE EXISTS P): emit nothing during the probe; at the end, emit every B row whose bit is 1.
+- *Build-side anti* (B WHERE NOT EXISTS P): at the end, emit every B row whose bit is 0.
+
+A full outer join is both at once: the probe-side rule for P rows and the bitmap for B rows. Mark joins (article 1)
+follow the same split: a probe-side mark is decided per row, a build-side mark at the end.
+
+## Worked example: seven join types, one loop
+
+Customers c1 to c5 (keys 1, 2, 2, 4, NULL) are the build side; orders o1 to o5 (keys 2, 3, 2, 1, NULL) probe it. Pick
+a join type in the lab and step through.
 
 <HashOuterSemiAntiLab />
 
-## Build-side variants (`RIGHT OUTER`, `FULL OUTER`, `RIGHT SEMI`, `RIGHT ANTI`)
+| Join type | DataFusion name (build = left) | Result |
+| --- | --- | --- |
+| inner | `Inner` | (o1, c2), (o1, c3), (o3, c2), (o3, c3), (o4, c1) |
+| probe-side outer | `Right` | the inner rows, plus (o2, NULL) and (o5, NULL) |
+| probe-side semi | `RightSemi` | o1, o3, o4 |
+| probe-side anti | `RightAnti` | o2, o5 |
+| build-side outer | `Left` | the inner rows, plus (NULL, c4) and (NULL, c5) |
+| build-side semi | `LeftSemi` | c1, c2, c3 |
+| build-side anti | `LeftAnti` | c4, c5 |
 
-When unmatched **build** rows must be emitted (or when the optimizer flips a `LEFT SEMI`/`ANTI` into `RIGHT SEMI`/`ANTI` to build on the smaller table), the engine cannot know which build rows were unmatched until **every** worker thread finishes probing the entire probe stream.
+Some details worth stepping through:
 
-Engines handle this in two stages:
+- **Probe-side semi stops early.** o1's chain holds c3 and c2, both with key 2. The semi join stops at c3: one match is
+  enough to emit o1, and o1 must be emitted once, not twice.
+- **NULLs on the probe side** never look anything up. o5 is emitted by the probe-side outer join (padded) and by the
+  anti join, and by nothing else.
+- **Build-side semi sets bits, then emits.** During the probe it emits nothing; c2 and c3 each get their bit set twice
+  (by o1 and o3), which is harmless. After o5, the final pass emits c1, c2 and c3.
+- **NULLs on the build side** are never inserted, so never visited: c5 comes out of the build-side outer and anti joins.
 
-1. **Build-side match tracking**: Allocate a packed bitset `build_matched` with 1 bit per build row (for 10M build rows, that is only 1.25 MB!).
-   - In parallel execution, either use lock-free atomic `fetch_or` on `AtomicU64` words (checking if the bit is already `1` first to avoid dirtying cache lines on hot keys!), or give each worker thread a tiny thread-local bitset and bitwise-`OR` them at the end of the probe phase.
-2. **Post-probe drain phase**: Once all probe partitions hit EOF, run a barrier synchronization across workers, then partition the `build_matched` bitset across threads so each thread scans its slice of build rows:
-   - **`RIGHT OUTER` / `FULL OUTER`**: Emit `(NULL, build[i])` for every `i` where `build_matched[i] == 0`.
-   - **`RIGHT SEMI`**: Emit `build[i]` for every `i` where `build_matched[i] == 1`.
-   - **`RIGHT ANTI`**: Emit `build[i]` for every `i` where `build_matched[i] == 0`.
+`hash_join_types.rs` ran each type in its own loop, then built DataFusion's `HashJoinExec` with the corresponding join
+type over the same two tables; all seven results agreed.
 
-## Avoid cache-line ping-pong on hot build keys
+## The final pass and what it costs
 
-If 16 CPU cores simultaneously probe a popular build key `k` and unconditionally execute `atomic_or(&build_matched[word], mask)`, every core invalidates the same 64-byte cache line in the other 15 cores' L1 caches — collapsing multi-core scaling. The fix is a two-line **test-and-test-and-set** guard:
+The bitmap is small: one bit per build row, 128 KiB for a million rows. The costs are elsewhere.
 
-```rust
-let bit = 1_u64 << (row_id & 63);
-let slot = &matched_bits[row_id >> 6];
-if (slot.load(Ordering::Relaxed) & bit) == 0 {
-    slot.fetch_or(bit, Ordering::Relaxed);
+- **Latency.** A build-side type can't emit its unmatched (or, for semi, its matched) build rows until the whole probe
+  input has been read. A probe-side type streams: each P row's result is final as soon as its chain is walked.
+- **Order.** Probe-side types emit in probe order (within each row's matches). Build-side types emit their final rows
+  in build order, after everything else.
+- **Parallelism.** If several threads probe one shared table (DataFusion's `CollectLeft` mode, PostgreSQL's parallel
+  hash join), the bitmap is shared too. Setting bits must be safe across threads, and the final pass may run only
+  after *all* probing threads are done, so one thread has to wait for the others and then emit.
+
+The work itself is small. The lab's second panel measures the seven types with 1,048,576 customers as the build side
+and 4,194,304 orders probing them; a third of the orders have no customer, and about 7% of customers have no order.
+Everything runs on one thread (DataFusion with `target_partitions = 1`); times are medians of six runs.
+
+| Join type | Rows out | hash_join_types.rs | DataFusion 56 (hash table) |
+| --- | --- | --- | --- |
+| inner | 2,794,991 | 152 ms | 186 ms |
+| probe-side outer | 4,194,304 | 179 ms | 203 ms |
+| probe-side semi | 2,794,991 | 158 ms | 191 ms |
+| probe-side anti | 1,399,313 | 145 ms | 204 ms |
+| build-side outer | 2,867,938 | 183 ms | 198 ms |
+| build-side semi | 975,629 | 157 ms | 187 ms |
+| build-side anti | 72,947 | 153 ms | 190 ms |
+
+The spread between types is small, and mostly follows the number of output rows. The probe, a random access into a
+16 MiB table for each of four million orders, dominates every one of them; a final pass over a million bits is small
+next to that. In this data every customer id is unique, so the semi join's early exit saves nothing: each chain
+has one row. It pays off when the build side has duplicate keys.
+
+## Choosing the side for a semi or anti join
+
+`customers WHERE EXISTS (orders …)` can run two ways: build on customers and use a build-side semi join with a bitmap,
+or build on orders and probe with customers, a probe-side semi join that stops at each customer's first order. Which is
+better is the usual build-side question, smaller side first, plus one more consideration: the second way puts the
+duplicates (several orders per customer) in the hash table, where the semi join's early exit skips them.
+
+DataFusion's planner treats semi and anti joins like any other join: it builds on the smaller input and picks the
+join type that makes that work. In the lab's table, all seven SQL queries built on the 1,048,576 customers rather than
+the 4,194,304 orders: `orders WHERE EXISTS customer` became `RightSemi` (probe-side), `customers WHERE EXISTS order`
+became `LeftSemi` (build-side). Swapping the inputs of a semi or anti join is only possible because the engine has
+both versions.
+
+## In real engines
+
+**DataFusion 56** has all the variants listed above, plus `Full`, `LeftMark` and `RightMark`, in `HashJoinExec`. Its
+[`stream.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/hash_join/stream.rs)
+keeps the visited bitmap in the shared build-side data behind a mutex. When a probe partition finishes, it checks
+whether it is the last one; only the last takes a snapshot of the bitmap and emits the unmatched (or, for semi, matched)
+build rows, in batches. The list of join types that need this final step is `need_produce_result_in_final` in
+[`utils.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/utils.rs): `Left`,
+`LeftAnti`, `LeftSemi`, `LeftMark` and `Full`.
+
+The lab's table also has DataFusion's default timings, 42 to 58 ms. Customer ids here are dense integers (0 to
+1,048,575), and in that case DataFusion 56 skips the hash table altogether: its *perfect hash join* stores the build
+rows in an array indexed by key (`ArrayMap`, used when the build side's key range is small or at least 15% filled by
+its rows). The join-type logic on top is the same. `hash_join_types.rs` reports the operator's
+`array_map_created_count` metric, which is 1 for every default run and 0 with the perfect hash join turned off.
+
+**PostgreSQL 16** marks each hashed tuple's header when it matches, rather than keeping a separate bitmap, and for right
+and full joins scans the hash table for unmarked tuples after the outer input ends
+(`ExecScanHashTableForUnmatched` in
+[`nodeHash.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHash.c)). Version 16
+added parallel hash right and full joins, which needed the same coordination: the unmatched scan starts only after all
+workers have finished probing.
+
+**DuckDB** keeps a match flag per build row in its row layout for right, full, semi-on-build-side and mark joins, and
+scans the table for the final rows ("full outer scan") once all threads are done.
+
+## Costs and trade-offs
+
+| | Probe-side types | Build-side types |
+| --- | --- | --- |
+| Extra state | none | one bit (or flag) per build row |
+| When a row's result is known | right after its probe | after the whole probe input |
+| Output order | probe order | matches in probe order, then build rows in build order |
+| Parallel probing | independent per thread | shared bitmap, last thread emits |
+| Early exit | semi and anti stop at the first match | no: every match must set its bit |
+
+The early exit is one argument for putting duplicate keys on the build side of a semi join. The latency and the shared
+bitmap are arguments against build-side types when the probe input is a stream that never ends (a streaming join), or
+when the first rows matter more than the last.
+
+## In Rust
+
+The whole difference between the seven types fits in what happens on a match and after the chain:
+
+```rust title="lab/crates/m08-joins/examples/hash_join_types.rs (simplified excerpt)"
+if t.keys[i] == k {
+    matched = true;
+    match kind {
+        Kind::Inner | Kind::ProbeOuter => out.push((Some(j), Some(i))),   // emit the pair
+        Kind::BuildOuter => { out.push((Some(j), Some(i))); visited[i] = true; }
+        Kind::BuildSemi | Kind::BuildAnti => visited[i] = true,           // decide later
+        Kind::ProbeSemi | Kind::ProbeAnti => break,                       // one match is enough
+    }
 }
+// after the chain:
+match kind {
+    Kind::ProbeOuter if !matched => out.push((Some(j), None)),   // padded with NULLs
+    Kind::ProbeSemi if matched => out.push((Some(j), None)),
+    Kind::ProbeAnti if !matched => out.push((Some(j), None)),
+    _ => {}
+}
+// after the probe input: scan `visited` for BuildOuter (bit 0), BuildSemi (bit 1), BuildAnti (bit 0).
 ```
 
-Once the first probe sets the bit, all subsequent probes take the read-only `Relaxed` load path, keeping the cache line in the Shared (`S`) MESI state across every core.
+The example also contains the traced runs, the DataFusion cross-checks for each join type, and the timing at scale.
+From `lab/`:
 
-## Check your understanding
+```bash
+cargo run --release -p m08-joins --example hash_join_types
+```
 
-<details>
-<summary>1. Why does `LEFT SEMI` stop traversing the build chain as soon as it finds one match?</summary>
+## Check yourself
 
-A semi join only asks whether *at least one* matching row exists in the build side. Continuing past the first match would either waste CPU walking duplicate build entries or risk emitting the probe row multiple times.
+<details><summary>1. Why can a probe-side anti join emit o2 as soon as o2's chain ends, while a build-side anti join must wait to emit c4?</summary>o2's fate depends only on its own chain: once walked, it is known to have no match. c4 could still be matched by any probe row not yet read, so its fate is known only after the whole probe input.</details>
 
-</details>
+<details><summary>2. Why does the probe-side semi join stop walking o1's chain at c3?</summary>A semi join returns o1 at most once, and one match is enough to know it qualifies. Walking further could only find more matches, which would not change the output.</details>
 
-<details>
-<summary>2. Why can't `RIGHT OUTER` emit unmatched build rows during the probe phase?</summary>
+<details><summary>3. Why is c5 in the build-side outer join's result, padded with NULLs?</summary>Its key is NULL, so it was never inserted into the table and could never be matched; its visited bit stays 0, and a left outer join on the build side returns every unmatched build row.</details>
 
-A build row that has not matched after 99% of the probe stream might still match the very last probe row. The engine must wait for all probe threads to finish (a pipeline barrier) before scanning `build_matched` for zero bits.
+<details><summary>4. In DataFusion, several threads probe one shared table in a build-side outer join. Which thread emits the unmatched build rows, and when?</summary>The last probe partition to finish: only then is the shared bitmap final. It takes a snapshot and emits the build rows whose bit is unset.</details>
 
-</details>
-
-<details>
-<summary>3. Why is checking `if (slot.load(Relaxed) & bit) == 0` before `fetch_or` critical for parallel `RIGHT OUTER` joins?</summary>
-
-An unconditional `fetch_or` acquires exclusive ownership of the cache line on every probe, causing severe MESI cache-line bouncing across cores on hot keys. Checking first turns repeated hits into read-only shared cache hits.
-
-</details>
-
-<details>
-<summary>4. How does a non-equi residual filter (`ON L.k = R.k AND L.x < R.y`) change `LEFT ANTI` execution?</summary>
-
-You cannot suppress a probe row simply because `L.k = R.k` matched in the hash table. The probe must continue walking the chain and evaluating `L.x < R.y`; only a candidate that passes *both* the equality key and the residual filter suppresses the probe row.
-
-</details>
-
-<details>
-<summary>5. Why do optimizers rewrite `L LEFT SEMI R` into `R RIGHT SEMI L` when `|L| << |R|`?</summary>
-
-Hash joins must build on the smaller side to minimize memory and stay cache-resident. By building on the tiny `L` table, marking matched rows in `build_matched` while streaming the huge `R` table, and emitting marked `L` rows at the end, the engine avoids building a massive hash table on `R`.
-
-</details>
+<details><summary>5. `customers WHERE EXISTS (SELECT … orders …)`: give one reason to build on orders even though it is larger.</summary>The probe-side semi join can then stop at each customer's first order, skipping the duplicates in the table, and it streams, emitting customers as they are probed. Building on customers needs a bitmap and a final pass but a smaller table; with these sizes DataFusion chose the smaller table.</details>
 
 ## Further reading
 
-- [Apache DataFusion `HashJoinStream` & `VisitedLeftSide` Bitset](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/joins/struct.HashJoinExec.html)
-- [DuckDB `PhysicalHashJoin` Match-Tracking Implementation](https://duckdb.org/docs/sql/query_syntax/from.html#joins)
-- [Meta Velox `HashProbe` Join Types](https://facebookincubator.github.io/velox/develop/operators.html)
+- DataFusion: [`hash_join/stream.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/hash_join/stream.rs)
+  and [`array_map.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/array_map.rs),
+  the perfect hash join.
+- PostgreSQL: [`nodeHashjoin.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeHashjoin.c),
+  whose header comment describes the states of a parallel hash join, including the unmatched-tuple scan.
+- Thomas Neumann, Viktor Leis and Alfons Kemper, "The Complete Story of Joins (in HyPer)", BTW 2017: all the join
+  types and their hash join implementations.
