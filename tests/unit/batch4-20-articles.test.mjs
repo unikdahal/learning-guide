@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  decomposableVsHolistic,
   ungroupedParallelAgg,
   sortBasedAggCost,
   aggHashTableLayout,
@@ -12,11 +11,7 @@ import {
   groupingSetsExpand,
 } from '../../src/components/visuals/aggregation/m09-agg-models.mjs';
 
-test('M09 models: decomposable/holistic, ungrouped, sort agg, hash layout, adaptive, spill, distinct, grouping sets', () => {
-  const avg = decomposableVsHolistic({ fn: 'AVG', partitions: 8, rowsPerPart: 100_000 });
-  const med = decomposableVsHolistic({ fn: 'MEDIAN', partitions: 8, rowsPerPart: 100_000 });
-  assert.ok(avg.reductionRatio > med.reductionRatio);
-
+test('M09 models: ungrouped, sort agg, hash layout, adaptive, spill, distinct, grouping sets', () => {
   const ug = ungroupedParallelAgg({ rows: 10_000_000, threads: 8, simdWidth: 4 });
   assert.ok(ug.speedup > 10);
 

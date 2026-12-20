@@ -1,6 +1,6 @@
 ---
 title: "Decomposable and holistic aggregates"
-description: "Which aggregates can be split into partial states (SUM, COUNT, AVG) and which can't (MEDIAN), and why it matters."
+description: "Inspect the partial states behind COUNT, SUM, AVG and exact MEDIAN, and see why merging local answers can lose information."
 level: B
 module: "09"
 status: published
@@ -10,85 +10,226 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import DecomposableAggLab from '@components/visuals/aggregation/DecomposableAggLab.astro';
+import MergeStatesLab from '@components/visuals/aggregation/MergeStatesLab.astro';
 
-<ArticleMeta module="09" slug="decomposable-and-holistic-aggregates" minutes={10} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="decomposable-and-holistic-aggregates" minutes={10} lab="m09-aggregation/examples/states.rs" />
 
-When a query aggregates 100 million rows across 16 CPU cores (or 200 cluster nodes), the single most important question an execution engine asks is: **Can I reduce each partition locally into a tiny partial state and merge those states at the end?**
+Two shops report median sale prices of 2 and 11. Each shop recorded three prices. Can you work out the median for the chain?
 
-The answer splits every SQL aggregate function into three formal classes (introduced by Jim Gray et al. in the 1997 *Data Cube* paper): **distributive**, **algebraic**, and **holistic**. Getting this taxonomy right is what separates a 50 ms parallel aggregation from a network-saturating full shuffle.
+Two sets of sales in this lab produce exactly those reports. One chain-wide median is 6.5. The other is 10.5. Yet DataFusion puts `median` in a partial aggregation step alongside `sum`. What does it send to the next step?
 
-## The three aggregate classes
+## The question
 
-1. **Distributive (`SUM`, `COUNT`, `MIN`, `MAX`, `BIT_AND`, `BIT_OR`)**:
-   - The partial state has the **exact same type** as the final output (1 scalar, 8–16 bytes).
-   - Merging partial results uses the same associative function: $\text{SUM}(A \cup B) = \text{SUM}(A) + \text{SUM}(B)$ (with one small wrinkle: partial `COUNT` merges with `SUM`, not `COUNT`!).
-2. **Algebraic (`AVG`, `STDDEV`, `VARIANCE`, `COVAR_POP`, `ARG_MIN`)**:
-   - You **cannot** merge final outputs directly — the average of averages is **wrong** whenever partitions have unequal row counts!
-   - Instead, each worker maintains a **fixed-size ($O(1)$) intermediate state** (e.g., `(sum, count)` for `AVG`; `(count, mean, M2)` via Chan's parallel Welford formula for `VARIANCE`/`STDDEV`), merges those $O(1)$ states associatively, and runs a finalizer (`sum / count`) once at the end.
-   - Together, **distributive** and **algebraic** aggregates are called **decomposable**: they support two-phase (partial → final) parallel execution with $O(1)$ state per group!
-3. **Holistic (`MEDIAN`, `PERCENTILE_CONT`, `MODE`, exact `COUNT(DISTINCT)`, `ARRAY_AGG`)**:
-   - There is **no fixed-size state** that can compute the exact answer by merging partitions. Knowing that Partition 1 has median `50` and Partition 2 has median `70` tells you almost nothing about the global median without seeing the raw values.
-   - Exact holistic aggregates require shuffling or collecting **all** values per group to a single worker — which is why analytical engines offer decomposable **approximate sketches** (`APPROX_DISTINCT` via HyperLogLog, `APPROX_QUANTILE` via T-Digest/KLL) that convert holistic functions back into $O(1)$-state algebraic merges!
+Which facts must a worker keep so that another worker can finish this query without reading the original table again?
 
-## Interactive lab: compare shuffle reduction across aggregate classes
+```sql
+SELECT count(x) AS n, sum(x) AS total, avg(x) AS mean, median(x) AS mid
+FROM sales
+```
 
-Select an aggregate function below across 8 workers × 100K rows to compare per-group state size and how much shuffle traffic partial aggregation eliminates.
+Here `x` is a price in whole currency units. A missing price is NULL. The query has no `GROUP BY`, so all sales contribute to one report. The same question arises separately for every group when the report includes a grouping key.
 
-<DecomposableAggLab />
+## Separate the running state from the answer
 
-## The four-method aggregate interface
+A *partition* is one piece of the input. Assume that each sale appears in exactly one partition. Repeated prices still represent separate sales. A worker can read its partition and keep a running summary called the *state* of an aggregate.
 
-Every production query engine (DuckDB, DataFusion, Velox, Spark Catalyst) models every decomposable aggregate as a 4-operation state machine:
+There are three operations to design.
 
-| Method | Signature | Example (`AVG`) |
+1. **Update** the state with a new input value.
+2. **Merge** two states into one that covers both inputs.
+3. **Finish** by turning the merged state into the SQL result.
+
+The test for a merge is simple. Splitting the input, updating two states and merging them should give the same answer as processing the whole input together. If the engine can combine pieces in different orders, each permitted order must work.
+
+Start with `count(x)`. Each worker starts at zero and increments its counter for each present price. Adding the counters counts every present price exactly once. Applying `count` again to those counters would count the reports themselves. A report containing zero is still a report.
+
+For `sum(x)`, add the present prices. Keep track of whether any price has been seen. A nullable sum can encode both facts. A missing sum contributes nothing to the other side. If neither side has a value, the combined sum stays NULL.
+
+This distinction matters when a shop records a sale for zero. Its sum can be zero and its count positive. Replacing every missing sum with zero too early would make a chain with no known prices appear to have a known total.
+
+## Recover the weight of an average
+
+In the first run the two partitions hold `2, NULL` and `8, 8, 20`. Here are the local results from DuckDB 2.0.1 and Spark 4.3.0, grouped by the partition label.
+
+| Partition | Present prices | Sum | Average | Median |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 1 | 2 | 2.0 | 2.0 |
+| 1 | 3 | 36 | 12.0 | 8.0 |
+
+Taking the ordinary mean of 2 and 12 would give 7. That calculation gives half the weight to each shop. In the requested report every known price has equal weight. The first shop contributes just one of the four observations.
+
+Keep the sum and the count of present prices. Both fields already have correct merge operations. Add the sums to get 38. Add the counts to get 4. Divide once to get 9.5. When the combined count is zero, return NULL without dividing.
+
+A worker sending its average and count would also supply enough information in exact arithmetic. Multiplying each average by its count reconstructs its sum. But rounding a local average can lose information before that multiplication. Sending the sum avoids that intermediate division.
+
+So far the state has a fixed number of ordinary numeric fields per group. This gives us a useful vocabulary.
+
+| Class | What the worker can send | Example |
 | --- | --- | --- |
-| `init()` | `() -> State` | `{ sum: 0, count: 0 }` |
-| `update(state, x)` | `(State, Option<T>) -> ()` | if `Some(v)`: `sum += v; count += 1` |
-| `merge(dst, src)` | `(State, State) -> ()` | `dst.sum += src.sum; dst.count += src.count` |
-| `finalize(state)` | `State -> Option<Out>` | `if count == 0 { None } else { Some(sum / count) }` |
+| Distributive | A local answer combined by a suitable operation | Add local counts or combine local sums |
+| Algebraic | A fixed collection of such summaries, followed by a calculation | Divide the combined sum by the combined count |
+| Holistic | A fixed collection of ordinary summaries won't suffice in general | Exact median over unrestricted values |
 
-Notice `finalize` on an all-`NULL` or empty group: in SQL, `COUNT(*)` returns `0`, while `SUM(x)` and `AVG(x)` return `NULL` (not `0`!). Tracking `valid_count: u64` inside `AggState` guarantees that `SUM` of `[-10, +10]` returns `Some(0)` while `SUM` of `[NULL, NULL]` returns `None` (`NULL`).
+Here *decomposable* covers the first two cases. The useful distinction is whether the summary can stay bounded as a group grows. We assume counters and sums fit their types. With floating-point sums, different addition orders can also change rounding. The small integers in this experiment avoid that complication.
 
-## Check your understanding
+## Try to break the median summary
+
+For numeric data, sort the present prices. Take the middle value for an odd count. For an even count, take the mean of the two middle values. We use this continuous median throughout.
+
+Compare the next two inputs. Only the last price at the first shop changes.
+
+| Case | Shop 0 | Shop 1 | Combined middle pair | Median |
+| --- | --- | --- | --- | ---: |
+| Separated | 1, 2, 3 | 10, 11, 12 | 3 and 10 | 6.5 |
+| Crossed | 1, 2, 90 | 10, 11, 12 | 10 and 11 | 10.5 |
+
+The first shop still reports a local median of 2. The second still reports 11. Both counts stay at three. Any algorithm receiving only those four numbers sees identical inputs. It must produce the same answer twice, which makes at least one answer wrong.
+
+This counterexample rules out that particular summary. Why should the problem persist even if we invent a larger summary?
+
+Imagine a shop with a sorted list of distinct prices. The other shop can contribute enough prices below or above the entire list to make any chosen entry the middle one. To make the first price the median, add one fewer low prices than the length of the list. To select the last, do the same with high prices.
+
+More generally, take an entry with more neighbors on its right than on its left. Add low prices until the counts on each side balance. Reverse the construction if it has more neighbors on its left.
+
+A summary sent before the other shop's data arrives must therefore support recovering any position. Over a sufficiently rich domain the number of possible lists keeps growing. A fixed number of fixed-width fields eventually runs out of distinct summaries.
+
+The domain matters. If a column can contain only a small, fixed set of ratings, keep one count per rating. Add matching counts and walk the totals until you reach the middle ranks. That exact method works because the possible ratings are known and bounded.
+
+## Worked example: open the partial result
+
+Start with **Uneven** in **States**. Look at the fields for partition 1. Predict which fields would grow if the shop kept making sales at the same price.
+
+<MergeStatesLab />
+
+Here is the end of that partition's DataFusion 56.0.0 trace (abridged).
+
+```text
+avg(sales.x)[count] = 3
+avg(sales.x)[sum] = 36.0
+median(sales.x)[percentile_cont] = [8.0, 8.0, 20.0]
+median(sales.x)[percentile] = 0.5
+```
+
+Both eights survived. The list contains every known price in this partition. The other median field tells the final step which fraction of the ordered data to locate. The fraction 0.5 asks for the midpoint.
+
+Switch between **Separated** and **Crossed**. Follow the 3 that becomes 90 in the first list. A local median would have hidden that change. The final step can see it because the list kept both tails.
+
+Now select **Missing**. The first shop has two missing prices. Its partial fields include the following (abridged).
+
+```text
+count(sales.x)[count] = 0
+sum(sales.x)[sum] = NULL
+avg(sales.x)[count] = NULL
+avg(sales.x)[sum] = NULL
+median(sales.x)[percentile_cont] = []
+```
+
+The standalone counter says zero, while the counter inside the average is NULL. DataFusion's `AvgAccumulator::state` emits two NULLs for this case. Its merge adds no count and no sum from that state. The second shop's prices of 0 and 4 still yield a mean of 2.0.
+
+Try **All null**. The list representation can express the absence of prices with an empty list. The finished median is NULL. The only number in the output row is the standalone count of zero.
+
+## In real engines
+
+Select **Physical**. The same four functions occur on both sides of a partition merge in DataFusion 56.0.0 (abridged).
+
+```text
+  AggregateExec: mode=Final, gby=[], aggr=[count(sales.x), sum(sales.x), avg(sales.x), median(sales.x)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(sales.x), sum(sales.x), avg(sales.x), median(sales.x)]
+```
+
+Read from the bottom. A partial aggregate produces states for each input partition. The coalescing operator brings the streams together. The final aggregate consumes those states. The function names alone tell you very little about the size of the intermediate rows.
+
+DataFusion's `Median` delegates its state fields to `PercentileCont`. In `percentile_cont.rs`, the accumulator turns its values into a list. During `merge_batch` it feeds the list contents back into the update operation. In **Optimized**, look for the shared cast to `Float64` used for the average and median of these integer prices.
+
+Spark 4.3.0's extended plan shows `percentile` in place of `median`. The initial physical plan includes `partial_percentile` below an `Exchange SinglePartition`. Spark's `Median` expression selects percentile 0.5. Its percentile code updates a map from each observed value to its frequency. Merging adds counts for matching values.
+
+A repeated price can therefore increase a counter in Spark where the DataFusion trace shows another list entry. With all distinct prices, the map still needs an entry for every price. This comparison concerns the representation. We didn't measure heap usage.
+
+DuckDB 2.0.1 shows another difference. Look for the requested average in the aggregate node for **Uneven** (abridged).
+
+```text
+│ Aggregates: count(#0), sum_no_overflow(#1),  │
+│             median(#2)                       │
+```
+
+The projection above it contains the division (abridged).
+
+```text
+│ "/"(CAST(#1 AS DOUBLE), CAST(#0 AS DOUBLE)), │
+```
+
+The query already requests both sum and count. Here DuckDB exposes their reuse directly. DataFusion's recorded partial batch has separate fields for the average. All three engines agree on the final answers for all five inputs.
+
+## Costs and trade-offs
+
+A partial stage can cut the number of rows while retaining nearly all the data needed by a later stage. In **Uneven**, two partial rows carry four prices inside lists. Looking only at the number of rows misses that payload.
+
+Ask what grows when the input doubles. For one group, a sum and count fit in the same fields. DataFusion's recorded median representation needs another list element per additional present price. A frequency map grows with new distinct prices. Its keys and counters have their own cost.
+
+If a query already computes a mean, adding an exact median can change the memory requirement of the whole report. Consider whether the application requires exact central values. If a controlled rank error is acceptable, [approximate quantiles](../approximate-quantiles/) offer another design.
+
+## In Rust
+
+From `lab/`, run the example and the comparison program. The Python recording used DuckDB 2.0.1 and PySpark 4.3.0 with a local JVM.
+
+```bash
+cargo run -p m09-aggregation --example states
+python3 crates/m09-aggregation/python/states.py
+```
+
+The Rust program builds a `MemTable` with two partitions. It executes the full query, finds the partial operator in the physical tree and runs that subtree separately.
+
+```rust
+        let plan = record(&ctx, name, sql).await?;
+        let stage = partial(&plan).expect("expected partial aggregation");
+        let batches = collect_partitioned(stage, ctx.task_ctx()).await?;
+```
+
+The second execution preserves the partition boundaries for inspection. The in-memory data stays fixed between executions. Repeating this technique on changing data could produce a trace that no longer explains the first result.
+
+The Python program also runs a grouped query using an explicit shop label. Those rows are finished local answers. Compare them with the Rust state fields to see exactly what finishing discards.
+
+## Check yourself
 
 <details>
-<summary>1. Why is `AVG` algebraic rather than distributive, and what bug happens if you treat it as distributive?</summary>
+<summary>When is a plain average of two local means guaranteed to work?</summary>
 
-If Partition 1 has `[10, 20]` (avg `15`, count `2`) and Partition 2 has `[90]` (avg `90`, count `1`), averaging the partial averages gives `(15 + 90) / 2 = 52.5`, whereas the true global average is `(10 + 20 + 90) / 3 = 40`. Tracking the $O(1)$ algebraic state `(sum, count)` fixes this exactly.
+When both sides have the same positive number of present prices, they have equal weight. Equal row counts alone don't guarantee this if some prices are NULL.
 
 </details>
 
 <details>
-<summary>2. What is the difference between `COUNT` in the partial phase vs. the final merge phase?</summary>
+<summary>Why can't we count the local counts?</summary>
 
-In the partial phase, `COUNT(x)` increments by `1` for each non-null row. In the final merge phase, combining partial counts must **SUM** them (`dst.count += src.count`), not count how many partial states arrived!
-
-</details>
-
-<details>
-<summary>3. Why can't exact `MEDIAN` be computed with fixed-size partial states across parallel workers?</summary>
-
-Because the median depends on the global rank order of all values in the group. Two partitions with medians 50 and 70 can produce any global median between 50 and 70 depending on the full distributions and sizes, requiring $\Omega(N)$ state for an exact answer.
+A count of zero is a present value. Counting the counters would count reporting partitions. Summing them counts the observations.
 
 </details>
 
 <details>
-<summary>4. How do HyperLogLog (`APPROX_COUNT_DISTINCT`) and T-Digest (`APPROX_PERCENTILE`) unlock parallel partial aggregation?</summary>
+<summary>Which value replaces 3 as the lower middle price in Crossed?</summary>
 
-They replace exact holistic collection with bounded-size mergeable sketches (a few KB of registers or centroids) whose `merge()` operation is associative and commutative, turning holistic queries back into decomposable partial → final pipelines.
+10. Moving 3 to 90 leaves just 1 and 2 below 10. The upper middle price becomes 11.
 
 </details>
 
 <details>
-<summary>5. How does `AggState` distinguish a group whose values summed to zero (`[10, -10]`) from a group containing only `NULL`s?</summary>
+<summary>Does a partial median operator establish that the state has bounded size?</summary>
 
-By tracking `valid_count` (number of non-null inputs seen). For `[10, -10]`, `sum == 0` and `valid_count == 2`, so `finalize_sum()` returns `Some(0)`. For `[NULL, NULL]`, `valid_count == 0`, so `finalize_sum()` returns `None` (`NULL`).
+No. DataFusion's partial row contains a variable-length list. Spark's frequency map can also grow as new prices arrive.
+
+</details>
+
+<details>
+<summary>What distinguishes an all-NULL partition from a single zero in the average state?</summary>
+
+An all-NULL partition contributes no observations. A zero contributes one observation with a sum of zero. It changes the denominator even when the numerator stays the same.
 
 </details>
 
 ## Further reading
 
-- [Jim Gray et al., *Data Cube: A Relational Aggregation Operator Generalizing Group-By, Cross-Tab, and Sub-Totals* (DMKD 1997)](https://www.microsoft.com/en-us/research/publication/data-cube-a-relational-aggregation-operator-generalizing-group-by-cross-tab-and-sub-totals/)
-- [Tony F. Chan et al., *Updating Formulae and a Pairwise Algorithm for Computing Sample Variances* (1979)](https://i.stanford.edu/pub/cstr/reports/cs/tr/79/773/CS-TR-79-773.pdf)
-- [Apache DataFusion `Accumulator` & `GroupsAccumulator` Traits](https://docs.rs/datafusion-expr/latest/datafusion_expr/trait.GroupsAccumulator.html)
+- DataFusion 56.0.0 implements [average state and merging](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate/src/average.rs), [median](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate/src/median.rs) and [continuous percentiles](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate/src/percentile_cont.rs).
+- [DataFusion execution plans](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/execution_plan.rs) include `collect_partitioned` for inspecting output by partition.
+- [Spark 4.3.0 percentile expressions](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/percentiles.scala) show the median replacement and frequency map.
+- [DuckDB 2.0 aggregate functions](https://duckdb.org/docs/2.0/sql/functions/aggregates.html) cover NULL handling and the numeric median.

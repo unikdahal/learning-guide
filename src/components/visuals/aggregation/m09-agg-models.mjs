@@ -1,19 +1,4 @@
-// Pure simulation models for Module 09 (8 Aggregation articles: #01, #02, #04, #07–#10, #13)
-
-export function decomposableVsHolistic({ fn = 'AVG', partitions = 8, rowsPerPart = 100_000 }) {
-  const catalog = {
-    SUM: { kind: 'Decomposable', stateBytes: 16, shuffleRows: partitions, note: 'Sum partial sums; exact in O(1) state.' },
-    COUNT: { kind: 'Decomposable', stateBytes: 8, shuffleRows: partitions, note: 'Sum partial counts; exact in O(1) state.' },
-    AVG: { kind: 'Algebraic (Decomposable)', stateBytes: 24, shuffleRows: partitions, note: 'Shuffle (sum, count) pairs — never average the averages.' },
-    STDDEV: { kind: 'Algebraic (Decomposable)', stateBytes: 32, shuffleRows: partitions, note: 'Chan/Welford parallel merge of (count, mean, M2).' },
-    MEDIAN: { kind: 'Holistic', stateBytes: rowsPerPart * 8, shuffleRows: partitions * rowsPerPart, note: 'Cannot merge exact medians; must shuffle all rows or use T-Digest/KLL.' },
-    COUNT_DISTINCT: { kind: 'Holistic (exact)', stateBytes: rowsPerPart * 8, shuffleRows: partitions * rowsPerPart, note: 'Exact distinct requires shuffling distinct keys; HLL makes it decomposable.' },
-  };
-  const spec = catalog[fn] || catalog.AVG;
-  const totalInput = partitions * rowsPerPart;
-  const reductionRatio = +(totalInput / Math.max(1, spec.shuffleRows)).toFixed(0);
-  return { fn, ...spec, totalInput, reductionRatio };
-}
+// Remaining Module 09 simulation models.
 
 export function ungroupedParallelAgg({ rows = 10_000_000, threads = 8, simdWidth = 4 }) {
   const serialCyclesPerRow = 3.2;
