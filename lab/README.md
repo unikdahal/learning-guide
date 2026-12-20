@@ -151,6 +151,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Join hash table layout and cache behavior | `cargo run --release -p m08-joins --example cache_layout`, then `python3 crates/m08-joins/python/cache_layout_engines.py` |
 | Vectorized hash join probing | `cargo run --release -p m08-joins --example vectorized_probe` |
 | Outer, semi and anti joins in a hash join | `cargo run --release -p m08-joins --example hash_join_types` |
+| Null-aware anti join | `cargo run --release -p m08-joins --example null_aware_anti`, then `python3 crates/m08-joins/python/null_aware_anti_engines.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

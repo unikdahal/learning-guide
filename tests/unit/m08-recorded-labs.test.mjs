@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { naCases, naCorrelated, naMulti, naScale, naDataFusion, naDuckdb, naPostgres, naSubplan } from '../../src/components/visuals/joins/null-aware-data.mjs';
 import { jtTrace, jtScale, jtDataFusion } from '../../src/components/visuals/joins/hash-join-types-data.mjs';
 import { vpTrace, vpSingle, vpPipeline, vpDataFusion } from '../../src/components/visuals/joins/vectorized-probe-data.mjs';
 import { layoutProbe, layoutDataFusion, layoutDuckdb } from '../../src/components/visuals/joins/cache-layout-data.mjs';
@@ -360,4 +361,37 @@ test('outer, semi and anti in a hash join: traced results, scale counts, DataFus
     const ms = (t) => jtDataFusion.find((d) => d.joinType === k && d.table === t).ms;
     assert.ok(ms('hash table') > 2 * ms('default'), 'perfect hash join on dense ids');
   }
+});
+
+test('null-aware anti join: the four cases, scopes, tuples, and what NULLs cost', () => {
+  const c = Object.fromEntries(naCases.map((x) => [x.case, x]));
+  assert.deepEqual(c['{2, 3}'].notIn, ['l1']);
+  assert.deepEqual(c['{2, 3}'].notExists, ['l1', 'l3']);
+  assert.deepEqual(c['{2, NULL}'].notIn, []);
+  assert.deepEqual(c['{NULL}'].notIn, []);
+  assert.deepEqual(c['{}'].notIn, ['l1', 'l2', 'l3']);
+  for (const x of naCases) {
+    assert.equal(Object.keys(x.engines).length, 2);
+    for (const e of Object.values(x.engines)) assert.deepEqual(e['NOT IN'], x.notIn);
+    assert.match(x.datafusion['NOT IN'].plan, /null_aware/);
+    assert.doesNotMatch(x.datafusion['NOT EXISTS'].plan, /null_aware/);
+  }
+  assert.match(c['{2, NULL}'].trace['build on R'].at(-1), /stop without reading L/);
+  assert.match(c['{2, NULL}'].trace['build on L'].join('\n'), /stop reading R/);
+  assert.deepEqual(naCorrelated.rows.filter((r) => r.action === 'emit').map((r) => r.row), ['(A, 1)', '(C, 5)', '(C, NULL)']);
+  assert.deepEqual(naMulti.rows.filter((r) => r.tv === 'TRUE').map((r) => r.row), ['(1, NULL)', '(4, 4)']);
+  const s = Object.fromEntries(naScale.map((x) => [x.label, x]));
+  assert.ok(s['NOT IN, build on R, R has a NULL'].ms * 5 < s['NOT IN, build on R'].ms, 'early exit');
+  assert.ok(s['NOT IN, build on R'].ms < 1.3 * s['NOT EXISTS (plain anti join)'].ms, 'null-awareness is cheap');
+  const d = Object.fromEntries(naDataFusion.map((x) => [x.label, x]));
+  assert.equal(d['NOT IN, both columns NOT NULL'].plan, 'HashJoinExec RightAnti');
+  assert.equal(d['NOT IN'].plan, 'HashJoinExec RightAnti, null_aware');
+  assert.equal(d['NOT IN, R has a NULL'].probeRows, 4194304, 'DataFusion still reads the outer table');
+  assert.ok(d['correlated NOT IN'].ms > 5 * d['correlated NOT EXISTS, R has a NULL'].ms);
+  assert.ok(d['correlated NOT IN, no NULL in L, R has a NULL'].ms < 2 * d['correlated NOT EXISTS, R has a NULL'].ms);
+  assert.ok(naDuckdb.find((x) => x.label === 'NOT IN').plan.includes('MARK'));
+  assert.ok(naPostgres.filter((p) => p.workMem === '4MB' && p.label.startsWith('NOT IN')).every((p) => p.notRun));
+  const sub = (n, l) => naSubplan.find((x) => x.n === n && x.label === l);
+  assert.equal(sub(16384, 'NOT IN').plan, 'NOT (SubPlan)');
+  assert.ok(sub(16384, 'NOT IN').ms > 3 * sub(8192, 'NOT IN').ms, 'quadratic');
 });

@@ -1,62 +1,248 @@
 ---
 import { uniqueId } from '../../../lib/ids';
-import { nullAwareAntiJoin } from './m08-join-models-ext.mjs';
+import {
+  naCases, naCorrelated, naMulti, naScale, naGroup, naDataFusion, naDuckdb, naPostgres, naSubplan,
+} from './null-aware-data.mjs';
 
-const uid = uniqueId(Astro.locals, 'qe-naaj');
-const initial = nullAwareAntiJoin({ probeKeys: [1, 2, null, 3], buildKeys: [2, null], mode: 'NOT_IN' });
+type Case = {
+  case: string; r: (number | null)[]; truth: { name: string; value: string; tv: string }[];
+  notIn: string[]; notExists: string[]; trace: Record<string, string[]>;
+  engines: Record<string, Record<string, string[]>>;
+};
+type Row = { label: string; rows: number; ms: number };
+type Df = Row & { plan: string; buildRows: number; probeRows: number };
+type Pg = { workMem: string; label: string; plan: string; rows?: number; ms?: number; notRun?: boolean };
+type Sub = { n: number; label: string; plan: string; rows: number; ms: number };
+
+const uid = uniqueId(Astro.locals, 'qe-na');
+const cases = naCases as unknown as Case[];
+const corr = naCorrelated as unknown as { rows: { row: string; scope: string; tv: string; action: string }[]; datafusion: Record<string, { rows: string; plan: string }> };
+const multi = naMulti as unknown as { rows: { row: string; pairs: string; tv: string }[]; datafusion: { rows: string; plan: string } };
+const scale = naScale as Row[];
+const group = naGroup as { group: number; rowsInGroup: number; lost: number };
+const df = naDataFusion as Df[];
+const duck = naDuckdb as unknown as (Row & { plan: string })[];
+const pg = naPostgres as unknown as Pg[];
+const sub = naSubplan as unknown as Sub[];
+const fmt = (n: number) => n.toLocaleString('en-US');
+const ms = (n: number) => (n >= 100 ? n.toFixed(0) : n.toFixed(1)) + ' ms';
+const first = cases[0];
+const show = (v: number | null) => (v === null ? 'NULL' : String(v));
+const sizes = [...new Set(sub.map((s) => s.n))];
+const pgUncorr = pg.filter((p) => !p.label.startsWith('correlated'));
 ---
-<qe-naaj class="qe-lab not-content" data-uid={uid}>
-  <section class="qe-lab-part">
-    <p class="qe-lab-h">Null-Aware Anti Join (`NOT IN` vs `NOT EXISTS`)</p>
-    <p class="qe-lab-cap">Toggle whether the build side contains a NULL or is empty on Probe=[1, 2, NULL, 3] to observe SQL three-valued logic short-circuiting.</p>
-    <div class="m8-ctrl" data-controls hidden>
-      <label for={`${uid}-m`}>Semantics
-        <select id={`${uid}-m`} data-m>
-          <option value="NOT_IN" selected>NOT IN (Null-Aware Anti)</option>
-          <option value="NOT_EXISTS">NOT EXISTS (Standard Anti)</option>
-        </select>
-      </label>
-      <label for={`${uid}-b`}>Build keys
-        <select id={`${uid}-b`} data-b>
-          <option value="with_null" selected>[2, NULL]</option>
-          <option value="no_null">[2, 4]</option>
-          <option value="empty">[] (empty)</option>
-        </select>
-      </label>
+<qe-null-aware class="qe-lab not-content" data-uid={uid}>
+  <section class="qe-lab-part" aria-label="NOT IN against four subqueries, traced">
+    <p class="qe-lab-h">x NOT IN (SELECT y FROM r), four ways</p>
+    <p class="qe-lab-cap">null_aware_anti.rs, traced. The outer table is l = {'{'}l1: 1, l2: 2, l3: NULL{'}'}. Pick a subquery result and a build side, then step through the null-aware anti join. The badge on each outer row is the answer from SQL's definition, an AND of <code>x &lt;&gt; y</code>.</p>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Subquery result">
+      {cases.map((c, i) => <button type="button" data-case={c.case} aria-pressed={i === 0 ? 'true' : 'false'}>r = {c.case}</button>)}
     </div>
-    <p class="qe-lab-sql" data-out aria-live="polite">
-      Output: [{initial.output.map((v) => (v === null ? 'NULL' : v)).join(', ')}] · Short-circuited: {initial.shortCircuited ? 'YES' : 'no'} · {initial.reason}
-    </p>
-    <noscript>
-      <p class="static-example">JavaScript is disabled. With build keys [2, NULL], NOT IN short-circuits and returns [] (0 rows), while NOT EXISTS returns [1, NULL, 3].</p>
-    </noscript>
+    <div class="qe-lab-chips prose" data-controls hidden role="group" aria-label="Build side">
+      <button type="button" data-form="build on R" aria-pressed="true">build on r, stream l</button>
+      <button type="button" data-form="build on L" aria-pressed="false">build on l, stream r</button>
+    </div>
+    <div class="qe-lab-row" data-controls hidden>
+      <button type="button" class="qe-lab-btn quiet" data-prev>Back</button>
+      <button type="button" class="qe-lab-btn" data-next>Next step</button>
+      <button type="button" class="qe-lab-btn quiet" data-finish>Show all</button>
+      <button type="button" class="qe-lab-btn quiet" data-reset>Reset</button>
+    </div>
+    <div class="na-walk">
+      <div>
+        <p class="na-sub">l (outer) <span data-lbits hidden>and visited bit</span></p>
+        <ol class="na-list" data-l>
+          {first.truth.map((t) => <li data-row={t.name}><b>{t.name}</b> <code>{t.value}</code> <span class="na-bit" data-bit hidden>0</span> <span class="na-tv" data-tv={t.tv}>{t.tv}</span></li>)}
+        </ol>
+      </div>
+      <div>
+        <p class="na-sub">r (subquery)</p>
+        <ol class="na-list" data-r>
+          {first.r.map((v, i) => <li data-row={`r${i + 1}`}><b>r{i + 1}</b> <code>{show(v)}</code></li>)}
+        </ol>
+        <p class="na-small" data-rempty hidden>Empty: no rows.</p>
+      </div>
+      <div>
+        <p class="na-sub">Output</p>
+        <ol class="na-list na-out" data-out></ol>
+      </div>
+    </div>
+    <p class="na-note" data-note aria-live="polite">Press Next step.</p>
+    <p class="na-small" data-summary></p>
   </section>
-</qe-naaj>
+
+  <section class="qe-lab-part" aria-label="Correlated and two-column NOT IN">
+    <p class="qe-lab-h">Correlated: a NULL only counts in its own group</p>
+    <p class="qe-lab-cap"><code>l.v NOT IN (SELECT w FROM r WHERE r.g = l.g)</code> with r = {'{'}(A, 2), (B, 3), (B, NULL){'}'}: each outer row is compared with the subquery rows of its own group.</p>
+    <div class="na-scroll" tabindex="0" role="region" aria-label="Correlated NOT IN, row by row">
+      <table class="na-t">
+        <thead><tr><th scope="col">Outer row (g, v)</th><th scope="col">Its subquery</th><th scope="col">v NOT IN …</th><th scope="col">Row</th></tr></thead>
+        <tbody>{corr.rows.map((r) => <tr><th scope="row"><code>{r.row}</code></th><td><code>{r.scope}</code></td><td><span class="na-tv" data-tv={r.tv}>{r.tv}</span></td><td>{r.action}</td></tr>)}</tbody>
+      </table>
+    </div>
+    <p class="na-small">DataFusion 56 returns <code>{corr.datafusion['NOT IN'].rows}</code> ({corr.datafusion['NOT IN'].plan}); NOT EXISTS returns <code>{corr.datafusion['NOT EXISTS'].rows}</code>.</p>
+    <p class="qe-lab-h na-gap">Two columns: a NULL no longer decides alone</p>
+    <p class="qe-lab-cap"><code>(a, b) NOT IN (SELECT c, d FROM r)</code> with r = {'{'}(2, 3), (5, NULL){'}'}. A tuple equals another only if every element does, so one definite mismatch makes it FALSE whatever the NULLs.</p>
+    <div class="na-scroll" tabindex="0" role="region" aria-label="Two-column NOT IN, row by row">
+      <table class="na-t">
+        <thead><tr><th scope="col">(a, b)</th><th scope="col">Compared with each subquery row</th><th scope="col">NOT IN</th></tr></thead>
+        <tbody>{multi.rows.map((r) => <tr><th scope="row"><code>{r.row}</code></th><td>{r.pairs}</td><td><span class="na-tv" data-tv={r.tv}>{r.tv}</span></td></tr>)}</tbody>
+      </table>
+    </div>
+    <p class="na-small">DataFusion 56 returns <code>{multi.datafusion.rows}</code> ({multi.datafusion.plan}).</p>
+  </section>
+
+  <section class="qe-lab-part" aria-label="NOT IN at scale, measured">
+    <p class="qe-lab-h">At scale</p>
+    <p class="qe-lab-cap">4,194,304 outer rows (1% NULL) against 1,048,576 subquery rows, keys random in [0, 2<sup>24</sup>); "R has a NULL" sets one subquery row, halfway through, to NULL. Correlated queries use 1,024 groups. One thread, medians across six runs.</p>
+    <p class="na-sub">null_aware_anti.rs</p>
+    <div class="na-scroll" tabindex="0" role="region" aria-label="Rust measurements">
+      <table class="na-t">
+        <thead><tr><th scope="col">Query and plan</th><th scope="col">Rows out</th><th scope="col">Time</th></tr></thead>
+        <tbody>{scale.map((s) => <tr><th scope="row">{s.label}</th><td>{fmt(s.rows)}</td><td>{ms(s.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+    <p class="na-small">The subquery's NULL fell in group {group.group}, which holds {fmt(group.rowsInGroup)} outer rows; it removed {fmt(group.lost)} of them from the correlated NOT IN.</p>
+    <p class="na-sub">DataFusion 56 (general hash table, one partition)</p>
+    <div class="na-scroll" tabindex="0" role="region" aria-label="DataFusion measurements">
+      <table class="na-t">
+        <thead><tr><th scope="col">Query</th><th scope="col">Plan</th><th scope="col">Build rows</th><th scope="col">Rows out</th><th scope="col">Time</th></tr></thead>
+        <tbody>{df.map((d) => <tr><th scope="row">{d.label}</th><td><code>{d.plan.replace('HashJoinExec ', '')}</code></td><td>{fmt(d.buildRows)}</td><td>{fmt(d.rows)}</td><td>{ms(d.ms)}</td></tr>)}</tbody>
+      </table>
+    </div>
+    <p class="na-sub">DuckDB 2.0.1 and PostgreSQL 16 on data of the same shape (one thread)</p>
+    <div class="na-scroll" tabindex="0" role="region" aria-label="DuckDB and PostgreSQL measurements">
+      <table class="na-t">
+        <thead><tr><th scope="col">Engine</th><th scope="col">Query</th><th scope="col">Plan</th><th scope="col">Rows out</th><th scope="col">Time</th></tr></thead>
+        <tbody>
+          {duck.map((d) => <tr><th scope="row">DuckDB</th><td>{d.label}</td><td><code>{d.plan}</code></td><td>{fmt(d.rows)}</td><td>{ms(d.ms)}</td></tr>)}
+          {pgUncorr.concat(pg.filter((p) => p.label.startsWith('correlated'))).map((p) => <tr><th scope="row">PostgreSQL, work_mem {p.workMem}</th><td>{p.label}</td><td><code>{p.plan}</code></td><td>{p.notRun ? '' : fmt(p.rows!)}</td><td>{p.notRun ? 'not run' : ms(p.ms!)}</td></tr>)}
+        </tbody>
+      </table>
+    </div>
+    <p class="na-sub">PostgreSQL with work_mem = 64kB: when the subquery's hash table no longer fits, NOT IN falls back to a plain SubPlan</p>
+    <div class="na-scroll" tabindex="0" role="region" aria-label="PostgreSQL plain SubPlan at growing sizes">
+      <table class="na-t">
+        <thead><tr><th scope="col">Rows in each table</th><th scope="col">NOT IN plan</th><th scope="col">NOT IN</th><th scope="col">NOT EXISTS (Hash Anti Join)</th></tr></thead>
+        <tbody>
+          {sizes.map((n) => {
+            const a = sub.find((s) => s.n === n && s.label === 'NOT IN')!;
+            const b = sub.find((s) => s.n === n && s.label === 'NOT EXISTS')!;
+            return <tr><th scope="row">{fmt(n)}</th><td><code>{a.plan}</code></td><td>{ms(a.ms)}</td><td>{ms(b.ms)}</td></tr>;
+          })}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</qe-null-aware>
+
 <script>
-  import { nullAwareAntiJoin } from './m08-join-models-ext.mjs';
+  import { naCases } from './null-aware-data.mjs';
   import { enhanceLab } from '../../../lib/lab-enhance';
-  class QeNaaj extends HTMLElement {
+
+  type Case = { case: string; r: (number | null)[]; truth: { name: string; value: string; tv: string }[]; notIn: string[]; notExists: string[]; trace: Record<string, string[]>; engines: Record<string, Record<string, string[]>> };
+  const cases = naCases as unknown as Case[];
+
+  class QeNullAware extends HTMLElement {
     connectedCallback() {
       if (this.dataset.ready) return;
       this.dataset.ready = 'true';
-      const m = this.querySelector<HTMLSelectElement>('[data-m]')!;
-      const b = this.querySelector<HTMLSelectElement>('[data-b]')!;
-      const map: Record<string, (number | null)[]> = { with_null: [2, null], no_null: [2, 4], empty: [] };
+      let c = cases[0];
+      let form = 'build on R';
+      let k = 0;
+      const q = <T extends Element = HTMLElement>(s: string) => this.querySelector<T>(s)!;
+      const lines = () => c.trace[form];
       const render = () => {
-        const res = nullAwareAntiJoin({ probeKeys: [1, 2, null, 3], buildKeys: map[b.value], mode: m.value });
-        const fmt = res.output.map((v) => (v === null ? 'NULL' : String(v))).join(', ');
-        this.querySelector('[data-out]')!.textContent =
-          `Output: [${fmt}] · Short-circuited: ${res.shortCircuited ? 'YES' : 'no'} · ${res.reason}`;
+        const all = lines();
+        const done = all.slice(0, k);
+        const cur = k > 0 ? all[k - 1] : '';
+        const ids = new Set(cur.match(/\b[lr]\d\b/g) ?? []);
+        // The subquery's rows.
+        const rl = q('[data-r]');
+        rl.replaceChildren(...c.r.map((v, i) => {
+          const li = document.createElement('li');
+          li.dataset.row = `r${i + 1}`;
+          const b = document.createElement('b');
+          b.textContent = `r${i + 1}`;
+          const code = document.createElement('code');
+          code.textContent = v === null ? 'NULL' : String(v);
+          li.append(b, ' ', code);
+          li.classList.toggle('na-cur', ids.has(`r${i + 1}`));
+          return li;
+        }));
+        q('[data-rempty]').hidden = c.r.length > 0;
+        const visited = new Set(done.map((l) => l.match(/matches (l\d): mark it visited/)?.[1]).filter(Boolean));
+        q('[data-lbits]').hidden = form !== 'build on L';
+        this.querySelectorAll<HTMLElement>('[data-l] li').forEach((li) => {
+          li.classList.toggle('na-cur', ids.has(li.dataset.row!));
+          const bit = li.querySelector<HTMLElement>('[data-bit]')!;
+          bit.hidden = form !== 'build on L';
+          bit.textContent = visited.has(li.dataset.row!) ? '1' : '0';
+          bit.classList.toggle('na-on', visited.has(li.dataset.row!));
+          const t = c.truth.find((x) => x.name === li.dataset.row)!;
+          const tv = li.querySelector<HTMLElement>('.na-tv')!;
+          tv.textContent = t.tv;
+          tv.dataset.tv = t.tv;
+        });
+        const out = done.map((l) => l.match(/^(l\d)\b.*emit it$/)?.[1] ?? (/every row of L qualifies/.test(l) ? 'l1 l2 l3' : null))
+          .filter((x): x is string => x !== null).flatMap((x) => x.split(' '));
+        q('[data-out]').replaceChildren(...out.map((x, i) => {
+          const li = document.createElement('li');
+          li.textContent = x;
+          if (i === out.length - 1 && /emit it$|every row of L qualifies/.test(cur)) li.className = 'na-new';
+          return li;
+        }));
+        q('[data-note]').textContent = cur
+          ? (/^[a-z][0-9]/.test(cur) ? cur : cur.charAt(0).toUpperCase() + cur.slice(1)) + '.'
+          : 'Press Next step.';
+        const engines = Object.keys(c.engines).join(' and ');
+        const list = (v: string[]) => (v.length ? v.join(', ') : 'nothing');
+        q('[data-summary]').textContent = `NOT IN keeps ${list(c.notIn)}; NOT EXISTS keeps ${list(c.notExists)}. DataFusion 56 (from SQL, and with null_aware set on either build side), ${engines} return the same.`;
+        q<HTMLButtonElement>('[data-next]').disabled = k >= all.length;
+        q<HTMLButtonElement>('[data-prev]').disabled = k <= 0;
       };
-      [m, b].forEach((e) => e.addEventListener('change', render));
-      this.querySelector<HTMLElement>('[data-controls]')!.hidden = false;
+      const on = (sel: string, f: () => void) => q(sel).addEventListener('click', () => { f(); render(); });
+      on('[data-next]', () => { k = Math.min(lines().length, k + 1); });
+      on('[data-prev]', () => { k = Math.max(0, k - 1); });
+      on('[data-finish]', () => { k = lines().length; });
+      on('[data-reset]', () => { k = 0; });
+      const chips = (attr: string, set: (v: string) => void) => this.querySelectorAll<HTMLButtonElement>(`[${attr}]`).forEach((b) => b.addEventListener('click', () => {
+        set(b.getAttribute(attr)!);
+        k = 0;
+        this.querySelectorAll(`[${attr}]`).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        render();
+      }));
+      chips('data-case', (v) => { c = cases.find((x) => x.case === v)!; });
+      chips('data-form', (v) => { form = v; });
+      this.querySelectorAll<HTMLElement>('[data-controls]').forEach((x) => (x.hidden = false));
       render();
       enhanceLab(this);
     }
   }
-  if (!customElements.get('qe-naaj')) customElements.define('qe-naaj', QeNaaj);
+  if (!customElements.get('qe-null-aware')) customElements.define('qe-null-aware', QeNullAware);
 </script>
-<style>
-  .m8-ctrl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.6rem; margin-bottom: 0.6rem; font-size: 0.82rem; }
-  .m8-ctrl label { display: grid; gap: 0.2rem; }
+
+<style is:global>
+  .na-walk { display: grid; gap: 0.8rem; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 0.6rem; }
+  @media (max-width: 34rem) { .na-walk { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .na-walk > div:last-child { grid-column: 1 / -1; } }
+  .na-sub { font-size: 0.74rem; font-weight: 700; margin: 0.6rem 0 0.3rem; }
+  .na-list { list-style: none; margin: 0; padding: 0; font-size: 0.76rem; }
+  .na-list li { border: 1px solid var(--sl-color-gray-5); border-radius: 4px; padding: 0.2rem 0.4rem; margin-bottom: 0.25rem; display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap; }
+  .na-list li.na-cur { border: 2px solid var(--qe-pipe-probe); background: color-mix(in srgb, var(--qe-pipe-probe) 14%, transparent); }
+  .na-bit { font-family: var(--sl-font-mono); font-size: 0.7rem; border: 1px solid var(--sl-color-gray-4); border-radius: 3px; padding: 0 0.3rem; }
+  .na-bit.na-on { background: color-mix(in srgb, var(--qe-pipe-build) 30%, transparent); border-color: var(--qe-pipe-build); }
+  .na-list .na-tv { margin-left: auto; }
+  .na-tv { font-family: var(--sl-font-mono); font-size: 0.66rem; border-radius: 3px; padding: 0 0.3rem; border: 1px solid var(--sl-color-gray-4); }
+  .na-tv[data-tv='TRUE'] { border-color: var(--qe-pipe-emit); background: color-mix(in srgb, var(--qe-pipe-emit) 18%, transparent); }
+  .na-tv[data-tv='UNKNOWN'] { border-color: var(--qe-warn); background: color-mix(in srgb, var(--qe-warn) 16%, transparent); }
+  .na-small { font-size: 0.72rem; margin: 0.3rem 0 0; }
+  .na-out li { font-family: var(--sl-font-mono); font-size: 0.72rem; }
+  .na-out li.na-new { border: 2px solid var(--qe-pipe-emit); }
+  .na-note { font-size: 0.8rem; margin: 0.5rem 0 0; min-height: 2.4rem; }
+  .na-scroll { overflow-x: auto; }
+  .na-t { border-collapse: collapse; font-size: 0.74rem; width: 100%; margin-bottom: 0.4rem; }
+  .na-t th, .na-t td { border-bottom: 1px solid var(--sl-color-gray-5); padding: 0.25rem 0.45rem; text-align: left; vertical-align: top; }
+  .na-t tbody th { font-weight: 600; }
+  .na-t td:last-child { white-space: nowrap; }
+  .na-gap { margin-top: 1.2rem; }
 </style>

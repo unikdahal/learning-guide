@@ -11,100 +11,268 @@ sidebar:
 
 import ArticleMeta from '@components/ArticleMeta.astro';
 import NullAwareAntiLab from '@components/visuals/joins/NullAwareAntiLab.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="08" slug="null-aware-anti-join" minutes={11} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="null-aware-anti-join" minutes={22} lab="m08-joins/examples/null_aware_anti.rs" />
 
-Few SQL constructs have caused more silent correctness bugs in query engines than `WHERE x NOT IN (SELECT y FROM R)`. At first glance, `NOT IN` looks identical to `NOT EXISTS (SELECT 1 FROM R WHERE R.y = L.x)` — so naive optimizers lower both to a standard `LEFT ANTI` hash join. That lowering is **wrong** whenever either `L.x` or `R.y` can be `NULL`.
+`WHERE x NOT IN (SELECT y FROM r)` and `WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.y = x)` read like two spellings
+of one question, and when neither column holds a NULL they return the same rows. With NULLs they don't, and the
+difference is large: one NULL in the subquery makes `NOT IN` return nothing at all. An engine that plans `NOT IN` as
+the ordinary anti join from the [previous article](../outer-semi-and-anti-joins-in-a-hash-join/) returns wrong
+answers, and for years several did. An engine that plans it as a correlated subquery returns right answers in quadratic
+time.
 
-To execute `NOT IN` both **correctly** and in **$O(|L| + |R|)$** time (instead of falling back to an $O(|L| \times |R|)$ nested-loop join), modern engines (Oracle, DuckDB, Spark, Velox, DataFusion) implement a dedicated physical operator: the **Null-Aware Anti Join (NAAJ)**.
+This article works out what `NOT IN` must return, builds the *null-aware anti join* that computes it in one hash join,
+checks it against DataFusion 56, DuckDB and PostgreSQL, and measures what the NULL handling costs.
 
-## The three-valued logic trap
+## The question
 
-By the SQL standard, `x NOT IN (y1, y2, ..., yn)` is defined as:
+What does `x NOT IN (subquery)` return when NULLs are involved, and how can a hash join compute exactly that without
+falling back to comparing every pair of rows?
 
-$$\neg(x = y_1 \lor x = y_2 \lor \dots \lor x = y_n) \;\equiv\; (x \neq y_1) \land (x \neq y_2) \land \dots \land (x \neq y_n)$$
+**Prerequisites:** [join types](../join-types-inner-outer-semi-anti-mark/), which defines anti and mark joins, and
+[outer, semi and anti joins in a hash join](../outer-semi-and-anti-joins-in-a-hash-join/).
 
-Now evaluate all four `NULL` edge cases under SQL's three-valued logic (`TRUE`, `FALSE`, `UNKNOWN`):
+## What NOT IN means
 
-| Case | `R` (build side) | Probe value `L.x` | Result of `L.x NOT IN R` |
-| --- | --- | --- | --- |
-| **1. Empty build** | `{}` (0 rows) | `1` or `NULL` | **`TRUE`** (vacuously true — **even when `L.x IS NULL`**!) |
-| **2. Build has `NULL`** | `{2, NULL}` | `1`, `2`, or `NULL` | **`UNKNOWN` or `FALSE`** → **0 rows emitted for the entire query** |
-| **3. Probe is `NULL`, build non-empty** | `{2, 4}` | `NULL` | `NULL != 2 AND NULL != 4` → **`UNKNOWN`** → probe row dropped |
-| **4. Neither is `NULL`** | `{2, 4}` | `1` | `1 != 2 AND 1 != 4` → **`TRUE`** → probe row emitted |
+SQL defines `x NOT IN (y1, …, yn)` as `NOT (x = y1 OR … OR x = yn)`, which is `x <> y1 AND … AND x <> yn`. Each
+comparison is evaluated in three-valued logic: `x <> y` is TRUE or FALSE when both are values, and UNKNOWN when
+either is NULL. An AND is FALSE if any part is FALSE, UNKNOWN if none is FALSE but one is UNKNOWN, and TRUE only if
+every part is TRUE. `WHERE` keeps a row only when its condition is TRUE.
 
-Look closely at **Case 1** vs **Case 3**: a `NULL` probe row *survives* if `R` is empty, and is *dropped* if `R` has even one non-null row. A standard `LEFT ANTI` join drops neither (it treats `NULL` as unmatched), so it fails Cases 2 and 3.
+Take the outer table l = \{l1: 1, l2: 2, l3: NULL\} and four possible subquery results:
 
-## Interactive lab: compare `NOT IN` vs. `NOT EXISTS` under NULLs
+| Subquery result | `1 NOT IN …` | `2 NOT IN …` | `NULL NOT IN …` | NOT IN keeps | NOT EXISTS keeps |
+| --- | --- | --- | --- | --- | --- |
+| \{2, 3\} | TRUE | FALSE | UNKNOWN | l1 | l1, l3 |
+| \{2, NULL\} | UNKNOWN | FALSE | UNKNOWN | nothing | l1, l3 |
+| \{NULL\} | UNKNOWN | UNKNOWN | UNKNOWN | nothing | l1, l2, l3 |
+| \{\} | TRUE | TRUE | TRUE | l1, l2, l3 | l1, l2, l3 |
 
-Toggle between `NOT IN` (Null-Aware Anti) and `NOT EXISTS` (Standard Anti) across three build-side states (`[2, NULL]`, `[2, 4]`, and `[]`) to observe short-circuiting and `NULL`-probe suppression.
+Three rules come out of the table, and a null-aware anti join is built from them:
+
+1. **A NULL in the subquery means no row qualifies.** `1 <> NULL` is UNKNOWN, so the AND can be FALSE or UNKNOWN but
+   never TRUE.
+2. **A NULL outer value never qualifies, unless the subquery is empty.** `NULL <> y` is UNKNOWN for every y.
+3. **An empty subquery means every row qualifies, NULLs included.** An AND of nothing is TRUE.
+
+`NOT EXISTS` has none of these rules. Its subquery `WHERE r.y = l.x` simply finds no row when either side is NULL, so
+NULLs behave like values that match nothing. That is exactly the ordinary anti join: emit the rows that found no match.
+Using it for `NOT IN` gets the second and third rows of the table wrong.
+
+## A null-aware anti join
+
+A hash join can apply the three rules with two facts about the subquery, *is it empty* and *does it hold a NULL*, and
+one check per outer row. Which side holds the hash table decides when those facts are known.
+
+**Building on the subquery** (DataFusion calls it a null-aware `RightAnti`): the build reads the whole subquery, so
+both facts are known before the first outer row arrives.
+
+- Subquery empty: emit every outer row.
+- Subquery holds a NULL: emit nothing, and stop. The outer side need not be read at all.
+- Otherwise, for each outer row: a NULL is dropped, a value found in the table is dropped, and anything else is emitted.
+
+**Building on the outer table** (a null-aware `LeftAnti`): the subquery streams past the table. Each subquery value
+sets the visited bit of the outer rows it matches, as in the build-side anti join of the previous article. A NULL
+subquery value settles the whole result: nothing qualifies, so the join can stop reading. If the stream ends without a
+NULL, the final pass emits the unvisited rows with a value, and the NULL-valued outer rows only if the stream was empty.
+
+Pick a subquery and a build side in the lab and step through both joins.
 
 <NullAwareAntiLab />
 
-## How engines implement single-column NAAJ in $O(|L| + |R|)$
+`null_aware_anti.rs` checks every case four ways: against the definition (an AND of comparisons, evaluated row by row),
+against DataFusion 56 running the SQL, and against DataFusion's `HashJoinExec` built with `null_aware` set, once on each
+side. The engines script runs the same four cases in PostgreSQL 16 and DuckDB 2.0.1. All agree, and all return
+something different from `NOT EXISTS` in the cases the table predicts.
 
-During the **build phase** (consuming `R`), the NAAJ hash join tracks two tiny boolean flags alongside the hash table:
-- `build_is_empty: bool` (true iff 0 rows arrived from `R`)
-- `build_has_null: bool` (true iff any row in `R` had `R.y IS NULL`)
+## Correlated NOT IN: per scope
 
-Then, before probing a single row of `L`:
-1. **If `build_is_empty`**: short-circuit and pass **all** rows of `L` straight through (including `NULL`s) — zero hashing!
-2. **If `build_has_null`**: short-circuit and immediately return **0 rows** — you don't even need to scan `L`!
-3. **Otherwise** (`R` is non-empty and contains no `NULL`s): for each probe row `L.x`:
-   - If `L.x IS NULL`: drop it immediately (Case 3).
-   - Else: probe the hash table; emit `L` iff `L.x` is not found (Case 4).
+A correlated subquery, `v NOT IN (SELECT w FROM r WHERE r.g = l.g)`, is a different set for every value of `g`. The
+three rules still hold, but per group: a NULL in group B's subquery says nothing about the rows of group A, and a group
+with no subquery rows at all keeps every outer row, NULLs included. The lab's second panel shows this for three groups:
+(B, 1) is dropped because B's subquery holds a NULL, while (C, NULL) is kept because C's subquery is empty.
 
-## Multi-column `NOT IN`: `(a, b) NOT IN (SELECT c, d FROM R)`
+The hash join changes accordingly. Building on the subquery, the table is keyed on (g, w), and the two facts become two
+small per-group arrays: how many subquery rows group g has, and whether one of them is NULL. Each outer row then makes
+the same decision as before, with its own group's facts.
 
-Multi-column `NOT IN` is dramatically subtler! Consider `(1, NULL) NOT IN ((2, 3))`:
-- `(1 = 2) AND (NULL = 3)` evaluates to `FALSE AND UNKNOWN` = **`FALSE`**.
-- Therefore `NOT ((1, NULL) = (2, 3))` is **`TRUE`** — so `(1, NULL)` **matches nothing and must be emitted**!
-- By contrast, `(2, NULL) NOT IN ((2, 3))` evaluates `(2 = 2) AND (NULL = 3)` = `UNKNOWN`, so it must be **dropped**!
+## More than one column
 
-Because a partial `NULL` tuple like `(2, NULL)` can be poisoned by `(2, 3)` (matching on column 1 while column 2 is `NULL`), you can no longer simply short-circuit on "any `NULL` in build." Production engines handle multi-column NAAJ by:
-- Separating build rows into **all-non-null** rows (stored in the hash table) and **has-some-null** rows (stored in a tiny side list).
-- Short-circuiting only if a build row is **all-`NULL`** (e.g., `(NULL, NULL)`).
-- Falling back to scanning the small **has-some-null** side list only for probe rows that didn't already match the main hash table (or when the probe row itself contains a `NULL`).
+`(a, b) NOT IN (SELECT c, d FROM r)` compares tuples. A tuple equals another only if every element does, so
+`(1, NULL) = (2, 3)` is `FALSE AND UNKNOWN`, which is FALSE: the first elements already differ. A NULL no longer
+decides on its own. In the lab, `(1, NULL)` qualifies and `(2, NULL)` doesn't, because `(2, NULL) = (2, 3)` is
+UNKNOWN. Likewise the subquery row `(5, NULL)` blocks `(5, 7)` but not `(4, 4)`.
 
-## Check your understanding
+So for each outer row with a NULL, the join has to find out whether any subquery row agrees with it on all the
+non-NULL elements, and for each subquery row with a NULL, which outer rows agree with it on its non-NULL elements. That
+is a search over partial keys, not one hash lookup. Altan Birler and Thomas Neumann show (CIDR 2026) that no algorithm
+does this in subquadratic time in general, assuming the strong exponential time hypothesis, and give linear-time mark
+join algorithms for the common case of a single nullable attribute. DataFusion 56 handles the multi-column case by
+pairing each NULL-valued row with every candidate row on the other side, and returned the right answer here.
 
-<details>
-<summary>1. Why does `SELECT * FROM L WHERE L.k NOT IN (SELECT R.k FROM R)` return zero rows if `R.k` contains a single `NULL`?</summary>
+## Measured
 
-`L.k NOT IN R` expands to a conjunction of inequalities `L.k != r1 AND L.k != r2 AND ... AND L.k != NULL`. Since `L.k != NULL` is always `UNKNOWN`, the `AND` chain can never evaluate to `TRUE`, so no row of `L` passes the `WHERE` filter.
+The lab's last panel runs everything at scale: 4,194,304 outer rows, 1% of them NULL, against 1,048,576 subquery rows,
+keys random in [0, 2<sup>24</sup>), on one thread. "R has a NULL" sets a single subquery row, halfway through, to NULL.
 
-</details>
+| Query | Rows out | null_aware_anti.rs | DataFusion 56 |
+| --- | --- | --- | --- |
+| NOT EXISTS (plain anti join) | 3,943,218 | 90 ms | 119 ms |
+| NOT IN | 3,901,415 | 96 ms (build on r) | 117 ms (`RightAnti, null_aware`) |
+| NOT IN, built on the outer table | 3,901,415 | 108 ms | 209 ms (forced `LeftAnti, null_aware`) |
+| NOT IN, R has a NULL | 0 | 4.7 ms (build on r) | 37 ms |
+| NOT IN, R has a NULL, built on the outer table | 0 | 66 ms | 164 ms |
+| NOT IN, both columns declared NOT NULL | 3,901,415 | | 97 ms (plain `RightAnti`) |
 
-<details>
-<summary>2. What must `L.k NOT IN (SELECT R.k FROM R)` return when `R` is completely empty and `L.k` is `NULL`?</summary>
+Four things stand out.
 
-It must emit the `NULL` row from `L`! The empty conjunction is vacuously `TRUE` regardless of whether `L.k` is `NULL`. That is why NAAJ explicitly checks `build_is_empty` before dropping `NULL` probe keys.
+- **Without NULLs, null-awareness costs almost nothing.** NOT IN and NOT EXISTS do the same lookups; NOT IN only adds
+  a check for a NULL outer value before each one.
+- **A NULL in the subquery makes the answer cheap**, if the engine uses it. Built on the subquery, the Rust join
+  finishes after the build: 4.7 ms instead of 96. DataFusion skips the lookups but still reads every outer row (its
+  metrics show all 4,194,304 probe rows), so it takes 37 ms. Built on the outer table, the Rust join stops reading the
+  subquery at its NULL, halfway through; DataFusion reads it to the end.
+- **NOT NULL columns get the plain anti join.** DataFusion's decorrelation rule sets `null_aware` only when the value
+  or the subquery column may be NULL. When neither can, `NOT IN` and `NOT EXISTS` are the same query and get the same
+  plan. (Both are faster here than on the nullable tables, partly because the outer table lost its 1% of NULL rows.)
+- **Building on the larger side is slower**, as in every hash join: 108 against 96 ms in Rust, and 209 against 117 ms
+  in DataFusion, whose planner builds on the subquery.
 
-</details>
+The correlated queries use 1,024 groups:
 
-<details>
-<summary>3. Why can a single-column NAAJ avoid scanning the entire probe table `L` when `build_has_null` is true?</summary>
+| Query | Rows out | null_aware_anti.rs | DataFusion 56 |
+| --- | --- | --- | --- |
+| correlated NOT EXISTS, R has a NULL | 3,942,834 | 107 ms | 136 ms |
+| correlated NOT IN, R has a NULL | 3,897,207 | 128 ms | 1,953 ms |
+| correlated NOT IN | 3,901,031 | 128 ms | 1,964 ms |
+| correlated NOT IN, no NULL in L, R has a NULL | 3,936,532 | 128 ms | 144 ms |
 
-Because the build phase completes before probing begins. The moment the build phase observes any `NULL` key in `R`, the operator knows the final output is provably empty and can short-circuit to EOF without pulling a single batch from `L`.
+In Rust the correlated NOT IN costs about 20% more than NOT EXISTS: the per-group arrays add a second lookup per row.
+DataFusion's correlated NOT IN is fourteen times slower than its own NOT EXISTS, and the last two rows locate the
+cost: it disappears when the
+outer table has no NULLs, and doesn't depend on whether the subquery has one. A NULL-valued outer row in a non-empty
+group is always UNKNOWN, and one look at the group's row count settles it. As we read
+[`not_in.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/hash_join/not_in.rs),
+DataFusion instead pairs each NULL-valued probe row with every build row in its scope, about 1,024 here, to look for one
+that proves it UNKNOWN: 42,000 NULL rows times 1,024 candidates is some 43 million pairs. That generality is needed for
+multi-column keys and join filters, but with one value key and no filter, any pair in the same scope decides.
 
-</details>
+The single NULL removed 3,824 of the 4,111 outer rows in its group (group 86) from the correlated result. The rest of
+the groups were untouched, which is the per-scope rule at work.
 
-<details>
-<summary>4. Why does `(1, NULL) NOT IN ((2, 3))` evaluate to `TRUE` while `(2, NULL) NOT IN ((2, 3))` evaluates to `UNKNOWN`?</summary>
+## In real engines
 
-For `(1, NULL)` vs `(2, 3)`, the first column comparison `1 = 2` is already `FALSE`, and `FALSE AND UNKNOWN` is `FALSE`, whose negation is `TRUE`. For `(2, NULL)` vs `(2, 3)`, `2 = 2` is `TRUE`, so `TRUE AND UNKNOWN` is `UNKNOWN`, whose negation stays `UNKNOWN`.
+**DataFusion 56.** The `decorrelate_predicate_subquery` optimizer rule turns `x NOT IN (subquery)` into a `LeftAnti`
+join and sets its `null_aware` flag when `x` or the subquery column can be NULL. Inside a larger condition (`NOT IN …
+OR …`) it uses a null-aware `LeftMark` join whose mark column can be NULL. `HashJoinExec` implements the flag for
+`LeftAnti` and `LeftMark` (build on the outer table, decide in the final pass from the visited bitmap and what the
+probe side saw) and for `RightAnti` in `CollectLeft` mode (build on the subquery, decide per probe row). It refuses
+`Partitioned` mode, because the facts must cover the whole subquery, and `JoinSelection` may swap a null-aware
+`LeftAnti` into a `RightAnti` to build on the smaller side, which it did in every query here. `EXPLAIN` shows the flag
+as `null_aware` in the `HashJoinExec` line. Earlier versions lowered `NOT IN` to a plain anti join and returned wrong
+rows for NULLs ([issue #8241](https://github.com/apache/datafusion/issues/8241)).
 
-</details>
+**DuckDB 2.0.1** plans `NOT IN` as a `MARK` hash join followed by a filter on `NOT` of the mark. Its mark column is
+three-valued: when a row finds no match but the build side had a NULL (or the row's key is NULL), the mark is NULL
+rather than FALSE, and `NOT NULL` filters the row out. For a correlated subquery the join adds the correlation columns
+as `IS NOT DISTINCT FROM` conditions and keeps the empty-and-NULL facts per correlation group. It got every case right.
+It doesn't use a subquery NULL to stop early: "NOT IN, R has a NULL" took 155 ms against 148 ms without it.
 
-<details>
-<summary>5. When can the optimizer safely skip NAAJ and use a cheaper standard `LEFT ANTI` join for `NOT IN`?</summary>
+**PostgreSQL 16** never turns `NOT IN` into an anti join; only `NOT EXISTS` becomes one. `NOT IN` stays a filter
+with a subplan. If the planner expects the subquery's hash table to fit in `work_mem`, it is a *hashed SubPlan*: the
+subquery is read once into a hash table, with a second table for rows containing NULLs
+([`nodeSubplan.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeSubplan.c)), and
+each outer row is checked against both. At scale, with `work_mem = 256MB`, it took 1.3 s, about as long as its Hash Anti
+Join for `NOT EXISTS`. With the default 4 MB, the 1,048,576-row subquery doesn't fit and the plan becomes a plain
+SubPlan, which rescans the materialized subquery for every outer row. The lab's last table shows what that costs at
+`work_mem = 64kB`:
 
-When schema metadata or `IS NOT NULL` filters prove that both `L.k` and `R.k` are non-nullable (`NOT NULL` constraints). With zero `NULL`s possible on either side, `NOT IN` and `NOT EXISTS` are semantically identical.
+| Rows in each table | NOT IN plan | NOT IN | NOT EXISTS |
+| --- | --- | --- | --- |
+| 4,096 | hashed SubPlan | 0.9 ms | 1.0 ms |
+| 8,192 | SubPlan | 2.8 s | 2.0 ms |
+| 16,384 | SubPlan | 11.0 s | 4.0 ms |
 
-</details>
+Doubling the tables quadruples the time. A correlated `NOT IN` can't be hashed at all and always gets the plain
+SubPlan, so the script didn't run those at scale. In PostgreSQL, the usual advice is to write `NOT EXISTS`, or to add
+`IS NOT NULL` conditions that make the two equivalent.
+
+**Spark** added a null-aware anti join for single-column `NOT IN` with a broadcast build side
+([SPARK-32290](https://issues.apache.org/jira/browse/SPARK-32290)); other cases still become a nested loop join.
+**Velox** has a `kNullAwareAnti` join type for the same purpose.
+
+## Costs and trade-offs
+
+| | Plain anti join (NOT EXISTS) | Null-aware, build on the subquery | Null-aware, build on the outer table |
+| --- | --- | --- | --- |
+| Extra state | none | two flags (per group if correlated) | visited bitmap and two flags |
+| NULL outer value | emitted | dropped, unless the subquery is empty | same |
+| NULL in the subquery | ignored | result empty, known after the build | result empty, known when the NULL arrives |
+| Streams the outer table | yes | yes | no: decides in a final pass |
+| Multi-column keys | one lookup | partial-key search for NULL-valued rows | same |
+
+The cheapest fix is often not in the join at all: a `NOT NULL` constraint, or an `IS NOT NULL` filter on both sides,
+turns `NOT IN` into `NOT EXISTS`, and every engine plans that well.
+
+<Aside type="caution" title="NOT IN is not NOT EXISTS">
+Rewriting `NOT IN` as `NOT EXISTS` changes the query's meaning whenever either column can be NULL. Engines may only
+do it when they can prove neither can. When writing SQL, `NOT EXISTS` is usually what is meant.
+</Aside>
+
+## In Rust
+
+The null-aware anti join that builds on the subquery, from the lab:
+
+```rust title="lab/crates/m08-joins/examples/null_aware_anti.rs (excerpt, tracing removed)"
+fn naaj_build_subquery(l: &[Option<i64>], r: &[Option<i64>]) -> Vec<u32> {
+    let t = Table::build(r);                        // NULL keys are not inserted
+    let has_null = r.iter().any(|y| y.is_none());
+    if r.is_empty() {
+        return (0..l.len() as u32).collect();       // rule 3: everything, NULLs included
+    }
+    if has_null {
+        return Vec::new();                          // rule 1: nothing, and l is never read
+    }
+    let mut out = Vec::new();
+    for (j, x) in l.iter().enumerate() {
+        match *x {
+            None => {}                              // rule 2: UNKNOWN
+            Some(k) if t.contains(k) => {}          // FALSE
+            Some(_) => out.push(j as u32),          // TRUE
+        }
+    }
+    out
+}
+```
+
+The example also has the version that builds on the outer table, the correlated version, the definition it is checked
+against, the DataFusion cross-checks and the measurements. From `lab/`:
+
+```bash
+cargo run --release -p m08-joins --example null_aware_anti
+python3 crates/m08-joins/python/null_aware_anti_engines.py
+```
+
+## Check yourself
+
+<details><summary>1. The subquery returns \{7, NULL\}. Which rows of l = \{1, 7, NULL\} does `x NOT IN (subquery)` keep, and which does `NOT EXISTS (… r.y = l.x)` keep?</summary>NOT IN keeps nothing: every row compares UNKNOWN or FALSE with some element, so none is TRUE. NOT EXISTS keeps 1 and NULL: 1 matches nothing, and NULL matches nothing either.</details>
+
+<details><summary>2. Why must a null-aware anti join know whether the subquery is empty before it drops a NULL outer value?</summary>Against an empty subquery, `NULL NOT IN ()` is an AND of nothing, which is TRUE, so the row is kept. Against any non-empty subquery it is UNKNOWN and dropped.</details>
+
+<details><summary>3. Building on the subquery, the join can return an empty result without reading the outer table. Building on the outer table, what is the earliest it can know the result is empty?</summary>When the first NULL arrives in the subquery stream. It still had to build the whole outer table first, which is why that form took 66 ms in Rust against 4.7 ms.</details>
+
+<details><summary>4. In a correlated NOT IN, a NULL in group B's subquery removes which outer rows?</summary>Only rows of group B that are not already FALSE: an outer row of group B whose value is in B's subquery is FALSE either way, and every other row of B becomes UNKNOWN. Rows of other groups are unaffected.</details>
+
+<details><summary>5. Why is `(2, NULL) NOT IN (SELECT c, d FROM r)` with r = \{(2, 3)\} UNKNOWN, while `(1, NULL)` is TRUE?</summary>`(2, NULL) = (2, 3)` is `TRUE AND UNKNOWN`, UNKNOWN, so its negation is UNKNOWN. `(1, NULL) = (2, 3)` is `FALSE AND UNKNOWN`, FALSE, so NOT IN is TRUE. The first element decides, so the join can't treat the NULL alone.</details>
 
 ## Further reading
 
-- [Apache Spark SQL: `NullAwareAntiJoin` (SPARK-32290) Design](https://issues.apache.org/jira/browse/SPARK-32290)
-- [Meta Velox: Null-Aware Anti Join Semantics](https://facebookincubator.github.io/velox/develop/anti-join.html)
-- [DuckDB: `ANTI` and `MARK` Join Null Handling](https://duckdb.org/docs/sql/expressions/subqueries.html)
+- Altan Birler and Thomas Neumann, ["On the Vexing Difficulty of Evaluating IN Predicates"](https://db.in.tum.de/~birler/papers/inpred.pdf),
+  CIDR 2026: why multi-column `IN` with NULLs is hard, and linear-time mark joins for one nullable attribute.
+- DataFusion: [`not_in.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/hash_join/not_in.rs),
+  whose module comment walks through every form of null-aware join it supports.
+- Velox: [Anti joins](https://facebookincubator.github.io/velox/develop/anti-join.html), on NOT IN and NOT EXISTS
+  semantics and their two join types.
+- PostgreSQL: [`nodeSubplan.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeSubplan.c),
+  the hashed and plain SubPlan.
