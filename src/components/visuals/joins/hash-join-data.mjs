@@ -225,18 +225,18 @@ export const hashRust = {
       "build": "customers",
       "buildRows": 1048576,
       "probeRows": 4194304,
-      "buildMs": 6.435,
-      "probeMs": 111.095,
-      "firstMs": 6.438,
+      "buildMs": 7.415,
+      "probeMs": 128.715,
+      "firstMs": 7.418,
       "tableBytes": 16777216
     },
     {
       "build": "orders",
       "buildRows": 4194304,
       "probeRows": 1048576,
-      "buildMs": 41.565,
-      "probeMs": 270.745,
-      "firstMs": 41.569,
+      "buildMs": 41.53,
+      "probeMs": 214.285,
+      "firstMs": 41.535,
       "tableBytes": 67108864
     }
   ]
@@ -245,21 +245,47 @@ export const hashRust = {
 export const hashDataFusion = [
   {
     "build": "customers",
-    "ms": 143.35,
-    "firstMs": 24.65,
+    "table": "hash table",
+    "ms": 344.5,
+    "firstMs": 51.3,
     "buildRows": 1048576,
-    "buildMem": 20971520,
-    "buildTimeMs": 20.55,
-    "joinTimeMs": 73.9
+    "buildMem": 56623168,
+    "buildTimeMs": 45.75,
+    "joinTimeMs": 234.25,
+    "arrayMaps": 0
   },
   {
     "build": "orders",
-    "ms": 510.3,
-    "firstMs": 106.95,
+    "table": "hash table",
+    "ms": 888.9,
+    "firstMs": 322.7,
+    "buildRows": 4194304,
+    "buildMem": 226492480,
+    "buildTimeMs": 305.8,
+    "joinTimeMs": 538.15,
+    "arrayMaps": 0
+  },
+  {
+    "build": "customers",
+    "table": "default",
+    "ms": 139.15,
+    "firstMs": 24.95,
+    "buildRows": 1048576,
+    "buildMem": 20971520,
+    "buildTimeMs": 20.65,
+    "joinTimeMs": 78.45,
+    "arrayMaps": 1
+  },
+  {
+    "build": "orders",
+    "table": "default",
+    "ms": 447.45,
+    "firstMs": 111.25,
     "buildRows": 4194304,
     "buildMem": 88080384,
-    "buildTimeMs": 90.85,
-    "joinTimeMs": 378.9
+    "buildTimeMs": 95.1,
+    "joinTimeMs": 312.2,
+    "arrayMaps": 1
   }
 ];
 

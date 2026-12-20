@@ -354,112 +354,132 @@ async fn datafusion(expect: (u64, i64), runs: usize) -> Result<()> {
         )?;
     }
     println!("\n== DataFusion 56: HashJoinExec (CollectLeft, one partition) built on each side");
-    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-    ctx.register_parquet(
-        "customers",
-        &format!("{DIR}/customers.parquet"),
-        ParquetReadOptions::default(),
-    )
-    .await?;
-    ctx.register_parquet(
-        "orders",
-        &format!("{DIR}/orders.parquet"),
-        ParquetReadOptions::default(),
-    )
-    .await?;
-    for build_on in ["customers", "orders"] {
-        let mut times = Vec::new();
-        let mut last = None;
-        for _ in 0..runs {
-            let c = ctx
-                .sql("SELECT id, region FROM customers")
-                .await?
-                .create_physical_plan()
-                .await?;
-            let o = ctx
-                .sql("SELECT customer_id, amount FROM orders")
-                .await?
-                .create_physical_plan()
-                .await?;
-            let (l, lk, r, rk) = if build_on == "customers" {
-                (c, "id", o, "customer_id")
-            } else {
-                (o, "customer_id", c, "id")
-            };
-            let on = vec![(
-                physical_col(lk, &l.schema())?,
-                physical_col(rk, &r.schema())?,
-            )];
-            let plan = HashJoinExecBuilder::new(l, r, on, JoinType::Inner)
-                .with_partition_mode(PartitionMode::CollectLeft)
-                .build_exec()?;
-            let schema = plan.schema();
-            let (ri, ai) = (schema.index_of("region")?, schema.index_of("amount")?);
-            let t = Instant::now();
-            let mut stream = plan.execute(0, ctx.task_ctx())?;
-            let (mut n, mut sum) = (0u64, 0i64);
-            let mut first = None;
-            while let Some(b) = stream.next().await {
-                let b = b?;
-                if first.is_none() && b.num_rows() > 0 {
-                    first = Some(t.elapsed());
-                }
-                let r = b
-                    .column(ri)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("region");
-                let a = b
-                    .column(ai)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("amount");
-                n += b.num_rows() as u64;
-                sum += r
-                    .values()
-                    .iter()
-                    .zip(a.values())
-                    .map(|(x, y)| x * y)
-                    .sum::<i64>();
-            }
-            times.push((t.elapsed(), first.unwrap_or_default()));
-            assert_eq!((n, sum), expect, "DataFusion built on {build_on}");
-            last = Some(plan);
+    // Customer ids are dense integers, so by default DataFusion 56 replaces the hash table with a perfect hash join
+    // (an array indexed by key). Run each build side with its general hash table too: raising the density threshold
+    // to its maximum (and the small-range threshold to 0) turns the perfect hash join off.
+    for table_kind in ["hash table", "default"] {
+        let mut config = SessionConfig::new().with_target_partitions(1);
+        if table_kind == "hash table" {
+            config
+                .options_mut()
+                .execution
+                .perfect_hash_join_min_key_density = f64::MAX;
+            config
+                .options_mut()
+                .execution
+                .perfect_hash_join_small_build_threshold = 0;
         }
-        let plan = last.expect("a run");
-        let m = plan.metrics().expect("metrics");
-        let metric = |name: &str| m.sum_by_name(name).map(|v| v.as_usize()).unwrap_or(0);
-        let total = Summary::of(&times.iter().map(|t| t.0).collect::<Vec<_>>()).median;
-        let first = Summary::of(&times.iter().map(|t| t.1).collect::<Vec<_>>()).median;
-        println!(
-            "DATAFUSION build on {build_on} | {:.1} ms | first batch after {:.1} ms | build_input_rows {} | build_mem_used {} | build_time {:.1} ms | join_time {:.1} ms",
-            total.as_secs_f64() * 1e3,
-            first.as_secs_f64() * 1e3,
-            metric("build_input_rows"),
-            metric("build_mem_used"),
-            metric("build_time") as f64 / 1e6,
-            metric("join_time") as f64 / 1e6
-        );
-    }
-    // The planner's choice: whichever way round the SQL names the tables, the build side is the smaller input.
-    for sql in [
-        "SELECT count(*) FROM orders o JOIN customers c ON o.customer_id = c.id",
-        "SELECT count(*) FROM customers c JOIN orders o ON o.customer_id = c.id",
-    ] {
-        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
-        let hj = find(&plan, "HashJoinExec").expect("a hash join");
-        let build = displayable(hj.children()[0].as_ref())
-            .one_line()
-            .to_string();
-        let side = if build.contains("customers") {
-            "customers"
-        } else {
-            "orders"
-        };
-        println!(
-            "CHOICE {sql} | build side {side} | {}",
-            displayable(hj.as_ref()).one_line().to_string().trim()
-        );
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_parquet(
+            "customers",
+            &format!("{DIR}/customers.parquet"),
+            ParquetReadOptions::default(),
+        )
+        .await?;
+        ctx.register_parquet(
+            "orders",
+            &format!("{DIR}/orders.parquet"),
+            ParquetReadOptions::default(),
+        )
+        .await?;
+        for build_on in ["customers", "orders"] {
+            let mut times = Vec::new();
+            let mut last = None;
+            for _ in 0..runs {
+                let c = ctx
+                    .sql("SELECT id, region FROM customers")
+                    .await?
+                    .create_physical_plan()
+                    .await?;
+                let o = ctx
+                    .sql("SELECT customer_id, amount FROM orders")
+                    .await?
+                    .create_physical_plan()
+                    .await?;
+                let (l, lk, r, rk) = if build_on == "customers" {
+                    (c, "id", o, "customer_id")
+                } else {
+                    (o, "customer_id", c, "id")
+                };
+                let on = vec![(
+                    physical_col(lk, &l.schema())?,
+                    physical_col(rk, &r.schema())?,
+                )];
+                let plan = HashJoinExecBuilder::new(l, r, on, JoinType::Inner)
+                    .with_partition_mode(PartitionMode::CollectLeft)
+                    .build_exec()?;
+                let schema = plan.schema();
+                let (ri, ai) = (schema.index_of("region")?, schema.index_of("amount")?);
+                let t = Instant::now();
+                let mut stream = plan.execute(0, ctx.task_ctx())?;
+                let (mut n, mut sum) = (0u64, 0i64);
+                let mut first = None;
+                while let Some(b) = stream.next().await {
+                    let b = b?;
+                    if first.is_none() && b.num_rows() > 0 {
+                        first = Some(t.elapsed());
+                    }
+                    let r = b
+                        .column(ri)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("region");
+                    let a = b
+                        .column(ai)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("amount");
+                    n += b.num_rows() as u64;
+                    sum += r
+                        .values()
+                        .iter()
+                        .zip(a.values())
+                        .map(|(x, y)| x * y)
+                        .sum::<i64>();
+                }
+                times.push((t.elapsed(), first.unwrap_or_default()));
+                assert_eq!((n, sum), expect, "DataFusion built on {build_on}");
+                last = Some(plan);
+            }
+            let plan = last.expect("a run");
+            let m = plan.metrics().expect("metrics");
+            let metric = |name: &str| m.sum_by_name(name).map(|v| v.as_usize()).unwrap_or(0);
+            let total = Summary::of(&times.iter().map(|t| t.0).collect::<Vec<_>>()).median;
+            let first = Summary::of(&times.iter().map(|t| t.1).collect::<Vec<_>>()).median;
+            println!(
+                "DATAFUSION build on {build_on} | {:.1} ms | first batch after {:.1} ms | build_input_rows {} | build_mem_used {} | build_time {:.1} ms | join_time {:.1} ms | {table_kind} | array maps {}",
+                total.as_secs_f64() * 1e3,
+                first.as_secs_f64() * 1e3,
+                metric("build_input_rows"),
+                metric("build_mem_used"),
+                metric("build_time") as f64 / 1e6,
+                metric("join_time") as f64 / 1e6,
+                metric("array_map_created_count")
+            );
+        }
+        if table_kind == "hash table" {
+            continue;
+        }
+        // The planner's choice: whichever way round the SQL names the tables, the build side is the smaller input.
+        for sql in [
+            "SELECT count(*) FROM orders o JOIN customers c ON o.customer_id = c.id",
+            "SELECT count(*) FROM customers c JOIN orders o ON o.customer_id = c.id",
+        ] {
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let hj = find(&plan, "HashJoinExec").expect("a hash join");
+            let build = displayable(hj.children()[0].as_ref())
+                .one_line()
+                .to_string();
+            let side = if build.contains("customers") {
+                "customers"
+            } else {
+                "orders"
+            };
+            println!(
+                "CHOICE {sql} | build side {side} | {}",
+                displayable(hj.as_ref()).one_line().to_string().trim()
+            );
+        }
     }
     Ok(())
 }

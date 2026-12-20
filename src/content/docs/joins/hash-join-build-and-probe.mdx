@@ -115,12 +115,12 @@ Pick **Plain Rust** in the lab's second panel. `hash_join.rs` joins 4,194,304 or
 
 | Build on | Build rows | Table | Build | Probe | Total | First output |
 | --- | --- | --- | --- | --- | --- | --- |
-| customers | 1,048,576 | 16 MiB | 6.4 ms | 111 ms | 118 ms | after 6.4 ms |
-| orders | 4,194,304 | 64 MiB | 42 ms | 271 ms | 312 ms | after 42 ms |
+| customers | 1,048,576 | 16 MiB | 7.4 ms | 129 ms | 136 ms | after 7.4 ms |
+| orders | 4,194,304 | 64 MiB | 42 ms | 214 ms | 256 ms | after 42 ms |
 
-Building on the small side is 2.7 times faster in total, uses a quarter of the memory, and starts producing rows six
-times sooner. The output is identical. Two effects make the large-side build lose even more than the row counts
-suggest:
+Building on the small side is 1.9 times faster in total, uses a quarter of the memory, and starts producing rows
+five times sooner. The output is identical. Both sides read the same 5,242,880 rows, so why does the build side
+matter? Two effects:
 
 - **Bigger table, worse cache behaviour.** Each probe's bucket lookup is a random access into the table, so its cost
   depends on which level of the memory hierarchy the table lives in. The bigger the table, the larger the share of
@@ -128,7 +128,7 @@ suggest:
 - **Longer chains.** Built on orders, each customer's key appears about four times, so every probe walks a chain of
   four rows at random positions. Built on customers, whose ids are unique, each probe finds one row.
 
-Probing is not free either way: in the first row, the 4,194,304 probes take 111 ms, about 26 ns each, mostly time spent
+Probing is not free either way: in the first row, the 4,194,304 probes take 129 ms, about 31 ns each, mostly time spent
 waiting for random reads of the table.
 
 ## In real engines
@@ -136,17 +136,31 @@ waiting for random reads of the table.
 ### DataFusion 56
 
 Pick **DataFusion 56**. `hash_join.rs` writes both tables to Parquet and runs DataFusion's `HashJoinExec`, built
-directly on each side so that both can be measured. The operator reports its own metrics:
+directly on each side so that both can be measured. The operator reports its own metrics. Each build side was run
+twice: once with DataFusion's general hash table, the one described below, and once with its default settings, under
+which it noticed that customer ids are dense integers and used a *perfect hash join* instead (see the box).
 
-| Build on | Total | `build_time` | `join_time` (probe) | `build_mem_used` | First batch |
-| --- | --- | --- | --- | --- | --- |
-| customers | 143 ms | 21 ms | 74 ms | 20 MiB | after 25 ms |
-| orders | 510 ms | 91 ms | 379 ms | 84 MiB | after 107 ms |
+| Table | Build on | Total | `build_time` | `join_time` (probe) | `build_mem_used` | First batch |
+| --- | --- | --- | --- | --- | --- | --- |
+| hash table | customers | 345 ms | 46 ms | 234 ms | 54 MiB | after 51 ms |
+| hash table | orders | 889 ms | 306 ms | 538 ms | 216 MiB | after 323 ms |
+| perfect hash join (default) | customers | 139 ms | 21 ms | 78 ms | 20 MiB | after 25 ms |
+| perfect hash join (default) | orders | 447 ms | 95 ms | 312 ms | 84 MiB | after 111 ms |
 
-The same pattern, 3.6 times slower when built on the large side, with four times the memory. DataFusion's planner
-doesn't leave this to the SQL: its `JoinSelection` rule uses the inputs' statistics (here, Parquet row counts) to put
-the smaller input on the build side, and the lab shows that it builds on customers whichever table the query names
-first.
+The same pattern, 2.6 to 3.2 times slower and four times the memory when built on the large side, whichever table
+implementation is used. DataFusion's planner doesn't leave this to the SQL: its `JoinSelection` rule uses the inputs'
+statistics (here, Parquet row counts) to put the smaller input on the build side, and the lab shows that it builds on
+customers whichever table the query names first.
+
+<Aside type="note" title="DataFusion's perfect hash join">
+When a join has a single integer key and the build side's keys are dense, DataFusion 56 skips hashing altogether: it
+allocates an array covering the key range and stores, at position `key − min`, the build row with that key (rows with
+the same key are still chained). A probe is one subtraction and one array read. DataFusion uses it when the key range is
+under 1,024 or the build side fills more than 15% of it (`perfect_hash_join_small_build_threshold` and
+`perfect_hash_join_min_key_density`), and reports `array_map_created_count` = 1 when it did. Customer ids 0 to
+1,048,575 fill their range completely, so the default runs above all used it. The rest of this module's articles use
+random keys, where it doesn't apply, unless they say otherwise.
+</Aside>
 
 The table is the one described above.
 [`join_hash_map.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/join_hash_map.rs)
@@ -188,8 +202,8 @@ own memory.
 
 Pick **DuckDB 2.0.1**. DuckDB's `HASH_JOIN` builds on its right child, and its optimizer arranges for that to be the
 smaller input: customers, whichever order the SQL uses. The join took about 83 ms single-threaded, against
-DataFusion's 143 ms and PostgreSQL's 1.4 s. Article 9 returns to why vectorized engines probe so much faster than a
-tuple-at-a-time executor.
+DataFusion's 139 ms (with its perfect hash join) and PostgreSQL's 1.4 s. Article 9 returns to why vectorized engines
+probe so much faster than a tuple-at-a-time executor.
 
 ## Costs and trade-offs
 
@@ -261,7 +275,7 @@ python3 crates/m08-joins/python/hash_join_engines.py    # PostgreSQL and DuckDB
 
 <details><summary>2. Why are c4 and o5 skipped entirely?</summary>Their keys are NULL, and NULL = anything is never TRUE. A NULL build key would never be matched and a NULL probe key would never match. (An outer join would still emit those rows padded with NULLs.)</details>
 
-<details><summary>3. Building on orders made the probe of only 1,048,576 customers take 271 ms, slower than probing all 4,194,304 orders against the customers table. Give two reasons.</summary>The table built on orders is 64 MiB instead of 16 MiB, so probes miss the CPU caches more. And each customer key appears about four times among the orders, so each probe walks a chain of about four rows at random positions instead of finding one.</details>
+<details><summary>3. Building on orders made the probe of only 1,048,576 customers take 214 ms, slower than probing all 4,194,304 orders against the customers table. Give two reasons.</summary>The table built on orders is 64 MiB instead of 16 MiB, so probes miss the CPU caches more. And each customer key appears about four times among the orders, so each probe walks a chain of about four rows at random positions instead of finding one.</details>
 
 <details><summary>4. A query is `SELECT ... FROM big JOIN small ON ... LIMIT 10`. Which side should be the build side, and when does the first row come out?</summary>small. The first row comes out only after all of small has been read into the table, then as soon as a probe row from big finds a match.</details>
 
