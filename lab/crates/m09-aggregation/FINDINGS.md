@@ -79,3 +79,13 @@ for a combined pass and a register-wise maximum. The estimate can still differ f
 [Spark 4.3.0](recordings/visitors-other.txt) with relativeSD 0.02 missed by more than the
 default on Replay and Overlap. Precision controls statistical spread, not the ordering of
 individual errors. DuckDB 2.0.1 estimates also differ. No suspected defect or tracker search.
+
+## 12. Approximate quantiles
+
+Run `cargo run -p m09-aggregation --example latency` and `python3 crates/m09-aggregation/python/latency.py` from lab/.
+With 9900 observations of 10 ms and 101 of 1010 ms, [DataFusion 56.0.0](recordings/latency-56.txt)
+returned 294.76744186046255 ms for p99 at setting 100, changing to 309.8333333333297 ms
+with two partitions. The sorted reference is 1010 ms. [DuckDB 2.0.1](recordings/latency-other.txt)
+also interpolated into the gap. Apache DataSketches 5.2.0 KLL selected both endpoints
+across trials on the neighboring Below input. These are approximation effects.
+No suspected bug or tracker search.

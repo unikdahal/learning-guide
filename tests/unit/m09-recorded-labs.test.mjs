@@ -197,3 +197,19 @@ test('DataFusion HLL partials merge byte-for-byte, including overlapping visitor
   assert.match(visitors[1].full, /Union: 380 occupied/);
   assert.match(visitors[3].full, /6 \| 5 \| 2 \| 5/);
 });
+
+import { cases as latency } from '../../src/components/visuals/aggregation/latency-data.mjs';
+
+test('The same insertion rank can conceal different millisecond errors', () => {
+  complete(latency, 5);
+  for (const [i, c] of latency.entries()) {
+    assert.ok(c.full.includes('Sorted index 9900: ' + (i < 2 ? 10 : 1010) + ' ms'));
+    const estimate = c.full.match(/Estimate: (\S+) ms/)[1];
+    assert.ok(c.result.includes('| ' + estimate));
+    if (i >= 2) assert.match(c.full, /Rows below estimate: 9900\nRows at or below: 9900/);
+  }
+  assert.match(latency[1].full, /10 ms: 9901 rows/);
+  assert.match(latency[2].full, /Absolute error: 715.2325581395374 ms/);
+  assert.match(latency[3].full, /Absolute error: 2.5000000000545697 ms/);
+  assert.match(latency[4].physical, /mode=Final[\s\S]*mode=Partial/);
+});
