@@ -10,86 +10,202 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import SpillingAggLab from '@components/visuals/aggregation/SpillingAggLab.astro';
+import LedgerSpillLab from '@components/visuals/aggregation/LedgerSpillLab.astro';
 
-<ArticleMeta module="09" slug="spilling-aggregation" minutes={12} lab="m09-aggregation/src/lib.rs" />
+<ArticleMeta module="09" slug="spilling-aggregation" minutes={10} lab="m09-aggregation/examples/overflow.rs" />
 
-Grouping 100 million rows by `session_id` can easily generate 40 million distinct groups × 48 bytes/group = **~2 GB of aggregate state** — well beyond a 64 MB or 256 MB per-operator memory budget. Unlike a filter or projection, an aggregation cannot simply discard rows; every group's partial state must survive to the end of the stream.
+A ledger credits every account, then debits every account. The query wants one balance per account. Halfway through the scan, every balance is still open and the table holding them has run out of room.
 
-Production engines handle out-of-core `GROUP BY` with two proven architectures: **sort-based partial-state spilling** (used by DataFusion, Spark, and Velox) and **radix-partitioned hash spilling** (used by DuckDB and PostgreSQL). Both rely on the same fundamental property: **decomposable aggregate states can be flushed to disk mid-stream and merged later**.
+The engine can write unfinished balances to temporary storage and recover them later. This is **spilling**. What goes into those files determines whether the query can finish correctly and how much work remains.
 
-## Strategy 1: Sort-flush + K-way merge (DataFusion / Spark / Velox)
+## The question
 
-This is the cleanest and most skew-resistant spilling aggregation architecture:
+How can an aggregate release memory before seeing the last row for a group? If the same account reaches disk several times, what keeps it from appearing several times in the answer?
 
-1. **Accumulate in memory**: Run a normal vectorized hash aggregation until `MemoryPool` signals memory pressure (e.g., hash table reaches 64 MB).
-2. **Sort & spill partial states**: Extract all `(group_key, partial_state)` entries currently in the hash table, sort them in memory by `group_key`, write the sorted run to a compressed temp file `spill_run_k`, and **clear the hash table** to 0 bytes!
-3. **Continue scanning**: Keep accumulating new incoming batches into the fresh hash table, spilling additional sorted runs `spill_run_0, spill_run_1, ..., spill_run_R` whenever memory fills again.
-4. **Streaming K-way merge-aggregate**: At EOF, open a streaming min-heap (K-way merge) across all `R` sorted spill files plus the final in-memory run. Because all runs are sorted by `group_key`, every duplicate partial state for the same key arrives **consecutively** — so the merge calls `state.merge(next_state)` in **$O(1)$ memory per key** and emits finalized rows immediately!
+The lab uses a ledger with 262,144 accounts. Each gets a credit of 10 units and a debit of 7 units. The amounts are signed integers. Here is the report.
 
-Why engines love sort-flush spilling:
-- **Completely immune to hash skew**: Even if 10M keys collide or a single group has 50M rows, every run merges cleanly in $O(R)$ memory without recursive re-partitioning!
-- **Pre-aggregates before spilling**: Each flush already collapses duplicate keys seen within that 64 MB window, shrinking disk spill volume dramatically whenever data has temporal or spatial locality.
+```sql
+SELECT count(*) AS accounts, min(net) AS low, max(net) AS high, sum(net) AS total
+FROM (SELECT account, sum(delta) AS net FROM ledger GROUP BY account) AS balances
+```
 
-## Strategy 2: Radix-partitioned hash spilling (DuckDB)
+The inner query owes us one row per account. The outer query checks the number of balances, both extremes and the grand total. Checking just the total would be dangerous. Adding up all the credits and debits separately could produce the right total even if the engine never put a single account back together.
 
-DuckDB partitions incoming rows by the top bits of their hash into $P$ radix partitions (e.g., $P = 16$ or $64$):
-- While memory allows, partitions stay resident in memory.
-- Under memory pressure, partitions spill their accumulated partial states to disk.
-- At EOF, each spilled partition `p` is read back one at a time into a fresh in-memory hash table, merging all partial states belonging to partition `p` and emitting finalized groups before moving to `p + 1`.
-- Advantage: **zero sorting cost** during spills and merges. Trade-off: requires recursive partitioning if a single partition still exceeds RAM.
+## Save a state that can be finished later
 
-## Interactive lab: simulate flush cycles and partition merge fit
+An aggregate's **state** is the information it needs to continue computing its answer. For this ledger, a running sum is enough. Imagine the engine stops taking new rows for a moment. It writes each account number and its current sum, then clears the table.
 
-Adjust distinct group count and operator memory cap below to see total group-state footprint, flush frequency, spill disk volume, and per-partition merge size.
+Later rows can start another sum for the same account. At the end, gather all the saved sums for that account, including any left in memory. Adding them gives the same balance as processing its entries together.
 
-<SpillingAggLab />
+The proof depends on two conditions. Every ledger entry contributes to exactly one saved state or the remaining live state. Every such state contributes exactly once to the result for its own account. Expanding the addition of the subtotals then recovers the original terms. The amounts here are small enough that overflow cannot interfere.
 
-## Why holistic aggregates complicate spilling
+The file format matters. Saving a key and a final answer works for some aggregates and fails for others.
 
-Notice that both spilling architectures depend on `merge(partial_a, partial_b)`.
-- For **decomposable aggregates** (`SUM`, `COUNT`, `AVG`, `MIN`, `MAX`, `STDDEV`, `HLL`), flushing partial states shrinks disk I/O proportionally to local reduction.
-- For **holistic aggregates** (`MEDIAN`, `ARRAY_AGG`, `STRING_AGG`), you cannot collapse rows into an $O(1)$ state before spilling — the operator must spill the raw `(group_key, value)` pairs sorted by `group_key` so the final K-way merge sees all raw values for each group contiguously.
+- For `COUNT(*)`, add the saved counts. Counting the saved rows would tell you how many pieces survived.
+- For `AVG(delta)`, save the sum and the number of contributing amounts. A mean alone loses the weight of each piece.
+- For `SUM(delta)` with nullable amounts, preserve the distinction between a zero balance and no non-NULL amounts. A nullable partial sum can carry that distinction.
 
-## Check your understanding
+These are the same requirements as [partial and final aggregation](../partial-and-final-aggregation/). Here the boundary between computations comes from memory pressure. A query running on a single worker can still need a merge.
+
+## Make matching pieces meet
+
+Writing a full table frees room for the next input batch. Reading every file straight back into another full table risks repeating the original problem. The reader needs a way to finish some groups while others are still on disk.
+
+One solution is a **sorted run**, a sequence of saved states ordered by the complete grouping key. Before releasing a table, sort its entries by account and write them in that order. Each file has its own order. The first account in a later file might come before the last account in an earlier one.
+
+To read the files, inspect the next available key from each run. Take the smallest, update its balance and advance that run. Repeat until every remaining key is larger. Now the balance is complete. No unread part of any run can contain the old key, because every run is sorted.
+
+This is a merge of sorted inputs. The crucial step is comparing the heads of **all** the runs. Simply concatenating sorted files gives no such guarantee. If you need a refresher on why consecutive keys help, see [sort-based aggregation](../sort-based-aggregation/).
+
+The merge needs buffers for its inputs and space for the states being combined. This creates a second memory problem. More runs can require more buffers. An implementation can limit how many runs it merges at once and write intermediate runs if necessary. That adds another round of input and output.
+
+## Divide the keys instead
+
+Another solution is **partitioning**. Choose a function of the account number that always sends equal keys to the same destination. A portion of the key's hash can serve as the destination number. Store related states together, then process one destination at a time.
+
+Two unrelated accounts can land in the same partition. A hash table inside that partition must still check equality. The guarantee is narrower and useful. Once a partition is complete, no other partition has a contribution to any of its balances.
+
+This changes the memory question. Can the active partitions fit together? More partitions can reduce the typical amount of work in each. Running more of them concurrently can consume the savings. An uneven distribution of keys can also leave a large partition when the average looks safe.
+
+A single giant group poses another problem. Consider collecting all values into a list for one account. Splitting by account always sends that account to the same destination. Sorting makes its pieces consecutive but cannot shrink the requested list. Spilling a large number of small sums and completing one enormous list have different memory requirements.
+
+## Worked example: change when the second entry arrives
+
+Select **Split** and read the counters. Switch to **Pairs** without changing the memory pool. Then select Physical and switch back and forth. Which evidence tells you that temporary files were involved?
+
+<LedgerSpillLab />
+
+The DataFusion 56.0.0 program feeds one partition containing 524,288 rows in batches of 1,024 rows. The source is already in memory. The pool setting governs managed execution memory. The process also holds the input and other allocations outside that budget.
+
+**Split** lists credits in account order followed by debits in the same order. **Pairs** places each debit immediately after its credit. The rows are identical as a collection. The program supplies no ordering guarantee to the planner.
+
+| Case | Pool | Spill count | Spilled rows | Spilled bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Roomy | 64 MiB | 0 | 0 | 0 |
+| Split | 8 MiB | 4 | 524,288 | 8,487,808 |
+| Pairs | 8 MiB | 2 | 262,144 | 4,244,096 |
+| Tight | 4 MiB | 8 | 524,288 | 8,488,704 |
+
+One mebibyte (MiB) is 1,048,576 bytes. Roomy and Tight use the Split ordering. Every execution returned the following report.
+
+```text
++----------+-----+------+--------+
+| accounts | low | high | total  |
++----------+-----+------+--------+
+| 262144   | 3   | 3    | 786432 |
++----------+-----+------+--------+
+```
+
+The group count rules out returning each credit and debit as a separate balance. The minimum and maximum show that every reported balance is 3 units. The report would still miss an error that exchanged equally valued account labels. A stronger test for that error would compare keyed results using different amounts per account.
+
+In Split, every input row contributes a separate spilled state. A credit leaves memory before its matching debit can update it. In Pairs, both entries reach the same state. The batch boundaries even fall between pairs. By the time the table drains, each saved row already contains the account's full balance.
+
+The engine still has to merge those runs. We know from the generator that a finished pair never comes back. The operator has no such promise.
+
+## In real engines
+
+### DataFusion 56.0.0 switches to a merge inside the aggregate
+
+The physical plans match across all four cases. Here is the grouped operator (abridged).
+
+```text
+      AggregateExec: mode=Single, gby=[account@0 as account], aggr=[sum(ledger.delta)]
+```
+
+`Single` describes how the operator consumes rows and produces results. It does not promise that every group stays in memory. You will search this plan in vain for a separate sort node explaining the spill.
+
+The implementation in `SingleHashAggregateStream` checks memory while consuming batches. When it must spill, `take_state_batch` drains the table. `AggregateSpill::sort_and_spill` sorts the state rows by grouping key and writes a run. Once spilling has started, the stream also writes the last remaining groups at the end of input.
+
+That last detail explains why the spilled row totals cover the entire ledger in Split. A file can hold the tail of the input even if that tail could have stayed in memory by itself. Counting spills therefore cannot tell you how many times an allocation failed.
+
+`into_replay_stream` brings the sorted runs together. The replay uses final aggregation semantics. The stored columns already contain grouping keys and aggregate states. Reapplying the original input expressions could transform a key twice or count a saved count as a single row.
+
+### DuckDB 2.0.1 reports a different kind of evidence
+
+The Python companion uses one thread and a view over an integer range. It produces the same signed entries and report without keeping a separate table of source rows. Its three plans all show `Hash Group By`.
+
+DuckDB's published external aggregation design partitions data inside thread-local tables. Its buffer manager can move pages to temporary storage. A later phase combines data partition by partition. This is the partitioning approach above. The profile below can establish temporary space usage without revealing the contents of a page.
+
+| Input order | DuckDB memory setting | Recorded peak temporary directory size |
+| --- | ---: | ---: |
+| Split | 64 MiB | 0 bytes |
+| Split | 16 MiB | 3,768,320 bytes |
+| Pairs | 16 MiB | 0 bytes |
+
+Each row uses a fresh connection and temporary directory. The exact nonzero peak varied across repetitions. The table gives one recorded run. All three reports matched DataFusion's.
+
+The JSON metric `system.peak_temp_dir_size` measures the highest temporary directory size during the query. DataFusion's spilled bytes accumulate writes for the selected operator. Space reused by successive files can contribute repeatedly to a cumulative counter. Dividing one engine's number by the other's would give a misleading comparison.
+
+## Costs and trade-offs
+
+Tight doubles the spill count relative to Split. The number of state rows stays fixed, and the recorded bytes barely change. Smaller runs can add file handling and merge work even when the amount written changes little. These counters give no elapsed time.
+
+Pairs illustrates a different opportunity. Bringing related rows closer lets the table do more combining before it drains. If a source already supplies that layout, the query benefits without a preparatory sort. Sorting the whole ledger just to achieve it could require temporary files of its own.
+
+For diagnosis, start with the operator that owns the large set of groups. Check its input and output sizes, then read spill rows and bytes together. Few spilled rows can still represent substantial data if each state contains a growing collection. When comparing two runs, keep the memory pool, batch size, thread count and input order visible.
+
+## In Rust
+
+The driver gives each case its own runtime. It makes the pool fraction explicit and uses a single target partition.
+
+```rust
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(limit * 1024 * 1024, 1.0)
+            .build_arc()?;
+        let config = SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(1024);
+```
+
+After collecting the query, the program walks down the plan past the outer aggregate with no grouping keys. It reads `spill_count`, `spilled_rows` and `spilled_bytes` from the grouped node. Looking only at the operator that produces the report would miss the work.
+
+Run from `lab/` with temporary disk space available and DuckDB 2.0.1 installed for Python.
+
+```sh
+cargo run -p m09-aggregation --example overflow
+python3 crates/m09-aggregation/python/overflow.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why does sort-flush spilling clear the hash table after writing each sorted run?</summary>
+<summary>Why would a correct grand total fail to prove that replay worked?</summary>
 
-Clearing the hash table immediately reclaims nearly 100% of the operator's memory budget so ingestion can continue, while each spilled run already holds pre-aggregated partial states for its window that will be combined during the final K-way merge.
+Separate credits and debits still add to the grand total. Returning them separately would give too many balances and the wrong extremes.
 
 </details>
 
 <details>
-<summary>2. How much memory does the final K-way merge phase need across $R$ spilled sorted runs?</summary>
+<summary>Why can the merge release an account once all remaining heads have passed it?</summary>
 
-Only one read buffer per run ($R \times B$, e.g., $16 \times 64\text{ KB} = 1\text{ MB}$) plus $O(1)$ state for the single active `group_key` being merged — completely independent of total group cardinality.
-
-</details>
-
-<details>
-<summary>3. Why is sort-flush spilling more resilient to extreme key skew than radix-partitioned hash spilling?</summary>
-
-In radix-partitioned spilling, a skewed partition can still exceed RAM on reload and require recursive re-partitioning. In sort-flush spilling, every run is sorted by key and merged in a streaming pass that only holds 1 key at a time, so skew never causes OOM.
+Every run is sorted by account. An unread entry cannot precede its run's current head. Exhausted runs have nothing left to contribute.
 
 </details>
 
 <details>
-<summary>4. What happens if `AVG(x)` spills partial states to disk — what exact columns must be written to the spill file?</summary>
+<summary>What changed between Split and Pairs to halve the spilled rows?</summary>
 
-It must serialize the intermediate algebraic state `(sum, valid_count)` — **not** the finalized average `sum / valid_count` — so the final merge can sum both `sum` and `valid_count` accurately across runs before dividing once at the end.
+The debit arrived while the credit was still in the table. Both updates contributed to one state before the table drained.
 
 </details>
 
 <details>
-<summary>5. Why does temporal locality in input data dramatically shrink disk I/O during sort-flush spilling?</summary>
+<summary>Does Tight write twice as many bytes as Split?</summary>
 
-If rows for the same `user_id` or `session_id` arrive close together in time, they collapse into a single partial state *before* the hash table fills and flushes — writing 1 partial state row to disk instead of 100 raw rows.
+No. It records twice as many spills and the same number of state rows. Its byte counter is only slightly higher.
+
+</details>
+
+<details>
+<summary>Can you infer the size of the largest spill file from DuckDB's peak?</summary>
+
+No. The peak covers the directory. Several files may occupy space together, and the profile gives no per-file breakdown here.
 
 </details>
 
 ## Further reading
 
-- [DuckDB Blog: *External Aggregation in DuckDB* (March 2024)](https://duckdb.org/2024/03/29/external-aggregation.html)
-- [Apache DataFusion `GroupedHashAggregateStream` Spill-to-Disk Design](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/aggregates/struct.AggregateExec.html)
-- [Meta Velox: Spilling Hash Aggregation](https://facebookincubator.github.io/velox/develop/spilling.html)
+- [DataFusion 56.0.0 single-stage aggregation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/single_stream.rs) shows the transitions from reading to spilling and replay.
+- [Sorting and replaying aggregate states](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/spill.rs) explains the final merge. [Spill file accounting](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/spill/in_progress_spill_file.rs) updates the byte counters.
+- [DuckDB's external aggregation design](https://duckdb.org/2024/03/29/external-aggregation) describes partitioning and buffer management.
+- [DuckDB 2.0 profiling metrics](https://duckdb.org/docs/2.0/dev/metrics.html) defines the temporary directory peak.

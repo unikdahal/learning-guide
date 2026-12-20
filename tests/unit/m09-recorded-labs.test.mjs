@@ -144,3 +144,19 @@ test('Changing the domain can change the DuckDB operator without changing group 
     assert.match(c.result, i === 4 ? /4096 +\| 1 +\| 1 +\| 4096/ : /8 +\| 512 +\| 512 +\| 4096/);
   }
 });
+
+import { cases as overflow } from '../../src/components/visuals/aggregation/overflow-data.mjs';
+
+test('Ledger order changes the spilled rows even with the same pool, plan and balances', () => {
+  complete(overflow, 4);
+  assert.match(overflow[0].result, /262144 +\| 3 +\| 3 +\| 786432/);
+  for (const c of overflow) {
+    assert.equal(c.result, overflow[0].result);
+    assert.equal(c.physical, overflow[0].physical);
+    assert.match(c.full, /Input rows: 524288\nOutput rows: 262144/);
+  }
+  assert.deepEqual(overflow.map(c => c.full.match(/\d+/g).map(Number).slice(-3)), [
+    [0, 0, 0], [4, 524288, 8487808], [2, 262144, 4244096], [8, 524288, 8488704],
+  ]);
+  for (const c of overflow.slice(1, 3)) assert.match(c.full, /Pool: 8 MiB/);
+});

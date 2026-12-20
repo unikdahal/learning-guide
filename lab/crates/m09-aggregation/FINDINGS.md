@@ -53,3 +53,12 @@ switches Perfect Hash Group By to Hash Group By. Both tables have 512 tickets pe
 The planner counts bits in max minus min plus two, so 4096 requires 13 bits against a threshold of 12.
 [DataFusion 56.0.0](recordings/domain-56.txt) reports the same 5496 bytes for both key stores.
 This is a planner boundary, with no result discrepancy. No tracker search or upstream report.
+
+## 9. Spilling aggregation
+
+Run `cargo run -p m09-aggregation --example overflow` and `python3 crates/m09-aggregation/python/overflow.py` from lab/.
+With an 8 MiB pool, [DataFusion 56.0.0](recordings/overflow-56.txt) spilled half as many
+state rows after pairing ledger entries. [DuckDB 2.0.1](recordings/overflow-other.txt)
+reported a nonzero temporary directory peak for Split at 16 MiB and zero for Pairs.
+The exact DuckDB peak varied between runs. These counters have different scopes.
+All balance summaries agree. No suspected bug, tracker search or upstream report.

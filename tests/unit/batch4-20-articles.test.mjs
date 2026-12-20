@@ -2,16 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  spillingAggSim,
   distinctAggRewrite,
   groupingSetsExpand,
 } from '../../src/components/visuals/aggregation/m09-agg-models.mjs';
 
-test('M09 models: spill, distinct, grouping sets', () => {
-  const sp = spillingAggSim({ groups: 4_000_000, bytesPerGroup: 48, memBudgetMB: 64, partitions: 16 });
-  assert.equal(sp.spills, true);
-  assert.equal(sp.fitsPerPart, true);
-
+test('M09 models: distinct, grouping sets', () => {
   const da = distinctAggRewrite({ rows: 2_000_000, groups: 1_000, distinctCols: 3, ndvPerGroup: 500 });
   assert.ok(da.twoLevelPeakMB < da.singleLevelMemMB);
 
