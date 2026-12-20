@@ -1,370 +1,168 @@
 ---
 title: "Range, inequality and band joins"
-description: "Non-equi joins, sort-based and interval-based approaches, and IEJoin."
+description: "Joins on <, > and BETWEEN, where hashing cannot help: sorting, sliding windows and IEJoin."
 level: A
-status: published
 module: "08"
+status: published
 pagefind: true
 sidebar:
   order: 18
 ---
-import ArticleMeta from '@components/ArticleMeta.astro';
-import RangeSweepSvgLab from '@components/visuals/joins/RangeSweepSvgLab.astro';
-import Figure from '@components/Figure.astro';
-import RangeJoinLab from '@components/visuals/RangeJoinLab.astro';
-import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="08" slug="range-inequality-and-band-joins" minutes={22} lab="m08-joins/src/lib.rs" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import BandJoinLab from '@components/visuals/joins/BandJoinLab.astro';
+
+<ArticleMeta module="08" slug="range-inequality-and-band-joins" minutes={18} lab="m08-joins/examples/band.rs" />
+
+A hash join needs an equality: it finds matches by looking up the probe row's key, which only works if a match has
+exactly that key. Many useful joins have no equality. "Events within five minutes of each other" is
+`b.t BETWEEN a.t - 300 AND a.t + 300`, a *band join*. "Prices below the customer's limit" is `p.price < c.limit`, an
+*inequality join*. "Sessions that overlap" compares two intervals with two inequalities. Without a better algorithm,
+each of these falls back to a nested loop that compares every pair.
+
+There is usually a better algorithm, and it starts with sorting. This article builds a band join on a sliding window,
+measures it against nested loops, and shows how far apart engines are on these joins: by a factor of more than a
+thousand on the same query.
 
 ## The question
 
-A payment happened at time 5. Which promotions were active at that instant? A sensor reading
-needs every calibration interval containing its timestamp. A trading query needs all quotes within
-a tolerance, not just the nearest quote. In each case a hash table keyed on equality alone cannot
-find the answer: the join compares ordered values across two inputs.
+How can a join on `<`, `>` or `BETWEEN` avoid comparing every pair of rows, and what do engines actually do with such
+joins?
 
-**Prerequisites:** understand inner joins, nested-loop joins, sort-merge joins, SQL three-valued
-logic and row identifiers. Here we use signed integers, inner joins and finite, nonempty
-half-open intervals. SQL output is a bag of pairs; the displayed order is only for learning.
+**Prerequisites:** [nested loop join](../nested-loop-join/) and [sort-merge join](../sort-merge-join/).
 
-## The idea: matching is a region, not a key
+## A band join on sorted inputs
 
-| Shape | Predicate | Example |
-| --- | --- | --- |
-| Single inequality | `l.x < r.y` | all later events |
-| Point in interval | `r.lo <= l.t AND l.t < r.hi` | active promotions |
-| Band | `l.x - d <= r.y AND r.y <= l.x + d` | tolerance matching |
-| Interval overlap | `l.lo < r.hi AND r.lo < l.hi` | conflicting reservations |
-| Two arbitrary inequalities | `l.x < r.x AND l.y > r.y` | dominance-like matching |
+Sort both inputs on the join column. For a row of a with value x, the matching rows of b are those with
+x − w ≤ b.t ≤ x + w, and in sorted b they form one contiguous range. When the next row of a has a larger x, its range
+starts and ends no earlier than the previous one. So the join can keep two pointers into b, the start and the end of the
+current window, and move each of them only forward:
 
-The overlap rule assumes both half-open intervals are nonempty. Validate that assumption or
-explicitly reject empty and reversed intervals. A band radius must be nonnegative; compute
-bounds in a sufficiently wide or checked numeric type. Timestamp arithmetic must respect the
-chosen time zone, precision and unit. Do not rewrite a strict endpoint into a non-strict endpoint
-by adding one unless the domain and overflow behavior make that transformation safe.
+1. For each a in increasing order, move the start forward past every b smaller than x − w.
+2. Move the end forward past every b no larger than x + w.
+3. Every b between the two pointers matches.
 
-A nested loop evaluates the predicate for each pair. It is a useful correctness oracle and a
-reasonable choice for tiny inputs. Ordering lets an engine avoid some of those comparisons.
-If an equality predicate also exists (for example matching the same customer), hash or
-partition by that equality first, then apply the range condition within each matching group.
+Each pointer crosses b once in all, so after sorting the join costs O(|a| + |b|) plus one step per output pair. With
+sorting it is O(n log n) instead of the nested loop's O(n²). Step through it in the lab: the window slides right as a
+grows, a2 = 3 finds b3 alone, a1 = 10 and a4 = 11 share two of their three matches, and a5 = 40 finds nothing.
 
-## Worked example: events and active windows
+<BandJoinLab />
 
-| Event | Time |
-| --- | ---: |
-| P1 | 2 |
-| P2 | 5 |
-| P3 | 8 |
-| P4 | 10 |
-| P5 | NULL |
+## Inequality joins
 
-| Window | Start | End |
-| --- | ---: | ---: |
-| A | 1 | 5 |
-| B | 3 | 12 |
-| C | 5 | 10 |
-| D | 5 | 10 |
-| E | 8 | 9 |
+A single inequality, `a.x < b.y`, also benefits from sorting, but in a different way. In sorted b, the rows greater than
+a given x form a suffix, so every query about "which b are larger" becomes a question about a position in the sorted
+order.
 
-C and D deliberately have the same endpoints but are different rows. A valid join must emit both.
+- **An inner join** must produce every qualifying pair, and with one inequality that can be a quarter of all pairs or
+  more. No algorithm beats the size of its output; sorting only saves the comparisons that don't match.
+- **A semi or anti join** asks whether *some* b qualifies. For `EXISTS (b.y > a.x)` that is true exactly when x is below
+  the largest b.y, which one pass over b finds. More generally, a *piecewise merge join* sorts both sides and finds each
+  row's boundary in the other with a merge, without producing pairs.
 
-<Figure caption="Each line spans one window. Filled left circles and open right circles distinguish included starts and excluded ends; P5 has no coordinate.">
-  <svg class="qe-diagram" width="320" viewBox="0 0 320 216" role="img" aria-label="Five half-open windows A 1 to 5, B 3 to 12, C and D 5 to 10, E 8 to 9. Events are at 2, 5, 8 and 10.">
-    <path class="qe-edge" d="M38 32 H286" />
-    <g class="probe"><path class="qe-edge probe" stroke-dasharray="3 3" d="M74 32 V202 M128 32 V202 M182 32 V202 M218 32 V202" /></g>
-    <text x="74" y="13" text-anchor="middle">P1</text><text x="128" y="13" text-anchor="middle">P2</text><text x="182" y="13" text-anchor="middle">P3</text><text x="218" y="13" text-anchor="middle">P4</text>
-    <text x="74" y="29" text-anchor="middle">2</text><text x="128" y="29" text-anchor="middle">5</text><text x="182" y="29" text-anchor="middle">8</text><text x="218" y="29" text-anchor="middle">10</text>
-    <text x="12" y="59">A</text><text x="12" y="93">B</text><text x="12" y="127">C</text><text x="12" y="161">D</text><text x="12" y="195">E</text>
-    <g class="build">
-      <path class="qe-edge build" d="M56 55 H128 M92 89 H254 M128 123 H218 M128 157 H218 M182 191 H200" />
-      <circle class="qe-batch" cx="56" cy="55" r="4"/><circle class="qe-batch" cx="92" cy="89" r="4"/><circle class="qe-batch" cx="128" cy="123" r="4"/><circle class="qe-batch" cx="128" cy="157" r="4"/><circle class="qe-batch" cx="182" cy="191" r="4"/>
-    </g>
-    <g fill="var(--sl-color-black)" stroke="var(--qe-pipe-build)" stroke-width="2"><circle cx="128" cy="55" r="4"/><circle cx="254" cy="89" r="4"/><circle cx="218" cy="123" r="4"/><circle cx="218" cy="157" r="4"/><circle cx="200" cy="191" r="4"/></g>
-    <text class="qe-muted" x="38" y="213">Time increases →</text>
-  </svg>
-</Figure>
+**Two inequalities**, as in an interval overlap (`a.start < b.end AND a.end > b.start`) or two different columns
+(`a.x < b.x AND a.y > b.y`), are harder: a range on one column and a range on another don't form one contiguous run in
+any single sort order. *IEJoin* (Khayyat and others, 2015) sorts on both columns, records how one order permutes into
+the other, and scans with a bit array marking which rows have already satisfied the first condition, so that it only
+tests the second where the first holds. A band join is the special case where both inequalities are on the same column,
+and IEJoin handles it too.
 
-A reproducible SQL fixture (the final ORDER BY merely makes inspection deterministic):
+## Measured
 
-```sql
-WITH events(id,t) AS (
-  VALUES ('P1',2),('P2',5),('P3',8),('P4',10),('P5',NULL)
-), windows(id,lo,hi) AS (
-  VALUES ('A',1,5),('B',3,12),('C',5,10),
-         ('D',5,10),('E',8,9)
-)
-SELECT e.id AS event_id, w.id AS window_id
-FROM events e JOIN windows w
-  ON w.lo <= e.t AND e.t < w.hi
-ORDER BY e.id,w.id;
-```
+The lab's second panel runs the band join with w = 50 on keys in [0, 10n), so each row has about 10 matches, and the
+inequality semi join, a rows with some b.t &gt; a.t, where a is in [0, n) and b in [0, n/2), so that about half the a
+rows qualify:
 
-Expected pairs by event: P1 → A; P2 → B,C,D; P3 → B,C,D,E; P4 → B; P5 → none.
-There are nine pairs. Closed intervals additionally produce P2–A and P4–C, P4–D, for twelve.
-Notice that the exact end value 5 fails the half-open condition for A.
+| Band join, rows a side | Nested loop (Rust) | Sort and window (Rust) | DataFusion 56 | DuckDB 2.0.1 | PostgreSQL 16 |
+| --- | --- | --- | --- | --- | --- |
+| 8,192 | 34.5 ms | 0.4 ms | 127 ms, nested loop | 6.2 ms, IE Join | 2.3 s, nested loop |
+| 32,768 | 545 ms | 1.8 ms | 2.0 s, nested loop | 21 ms, IE Join | 36.5 s, nested loop |
+| 1,048,576 | | 75 ms | | 792 ms, IE Join | |
+| 4,194,304 | | 371 ms | | | |
 
-## Sort-based approaches
+At 32,768 rows a side, the sliding window is 300 times faster than the nested loop in the same language, and the gap
+grows with n: quadrupling the rows multiplied the nested loop's time by 16 and the window's by about 4. The sliding
+window joined four million rows a side in 371 ms, less than a fifth of the 2.0 s that DataFusion's nested loop needed
+for 32,768.
 
-### One inequality, one sorted boundary
+| Semi join, rows a side | Nested loop (Rust) | One pass (Rust) | DataFusion, nested loop | DataFusion, piecewise merge | DuckDB 2.0.1 | PostgreSQL 16 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8,192 | 9.1 ms | 0.01 ms | 59 ms | 0.3 ms | 242 ms | 0.8 s |
+| 32,768 | 142 ms | 0.03 ms | 953 ms | 0.9 ms | 3.9 s | 13.0 s |
 
-Sort right keys once, retaining their row IDs. For a probe key x, the predicate x < y selects
-a suffix beginning at upper_bound(x): the first y strictly greater than x. The non-strict
-version starts at lower_bound(x): the first y greater than or equal to x. A band selects a
-contiguous slice between two bounds. With sorted probes, monotonic boundaries can advance
-rather than starting a binary search for every row. Piecewise merge joins sort batches of
-probes against a sorted buffered relation; they can exploit the batch's range to limit work.
-
-For our two-condition example, sorting window starts gives A(1), B(3), C(5), D(5), E(8).
-P2's time 5 has four start-qualified candidates (A through D). Testing end values removes A.
-For P3 the start prefix includes all five; A fails and E passes. A single prefix search cannot
-prove the second predicate: end values are not ordered by start.
-
-### Sweep and interval indexes
-
-When all events are available in sorted time order, process start and end events in order.
-Maintain an active set keyed by row ID. Insert a window when its start is reached, remove it
-when its end is reached, and emit the active set for each point. For half-open intervals,
-remove ending windows and insert starting windows before emitting at the same time; for
-closed intervals remove after emission. With validated positive lengths, no interval can
-expire before it was inserted.
-
-| Event | Add | Remove | Active and emitted |
-| --- | --- | --- | --- |
-| P1 (2) | A | — | A |
-| P2 (5) | B,C,D | A | B,C,D |
-| P3 (8) | E | — | B,C,D,E |
-| P4 (10) | — | E,C,D | B |
-| P5 (NULL) | — | — | no probe |
-
-The NULL point is skipped; it does not advance time or expire the active set. An implementation
-can merge three sorted streams (starts, ends, points) or use a min-heap of active ends and
-a row-ID set. For arbitrary probe order, an augmented interval tree can instead store intervals
-with a subtree maximum endpoint. Search prunes subtrees that cannot overlap the probe;
-balanced structures can support output-sensitive searches. An ordinary start-key B-tree
-alone cannot rule out long intervals that began far before the point.
-
-## Two orders and a bitmap: the IEJoin idea
-
-IEJoin (inequality join) uses two sorted representations of row identity, a permutation
-between them and a bit array to combine two inequalities. We illustrate a deliberately
-simplified two-input sweep: points have the same coordinate for both comparisons, right
-windows have two endpoints. The production algorithm also handles independent left
-attributes; it is not restricted to interval containment.
-
-Start order (A,B,C,D,E) and end order (A,E,C,D,B) differ. In zero-based end positions,
-the permutation from start order is [0,4,2,3,1]. The bitmap is indexed by end position,
-not by start position. In the demonstration we activate every window with `start <= t`,
-then search the end-sorted suffix with `end > t`. Bits in that suffix identify all qualifying
-row IDs. Unlike the interval sweep, expired windows can remain marked, because the suffix
-excludes them. If we mistakenly set bit 1 when B is activated, we would mark E instead
-and potentially lose B or emit a false match.
-
-<RangeJoinLab />
-
-### Why the bitmap works
-
-At P1, set position 0 (A). The eligible suffix includes every end; emit A.
-At P2, activate B,C,D at positions 4,2,3. The bitmap in end order is 1 0 1 1 1.
-Strict end > 5 starts at position 1; only positions 2,3,4 are set, yielding C,D,B.
-At P3, activate E at position 1; the bitmap is now all ones. End > 8 begins at position 1,
-so E,C,D,B qualify. At P4, end > 10 starts at position 4; only B qualifies.
-The final NULL probe changes neither bitmap nor output. Closed intervals change the suffix
-boundary, not the permutation. The simulator computes its frames from the fixture; it
-displays both the start bit and the end comparison rather than using color as the only signal.
-
-More generally, consider L.x < R.x AND L.y > R.y. Process left rows in ascending y,
-activate right rows with R.y < L.y, and keep a bitmap indexed by ascending R.x.
-Find the suffix R.x > L.x for each left row and enumerate its set bits. The left x values
-need not be monotonic; perform a new boundary search as necessary. This illustrates the
-same two-order idea without requiring the single-coordinate interval assumption.
-The full IEJoin algorithm sorts inputs on both conditions, handles relation membership and
-ties, and uses offset/permutation arrays to avoid comparing every pair independently.
-Block summaries or bit operations can accelerate skipping empty portions of the bitmap.
-
-<Aside type="caution" title="Ties are semantics, not a sorting detail">
-  Strict inequalities must exclude equal values. For the activation condition, process all
-  eligible equal right keys before an inclusive probe, but not before a strict probe.
-  For the second condition, choose the correct lower or upper bound. A stable tie order alone
-  is not sufficient. Never collapse duplicate keys into a single bit: bits represent rows.
-</Aside>
+The nested loop stops at the first qualifying b for each a, so the half of a that qualifies is cheap and the other half
+scans all of b. One pass needs only the maximum of b.
 
 ## In real engines
 
-- **DuckDB:** the engine's [range join design explanation](https://duckdb.org/2022/05/27/iejoin)
-  describes piecewise merge join for a single inequality and IEJoin for two, including combined
-  sorted arrays, permutation and bitmap. Its [IEJoin implementation](https://github.com/duckdb/duckdb/blob/v1.5.0/src/execution/operator/join/physical_iejoin.cpp)
-  is a production operator, not the simplified five-window simulator. The actual physical
-  choice depends on predicate shape, statistics and supported join types.
-- **Spark 3.5.8:** [join strategy documentation](https://spark.apache.org/docs/3.5.8/sql-performance-tuning.html)
-  explains why broadcast can select a nested-loop join when there is no equi key. The
-  [JoinSelection source](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala)
-  also distinguishes equality-key joins with residual conditions from non-equi join fallback.
-  Do not assume that an SQL inequality automatically gets IEJoin or a sort-merge operator.
-- **DataFusion:** the [PiecewiseMergeJoinExec source at commit cc7565be](https://apache.googlesource.com/datafusion/+/cc7565be1ee97ba8fa2f5d6da373c5e38d81bb13/datafusion/physical-plan/src/joins/piecewise_merge_join/exec.rs)
-  explains sorted buffered input and piecewise probing for range predicates. A hash join with
-  equality keys and a residual filter, or nested-loop join for general predicates, is a different
-  execution path. Inspect EXPLAIN on the exact release and query rather than assuming support.
+**DataFusion 56** plans any join without an equality as a `NestedLoopJoinExec`, which evaluates the join condition on
+every pair of rows, batch by batch. That is what ran the band join, at 2.0 s for 32,768 rows a side. It also has a
+`PiecewiseMergeJoinExec` for joins with a single range condition, which turned the semi join from 953 ms into 0.9 ms,
+but in version 56 it is experimental and off by default: it is used only with
+`datafusion.optimizer.enable_piecewise_merge_join = true`.
+
+**DuckDB 2.0.1** chooses among several range-join operators. With two or more inequality conditions and both inputs of
+at least 1,000 rows, it uses `IE_JOIN`; that ran the band join, at 21 ms for 32,768 rows and 792 ms for a million. With a
+single inequality it uses a piecewise merge join. The correlated semi join went wrong, though: decorrelating the
+`EXISTS` produced an *inner* piecewise merge join between the distinct values of a.t and b, which generates every
+qualifying pair before a mark join reduces them to one answer per row. That made it quadratic in its output: 3.9 s at
+32,768 rows, and an attempt at 1,048,576 rows ran this machine out of space for temporary files.
+
+**PostgreSQL 16** has no range-join operator. Both joins became nested loops, which compare every pair through its
+tuple-at-a-time expression evaluator: 36.5 s for the band join at 32,768 rows a side. An index on b.t would let it look
+up each window instead (an index nested loop), and a range type with a GiST index helps interval overlaps.
 
 ## Costs and trade-offs
 
-Let n be the number of left rows, m the number of right rows and k the number of output pairs.
-All bounds below are algorithmic estimates, not benchmark measurements.
+| Join | Algorithm | Work | Notes |
+| --- | --- | --- | --- |
+| Equality | hash join | O(n + m + output) | not applicable to ranges |
+| Band (one column, two bounds) | sort and sliding window | O(n log n + m log m + output) | needs the bounds to move together |
+| One inequality, semi or anti | piecewise merge, or an extreme value | O(n log n + m log m) | no pairs produced |
+| One inequality, inner | sort, then emit suffixes | output size, which can be about n·m/2 | output dominates |
+| Two inequalities | IEJoin | O((n + m) log(n + m) + output), plus a bit array scan | general case of the band join |
+| Anything | nested loop | O(n·m) | always correct |
 
-| Method | Work | Extra state |
-| --- | --- | --- |
-| Nested loop | O(nm + k) | bounded batches or buffered side |
-| Sort right, binary bounds | O(m log m + n log m + k) for exact single range | O(m) sorted keys and IDs |
-| Start-prefix then residual | same sorting and search, plus candidate count c (up to nm) | O(m) |
-| Point/interval sweep | O((n+m) log(n+m) + k) with sorting and efficient active set | O(m), including endpoint arrays |
-| Two-order bitmap model | sorting + O(n log m + n times ceil(m / word_bits) + k) with word-wise suffix scans | O(n+m) keys/IDs plus m bits |
+## In Rust
 
-The interactive model scans individual cells to display both predicates. A real bitmap implementation
-can skip zero words, enumerate only set bits, and process vectors or blocks. The bitmap reduces
-state and can improve locality but permutation lookups and payload gathers are indirect. Sorting
-moves keys and row IDs and can spill if memory is insufficient; keeping payloads separate until
-a match reduces bytes moved. When almost every pair qualifies, output materialization itself
-dominates and no algorithm can avoid producing k pairs for an ordinary inner join.
+The sliding window of `band.rs`:
 
-For distributed execution, equality partitioning is straightforward only if every possible match
-shares that equality key. Pure range partitioning requires handling windows crossing partition
-boundaries, for example by replication or carrying active intervals forward; deduplicate any
-replicated pair by row identity and emit it exactly once. Long overlapping windows can create
-skew, large active sets and network amplification. A tiny broadcast side may be simpler.
-
-<RangeSweepSvgLab />
-
-## In Rust: sorted activation and suffix intersection
-
-This standalone example uses the generalized two-order model specialized to the fixture.
-It retains original input positions as identity, drops NULL probes and NULL endpoints for
-this inner join, and assumes the intervals have positive length. It returns unordered pairs;
-sorting for the assertions is not part of the physical join. The vector of booleans is used
-for clarity rather than implementing a word-packed production bitset.
-
-```rust
-fn join(points: &[Option<i64>],
-        windows: &[(Option<i64>, Option<i64>)],
-        closed: bool) -> Vec<(usize, usize)> {
-    let mut starts = Vec::new();
-    let mut ends = Vec::new();
-    for (id, &(lo, hi)) in windows.iter().enumerate() {
-        if let (Some(lo), Some(hi)) = (lo, hi) {
-            assert!(lo < hi);
-            starts.push((lo, id));
-            ends.push((hi, id));
-        }
-    }
-    starts.sort_unstable();
-    ends.sort_unstable();
-    let mut position = vec![0; windows.len()];
-    for (i, &(_, id)) in ends.iter().enumerate() {
-        position[id] = i;
-    }
-    let mut probes: Vec<_> = points.iter().enumerate()
-        .filter_map(|(id, &t)| t.map(|t| (t, id))).collect();
-    probes.sort_unstable();
-    let mut bits = vec![false; ends.len()];
-    let mut cursor = 0;
-    let mut result = Vec::new();
-    for (t, id) in probes {
-        while cursor < starts.len() && starts[cursor].0 <= t {
-            bits[position[starts[cursor].1]] = true;
-            cursor += 1;
-        }
-        let first = ends.partition_point(|&(hi, _)|
-            if closed { hi < t } else { hi <= t });
-        for i in first..ends.len() {
-            if bits[i] { result.push((id, ends[i].1)); }
-        }
-    }
-    result.sort_unstable();
-    result
-}
-fn oracle(points: &[Option<i64>],
-          windows: &[(Option<i64>, Option<i64>)],
-          closed: bool) -> Vec<(usize,usize)> {
-    let mut out = Vec::new();
-    for (i,&p) in points.iter().enumerate() {
-        for (j,&(lo,hi)) in windows.iter().enumerate() {
-            if let (Some(t),Some(lo),Some(hi)) = (p,lo,hi) {
-                if lo <= t && (if closed {t <= hi} else {t < hi}) {
-                    out.push((i,j));
-                }
-            }
-        }
-    }
-    out
-}
-fn main() {
-    let points = [Some(2),Some(5),Some(8),Some(10),None];
-    let raw = [(1,5),(3,12),(5,10),(5,10),(8,9)];
-    let windows: Vec<_> = raw.iter()
-        .map(|&(lo,hi)| (Some(lo),Some(hi))).collect();
-    let expected = vec![(0,0),(1,1),(1,2),(1,3),
-        (2,1),(2,2),(2,3),(2,4),(3,1)];
-    assert_eq!(join(&points,&windows,false),expected);
-    assert_eq!(join(&points,&windows,true).len(),12);
-    for closed in [false,true] {
-        assert_eq!(join(&points,&windows,closed),
-                   oracle(&points,&windows,closed));
-        assert!(join(&[],&windows,closed).is_empty());
-        assert!(join(&points,&[],closed).is_empty());
-        let probes = [Some(10),None,Some(5),Some(5),Some(i64::MIN)];
-        let extra = [(None,Some(10)),(Some(0),None),
-                     (Some(i64::MIN),Some(i64::MAX))];
-        assert_eq!(join(&probes,&extra,closed),
-                   oracle(&probes,&extra,closed));
-        assert_eq!(join(&probes,&windows,closed),
-                   oracle(&probes,&windows,closed));
-    }
+```rust title="lab/crates/m08-joins/examples/band.rs (excerpt, tracing removed)"
+a.sort_unstable();
+b.sort_unstable();
+let (mut lo, mut hi, mut n) = (0usize, 0usize, 0u64);
+for &x in &a {
+    while lo < b.len() && b[lo] < x - w { lo += 1; }      // drop b values left of the window
+    hi = hi.max(lo);
+    while hi < b.len() && b[hi] <= x + w { hi += 1; }     // take b values into the window
+    n += (hi - lo) as u64;                                 // every b in [lo, hi) matches x
 }
 ```
 
-Run as a standalone Rust program. Assertions compare the sorted algorithm with an independent
-pairwise oracle. The snippet is not a full IEJoin implementation: it scans the qualifying suffix
-one cell at a time. For a left outer join you would also track whether each left row ever matched,
-emitting one NULL-extended row for each unmatched left row. In that case dropping NULL probes
-from the output entirely would be incorrect.
+From `lab/`:
+
+```bash
+cargo run --release -p m08-joins --example band
+python3 crates/m08-joins/python/band_engines.py
+```
 
 ## Check yourself
 
-<details>
-<summary>Why does A fail at P2?</summary>
+<details><summary>1. Why can the sliding window's pointers only move forward?</summary>The a rows are processed in increasing order, so each window's bounds x − w and x + w are no smaller than the previous ones. A b value that was too small for one a is too small for every later a, and one that was small enough to enter stays entered until the lower bound passes it.</details>
 
-The end is exactly 5, and the half-open interval requires t strictly below 5. For a closed interval A qualifies.
-</details>
+<details><summary>2. At 32,768 rows a side, the Rust nested loop took 545 ms and the window 1.8 ms. Roughly what happens to each when the rows double?</summary>The nested loop compares every pair, so its time roughly quadruples. The window's work grows with n log n plus the output, so it roughly doubles.</details>
 
-<details>
-<summary>Why is B's bit at position 4 rather than 1?</summary>
+<details><summary>3. Why does an inner join on a single inequality gain less from sorting than a semi join on it?</summary>The inner join must produce every qualifying pair, often a large fraction of all pairs, so its output costs as much as a nested loop's comparisons would. The semi join produces at most one row per a, which sorting or an extreme value finds without enumerating pairs.</details>
 
-Its start rank is 1 but its end rank is 4. The bitmap is in end order; the permutation translates row identities between orders.
-</details>
+<details><summary>4. What did DuckDB 2.0.1's plan for the correlated EXISTS with b.t &gt; a.t do that made it slow?</summary>Decorrelation turned it into an inner piecewise merge join that produced every qualifying (a.t, b) pair, followed by a mark join, so its work grew with the number of pairs rather than the number of rows.</details>
 
-<details>
-<summary>If C and D share endpoints, why emit both?</summary>
-
-The join preserves row multiplicity. Their IDs identify distinct right rows, even when projected values are equal.
-</details>
-
-<details>
-<summary>When is a sorted prefix enough?</summary>
-
-For a single ordered inequality the qualifying prefix or suffix is exact. With another independent predicate, test it or intersect the corresponding candidate structure.
-</details>
-
-<details>
-<summary>Can a range join be fast when every pair matches?</summary>
-
-It may reduce comparisons, but it still must enumerate nm output pairs unless the query permits a different strategy such as aggregate computation without materializing pairs.
-</details>
-
-The key distinction is between the predicate's semantics and the physical structure used to
-find qualifying pairs. A sorted bound eliminates impossible candidates, an active set represents
-time-local membership, and a two-order bitmap intersects two conditions while preserving identity.
+<details><summary>5. Which DataFusion 56 setting would make the semi join fast, and why isn't it on by default?</summary>`datafusion.optimizer.enable_piecewise_merge_join`, which plans a PiecewiseMergeJoinExec for joins with a single range condition. It is marked experimental in version 56.</details>
 
 ## Further reading
 
-- Khayyat et al., [Lightning Fast and Space Efficient Inequality Joins](https://www.vldb.org/pvldb/vol8/p2074-khayyat.pdf), PVLDB 8, 2015.
-- [Range Joins in DuckDB](https://duckdb.org/2022/05/27/iejoin), implementation discussion.
-- [Spark 3.5.8 performance tuning and join hints](https://spark.apache.org/docs/3.5.8/sql-performance-tuning.html).
-- [DataFusion piecewise merge join source](https://apache.googlesource.com/datafusion/+/cc7565be1ee97ba8fa2f5d6da373c5e38d81bb13/datafusion/physical-plan/src/joins/piecewise_merge_join/exec.rs).
+- Zuhair Khayyat, William Lucia, Meghna Singh, Mourad Ouzzani, Paolo Papotti, Jorge-Arnulfo Quiané-Ruiz, Nan Tang and
+  Panos Kalnis, "Lightning Fast and Space Efficient Inequality Joins", PVLDB 8(13), 2015: IEJoin.
+- DuckDB: [range joins](https://duckdb.org/2022/05/27/iejoin.html), the blog post on its IEJoin implementation.
+- David J. DeWitt, Jeffrey F. Naughton and Donovan A. Schneider, "An Evaluation of Non-Equijoin Algorithms", VLDB 1991:
+  band joins in particular.
+- DataFusion: [`piecewise_merge_join`](https://github.com/apache/datafusion/tree/56.0.0/datafusion/physical-plan/src/joins/piecewise_merge_join).

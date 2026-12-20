@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { bdTrace, bdBand, bdSemi, bdDataFusion, bdEngines } from '../../src/components/visuals/joins/band-data.mjs';
 import { joCounts, joOrders, joDataFusion, joEngines } from '../../src/components/visuals/joins/join-order-data.mjs';
 import { spTrace, spRuns, spPostgres, spDuckdb } from '../../src/components/visuals/joins/spill-data.mjs';
 import { rxTrace, rxRuns } from '../../src/components/visuals/joins/radix-data.mjs';
@@ -510,4 +511,18 @@ test('join ordering: plan-space counts, every order of a star query, and who reo
     const reorders = /default/.test(e.label);
     assert.equal(e.joins, reorders ? 'a then b then c' : 'c then b then a');
   }
+});
+
+test('band and inequality joins: sliding window, piecewise merge, and engines', () => {
+  assert.match(bdTrace.result, /pairs 9 \| agrees/);
+  assert.equal(bdTrace.lines.length, 6);
+  const b32 = bdBand.find((r) => r.rows === 32768);
+  assert.ok(b32.nestedMs > 100 * b32.fastMs);
+  const s32 = bdSemi.find((r) => r.rows === 32768);
+  assert.ok(s32.result > 0.45 * 32768 && s32.result < 0.55 * 32768);
+  const df = (q, n, p) => bdDataFusion.find((d) => d.query === q && d.rows === n && (p === undefined || d.pwmj === p));
+  assert.equal(df('band', 32768).op, 'NestedLoopJoinExec');
+  assert.equal(df('semi', 32768, 'enabled').op, 'PiecewiseMergeJoinExec');
+  assert.ok(df('semi', 32768, 'disabled').ms > 100 * df('semi', 32768, 'enabled').ms);
+  assert.ok(bdEngines.filter((e) => e.engine.startsWith('Duck') && e.query === 'band').every((e) => e.op === 'IE Join'));
 });
