@@ -37,6 +37,11 @@ def generate(program):
             bench, = [case for case in other if case.startswith(name + "\n")]
             lines = bench.splitlines()
             fields["full"] = "\n".join([lines[1], lines[3], lines[5], "", fields["full"]])
+        if program == "ranges":
+            other = (source.parent / "ranges-other.txt").read_text().split("=== ")[1:]
+            label = "Capped" if name == "Default" else name
+            trace, = [b for b in other if b.startswith(label + " ")]
+            fields["full"] += "\nPyArrow " + "\n".join(trace.splitlines()[:-1])
         if program == "shops":
             paths = re.findall(r"sales/(shop=\d+/orders.parquet)", fields["physical"])
             assert paths or "EmptyExec" in fields["physical"]

@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  coalesceRanges,
   parquetScannerLab,
 } from '../../src/components/visuals/scans/m07-scan-models.mjs';
 import {
@@ -12,10 +11,7 @@ import {
   hashTableCompare,
 } from '../../src/components/visuals/joins/m08-join-models.mjs';
 
-test('M07 models: coalescing, scanner', () => {
-  const cr = coalesceRanges([[0, 100], [120, 200], [500, 600]], 64);
-  assert.equal(cr.coalescedCount, 2);
-  assert.equal(cr.wastedKB, 20);
+test('M07 models: scanner', () => {
   assert.equal(parquetScannerLab({ projection: true, rowGroupPrune: true, pagePrune: true }).reductionX, 16);
 });
 

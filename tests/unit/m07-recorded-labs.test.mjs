@@ -205,3 +205,25 @@ test('Scan groups and observed PyArrow read overlap are distinct measurements', 
     assert.ok(c.full.includes('Peak outstanding reads: ' + peak));
   }
 });
+
+import { cases as ranges } from '../../src/components/visuals/scans/ranges-data.mjs';
+
+test('Coalesced reads cover six wanted chunks at the inclusive gap threshold', () => {
+  complete(ranges, 6);
+  for (const [i, c] of ranges.entries()) {
+    assert.equal(c.result, ranges[0].result);
+    const [rust, arrow] = c.full.split('PyArrow ');
+    const intervals = (s, name) => [...s.matchAll(/(Read|Want) \[(\d+), (\d+)\)/g)]
+      .filter(m => m[1] === name).map(m => [+m[2], +m[3]]);
+    const reads = intervals(rust, 'Read');
+    const want = intervals(rust, 'Want');
+    assert.equal(want.length, 6);
+    assert.equal(reads.length, [4, 4, 2, 2, 1, 1][i]);
+    assert.equal(reads.reduce((sum, [a,b]) => sum + b - a, 0), [352,352,464,464,529,529][i]);
+    for (const [a,b] of want) assert.ok(reads.some(([lo,hi]) => lo <= a && hi >= b));
+    assert.match(rust, /bytes_scanned: 352/);
+    const other = intervals(arrow, 'Read').slice(1);
+    if (i < 5) assert.deepEqual(other.sort(), reads.sort());
+    else assert.equal(other.length, 3);
+  }
+});

@@ -77,3 +77,10 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - Run `cargo run -p m07-scans --example ahead` and repeat with `-- --plain`. Six one-row files make each projected column constant within its file. DataFusion 56.0.0 emits six rows with zero counted bytes. Without writer statistics it counts 492 bytes. Both return the same IDs and cities.
 - `python3 crates/m07-scans/python/ahead.py` records actual PyArrow 26.0.1 callbacks with an intentional sleep. Readahead values 1, 2, 4 and 8 gave peaks of 1, 2, 4 and 6 outstanding reads. This measures callback overlap, not disk parallelism or speedup. No evidence of a bug. Tracker not checked.
 - [File groups](recordings/ahead-56.txt) · [No statistics](recordings/ahead-plain.txt) · [Read events](recordings/ahead-other.txt)
+
+## 11. Six slices, four requests even with zero gap allowance
+
+- Run `cargo run -p m07-scans --example ranges` and `python3 crates/m07-scans/python/ranges.py`. DataFusion 56.0.0 counts 352 scan bytes. A separate object_store 0.14.3 experiment verifies each slice byte for byte.
+- Two adjacent pairs merge without extra bytes. Moving the gap threshold from 55 to 56 bytes reduces four reads to two. At 65 bytes one read fetches 529 bytes. PyArrow 26.0.1 agrees on data ranges and also issues a full-file callback on this small input before those reads.
+- Reader callbacks and scan counters have different scopes. No evidence of a bug. Tracker not checked.
+- [Rust trace](recordings/ranges-56.txt) · [PyArrow trace](recordings/ranges-other.txt)

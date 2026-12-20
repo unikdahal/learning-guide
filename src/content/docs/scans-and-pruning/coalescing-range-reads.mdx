@@ -8,70 +8,283 @@ pagefind: true
 sidebar:
   order: 11
 ---
+
 import ArticleMeta from '@components/ArticleMeta.astro';
-import CoalesceRangeLab from '@components/visuals/scans/CoalesceRangeLab.astro';
-import { Aside } from '@astrojs/starlight/components';
+import RangeReadsLab from '@components/visuals/scans/RangeReadsLab.astro';
 
-<ArticleMeta module="07" slug="coalescing-range-reads" minutes={11} lab="m07-scans/src/lib.rs" />
+<ArticleMeta module="07" slug="coalescing-range-reads" minutes={10} lab="m07-scans/examples/ranges.rs" />
 
-Projection pushdown on a 100-column Parquet row group might select columns #2, #5, #6, and #48. Physically, those 4 column chunks sit at non-contiguous byte ranges: `[0..80 KB]`, `[100..180 KB]`, `[210..290 KB]`, and `[600..680 KB]`.
+A query needs six pieces of a Parquet file. The reader can fetch them in four calls without reading any extra bytes.
+It can also make one call and fetch 177 bytes from a column the query never mentions.
 
-Should the scanner issue **4 separate HTTP GETs** (zero wasted bytes, 4× request cost & latency) or **merge nearby ranges** across the tiny 20–30 KB gaps into **2 HTTP GETs** (`[0..290 KB]` and `[600..680 KB]`) and discard the 50 KB of gap bytes in RAM?
+Both strategies return the same ten orders. Both are consistent with the same projected columns in the plan.
+The difference appears when the reader turns column locations into requests for bytes.
 
 ## The question
 
-How does range-read coalescing balance HTTP request count against wasted gap bytes, and what is the optimal merge-gap threshold on cloud object storage?
+When should a reader join nearby byte ranges into one request?
+How can it give each caller exactly the bytes it asked for, even when requests arrive out of order?
 
-## The math of the waste-vs-request trade-off
+## Locate the six pieces
 
-On AWS S3, GCS, or ADLS Gen2:
-- Every extra HTTP GET pays **~20–50 ms of TTFB latency** plus a **per-request dollar cost** (`$0.0004` per 1,000 GETs).
-- Downloading an extra **64 KB** inside an already-open TCP/TLS stream at 500 MB/s takes **`0.13 milliseconds`**—more than **200× cheaper** than starting a second HTTP request!
+Return to the file from [Projection pushdown](../projection-pushdown/).
+Its columns appear in the order `id`, `units` and `city` inside each of three row groups.
+The query needs the outside columns.
 
-Therefore, `object_store::coalesce_ranges` (used by Apache DataFusion, `arrow-rs`, and `iceberg-rust`) sorts all needed byte ranges and merges two adjacent ranges `[s1, e1]` and `[s2, e2]` whenever:
+```sql
+SELECT city, id FROM orders ORDER BY id
+```
 
-$$s_2 - e_1 \le \text{coalesce\_gap} \quad (\text{typically } 64\text{ KB} \text{ to } 1\text{ MB})$$
+A **range read** requests part of a file by byte position.
+The program uses half-open intervals. In `[4, 71)` the first byte is at offset 4 and the last at offset 70.
+Subtracting the start from the end gives a length of 67 bytes.
 
-while also capping the maximum merged request size (e.g., `8–16 MB`) so huge contiguous reads still parallelize across multiple concurrent HTTP connections!
+A half-open interval makes adjacency easy to recognize.
+If the next interval starts at the previous end, the two ranges share a boundary without sharing a byte.
+Reading their union costs exactly the sum of their lengths.
 
-## Interactive lab: Object-store range-read coalescer
+Here are the six requested chunks, sorted into file order from the Rust program's `Want` lines.
+The gaps come from subtracting the first chunk's end from the second chunk's start in each group.
 
-Slide `max_gap_kb` across 4 needed column byte ranges to observe HTTP GET count drop from 4 → 2 → 1 alongside the exact wasted gap bytes.
+| Row group | ID range | Gap occupied by units | City range |
+| ---: | --- | ---: | --- |
+| 0 | `[4, 71)` | 56 bytes | `[127, 186)` |
+| 1 | `[186, 253)` | 65 bytes | `[318, 377)` |
+| 2 | `[377, 427)` | 56 bytes | `[483, 533)` |
 
-<CoalesceRangeLab />
+Look across the boundary between groups 0 and 1.
+The city chunk ends at 186, exactly where the next ID chunk begins.
+The same thing happens at 377.
+A reader that considers only ranges inside a single row group would miss both opportunities.
 
-<Aside type="tip" title="Always pair coalescing with a max_size cap">
-Merging *everything* into one giant 128 MB GET kills parallel download throughput (1 TCP stream instead of 8). Production coalescers use two thresholds: **`coalesce_gap` (e.g. 1 MB)** to bridge small holes, and **`max_request_size` (e.g. 8–16 MB)** to keep large scans parallelizable across connections.
-</Aside>
+**Coalescing** means satisfying several requests with one larger read.
+The easiest merges are these touching pairs. No omitted column lies between them.
+After joining the pairs the program needs only four reads for the six pieces.
+
+## Decide whether to cross a gap
+
+Once touching ranges have been joined, reducing the request count further costs bytes.
+A **gap limit** gives the largest distance a reader is willing to cross between neighboring ranges.
+In `object_store` 0.14.3, a gap exactly equal to the limit qualifies.
+
+Start with the first requested interval. Look at the next interval in order of increasing start.
+If the gap fits, extend the current end to the larger of the two ends.
+Otherwise finish the current read and start another.
+
+Taking the larger end matters for overlapping requests.
+A request entirely inside the current interval adds no bytes.
+Replacing the end with the nested request's end could accidentally truncate a range someone still needs.
+
+The policy tests each successive gap against the growing interval.
+It does not impose a budget on the **total** extra bytes in a merged request.
+On this file a limit of 65 bytes crosses two gaps of 56 bytes and one of 65 bytes.
+The total exceeds the threshold even though each individual decision respects it.
+
+One way to bound the size of a combined read is to apply a second test.
+Before merging, calculate the length from the current start to the proposed end.
+Reject the merge if that length exceeds a configured cap.
+The PyArrow run below shows why these two limits answer different questions.
+
+## Return slices in the right order
+
+The Rust program deliberately asks for city before ID in each group.
+The first two requested ranges appear in this order (abridged).
+
+```text
+Want [127, 186)
+Want [4, 71)
+```
+
+Suppose the reader fetches the entire data region starting at offset 4.
+Byte 127 of the original file now sits at offset 123 in the returned buffer.
+The end boundary at 186 becomes 182.
+The first caller therefore receives the slice starting at 123 and ending just before 182.
+
+The general rule is to subtract the containing read's start from **both** endpoints.
+For a requested interval entirely inside the read, the relative start is nonnegative and the relative end fits in the buffer.
+The length is unchanged because subtracting the same number from each endpoint leaves their difference unchanged.
+
+This proof assumes that all the reads refer to the same version of the file.
+If a file changes after the reader obtained the offsets, a perfectly calculated slice may address the wrong bytes.
+[Caching metadata and data](../caching-metadata-and-data/) explores the need to identify the file version.
+
+The reader must also preserve the caller's request order.
+Sorting ranges by location is useful for planning. Returning them in that order would hand the ID bytes to the city decoder.
+The example checks every returned slice against its original request, including those that moved during sorting.
+
+## Worked example: move the threshold one byte
+
+Select **Touch** and find the four `Read` lines.
+The `Want` lines underneath are the six original requests.
+The SQL plan belongs to DataFusion. The gap setting controls a separate call to the Rust storage library on the same file.
+
+<RangeReadsLab />
+
+Compare **Below** with **First**.
+Raising the limit from 55 to 56 bytes makes two gaps eligible at once.
+The helper now returns the same six slices from these two reads (abridged).
+
+```text
+Read [4, 253)
+Read [318, 533)
+```
+
+The first read covers 249 bytes and the second covers 215.
+Their sum is 464 bytes. Subtract the 352 requested bytes to get 112 bytes of extra data.
+Those are the two 56-byte chunks of units.
+
+| Case | Allowed gap | Fetch calls | Bytes fetched | Extra bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Touch | 0 bytes | 4 | 352 | 0 |
+| Below | 55 bytes | 4 | 352 | 0 |
+| First | 56 bytes | 2 | 464 | 112 |
+| Middle | 64 bytes | 2 | 464 | 112 |
+| All | 65 bytes | 1 | 529 | 177 |
+| Default | 1,048,576 bytes | 1 | 529 | 177 |
+
+**Middle** leaves the central gap intact by a single byte.
+**All** closes it. The read starts at byte 4 and ends just before 533.
+It covers every column chunk, including every unit value, though the output still contains just cities and IDs.
+
+The last two cases produce identical reads on this layout.
+Increasing a configured threshold has no effect once no remaining gap can block a merge.
+
+## In real engines
+
+### DataFusion 56.0.0 and object_store 0.14.3
+
+The optimized logical plan is the same in every case.
+
+```text
+Sort: orders.id ASC NULLS LAST
+  Projection: orders.city, orders.id
+    TableScan: orders projection=[id, city]
+```
+
+The scan counter `bytes_scanned` reports 352 bytes each time.
+In DataFusion's Parquet reader, `get_byte_ranges` sums requested lengths before delegating to the store's `get_ranges`.
+That boundary matters. A lower layer can fetch additional bytes after the reader increments its counter.
+
+The Rust example separately runs `object_store::coalesce_ranges` with a local fetch function.
+It records the intervals the helper actually passes to that function.
+These are measurements of the helper's behavior. The example does not intercept DataFusion's own filesystem operations.
+
+The library's `merge_ranges` sorts and extends the intervals.
+After the reads, `coalesce_ranges` iterates the original requests and locates the containing buffers.
+The default case passes the library constant `OBJECT_STORE_COALESCE_DEFAULT`.
+A specific storage backend can implement its own range-reading policy.
+
+### PyArrow 26.0.1
+
+The Python companion opens the same layout through a file object that logs entry offsets and returned lengths.
+It enables `pre_buffer` and supplies `CacheOptions`.
+The option `hole_size_limit` controls the gap. The option `range_size_limit` caps the combined length.
+
+With a cap of 4,096 bytes, the data reads match the Rust intervals for all five explicit gap limits.
+Callback order can differ. Compare the intervals after sorting them.
+[Async I/O and prefetching](../async-i-o-and-prefetching/) explains how independent reads can overlap.
+
+The **Default** panel pairs the Rust default with a separate PyArrow control called Capped.
+Here the allowed gap is 100 bytes and the combined range cap is 200 bytes.
+The Python log reads as follows (abridged).
+
+```text
+Read [0, 2298)
+Read [4, 186)
+Read [377, 533)
+Read [186, 377)
+```
+
+The first callback spans this entire tiny file. It appears before the column reads in every Python run.
+Omitting it from a total of all callback bytes would undercount the actual trace.
+
+The three subsequent calls cover 182, 156 and 191 bytes respectively.
+Each fits under the cap. Together they still cover the entire 529-byte data region.
+This policy limits the size of each merged data request while admitting all three gaps.
+It places no such cap on the initial whole-file callback.
+
+## Costs and trade-offs
+
+A storage service can charge work per request as well as per transferred byte.
+Coalescing can remove repeated setup and waiting.
+It can also bring irrelevant data into memory and tie a small urgent read to a larger transfer.
+
+The first two free merges are attractive if both requests are ready together.
+If a second range becomes known only after a filter finishes, waiting to combine it with an earlier request can delay the filter itself.
+A policy needs to consider which requests are available at the same time.
+
+Separate calls may also run concurrently.
+Reducing four calls to one need not remove three sequential waits.
+The measurements here establish byte volume and callback counts. They do not rank elapsed times or estimate remote service costs.
+
+## In Rust
+
+Run both programs from `lab/`. The companion requires PyArrow 26.0.1.
+
+```sh
+cargo run -p m07-scans --example ranges
+python3 crates/m07-scans/python/ranges.py
+```
+
+The Rust program obtains each starting offset and length from the Parquet footer.
+It also loads a reference copy outside the measured fetch function.
+The following checks catch missing slices, incorrect offsets and a change in return order.
+
+```rust
+        assert_eq!(chunks.len(), wanted.len());
+        for (bytes, range) in chunks.iter().zip(&wanted) {
+            assert_eq!(
+                &bytes[..],
+                &reference[range.start as usize..range.end as usize]
+            );
+        }
+```
+
+The reference copy is convenient for a small fixture.
+A large-file test could compare against separate direct reads of just the requested intervals.
+Keep those verification reads outside the counters used for the experiment.
 
 ## Check yourself
 
 <details>
-<summary>1. Why is downloading 50 KB of unwanted gap bytes inside one HTTP GET faster than issuing two separate HTTP GETs on S3?</summary>
-Because an extra HTTP GET pays 20–50 ms of network/TLS/API latency (plus per-request billing), whereas streaming 50 KB over an already-established connection takes under 0.1 milliseconds.
+<summary>How can a zero gap limit combine six requests into four?</summary>
+
+Two city chunks end exactly where the next ID chunks begin. Each touching pair can share a read without adding bytes.
+
 </details>
 
 <details>
-<summary>2. What two parameters control a production range coalescer like Rust's <code>object_store::coalesce_ranges</code>?</summary>
-A <strong>maximum gap threshold</strong> (merge ranges separated by less than e.g. 64 KB–1 MB) and a <strong>maximum coalesced size</strong> (e.g. 8–16 MB) so huge reads still split across parallel connections.
+<summary>Why does raising the limit by one byte sometimes remove two calls?</summary>
+
+Two omitted chunks are each 56 bytes long. Both become eligible when the limit rises from 55 to 56 bytes.
+
 </details>
 
 <details>
-<summary>3. What happens if you set <code>coalesce_gap = 0</code> on a query selecting 10 non-adjacent columns?</summary>
-Zero ranges merge: the scanner issues 10 separate tiny HTTP GET requests per row group, inflating request count, latency, and cloud API bills.
+<summary>Why can a 65-byte gap limit admit 177 extra bytes?</summary>
+
+Each gap is tested independently. The merged interval crosses gaps of 56, 65 and 56 bytes.
+
 </details>
 
 <details>
-<summary>4. What happens if you set <code>coalesce_gap = 100 MB</code> on a sparse 2-column projection?</summary>
-The scanner merges across tens of megabytes of unreferenced string columns, effectively undoing projection pushdown and wasting network bandwidth and RAM.
+<summary>Can the caller infer the returned slice order from the order of the reads?</summary>
+
+No. The helper returns slices in request order. Fetch planning uses byte order and callbacks may complete in yet another order.
+
 </details>
 
 <details>
-<summary>5. Why must the scanner sort all requested byte ranges by start offset before running the coalescing loop?</summary>
-Parquet column projection lists may appear in SQL <code>SELECT</code> order rather than physical file offset order; sorting by start offset ensures adjacent physical chunks are discovered in a single <code>O(k log k)</code> pass.
+<summary>Does the 200-byte cap cover every Python read?</summary>
+
+The first callback spans 2,298 bytes. The cap applies to the combined column ranges in this experiment.
+
 </details>
 
 ## Further reading
 
-- Rust `object_store::coalesce_ranges` (`src/util.rs`) — clean, production 30-line coalescing algorithm.
-- `lab/crates/m07-scans/src/lib.rs` — executable `coalesce_byte_ranges` function and unit tests.
+- [object_store 0.14.3, coalesce_ranges and merge_ranges](https://docs.rs/object_store/0.14.3/src/object_store/util.rs.html)
+- [DataFusion 56.0.0, get_byte_ranges and reader counters](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/reader.rs)
+- [Arrow Rust 60.2.0, column chunk byte ranges](https://github.com/apache/arrow-rs/blob/60.2.0/parquet/src/file/metadata/mod.rs)
+- [PyArrow, Parquet fragment scan options](https://arrow.apache.org/docs/python/generated/pyarrow.dataset.ParquetFragmentScanOptions.html)
+- [PyArrow 26.0.1, CacheOptions](https://github.com/apache/arrow/blob/apache-arrow-26.0.1/python/pyarrow/io.pxi)
