@@ -159,6 +159,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Spilling hash joins | `cargo run --release -p m08-joins --example spill`, then `python3 crates/m08-joins/python/spill_engines.py` |
 | Join ordering basics | `cargo run --release -p m08-joins --example join_order`, then `python3 crates/m08-joins/python/join_order_engines.py` |
 | Range, inequality and band joins | `cargo run --release -p m08-joins --example band`, then `python3 crates/m08-joins/python/band_engines.py` |
+| As-of joins | `cargo run --release -p m08-joins --example asof`, then `python3 crates/m08-joins/python/asof_engines.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

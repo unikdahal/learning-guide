@@ -5,6 +5,7 @@ import { joinCases, joinCustomers, joinOrders } from '../../src/components/visua
 import {
   nestedLoopTrace, nestedLoopScaling, nestedLoopBlocking, nestedLoopCache, nestedLoopBand, nestedLoopEngines, nestedLoopChoices,
 } from '../../src/components/visuals/joins/nested-loop-data.mjs';
+import { aoTrace, aoScale, aoDataFusion, aoEngines } from '../../src/components/visuals/joins/asof-data.mjs';
 import { bdTrace, bdBand, bdSemi, bdDataFusion, bdEngines } from '../../src/components/visuals/joins/band-data.mjs';
 import { joCounts, joOrders, joDataFusion, joEngines } from '../../src/components/visuals/joins/join-order-data.mjs';
 import { spTrace, spRuns, spPostgres, spDuckdb } from '../../src/components/visuals/joins/spill-data.mjs';
@@ -525,4 +526,18 @@ test('band and inequality joins: sliding window, piecewise merge, and engines', 
   assert.equal(df('semi', 32768, 'enabled').op, 'PiecewiseMergeJoinExec');
   assert.ok(df('semi', 32768, 'disabled').ms > 100 * df('semi', 32768, 'enabled').ms);
   assert.ok(bdEngines.filter((e) => e.engine.startsWith('Duck') && e.query === 'band').every((e) => e.op === 'IE Join'));
+});
+
+test('as-of joins: the merge, hash and search, and dedicated operators against the rewrite', () => {
+  assert.match(aoTrace.result, /matched 5 \| price sum 418/);
+  assert.ok(aoTrace.lines.some((l) => /^t4 .*NULL$/.test(l)));
+  const big = aoScale.find((s) => s.rows === 4194304);
+  assert.ok(big.mergeMs < big.searchMs, 'sequential beats random at scale');
+  const small = aoScale.find((s) => s.rows === 65536);
+  assert.ok(small.scanMs > 10 * small.mergeMs);
+  const df = (l, n) => aoDataFusion.find((d) => d.label === l && d.rows === n);
+  assert.equal(df('ASOF JOIN', 65536).op, 'AsOfJoinExec');
+  assert.ok(df('rewrite', 65536).ms > 20 * df('ASOF JOIN', 65536).ms);
+  const duck = aoEngines.filter((e) => e.engine.startsWith('Duck'));
+  assert.ok(duck.find((e) => e.label === 'rewrite').ms > 10 * duck.find((e) => e.label === 'ASOF JOIN' && e.rows === 65536).ms);
 });

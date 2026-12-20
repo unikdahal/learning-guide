@@ -1,6 +1,6 @@
 ---
 title: "As-of joins"
-description: "Matching each row to the most recent row on the other side, used in time series analytics."
+description: "Matching each row with the latest row at or before its time: merge, search, and engine support."
 level: A
 module: "08"
 status: published
@@ -12,106 +12,174 @@ sidebar:
 import ArticleMeta from '@components/ArticleMeta.astro';
 import AsOfJoinLab from '@components/visuals/joins/AsOfJoinLab.astro';
 
-<ArticleMeta module="08" slug="as-of-joins" minutes={12} lab="m08-joins/src/lib.rs" />
+<ArticleMeta module="08" slug="as-of-joins" minutes={16} lab="m08-joins/examples/asof.rs" />
 
-In financial trading, IoT telemetry, and clickstream analytics, timestamps from two streams almost never match to the exact microsecond. You want to attach **the most recent market quote at or before each trade** (`trades.ts >= quotes.ts`), or **the latest sensor calibration before each reading**.
+A trade happens at 10:31:07. What was the quoted price at that moment? Not a quote at exactly 10:31:07, since there
+almost certainly isn't one, but the latest quote at or before it. This is an *as-of join*: for each row on the left,
+the one row on the right with the same key (here the symbol) and the greatest time not after the left row's time. It
+shows up wherever two streams of timestamped events meet: prices and orders, sensor readings and alarms, a user's
+current plan at the time of each click.
 
-Writing this in standard SQL requires a correlated subquery or a non-equi join followed by `ROW_NUMBER() OVER (PARTITION BY trade_id ORDER BY quote.ts DESC) = 1`, which explodes to $O(|L| \times |R|)$ intermediate pairs before discarding 99.99% of them! A dedicated **ASOF join** executes the exact same semantics in **$O(|L| + |R|)$** streaming time (after sorting or partitioning by the equality key).
+Written in standard SQL it is awkward and slow, as an inequality join followed by "keep the latest". Engines that know
+the pattern run it as a single forward merge. This article builds that merge, compares it with a hash-and-search
+approach and with the SQL rewrite, and measures the dedicated operators in DataFusion 56 and DuckDB.
 
-## Formal semantics of an ASOF join
+## The question
 
-An `ASOF JOIN` combines zero or more **equality keys** (e.g., `symbol`) with exactly one **inequality ("as-of") key** (e.g., `ts`):
+How do you find, for every row, the latest matching row at or before its time, without comparing every pair, and how
+much faster is a dedicated as-of operator than the SQL rewrite?
 
-```sql
-SELECT t.trade_id, t.symbol, t.ts, q.bid_price
-FROM trades t
-ASOF LEFT JOIN quotes q
-  ON t.symbol = q.symbol
- AND t.ts >= q.ts;   -- backward as-of (most recent quote at or before trade)
-```
+**Prerequisites:** [sort-merge join](../sort-merge-join/) and [range, inequality and band joins](../range-inequality-and-band-joins/).
 
-For every row in `trades`:
-- Restrict `quotes` to the same `symbol` (equality key).
-- Among all quotes satisfying the inequality (`q.ts <= t.ts` for backward, or `q.ts >= t.ts` for forward, optionally bounded by a tolerance `t.ts - q.ts <= INTERVAL '5 seconds'`), pick **at most one row** — the one whose `q.ts` is **closest** to `t.ts`.
-- If no such quote exists, an `ASOF LEFT JOIN` emits `(t, NULL)` and an `ASOF INNER JOIN` drops `t`.
+## What it returns
 
-## Interactive lab: test backward/forward direction and tolerance
+For a trade t and quotes Q, the as-of join returns t together with the quote q in Q where q.symbol = t.symbol, q.time
+≤ t.time, and q.time is as large as possible. Every trade appears exactly once: like a left outer join, a trade with
+no earlier quote of its symbol gets NULLs. There is no row multiplication, however many quotes there are.
 
-Switch between backward (`quote.ts <= trade.ts`) and forward (`quote.ts >= trade.ts`) ASOF matching and adjust the tolerance window on `Trades=[10, 15, 22]` × `Quotes=[8, 12, 21]`.
+The equality part (the symbol) works like an ordinary join key; the inequality part is what makes it special. Some
+systems allow `<`, `>` or `>=` in the other direction too ("the next quote after"), or a maximum distance.
+
+## Sort and merge
+
+Sort both sides by (symbol, time). Within one symbol, trades and quotes are now both in time order, and for each trade
+the answer is the last quote not later than it. When the next trade of the same symbol comes, its answer is that quote
+or a later one, never an earlier one, so a single quote cursor can move forward through each symbol's quotes as the
+trades advance. After sorting, the whole join is one merge over both sides.
+
+Step through the lab. For symbol 1, t1 at time 5 gets q1 (time 3), t5 at time 9 gets q3 (time 8), and t3 at time 12
+gets q4 (time 10). For symbol 2, t4 at time 1 is earlier than every quote and gets NULL.
 
 <AsOfJoinLab />
 
-## Physical execution: hash-partition + two-pointer merge
+## Hash and search
 
-How do DuckDB, Polars, ClickHouse, and kdb+ execute an ASOF join at tens of millions of rows per second?
+A different plan avoids sorting the trades: put the quotes in a hash table by symbol, with each symbol's quotes sorted
+by time, then binary-search each trade's time in its symbol's list. It needs no order on the trade side, so trades can
+stream, and it costs a hash lookup and log₂(quotes per symbol) comparisons per trade.
 
-1. **Partition by equality key (`symbol`)**: Hash-partition (or sort by `(symbol, ts)`) both `trades` and `quotes` so each partition holds a single symbol's time series sorted in ascending `ts` order.
-2. **Monotonic two-pointer sweep**: Maintain cursor `j` into `quotes` starting at `0`. For each trade `t` in ascending `t.ts` order:
-   - Advance `j` while `j + 1 < quotes.len() && quotes[j + 1].ts <= t.ts`.
-   - Because `t.ts` is monotonically non-decreasing, **`j` never moves backward**! Every quote is visited at most once across the entire scan.
-   - Check if `quotes[j].ts <= t.ts` (and within optional `tolerance`). If yes, emit `(t, quotes[j])`; else emit `(t, NULL)` (for `ASOF LEFT JOIN`).
+## Measured
 
-```rust
-pub fn asof_join_backward(trades: &[i64], quotes: &[i64], tolerance: i64) -> Vec<Option<usize>> {
-    let mut out = Vec::with_capacity(trades.len());
-    let mut j = 0_usize;
-    for &t in trades {
-        while j + 1 < quotes.len() && quotes[j + 1] <= t {
-            j += 1;
-        }
-        if !quotes.is_empty() && quotes[j] <= t && t - quotes[j] <= tolerance {
-            out.push(Some(j));
-        } else {
-            out.push(None);
-        }
+The lab's second panel runs both on random data, the same number of trades and quotes:
+
+| Rows a side | Symbols | Sort and merge | Hash by symbol, binary search | Scan every quote of the symbol |
+| --- | --- | --- | --- | --- |
+| 65,536 | 64 | 5.0 ms | 4.3 ms | 141 ms |
+| 4,194,304 | 1,024 | 595 ms | 1,474 ms | |
+
+At 65,536 rows the two are equal, and scanning all 1,024 quotes of a trade's symbol is 30 times slower. At four million
+rows, sort and merge is 2.5 times faster than searching. Sorting reads and writes both inputs a few times, but
+sequentially; each binary search makes about 12 jumps through a 4,096-quote list in a random symbol, and most of those
+jumps miss the caches. It is the same trade-off between sequential passes and random lookups as in the
+[radix join](../radix-partitioned-hash-join/).
+
+## The SQL rewrite
+
+Without an as-of operator, the query has to be written as an inequality join and a reduction:
+
+```sql
+SELECT t.id, first_value(q.price ORDER BY q.ts DESC) AS price
+FROM trades t LEFT JOIN quotes q ON t.sym = q.sym AND q.ts <= t.ts
+GROUP BY t.id;
+```
+
+That joins every trade to every earlier quote of its symbol, on average half of them, and then throws all but one away.
+With 65,536 rows a side and 64 symbols, each trade meets about 500 quotes, 33 million pairs in all, to produce 65,536
+rows.
+
+| Engine | Query | Rows a side | Plan | Time |
+| --- | --- | --- | --- | --- |
+| DataFusion 56 | `ASOF JOIN` | 65,536 | `AsOfJoinExec` | 42 ms |
+| DataFusion 56 | rewrite | 65,536 | `HashJoinExec` on the symbol, then aggregate | 3.1 s |
+| DuckDB 2.0.1 | `ASOF JOIN` | 65,536 | `Asof Join` | 30 ms |
+| DuckDB 2.0.1 | rewrite | 65,536 | `Hash Join`, then aggregate | 742 ms |
+| PostgreSQL 16 | `LATERAL` with an index | 65,536 | nested loop of index lookups | 164 ms |
+| PostgreSQL 16 | rewrite | 65,536 | nested loop | 15.5 s |
+| DataFusion 56 | `ASOF JOIN` | 4,194,304 | `AsOfJoinExec` | 3.6 s |
+| DuckDB 2.0.1 | `ASOF JOIN` | 4,194,304 | `Asof Join` | 1.6 s |
+| PostgreSQL 16 | `LATERAL` with an index | 4,194,304 | nested loop of index lookups | 26.1 s |
+
+The dedicated operators beat the rewrite by 25 to 75 times at the small size, and the rewrite's cost grows with the
+number of quotes per symbol, so the gap widens with the data.
+
+## In real engines
+
+**DataFusion 56** parses Snowflake's syntax:
+
+```sql
+SELECT ... FROM trades t ASOF JOIN quotes q
+  MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym
+```
+
+and plans an `AsOfJoinExec`. Following
+[`asof_join.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/asof_join.rs),
+it requires both inputs sorted by the equality keys and then the match key, which the optimizer satisfies by adding
+`SortExec`s, collects the right side into memory and shares it, and advances a forward-only cursor per left partition,
+the merge described above. For `<=` and `<` it reverses the time order so that the same forward scan works. Its plan
+sorts both inputs before the merge; inputs that are already in time order, as event streams often are, skip that
+cost.
+
+**DuckDB 2.0.1** writes it as `ASOF [LEFT] JOIN ... ON t.sym = q.sym AND t.ts >= q.ts` and runs an `Asof Join`
+operator, which partitions and sorts the inputs by the equality keys and time and merges them: 30 ms and 1.6 s.
+
+**PostgreSQL 16** has no as-of join. The standard workaround is a `LATERAL` subquery,
+`(SELECT price FROM quotes WHERE sym = t.sym AND ts <= t.ts ORDER BY ts DESC LIMIT 1)`, with an index on
+(sym, ts): each trade becomes one backward index scan that stops at the first row. That is a nested loop of index
+lookups, the [index nested loop join](../index-nested-loop-join/) again: 164 ms at 65,536 rows and 26 s at four million,
+against 15.5 s for the rewrite at the small size.
+
+## Costs and trade-offs
+
+| Plan | Work | Needs | Notes |
+| --- | --- | --- | --- |
+| Sort and merge | sort both sides, one merge | memory or spilling for the sorts | free if inputs are already sorted |
+| Hash and search | hash and sort the right side; log search per left row | the right side in memory | left side can stream in any order |
+| Index lookup per row (LATERAL) | one index probe per left row | an index on (key, time) | fine for few left rows |
+| Inequality join and reduce | every earlier right row of the key per left row | nothing special | grows with right rows per key |
+
+## In Rust
+
+The merge of `asof.rs`, for both sides sorted by (symbol, time):
+
+```rust title="lab/crates/m08-joins/examples/asof.rs (simplified excerpt)"
+let mut j = 0;
+for &(sym, time, _) in &trades {
+    while j < quotes.len() && quotes[j].0 < sym { j += 1; }      // skip earlier symbols
+    let mut best = None;
+    let mut k = j;
+    while k < quotes.len() && quotes[k].0 == sym && quotes[k].1 <= time {
+        best = Some(k);                                         // the latest quote so far
+        k += 1;
     }
-    out
+    if let Some(b) = best { j = b; }                             // the next trade starts from here
+    emit(best.map(|b| quotes[b].2));                            // NULL when there is no earlier quote
 }
 ```
 
-### Tie-breaking on duplicate right timestamps
+From `lab/`:
 
-What if `quotes` has **two** rows at the exact same timestamp `q.ts = 12`? Unlike a standard range join, an ASOF join emits **at most 1** right row per left row. Engines document a deterministic tie-breaker (for example, DuckDB and Polars pick the **last** matching quote in input order for backward ASOF, or allow an explicit secondary sort column). Always check whether your right side can contain duplicate `(symbol, ts)` pairs!
+```bash
+cargo run --release -p m08-joins --example asof
+python3 crates/m08-joins/python/asof_engines.py
+```
 
-## Check your understanding
+## Check yourself
 
-<details>
-<summary>1. Why is rewriting an ASOF join as a `LEFT JOIN ON t.ts >= q.ts` plus `ROW_NUMBER() = 1` catastrophic on large tables?</summary>
+<details><summary>1. A trade of symbol 2 happens at time 1, and symbol 2's first quote is at time 2. What does the as-of join return for it?</summary>The trade with NULLs for the quote's columns: as-of joins keep every left row, like a left outer join, and there is no quote of its symbol at or before time 1.</details>
 
-For each trade, `t.ts >= q.ts` matches *every* historical quote that ever occurred earlier in the day — producing $O(|L| \times |R| / 2)$ intermediate rows (billions of pairs for 100K × 100K tables) before the window function throws away all but one per trade.
+<details><summary>2. Why can the quote cursor in the merge only move forward within a symbol?</summary>Trades of a symbol are processed in time order, and the answer for a later trade is the latest quote not after it, which is never earlier than the answer for an earlier trade.</details>
 
-</details>
+<details><summary>3. At four million rows a side, hashing and binary search took 1.5 s and sort and merge 0.6 s. Why is the search slower though it doesn't sort the trades?</summary>Each trade's binary search jumps about 12 times through a list of a random symbol's quotes, missing the caches on most jumps. The sorts and the merge read and write memory sequentially.</details>
 
-<details>
-<summary>2. Why does the right cursor `j` in a sorted backward ASOF join never need to rewind?</summary>
+<details><summary>4. How many quote rows does the SQL rewrite join with each trade, on average, with 65,536 quotes over 64 symbols?</summary>About half of the trade's symbol's 1,024 quotes, those earlier than it: roughly 500, for some 33 million pairs in all.</details>
 
-Because the left stream is processed in ascending timestamp order ($t_1 \le t_2 \le \dots$). Any quote strictly older than the best match for $t_1$ can never be closer to $t_2$ than $t_1$'s match already is.
-
-</details>
-
-<details>
-<summary>3. How does an equality key like `ON t.symbol = q.symbol AND t.ts >= q.ts` parallelize across CPU cores?</summary>
-
-Each `symbol` is completely independent: the engine hash-partitions both inputs by `symbol`, sorts each partition by `ts`, and runs independent two-pointer ASOF sweeps across all cores in parallel.
-
-</details>
-
-<details>
-<summary>4. What happens if the input `trades` is sparse (100 rows) and `quotes` is huge (10,000,000 sorted rows)?</summary>
-
-Instead of linearly advancing `j` through millions of quotes between two trades, the operator can use **galloping (exponential) search** or binary search (`partition_point`) on `quotes[j..]`, reducing work from $O(|R|)$ to $O(|L| \log(|R|/|L|))$.
-
-</details>
-
-<details>
-<summary>5. How does a tolerance bound (`t.ts - q.ts <= 5s`) affect the two-pointer algorithm?</summary>
-
-It does not change how `j` advances — `j` still tracks the latest quote with `q.ts <= t.ts` — and adds a single $O(1)$ check `t.ts - quotes[j].ts <= tolerance` before accepting the match (emitting `NULL` or dropping the row if stale).
-
-</details>
+<details><summary>5. What do PostgreSQL users write instead, and what does it need to be fast?</summary>A LATERAL subquery with ORDER BY ts DESC LIMIT 1 for each row, which needs an index on (sym, ts) so that each lookup is one short backward index scan.</details>
 
 ## Further reading
 
-- [DuckDB Blog: *ASOF Joins in DuckDB*](https://duckdb.org/2023/09/15/asof-joins-fuzzy-temporal-lookups.html)
-- [Polars `join_asof` Documentation](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join_asof.html)
-- [ClickHouse `ASOF JOIN` Semantics](https://clickhouse.com/docs/en/sql-reference/statements/select/join#asof-join-usage)
+- DataFusion: [`asof_join.rs`](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/joins/asof_join.rs),
+  whose module comment describes the operator's ordering and partitioning requirements.
+- DuckDB documentation: [ASOF joins](https://duckdb.org/docs/sql/query_syntax/from.html#as-of-joins).
+- Snowflake documentation: [ASOF JOIN](https://docs.snowflake.com/en/sql-reference/constructs/asof-join), the syntax
+  DataFusion follows.
+- kdb+'s `aj`, the as-of join that made the operation standard in time-series databases.
