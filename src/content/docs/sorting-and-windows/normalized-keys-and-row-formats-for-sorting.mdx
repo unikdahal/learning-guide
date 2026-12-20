@@ -10,87 +10,208 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import NormalizedKeyLab from '@components/visuals/sorting/NormalizedKeyLab.astro';
+import SortBytesLab from '@components/visuals/sorting/SortBytesLab.astro';
 
-<ArticleMeta module="10" slug="normalized-keys-and-row-formats-for-sorting" minutes={12} lab="m10-sorting-windows/src/lib.rs" />
+<ArticleMeta module="10" slug="normalized-keys-and-row-formats-for-sorting" minutes={10} lab="m10-sorting-windows/examples/keys.rs" />
 
-Sorting a columnar `RecordBatch` by `ORDER BY country ASC NULLS FIRST, revenue DESC, created_at ASC` directly over Arrow arrays is painfully slow: every single comparison inside quicksort must index three separate arrays, check three validity bitmaps, branch on `ASC`/`DESC`, and call type-specific comparators — easily costing **40–80 cycles per comparison**.
+Two jobs have the same priority. One carries the tag `abcdefgh` and the other carries `abcdefghX`. Compare the first eight bytes and you have a tie. Compare one more byte and the first tag has already ended. What should the sorter read there?
 
-Production engines (Apache Arrow's `arrow-row::RowConverter`, DuckDB's `SortingState`, Velox, ClickHouse) eliminate that entire interpretive overhead by converting multi-column sort keys into **byte-comparable normalized keys** once in a single vectorized pass before sorting. Once encoded, comparing *any* multi-column tuple — regardless of how many columns, types, `NULL`s, or `ASC`/`DESC` flags it has — becomes a single **unsigned `memcmp`** (and directly unlocks **MSB radix sort**!).
+The answer has to work even when another column follows the tag. It also has to change when we reverse the tag order. Both problems belong to the design of the sort key.
 
-## Encoding rules that preserve order under unsigned `memcmp`
+## The question
 
-To make unsigned lexicographic byte comparison (`a.cmp(b)` on `&[u8]`) match exact SQL sort order:
+Can we translate a SQL ordering into a sequence of bytes once per row, then forget the column types during comparisons?
 
-1. **Null sentinel prefix byte**: Every nullable column starts with 1 byte:
-   - `NULLS FIRST`: `0x00` for `NULL`, `0x01` for non-null.
-   - `NULLS LAST`: `0x01` for non-null, `0x02` for `NULL` (or `0x00` non-null, `0xFF` null).
-   - If the value is `NULL`, emit zero payload bytes (or fixed zeros for fixed-width rows) — `memcmp` immediately resolves `NULL` vs. non-null on byte 0!
-2. **Signed integers (`i32`, `i64`)**:
-   - Flip the sign bit (`(x as u64) ^ (1 << 63)`), then write in **big-endian** byte order (`to_be_bytes()`).
-   - Why? In two's complement, `-1` is `0xFFFF...FFFF` (larger as unsigned than `0`!). Flipping the MSB maps `i64::MIN` → `0x0000...0000`, `0` → `0x8000...0000`, and `i64::MAX` → `0xFFFF...FFFF` — strictly monotonic!
-3. **IEEE 754 floats (`f32`, `f64`)**:
-   - Positive floats (sign bit `0`): flip only the sign bit (`bits ^ (1 << 63)`).
-   - Negative floats (sign bit `1`): flip **all** 64 bits (`!bits`) because IEEE 754 is sign-magnitude, so more-negative floats have *larger* mantissas!
-   - Canonicalize `-0.0` to `+0.0` and all `NaN`s to one canonical quiet `NaN` before encoding.
-4. **Variable-length strings (`Utf8`)**:
-   - You **cannot** just concatenate raw string bytes — otherwise `("a", "bc")` and `("ab", "c")` both produce `"abc"`!
-   - Instead, encode strings in fixed-size chunks (e.g., 32 bytes in Arrow `RowConverter`) with a continuation byte (`0xFF` = more blocks follow, `len` = final block) or escape `0x00` bytes (`0x00` → `0x00 0x01`, terminator `0x00 0x00`).
-5. **`DESC` (descending order)**:
-   - Simply **bitwise-invert (`!b` / `b ^ 0xFF`) every encoded byte** of that column! Unsigned `memcmp` immediately reverses the order with zero branching!
+Use this ordering from the DataFusion 56.0.0 run.
 
-## Interactive lab: inspect normalized `i64` bytes under `ASC` and `DESC`
+```sql
+SELECT id,p,tag FROM queue ORDER BY p ASC NULLS LAST, tag ASC NULLS LAST
+```
 
-Slide through negative and positive signed integers and toggle `DESC` below to see how sign-bit flipping and bitwise inversion produce `memcmp`-comparable big-endian hex keys.
+The queue holds nine jobs. The priority `p` is a signed integer. The tag is text. Each can be missing. The `id` tells us which row came out. It plays no part in the ordering.
 
-<NormalizedKeyLab />
+A **normalized key** here means a sequence of bytes whose ordinary unsigned byte order agrees with the requested order. Compare from the beginning until a byte differs. The smaller byte wins. If one sequence ends after a common prefix, the shorter sequence comes first.
 
-## Fixed-width prefix + payload pointer trick
+This is a property of the encoding. A sorter can still use any of the [sorting methods discussed earlier](../comparison-sorts-vs-radix-sort/). Even a comparison sort can benefit if it performs the same simple operation for every pair of rows.
 
-In a query like `SELECT * FROM events ORDER BY ts DESC, user_id ASC`, the `events` table may have 30 columns (500 bytes/row), while the normalized sort key is only 16 bytes! Never drag all 500 bytes around during swaps:
-- Build a compact array of `(normalized_key_bytes, row_index: u32)` (20 bytes/entry).
-- Sort that compact array at L2/L3 cache speed via radix sort or `pdqsort` with `memcmp`.
-- At the very end, materialize the sorted `RecordBatch` in one sequential pass using Arrow `take(batch, &sorted_row_indices)`.
+## What a single comparison must prove
 
-## Check your understanding
+Start with two rows and perform the SQL comparison by hand. If exactly one priority is missing, the known priority wins. If both are known and different, the smaller priority wins. Only a tie lets you look at the tags.
+
+Two missing priorities also count as a tie here. This rule answers an ordering question. Testing the two priorities for equality in a SQL predicate would give an unknown truth value.
+
+Now build a **row format**, a layout that places the fields for one row together. For this experiment the layout contains just the two sort fields. The ID stays in its own column. The sorter moves an index that identifies the original row.
+
+Suppose each field has two properties.
+
+- If two values tie under the requested ordering, their encodings are identical.
+- If they differ, a byte inside both encodings decides the order correctly. Neither encoding ends before that decision.
+
+Concatenate the priority encoding and the tag encoding. Different priorities must decide the comparison inside the first field. Equal priorities consume exactly the same bytes, so both comparisons reach the start of the tag together. Apply the same argument there. It works for any number of fields.
+
+The second condition is stronger than we need for a string standing alone. Its purpose is to make the format safe to extend. Imagine adding a final field for a job ID. If one tag ends without a marker, the first byte of that ID could compete with the next character of a longer tag. The ID would break a tie that never existed.
+
+There is a separate issue when *all* the keys tie. The encoding can represent the tie faithfully and still leave the order of the original rows unspecified. The experiment uses distinct priority and tag pairs so we can check the exact sequence of IDs. With duplicates we would need a different test, or an explicit final ordering by ID.
+
+## Give the integer a direction and a place for nulls
+
+A signed integer presents two problems for byte comparison. First, the most significant part has to decide before any less significant part. **Big-endian** storage puts the most significant byte first.
+
+Second, in two’s complement representation the high bit is set for negative numbers. Compared as unsigned bytes, that puts the negatives after the nonnegative numbers. Toggle the high bit. The halves exchange places and each half keeps its internal order.
+
+The Arrow Rust 60.2.0 run used a signed 32-bit priority. Read each pair of hexadecimal digits as one byte. These are the priority fields extracted by the program.
+
+| Priority | Arrow bytes, ascending with nulls last |
+| --- | --- |
+| −1 | `017FFFFFFF` |
+| 0 | `0180000000` |
+| NULL | `FF00000000` |
+
+Skip the first byte for a moment. The remaining four bytes put the two adjacent integers on opposite sides of the high-bit boundary, in the right order. That gives the sorter a way to cross zero without a signed comparison.
+
+The first byte distinguishes a present value from a missing one. It decides the entire comparison when exactly one value is missing. The zero bytes after `FF` keep the field width fixed. They also ensure that two missing priorities compare alike before the sorter reaches the tags.
+
+Why spend space on a marker? Every bit pattern of a signed 32-bit integer already represents a possible priority. Reserving one of those patterns for NULL would give a valid priority the same key as a missing one.
+
+## Find the end of a string
+
+A length at the front seems attractive. It tells the reader exactly where the next field starts. But consider the tags `aa` and `b` on the two negative priorities. A comparison that reads length first would put `b` first. The first letter already tells us `aa` should win.
+
+Arrow’s variable-width encoding moves the decisive length information behind the data. For ascending nonempty tags it writes `02`, then blocks of data with a marker after each block. The first four blocks hold eight bytes each. Subsequent blocks hold 32 bytes each.
+
+A final block has zero padding where needed. Its marker gives the number of real bytes in that block. A block with more data coming has marker `FF`. Here is the pair at the boundary from the Arrow run (abridged).
+
+```text
+4 | 0180000000 | 02616263646566676808
+1 | 0180000000 | 026162636465666768FF580000000000000001
+```
+
+Read the last field from the left. After `02` the bytes through `68` agree. Job 4 ends with `08`. Job 1 continues with `FF`, then begins its next block with `58` for the capital X. The comparison stops at `08` versus `FF`. It never has to read the X.
+
+Even a zero in the data would be safe under this scheme. If extra bytes are all zero, they can look exactly like padding. The final length distinguishes them. If an extra byte is positive, it already compares above the padding.
+
+The unit of length matters. Job 9 carries `é`, a single character here. Its ascending Arrow field is `02C3A900000000000002`. The final `02` counts the two UTF-8 bytes `C3A9`. This experiment uses binary string order. A **collation**, a set of rules for comparing text, can require a different transformation. A byte comparison alone cannot infer which accents a language treats as equivalent.
+
+## Worked example: reverse one field
+
+Start on **Ascending**. The vertical bars separate the ID and the two Arrow fields. Farther down, DuckDB shows the ID and one complete key. The bars and IDs are for reading the trace. Neither is embedded in the key.
+
+<SortBytesLab />
+
+Choose **Mixed**. The priority still increases. Within each priority we now want the larger tag first, with missing tags still last. Job 2 moves ahead of job 8. Job 6 remains last despite its tag `z`.
+
+For two distinct non-null tags we already know a differing byte exists inside both encodings. Complement every byte of each encoded tag, exchanging each bit with its opposite. The common prefix stays equal. The deciding byte now compares in the opposite direction.
+
+Look at jobs 1 and 4 again. The continuation marker has become `00`. The full final block ends with `F7`. The longer tag now wins. Complementing just the characters would have left the original decision at the boundary intact.
+
+There is a trap in applying that reasoning to the entire field. Complement the ascending null marker `FF` too and it becomes `00`. That puts the missing tag first. The **Mixed** run keeps `FF` for job 3. Only **Nulls** asks for it to move ahead of the present tags.
+
+Job 5 is worth tracking alongside job 3. Both cells look blank in the DataFusion result. Job 5 has an empty string. Its Arrow encoding changes from `01` to `FE` when the direction changes. A display that renders the two cells alike can conceal a perfectly correct ordering.
+
+## In real engines
+
+The physical plan for **Mixed** in DataFusion 56.0.0 reads as follows.
+
+```text
+SortExec: expr=[p@1 ASC NULLS LAST, tag@2 DESC NULLS LAST], preserve_partitioning=[false]
+  DataSourceExec: partitions=1, partition_sizes=[1]
+```
+
+That line describes the ordering. It gives no byte layout. The Rust program calls Arrow’s `RowConverter` separately and checks the result against SQL. Attributing the printed bytes to an internal buffer of this particular `SortExec` would go beyond the evidence.
+
+One concrete use inside DataFusion is `RowCursorStream::try_new` in `sorts/stream.rs`. It builds a `SortField` per expression from the data type and sort options, then constructs a `RowConverter`. This lets the stream carry the ordering choices into a row representation.
+
+DuckDB 2.0.1 exposes a useful experiment directly in SQL. The companion program calls `create_sort_key` with each expression followed by its order specification. It orders by the resulting binary column and checks the IDs against the original two-expression query.
+
+Here are the ascending keys for the same pair (abridged).
+
+```text
+4 | 018000000001626364656667686900
+1 | 01800000000162636465666768695900
+```
+
+DuckDB’s string encoder increments each input byte and appends a delimiter. An input zero therefore leaves the byte `00` available to signal the end. After the shared `69` the comparison is `00` against `59`. Descending order reverses the delimiter too.
+
+| Ascending case | Arrow Rust 60.2.0 | DuckDB 2.0.1 |
+| --- | --- | --- |
+| Job 4 complete key | 15 bytes | 15 bytes |
+| Job 1 complete key | 24 bytes | 16 bytes |
+| Job 6 complete key | 15 bytes | 4 bytes |
+
+Count pairs of hex digits in the trace. Equal lengths for job 4 are a coincidence. Job 1 opens another Arrow block. Job 6 has a missing priority. DuckDB uses just `02` for that field here, where Arrow reserves the full five bytes.
+
+The three orderings agree across both engines. The bytes are specific to each format. Arrow also explicitly allows its encoding to change across releases. A file containing only these bytes would need a way to identify the format and ordering choices before a later reader could safely merge it with fresh keys.
+
+## Costs and trade-offs
+
+The extra space buys a simpler comparison at the cost of reading and encoding every sort field. Think about the first comparison between a known priority and a missing one. The first byte decides it. Both tags may already have been copied.
+
+If almost every priority differs, a sorter that reads columns as needed can avoid touching many tags. When priorities tie often, the same approach repeatedly visits the tag column. A contiguous key puts those bytes close to the priority and can reuse the work of encoding them.
+
+The table measures encoded bytes alone. A memory budget also has to cover the original arrays, positions of variable-length keys and the indices used to retrieve the payload. The **payload** is the data we need to return alongside the ordering fields.
+
+A practical alternative is to keep a short prefix and fetch the complete key on a tie. Jobs 4 and 1 show exactly where that approach needs a fallback. An equal prefix proves only that the decision lies elsewhere. Treating it as a complete tie can return the wrong row at a limit.
+
+## In Rust
+
+The converter takes the priority and tag arrays in ordering order. The comparison works on byte slices. It has no branch for null placement or direction.
+
+```rust
+        let rows = converter.convert_columns(&[
+            std::sync::Arc::new(p.clone()),
+            std::sync::Arc::new(tag.clone()),
+        ])?;
+        let mut ids: Vec<_> = (0..p.len()).collect();
+        ids.sort_by(|&i, &j| rows.row(i).as_ref().cmp(rows.row(j).as_ref()));
+```
+
+The program adds one to each zero-based index to recover the job ID. It checks the full sequence against the SQL result before reporting success. Run both programs from `lab/` with DuckDB 2.0.1 available to Python.
+
+```bash
+cargo run -p m10-sorting-windows --example keys
+python3 crates/m10-sorting-windows/python/keys.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Why must signed integers flip their most-significant (sign) bit before big-endian encoding for unsigned `memcmp`?</summary>
+<summary>Why can job 6 stay last when the tag direction changes?</summary>
 
-In two's complement, negative integers have MSB `1` (e.g., `-1` = `0xFFFF...FFFF`), which unsigned `memcmp` would wrongly sort *after* positive integers (`+1` = `0x0000...0001`). Flipping the sign bit maps `i64::MIN` to `0x0000...0000` and `i64::MAX` to `0xFFFF...FFFF`.
+Its priority is missing. Every other priority is present. The first field decides every comparison involving job 6.
 
 </details>
 
 <details>
-<summary>2. Why do negative IEEE 754 floats flip *all* bits while positive floats flip only the sign bit?</summary>
+<summary>What goes wrong if the descending encoder leaves the block markers alone?</summary>
 
-IEEE 754 floats use sign-magnitude representation, not two's complement: `-10.0` has a *larger* exponent/mantissa bit pattern than `-1.0`. Flipping all bits reverses the order among negative numbers while placing all of them below `0.0`.
-
-</details>
-
-<details>
-<summary>3. How does a normalized-key encoder support `DESC` on one column without changing the sort comparator?</summary>
-
-It bitwise-inverts (`byte ^ 0xFF`) every encoded byte of that column's key. Unsigned `memcmp` then sorts that column in exact descending order with zero runtime branches.
+The common data bytes for jobs 4 and 1 still tie. The unchanged final marker sorts before the continuation marker, so the shorter tag still wins.
 
 </details>
 
 <details>
-<summary>4. Why can't you simply concatenate two variable-length string columns without a delimiter or block framing?</summary>
+<summary>Could the sorter put a length before each string and still compare the whole key as ordinary bytes?</summary>
 
-Without framing, `("a", "bc")` and `("ab", "c")` produce the identical byte string `"abc"`, and `"a"` vs `"aa"` can compare incorrectly against the next column's prefix byte. Null-escaped terminators or Arrow's 32-byte continuation blocks preserve exact lexicographic order.
+An ordinary increasing length would put `b` before `aa`. It would decide the comparison before reaching the letters.
 
 </details>
 
 <details>
-<summary>5. Why is sorting `(normalized_key, row_id)` followed by a single `take()` pass much faster than sorting full 500-byte rows in place?</summary>
+<summary>Which job would expose a mistaken reversal of the null policy for tags?</summary>
 
-Packing only the 16-byte key + 4-byte `row_id` fits 25× more entries in L2/L3 cache and moves 25× fewer bytes on every swap during the $O(N \log N)$ sort, touching the wide payload columns only once at the end.
+Job 3. It belongs after the other zero-priority jobs in Mixed and before them in Nulls. Job 5 has a present, empty tag.
+
+</details>
+
+<details>
+<summary>Do identical SQL results make it safe to combine the two engines’ key buffers?</summary>
+
+No. Even job 4 has different bytes for the same tag. Each ordering guarantee applies within one encoding and one set of sort options.
 
 </details>
 
 ## Further reading
 
-- [Apache Arrow Rust `arrow-row::RowConverter` Design Blog](https://arrow.apache.org/blog/2022/11/07/multi-column-sorts-in-arrow-rust-part-1/)
-- [Goetz Graefe, *Implementing Sorting in Database Systems* (ACM Computing Surveys, 2006)](https://dl.acm.org/doi/10.1145/1132960.1132964)
-- [DuckDB: Binary Comparable Radix Sort Key Layout](https://duckdb.org/2021/08/27/external-sorting.html)
+- [Arrow Rust 60.2.0, RowConverter and the row format](https://docs.rs/arrow-row/60.2.0/arrow_row/struct.RowConverter.html)
+- [Arrow Rust, signed integer encoding](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-row/src/fixed.rs) and [variable-width blocks](https://github.com/apache/arrow-rs/blob/60.2.0/arrow-row/src/variable.rs)
+- [DataFusion 56.0.0, RowCursorStream](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/sorts/stream.rs)
+- [DuckDB, create_sort_key](https://duckdb.org/docs/2.0/sql/functions/utility#create_sort_keyparameters) and [the 2.0.1 string encoder](https://github.com/duckdb/duckdb/blob/v2.0.1/src/function/scalar/create_sort_key.cpp)

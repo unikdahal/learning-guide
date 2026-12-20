@@ -1,11 +1,3 @@
-export function normalizedKeyEncode({ value = -42, desc = false }) {
-  // Flip sign bit for signed 64-bit integer so unsigned memcmp matches signed order
-  const unsigned = (BigInt.asUintN(64, BigInt(value)) ^ (1n << 63n));
-  const finalVal = desc ? (unsigned ^ 0xffff_ffff_ffff_ffffn) : unsigned;
-  const hex = finalVal.toString(16).padStart(16, '0').toUpperCase();
-  return { value, desc, hex };
-}
-
 export function externalMergeSortPlan({ inputMB = 4096, memBudgetMB = 256, mergeFanIn = 16 }) {
   const runs = Math.max(1, Math.ceil(inputMB / memBudgetMB));
   const mergePasses = runs <= 1 ? 0 : Math.ceil(Math.log(runs) / Math.log(Math.max(2, mergeFanIn)));

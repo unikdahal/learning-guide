@@ -181,6 +181,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Lab: a vectorized hash aggregate in Rust | `cargo run -p m09-aggregation --example vector` and `python3 crates/m09-aggregation/python/vector.py` and `cargo run --release -p m09-aggregation --example vector -- --bench` |
 | Sorting in query engines | `cargo run -p m10-sorting-windows --example dispatch` and `python3 crates/m10-sorting-windows/python/dispatch.py` |
 | Comparison sorts vs radix sort | `cargo run -p m10-sorting-windows --example digits` and `python3 crates/m10-sorting-windows/python/digits.py` and `cargo run --release -p m10-sorting-windows --example digits -- --bench` |
+| Normalized keys and row formats for sorting | `cargo run -p m10-sorting-windows --example keys` and `python3 crates/m10-sorting-windows/python/keys.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

@@ -44,3 +44,23 @@ test('Stable byte passes preserve ties and sort the full signed range', () => {
   assert.match(digits[0].full, /Byte 0: 0 256 -256 257 1 -1/);
   assert.match(digits[4].full, /Byte 3: -2147483648 -1 0 1 2147483647/);
 });
+
+import { cases as keys } from '../../src/components/visuals/sorting/keys-data.mjs';
+
+test('Both byte formats reproduce SQL order across a prefix and independent NULL policies', () => {
+  complete(keys, 3);
+  for (const [index, c] of keys.entries()) {
+    const [arrow, duck] = c.full.split('DuckDB: id | key');
+    const ids = [...c.result.matchAll(/^\| (\d)/gm)].map(m => m[1]).join('');
+    assert.equal(ids, ['825741936', '289147536', '283914756'][index]);
+    for (const report of [arrow, duck]) {
+      const entries = [...report.matchAll(/^(\d) \| (.+)$/gm)];
+      assert.equal(entries.map(m => m[1]).join(''), ids);
+      const bytes = entries.map(m => m[2].replace(' | ', ''));
+      assert.deepEqual(bytes, [...bytes].sort());
+    }
+  }
+  assert.match(keys[0].full, /02616263646566676808\n1 .*026162636465666768FF58/);
+  assert.match(keys[1].full, /3 \| 0180000000 \| FF/);
+  assert.match(keys[2].full, /3 \| 0180000000 \| 00/);
+});

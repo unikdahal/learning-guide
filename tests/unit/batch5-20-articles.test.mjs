@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  normalizedKeyEncode,
   externalMergeSortPlan,
   tournamentTreeMerge,
   topKHeapCompare,
@@ -22,10 +21,7 @@ import {
   memoryPoolReservation,
 } from '../../src/components/visuals/memory/m11-memory-models.mjs';
 
-test('M10 models: normalized keys, external merge, loser tree, Top-K, windows, frames, segtree, rank, nav', () => {
-  const neg = normalizedKeyEncode({ value: -42, desc: false });
-  const pos = normalizedKeyEncode({ value: 42, desc: false });
-  assert.ok(neg.hex < pos.hex);
+test('M10 models: external merge, loser tree, Top-K, windows, frames, segtree, rank, nav', () => {
 
   const ext = externalMergeSortPlan({ inputMB: 4096, memBudgetMB: 256, mergeFanIn: 16 });
   assert.equal(ext.runs, 16);

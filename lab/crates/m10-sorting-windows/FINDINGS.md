@@ -20,3 +20,12 @@ The recorded release run used a temporary manifest importing the same common/dig
 directly to fit the disk budget. Rust 1.97.0, AMD EPYC 9V74 VM. One equal neighbor breaks
 the strictly decreasing run recognized by Rust's sort_unstable. Both algorithms agree on every key.
 Spark's plan does not prove which kernel ran. No suspected bug, tracker check or report.
+
+## 3. Normalized keys and row formats for sorting
+
+From lab/ run `cargo run -p m10-sorting-windows --example keys` and
+`python3 crates/m10-sorting-windows/python/keys.py`.
+[Arrow Rust 60.2.0 and DataFusion 56.0.0](recordings/keys-56.txt)
+and [DuckDB 2.0.1](recordings/keys-other.txt) agree on all nine IDs in
+each case. Compare IDs 4 and 1 at the eight-byte boundary. Different end
+markers preserve the same order. Expected format difference. No tracker search.
