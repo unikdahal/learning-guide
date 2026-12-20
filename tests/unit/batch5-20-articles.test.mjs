@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  sortNullOrder,
   comparisonVsRadix,
   normalizedKeyEncode,
   externalMergeSortPlan,
@@ -24,10 +23,7 @@ import {
   memoryPoolReservation,
 } from '../../src/components/visuals/memory/m11-memory-models.mjs';
 
-test('M10 models: sort NULLs, radix vs cmp, normalized keys, external merge, loser tree, Top-K, windows, frames, segtree, rank, nav', () => {
-  const sn = sortNullOrder({ nullsFirst: true, desc: false });
-  assert.deepEqual(sn.ordered, [null, null, 10, 20, 30]);
-
+test('M10 models: radix vs cmp, normalized keys, external merge, loser tree, Top-K, windows, frames, segtree, rank, nav', () => {
   const cr = comparisonVsRadix({ rows: 4_000_000, keyBytes: 8 });
   assert.equal(cr.winner, 'LSB/MSB Radix Sort');
 

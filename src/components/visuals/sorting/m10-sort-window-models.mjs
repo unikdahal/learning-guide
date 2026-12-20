@@ -1,13 +1,3 @@
-// Pure simulation models for all 15 Module 10 Sorting & Windows articles (#01–#15)
-
-export function sortNullOrder({ nullsFirst = true, desc = false }) {
-  const vals = [30, null, 10, 20, null];
-  const nonNulls = vals.filter((v) => v !== null).sort((a, b) => (desc ? b - a : a - b));
-  const nulls = vals.filter((v) => v === null);
-  const ordered = nullsFirst ? [...nulls, ...nonNulls] : [...nonNulls, ...nulls];
-  return { nullsFirst, desc, ordered };
-}
-
 export function comparisonVsRadix({ rows = 4_000_000, keyBytes = 8 }) {
   const cmpOps = Math.round(rows * Math.log2(rows));
   const cmpMs = +((cmpOps * 1.6) / 1e6).toFixed(1);

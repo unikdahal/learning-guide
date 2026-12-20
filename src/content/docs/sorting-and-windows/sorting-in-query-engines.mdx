@@ -10,87 +10,233 @@ sidebar:
 ---
 
 import ArticleMeta from '@components/ArticleMeta.astro';
-import SortNullOrderLab from '@components/visuals/sorting/SortNullOrderLab.astro';
+import DispatchOrderLab from '@components/visuals/sorting/DispatchOrderLab.astro';
 
-<ArticleMeta module="10" slug="sorting-in-query-engines" minutes={10} lab="m10-sorting-windows/src/lib.rs" />
+<ArticleMeta module="10" slug="sorting-in-query-engines" minutes={10} lab="m10-sorting-windows/examples/dispatch.rs" />
 
-Sorting is one of the most expensive operators in a query plan — it is a full **pipeline breaker** that must inspect every input row before emitting row #1, costs $O(N \log N)$ CPU work, and often forces disk spilling when inputs exceed RAM.
+A dispatcher sorts six jobs by descending priority. DataFusion puts job 12 first. DuckDB and Spark choose job 27. The query includes a unique job ID to break ties, and all three engines read exactly the same rows.
 
-Yet `SortExec` appears far more often than just user-written `ORDER BY` clauses. Query planners insert sorts to power **four** core operators:
-1. **`ORDER BY` (and `ORDER BY ... LIMIT K`)**: Final presentation order or Top-K selection.
-2. **Window functions (`OVER (PARTITION BY ... ORDER BY ...)`)**: Every window specification requires rows grouped by partition key and ordered by its `ORDER BY` key.
-3. **Sort-merge joins**: Both inputs must arrive sorted on the join key.
-4. **Sort-based aggregation & `DISTINCT` / `MERGE`**: Streaming $O(1)$-memory grouping or sorted deduplication.
+Job 12 has no priority. A direction such as `DESC` tells us which of two known priorities wins. We still need a rule for comparing a known priority with a missing one.
 
-## Multi-column keys & lexicographic tie-breaking
+## The question
 
-A SQL clause like `ORDER BY country ASC, spend DESC NULLS LAST, id ASC` defines a **lexicographic total order** across multiple columns with independent directions and `NULL` placements:
-- Compare column 1 (`country` ascending). Only if `a.country == b.country` do you inspect column 2 (`spend` descending).
-- Only if `a.spend == b.spend` do you inspect column 3 (`id` ascending).
+What does an engine need to know to put two rows in the right order? How much of that decision can you recover from a query plan?
 
-Evaluating that column-by-column inside a comparator closure on every comparison of quicksort causes terrible branch misprediction and columnar cache misses (touching 3 separate column arrays per comparison). That is why production engines encode multi-column keys into **byte-comparable normalized keys** (covered in Article 10.03).
+Here is the starting query. Larger priority numbers should run first. Among jobs with the same priority, the smaller job ID should win.
 
-## `NULL` ordering: the cross-engine surprise
+```sql
+SELECT job, priority, due FROM jobs ORDER BY priority DESC, job
+```
 
-SQL allows explicit `NULLS FIRST` or `NULLS LAST` per sort column, because databases famously **disagree on the default** when you omit it:
+We will use the same six jobs throughout. The due column holds the hour of a deadline on a single day. A blank in the lab means SQL NULL.
 
-| Engine | Default for `ASC` | Default for `DESC` |
-| --- | --- | --- |
-| **PostgreSQL / Oracle / DuckDB** | `NULLS LAST` | `NULLS FIRST` |
-| **MySQL / SQLite / SQL Server** | `NULLS FIRST` | `NULLS LAST` |
-| **Apache Spark / DataFusion** | `NULLS FIRST` (configurable) | `NULLS LAST` |
+## Give each key its own rules
 
-Notice how PostgreSQL treats `NULL` as **larger than every non-null value** (so `ASC` puts `NULL` last and `DESC` puts `NULL` first), while MySQL treats `NULL` as **smaller than every non-null value**! Never assume a default when writing portable queries or implementing a sort operator — always make `nulls_first: bool` an explicit field in every `SortKey` struct.
+A **sort key** is the information used to decide which row comes first. A query can build that key from several expressions. For each expression there are two choices. Which direction should the known values follow? Where should NULLs go?
 
-## Interactive lab: test `ASC`/`DESC` and `NULLS FIRST`/`LAST`
+To compare two jobs, start with the leftmost expression. If the two values decide the order, stop. If they tie, move to the next expression. This is called **lexicographic order**. It works like a directory sorted by family name and then given name.
 
-Toggle sort direction and `NULL` placement on `[30, NULL, 10, 20, NULL]` to verify the exact output order.
+The starting query compares priority first. The `DESC` belongs to that expression alone. Job ID has no direction written after it, so it uses ascending order. A larger priority wins, but a smaller ID wins a tie.
 
-<SortNullOrderLab />
+Now add a deadline rule. Among jobs at the same priority, process earlier deadlines first. Put missing deadlines after known deadlines. Jobs without a priority should wait behind all prioritized jobs.
 
-## Stability and tie-breaking
+```sql
+SELECT job, priority, due FROM jobs
+ORDER BY priority DESC NULLS LAST, due ASC NULLS LAST, job ASC
+```
 
-SQL `ORDER BY` does **not** guarantee stable sorting across ties unless you include a unique tie-breaker column (like `id`). Most analytical engines use **unstable** sorts (`pdqsort`, radix sort) by default because unstable sorts run in-place with zero extra scratch buffer and ~20–30% higher throughput. When deterministic pagination (`ORDER BY created_at LIMIT 20 OFFSET 20`) is required, always append a primary key (`ORDER BY created_at, id`).
+The two occurrences of `NULLS LAST` do separate work. The first governs a comparison between priorities. The second matters only when we have already tied on priority.
 
-## Check your understanding
+Consider job 27, which has priority 2 and no deadline, and job 16, which has priority 1 and a deadline at hour 4. The missing deadline might seem like a reason to delay job 27. But priority has already settled the comparison. Job 27 comes first.
+
+The opposite situation occurs with jobs 33 and 27. Both have priority 2. Job 33 has a deadline at hour 8, so it beats job 27 on the second expression. The smaller ID of job 27 never gets a vote.
+
+## Separate a tie from an unknown comparison
+
+SQL programmers learn that comparing a value with NULL using `=` yields an unknown result. A sort needs a different operation. It must decide where to place every row, including rows whose keys are missing.
+
+With `NULLS LAST`, a known value precedes a missing one. When both values are missing, the current expression leaves the rows tied. The next expression can still distinguish them. This reasoning is about their positions in an order. It does not make `NULL = NULL` true in a filter.
+
+Jobs 12 and 50 have missing priorities. Their deadlines decide their relative order in the extended query. Job 12 has a deadline at hour 3. Job 50 has none. The second `NULLS LAST` places job 12 first within this pair.
+
+What if every specified key ties? The query then allows either relative order. A **stable sort** preserves the incoming order of tied rows. That property is useful only if you can also rely on the incoming order and on the sort being stable. DuckDB's documentation explicitly warns that `ORDER BY` may use an unstable algorithm.
+
+For a repeatable dispatch queue, give the database one more expression that distinguishes the remaining ties. The fixture uses a unique, non-NULL job ID. If a production system reuses IDs across tenants, the tenant may also need to be part of the key.
+
+This distinction matters when paging through results. Two separately executed queries may choose different positions for rows tied across a page boundary. A complete key removes that ambiguity for a fixed input. It cannot prevent the data itself from changing between requests.
+
+## Find the sort in the plan
+
+A logical sort describes the order required from its input. The physical plan shows how the engine will supply that order. As in [reading EXPLAIN output](../../query-frontend/reading-explain-output/), start at the leaves and follow the rows upward.
+
+A sort may need columns the caller never sees. Suppose the dispatcher wants just the ordered list of IDs.
+
+```sql
+SELECT job FROM jobs
+ORDER BY priority DESC NULLS LAST, due ASC NULLS LAST, job ASC
+```
+
+If the engine discarded priority and due at the scan, it would have no way to tell why job 33 belongs before job 27. It must retain the ordering information until the order has been established. Then a projection can discard the extra fields.
+
+A sort can also do less work than the SQL suggests. Suppose we restrict the queue to priority 2. Among the remaining rows, comparing priorities will always yield a tie. Removing that comparison cannot reverse any pair. The deadline and ID still matter.
+
+That argument needs a constant across all rows being compared. Imagine two workers, each reading one priority level. Each worker could ignore priority while sorting its own partition. Combining their outputs by deadline alone could still put a lower priority ahead of a higher one. Local order and global order are different promises.
+
+## Worked example: choose the first job
+
+Start with **Descending**. The Queue tab lists job IDs in the order each engine returned them. Compare the first two IDs, then switch to **Ascending**. Which pair of engines agrees now?
+
+<DispatchOrderLab />
+
+Select **Explicit**. All three engines now produce this order. The full result below is from DataFusion 56.0.0.
+
+```text
++-----+----------+-----+
+| job | priority | due |
++-----+----------+-----+
+| 33  | 2        | 8   |
+| 41  | 2        | 8   |
+| 27  | 2        |     |
+| 16  | 1        | 4   |
+| 12  |          | 3   |
+| 50  |          |     |
++-----+----------+-----+
+```
+
+The first three rows form the priority 2 block. Within that block the two hour-8 deadlines precede the blank. The last two rows form a different block, where both priorities are blank. The deadline comparison starts afresh within that block.
+
+Switch to **Reverse ID**. Only jobs 33 and 41 trade places. They have identical priorities and deadlines. Every other pair was already ordered before the comparison reached the ID.
+
+**Hidden** restores ascending IDs and returns just one column. Compare its physical plan with Explicit. Look for the projection above the sort. Then try **Fixed** and compare the logical and physical sort expressions. The SQL still asks for three comparisons, but only two can affect these rows.
+
+## In real engines
+
+### Three defaults for the same statement
+
+The drivers used DataFusion 56.0.0 with one target partition, DuckDB 2.0.1 and Spark 4.3.0 in local mode. They issued the same SQL in fresh sessions without overriding the NULL ordering defaults.
+
+| Engine | Missing priority in ascending order | Missing priority in descending order | First job with descending priority |
+| --- | --- | --- | ---: |
+| DataFusion 56.0.0 | Last | First | 12 |
+| DuckDB 2.0.1 | Last | Last | 27 |
+| Spark 4.3.0 | First | Last | 27 |
+
+DataFusion calls its default `nulls_max`. Treat missing values as larger than known values for ordering purposes. Reversing direction then brings them to the front. DuckDB's default keeps NULLs last in either direction. Spark puts NULLs first for ascending order and last for descending order.
+
+That explains why looking at just one direction can mislead you. The DataFusion and DuckDB ascending queues agree exactly. Switching to descending puts the unknown priorities at opposite ends. DuckDB exposes a `default_null_order` setting, so a different session can also change the answer without changing the SQL.
+
+### The plan can omit a meaningful default
+
+Here is the logical sort for Descending in DataFusion (abridged).
+
+```text
+Sort: jobs.priority DESC NULLS FIRST, jobs.job ASC NULLS LAST
+```
+
+Here is the physical operator from the same recording (abridged).
+
+```text
+SortExec: expr=[priority@1 DESC, job@0 ASC NULLS LAST], preserve_partitioning=[false]
+```
+
+The physical display prints `DESC` without an explicit NULL modifier for priority. You can recover the ordering from the logical plan and verify it in the result. Reading that shorter line as “missing priorities go last” would predict the wrong first job.
+
+The numbers after `@` identify positions in the input to this operator. Job is the first column, at index zero. Priority is the second, at index one. The priority expression comes first in the comparison even though its column comes second in the batch.
+
+### A filter shortens the physical key
+
+In Fixed, DataFusion's optimized logical plan retains the priority expression. The physical plan is shorter.
+
+```text
+SortExec: expr=[due@2 ASC NULLS LAST, job@0 ASC NULLS LAST], preserve_partitioning=[false]
+  FilterExec: priority@1 = 2
+    DataSourceExec: partitions=1, partition_sizes=[1]
+```
+
+DataFusion's `normalize_sort_exprs` removes uniformly constant expressions when normalizing an order. The source distinguishes uniform constants from values that are constant only within individual partitions. The filter here supplies the stronger guarantee.
+
+Spark's physical plan for Fixed still lists priority (abridged).
+
+```text
+   +- *(1) Sort [priority#55 DESC NULLS LAST, due#56 ASC NULLS LAST, job#54 ASC NULLS FIRST], true, 0
+```
+
+Both engines return jobs 33, 41 and 27 in that order. A difference in listed keys can be harmless when one key is redundant. The plan alone does not quantify the cost of keeping it.
+
+## Costs and trade-offs
+
+An operator sorting arbitrary input cannot safely release the first row while an unseen row could still precede it. A filter can often pass a qualifying row along as soon as it arrives. A full sort introduces a wait for the rest of the input.
+
+There is a storage cost too. The engine needs the comparison keys and a way to recover the associated output values. A report requesting just the ID can still require reading priority and due. Carrying a wide description through a sort can add work even when the description never participates in a comparison.
+
+DataFusion's `SortExec` supports spilling to disk when necessary. The six-row recording shows the ordering expressions. It supplies no evidence about spill volume or how long a large sort will take.
+
+When tuning a queue, start by writing the order the application actually needs. A unique tie-breaker can add a comparison, especially when earlier keys tie often. Dropping it for speed changes the promise to the caller. If the caller only needs a short prefix, that is a separate opportunity to reduce work while preserving the complete ordering rule.
+
+## In Rust
+
+The example and its Python companion read `examples/dispatch.sql`. The first line creates the jobs. Each remaining line is a query. The Rust driver records the plans and result, then runs the query again to extract the ID sequence.
+
+```rust
+        let batches = ctx.sql(sql).await?.collect().await?;
+        let mut ids = vec![];
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                ids.push(array_value_to_string(batch.column(0), row)?);
+            }
+        }
+        println!("DataFusion: {}", ids.join(" "));
+```
+
+The driver never sorts the collected IDs. Doing so would erase the very difference we want to inspect. Every query projects job first, including the one that hides both other columns.
+
+Run from `lab/` with DuckDB 2.0.1, PySpark 4.3.0 and Java available for the companion.
+
+```sh
+cargo run -p m10-sorting-windows --example dispatch
+python3 crates/m10-sorting-windows/python/dispatch.py
+```
+
+## Check yourself
 
 <details>
-<summary>1. Besides explicit `ORDER BY`, name three internal operators that cause a planner to insert a Sort node.</summary>
+<summary>Why does job 27 beat job 16 even though job 27 has no deadline?</summary>
 
-Window functions (`OVER (PARTITION BY ... ORDER BY ...)`), sort-merge joins, and sort-based aggregation (as well as `DISTINCT` or `ORDER BY` inside ordered-set aggregates like `PERCENTILE_CONT`).
+Priority decides the pair before either deadline is considered. Job 27 has priority 2 and job 16 has priority 1.
 
 </details>
 
 <details>
-<summary>2. Why is a full `Sort` operator always a pipeline breaker?</summary>
+<summary>Why does reversing the ID direction affect only two jobs in Explicit?</summary>
 
-Even if 99.999% of rows have been read, the very last input row could have the smallest sort key and belong at output position #0. No output row can be emitted until the entire input has been consumed.
-
-</details>
-
-<details>
-<summary>3. Why do PostgreSQL and MySQL return different row orders for `ORDER BY score DESC` when `score` contains `NULL`s?</summary>
-
-PostgreSQL treats `NULL` as larger than all non-null values (defaulting `DESC` to `NULLS FIRST`), whereas MySQL treats `NULL` as smaller than all non-null values (defaulting `DESC` to `NULLS LAST`).
+Only jobs 33 and 41 tie on both earlier expressions. The direction of the third expression cannot change a comparison that has already finished.
 
 </details>
 
 <details>
-<summary>4. Why do analytical engines prefer unstable sorts (`pdqsort`) over stable sorts (`TimSort` / merge sort) for `ORDER BY`?</summary>
+<summary>Does NULLS LAST on priority also govern deadlines?</summary>
 
-SQL does not require stability on tied keys, and unstable in-place sorts avoid allocating an $O(N)$ auxiliary merge buffer and execute fewer memory writes.
+No. Each expression has its own NULL placement. The deadline needs its own modifier if the queue must agree across these engines.
 
 </details>
 
 <details>
-<summary>5. What floating-point edge case must a SQL sort operator define cleanly alongside `NULL`?</summary>
+<summary>Why does Hidden still read three columns?</summary>
 
-IEEE 754 `NaN` values (`NaN == NaN` is false in raw hardware floats, which breaks strict weak ordering in quicksort and can panic or loop infinitely!). SQL engines (PostgreSQL, DuckDB, Arrow) define a total order (`f64::total_cmp`) placing `NaN` consistently (typically greater than `+Infinity`, right before/after `NULL`).
+Priority and due determine the requested order. The projection above the sort discards them once the engine has ordered the IDs.
+
+</details>
+
+<details>
+<summary>When can a constant key be omitted from a global sort?</summary>
+
+When it has the same value across all rows being ordered. A different constant in each partition can still decide comparisons between partitions.
 
 </details>
 
 ## Further reading
 
-- [PostgreSQL Documentation: `ORDER BY` and `NULLS FIRST / LAST`](https://www.postgresql.org/docs/current/queries-order.html)
-- [Apache Arrow `SortOptions` & `lexsort_to_indices`](https://docs.rs/arrow-ord/latest/arrow_ord/sort/struct.SortOptions.html)
-- [Goetz Graefe, *Implementing Sorting in Database Systems* (ACM Computing Surveys, 2006)](https://dl.acm.org/doi/10.1145/1132960.1132964)
+- [DataFusion 56.0.0 configuration](https://github.com/apache/datafusion/blob/56.0.0/datafusion/common/src/config.rs) documents `default_null_ordering`. [Equivalence classes](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/equivalence/class.rs) explains constant removal.
+- [DataFusion SortExec](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/sorts/sort.rs) implements physical sorting and spilling.
+- [DuckDB ORDER BY](https://duckdb.org/docs/2.0/sql/query_syntax/orderby.html) describes the configurable defaults. [Order preservation](https://duckdb.org/docs/2.0/sql/dialect/order_preservation.html) discusses stability.
+- [Spark 4.3.0 ORDER BY](https://spark.apache.org/docs/4.3.0/sql-ref-syntax-qry-select-orderby.html) lists the direction and NULL modifiers.

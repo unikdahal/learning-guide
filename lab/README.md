@@ -32,6 +32,7 @@ DataFusion 55.2. Modules 05, 06 and 12 select DataFusion 56 in their own manifes
 | `m07-scans` | Module 07: DataFusion 56 Parquet scans and cross-reader checks. See [recorded findings](crates/m07-scans/FINDINGS.md). |
 | `m08-joins` | Module 08: every join type and join algorithm, checked against nested-loop definitions and measured with DataFusion 56; scripts for DuckDB and PostgreSQL in `python/` |
 | `m09-aggregation` | Module 09: DataFusion 56 aggregate states and cross-engine comparisons. See [recorded findings](crates/m09-aggregation/FINDINGS.md). |
+| `m10-sorting-windows` | Module 10: recorded sorting and window plans in DataFusion 56 and other engines. See [findings](crates/m10-sorting-windows/FINDINGS.md). |
 | `m12-logical-opt` | Module 12: logical optimization, DataFusion 56 plans and cross-engine comparisons |
 
 Each article's code is an example in its module crate's `examples/` folder. Shared code lives in the crate's
@@ -178,6 +179,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Aggregation pushdown below joins | `cargo run -p m09-aggregation --example routes` and `python3 crates/m09-aggregation/python/routes.py` |
 | Skipping partial aggregation adaptively | `cargo run -p m09-aggregation --example probe` and `python3 crates/m09-aggregation/python/probe.py` |
 | Lab: a vectorized hash aggregate in Rust | `cargo run -p m09-aggregation --example vector` and `python3 crates/m09-aggregation/python/vector.py` and `cargo run --release -p m09-aggregation --example vector -- --bench` |
+| Sorting in query engines | `cargo run -p m10-sorting-windows --example dispatch` and `python3 crates/m10-sorting-windows/python/dispatch.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |
