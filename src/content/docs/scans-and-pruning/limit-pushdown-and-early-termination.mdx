@@ -8,282 +8,318 @@ pagefind: true
 sidebar:
   order: 13
 ---
-import ArticleMeta from '@components/ArticleMeta.astro';
-import Figure from '@components/Figure.astro';
-import LimitPushdownLab from '@components/visuals/scans/LimitPushdownLab.astro';
-import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="07" slug="limit-pushdown-and-early-termination" minutes={14} lab="m07-scans/src/lib.rs" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import StopScanLab from '@components/visuals/scans/StopScanLab.astro';
+
+<ArticleMeta module="07" slug="limit-pushdown-and-early-termination" minutes={10} lab="m07-scans/examples/stop.rs" />
+
+The same query returns IDs 3 and 4, then IDs 5 and 6.
+The file stays fixed. The only change is whether DataFusion 56.0.0 evaluates the filter inside its Parquet reader.
+
+Both answers satisfy `WHERE id >= 3 LIMIT 2`.
+Moving the filter lets the reader start with a group where every row qualifies.
+Add `ORDER BY id` and that shortcut can lose the required answer.
 
 ## The question
 
-If a table contains a billion rows and the client asks for ten, must the engine read all of them? A
-scan that knows the consumer only needs ten qualifying rows can stop producing batches early.
-But a limit on raw input is not necessarily a limit on the query's answer.
+At which point in a scan can an engine prove that it has enough rows?
+What changes when the query skips rows, filters them or ranks them before returning the first few?
 
-**Prerequisites:** [SQL ordering and limits](../../relational-model-and-sql/order-by-limit-and-determinism/),
-[Parquet row groups](../../data-representation/parquet-row-groups-pages-and-statistics/), and
-the distinction between an exact filter and pruning that only rejects impossible matches.
+## Count rows at the right boundary
 
-## The idea: count at the right boundary
+A **limit** caps the number of result rows.
+An **offset** discards a prefix of the result before the limit takes its share.
+The order of those operations matters even when the query does not specify which input order to use.
 
-For an unordered query with a nonnegative limit K, return exactly the smaller of K and the number
-of qualifying rows. Preserve duplicates; do not invent rows or deduplicate them. Any subset of that
-size is valid without an order requirement.
-
-A physical Limit can stop requesting input once it has emitted K rows. Limit pushdown additionally
-informs the scan of that demand, allowing it to avoid scheduling more files or batches. These are
-related but different optimizations: a consumer can stop early even if the source has no explicit
-limit argument, and a source can accept a limit hint while returning extra rows for the consumer
-to trim.
-
-<Figure caption="The budget belongs after exact row qualification. A final limit remains responsible for the result size.">
-  <svg class="qe-diagram" width="300" viewBox="0 0 300 216" role="img" aria-label="Data flows down from scan through an exact filter to a final limit. Stop demand travels upward when three rows have been accepted.">
-    <g class="build"><rect class="qe-batch" x="28" y="8" width="174" height="40" rx="5" /></g>
-    <text x="115" y="25" text-anchor="middle">Scan</text>
-    <text class="qe-muted" x="115" y="40" text-anchor="middle">raw rows</text>
-    <path class="qe-edge probe" d="M115 48 V77" />
-    <path class="qe-edge probe" d="M109 70 L115 77 L121 70" />
-    <rect class="qe-node" x="28" y="77" width="174" height="40" rx="5" />
-    <text x="115" y="94" text-anchor="middle">Exact filter</text>
-    <text class="qe-muted" x="115" y="109" text-anchor="middle">TRUE only</text>
-    <path class="qe-edge probe" d="M115 117 V146" />
-    <path class="qe-edge probe" d="M109 139 L115 146 L121 139" />
-    <g class="emit"><rect class="qe-batch" x="28" y="146" width="174" height="40" rx="5" /></g>
-    <text x="115" y="163" text-anchor="middle">Global LIMIT 3</text>
-    <text x="115" y="178" text-anchor="middle">3 accepted rows</text>
-    <path class="qe-edge warn" d="M202 166 H243 V28 H202" />
-    <path class="qe-edge warn" d="M209 22 L202 28 L209 34" />
-    <text class="qe-muted" x="249" y="97">stop</text>
-    <text class="qe-muted" x="150" y="207" text-anchor="middle">Data down; demand and cancellation up</text>
-  </svg>
-</Figure>
-
-A Parquet reader may still have to open a footer, decompress a page or decode a complete batch.
-Stopping after K output rows is not a guarantee that only K physical rows were touched.
-
-## Worked example: one scan, then two workers
-
-Use this integer fixture. The scan visits P0 then P1 in the serial example. Within a partition it
-visits rows in the displayed order. A dash is SQL NULL, not zero. IDs are unique for tracing, but
-the algorithm also works with duplicate rows.
-
-| Partition | ID | Amount |
-| --- | ---: | ---: |
-| P0 | 1 | 5 |
-| P0 | 2 | NULL |
-| P0 | 3 | 40 |
-| P0 | 4 | 8 |
-| P1 | 5 | 70 |
-| P1 | 6 | 60 |
-| P1 | 7 | 100 |
-| P1 | 8 | 0 |
+Start with the ten orders from [Projection pushdown](../projection-pushdown/).
+The Parquet file contains IDs 1 through 4 in its first group, 5 through 8 in the second and 9 and 10 in the last.
 
 ```sql
-SELECT id, amount FROM orders WHERE amount >= 30 LIMIT 3;
+SELECT id FROM orders LIMIT 2
 ```
 
-With no ORDER BY, the qualifying IDs are 3, 5, 6 and 7. The table below follows one legal serial
-execution. The budget starts at three and is decremented only for a TRUE predicate.
+Every row supplies one output ID.
+Once the reader has supplied two, the consumer has everything it needs.
+**Limit pushdown** passes that information to an earlier operator.
+**Early termination** happens when the operator actually stops asking for more input.
 
-| Step | IDs inspected | Accepted IDs so far | Remaining |
-| --- | --- | --- | ---: |
-| Start | none | none | 3 |
-| P0 | 1, 2, 3, 4 | 3 | 2 |
-| P1, first row | 5 | 3, 5 | 1 |
-| P1, second row | 6 | 3, 5, 6 | 0 |
-| Stop | 7, 8 not needed | 3, 5, 6 | 0 |
+Those are separate events. A reader may already have fetched a whole page by the time it can supply two values.
+A consumer can also stop requesting batches even if the scan plan contains no explicit limit.
 
-Six logical row inspections suffice in this model. The physical reader may already have decoded
-all eight rows in two batches. If the scan had been limited to the first three raw rows before
-the filter, only ID 3 would survive, although four matches exist: an incorrect result.
+Now skip four rows before taking two.
 
-### Parallel execution
+```sql
+SELECT id FROM orders LIMIT 2 OFFSET 4
+```
 
-Independent workers cannot each treat K as their share of a global budget. Here is one schedule:
-P0 exhausts its rows and emits ID 3; P1 emits IDs 5, 6 and 7 in a single batch.
+If the parent performs the skip, it needs as many as six rows from its child.
+A child capped at two would supply too few. The parent would discard both and incorrectly return nothing.
+If the child performs the entire skip itself, the parent must avoid skipping those four rows again.
 
-<Figure caption="Local limits reduce each worker's output; the global limit trims the combined stream. This schedule returns IDs 3, 5, 6.">
-  <svg class="qe-diagram" width="320" viewBox="0 0 320 224" role="img" aria-label="Partition zero emits row 3. Partition one emits rows 5, 6 and 7. The global limit accepts 3, 5, 6 and discards 7.">
-    <g class="build"><rect class="qe-batch" x="8" y="8" width="144" height="64" rx="5" /></g>
-    <text x="80" y="26" text-anchor="middle">P0: local limit 3</text>
-    <text x="80" y="44" text-anchor="middle">accept 3</text>
-    <text class="qe-muted" x="80" y="61" text-anchor="middle">1 row; exhausted</text>
-    <g class="probe"><rect class="qe-batch" x="168" y="8" width="144" height="64" rx="5" /></g>
-    <text x="240" y="26" text-anchor="middle">P1: local limit 3</text>
-    <text x="240" y="44" text-anchor="middle">accept 5, 6, 7</text>
-    <text class="qe-muted" x="240" y="61" text-anchor="middle">3 rows; stop</text>
-    <path class="qe-edge" d="M80 72 V92 H160 V112 M240 72 V92 H160" />
-    <path class="qe-edge" d="M154 105 L160 112 L166 105" />
-    <rect class="qe-node" x="82" y="112" width="156" height="42" rx="5" />
-    <text x="160" y="130" text-anchor="middle">Global limit 3</text>
-    <text class="qe-muted" x="160" y="145" text-anchor="middle">input: 3, 5, 6, 7</text>
-    <path class="qe-edge probe" d="M160 154 V174" />
-    <path class="qe-edge probe" d="M154 167 L160 174 L166 167" />
-    <g class="emit"><rect class="qe-batch" x="82" y="174" width="156" height="42" rx="5" /></g>
-    <text x="160" y="192" text-anchor="middle">emit 3, 5, 6</text>
-    <text class="qe-muted" x="160" y="207" text-anchor="middle">discard 7</text>
-  </svg>
-</Figure>
+There is no promise of a full result when too few rows exist.
+A reader can stop because it reached the target or because the input ended.
+For a zero limit it already has enough rows before opening a data stream.
 
-If P1 arrives first, the answer may instead be 5, 6, 7. Both are legal. For P partitions, local limits
-can emit up to P times K rows in total, so the global cap cannot disappear. Conversely, assigning
-each partition K divided by P rows is unsafe: all matches may be concentrated in one partition.
-A local cap of K preserves enough candidates because either a partition has fewer than K matches
-and emits all of them, or that partition alone can supply K.
+## Move the limit through a filter
 
-Another design has a shared remaining-row budget. Workers reserve slots **after** exact qualification
-using a synchronized or atomic reservation that never makes the remaining count negative.
-For a batch of b valid rows, reserve at most the remaining count and slice the batch to the reservation.
-Publish reserved rows successfully before treating the query as complete; failures must propagate
-rather than silently losing reserved results. Stop scheduling new work when the budget is satisfied,
-and cancel or drain already-issued work. Do not confuse reserving a slot with delivering a row.
-Bounded queues and backpressure reduce in-flight waste.
+A projection of the ID preserves the row count.
+A filter can turn a batch of rows into an empty batch. That changes the meaning of “enough.”
 
-<LimitPushdownLab />
+```sql
+SELECT id FROM orders WHERE id >= 3 LIMIT 2
+```
 
-## When the rule changes
+The first two IDs in file order both fail.
+Stopping after two raw rows would return nothing despite eight eligible orders.
+A reader must count matches, or leave the stopping decision to an operator that can count them.
 
-| Query shape | Safe approach |
-| --- | --- |
-| Plain unordered scan | Push K; retain a global cap if the source may overproduce. |
-| Filter then limit | Count only exact predicate matches. An inexact filter must be rechecked before truncating. |
-| OFFSET O, LIMIT K | Need up to O + K qualifying rows, with checked arithmetic; discard O globally. |
-| ORDER BY amount DESC, id LIMIT K | Use a top-K operator or a source proven to deliver the required order; arbitrary local prefixes are unsafe. |
-| DISTINCT or GROUP BY before limit | A cap on scan input can remove necessary distinct values or aggregate contributions. |
-| Join before limit | Arbitrary input caps can remove matching rows; stop the join's output instead unless a specific transformation is proven. |
+With a parent filter, one solution is to return a batch to that parent.
+The filter tests the values and stops asking once it has enough matches.
+The parent can enforce the limit even though the scan has already supplied extra rows.
 
-On our fixture, descending amount and ascending ID gives 7, 5, 6; the serial unordered result
-3, 5, 6 misses the best row. For ordered top-K, each partition may retain its own best K under
-the same comparison, then merge globally. Unless ordering or valid bounds prove that unseen
-rows cannot beat the current cutoff, all candidate rows must still be examined. WITH TIES may
-require returning more than K rows, so a hard K cap is not valid in general.
+A reader that [enforces the condition itself](../predicate-pushdown/) has another option.
+It can use the group's statistics to prove that every row in the group qualifies.
+Here the second group's minimum is five, and no ID is NULL.
+That gives four certain matches without checking individual IDs.
 
-<Aside type="caution" title="Pruning is not exact filtering">
-A row-group min/max test can prove that some groups have no matches. It cannot establish that every
-row in a surviving group qualifies. Applying a raw-row limit after only metadata pruning is still
-unsafe. NULL comparisons yielding UNKNOWN also do not qualify in a WHERE clause.
-</Aside>
+The first group's maximum tells a weaker story.
+It reaches four, so the group might contribute rows.
+The group also starts below three. Keeping the group after a bounds test gives no guarantee that all four rows pass.
+
+Why can the reader choose the second group first?
+The SQL asks for any two qualifying rows. It says nothing about their relative order or which physical positions deserve priority.
+Two qualifying occurrences suffice, even if an earlier group contains other valid choices.
+
+## Add an ordering requirement
+
+The next query changes the proof.
+
+```sql
+SELECT id FROM orders WHERE id >= 3 ORDER BY id LIMIT 2
+```
+
+The smallest qualifying IDs are 3 and 4. The pair 5 and 6 no longer works.
+An operator holding two matches needs a reason why no unseen row can displace either one.
+
+If an input guarantees ascending ID order, the first two qualifying IDs settle the answer.
+A file that happens to contain increasing values in one test offers a different kind of evidence.
+A planner needs a reliable ordering guarantee or another proof that remaining candidates cannot improve the result.
+
+A **top-K** operator keeps the best K rows it has encountered.
+Once full, it can compare later candidates with the weakest current winner.
+For ascending ID, a smaller ID can replace the largest retained ID.
+An entire group can be ignored if its bounds show that none of its rows can improve the answer.
+
+Ties deserve a separate decision.
+An ordering on quantity alone can leave multiple rows equally eligible at the cutoff.
+A unique second ordering key gives a reproducible choice and can make the pruning test stricter.
+A group that ties the current quantity might still contain a better ID.
+
+## Worked example: find the operator that stops
+
+Compare **Parent** and **Reader**. Check the SQL and optimized logical plan first.
+Then switch to **Physical**. Look for the operator carrying `fetch=2` or `limit=2`.
+Finally compare the IDs and the work counters.
+
+<StopScanLab />
+
+All cases use one DataFusion execution partition.
+The counters refer to the scan, while the result panel shows what made it through the complete plan.
+
+| Case | Rows emitted by scan | Result IDs in this run | Scan bytes |
+| --- | ---: | --- | ---: |
+| All | 10 | 1 through 10 | 184 |
+| Two | 2 | 1, 2 | 67 |
+| Offset | 6 | 5, 6 | 134 |
+| Parent | 4 | 3, 4 | 67 |
+| Reader | 2 | 5, 6 | 67 |
+| Ordered | 8 | 3, 4 | 184 |
+| Largest | 5 | 8, 9 | 238 |
+| Zero | No scan | None | No counter |
+
+Two and Parent count the same bytes. The first ID chunk contains four rows and occupies 67 bytes.
+Two hands its consumer two IDs. Parent supplies all four to a filter that rejects the first two.
+Fetching a chunk and emitting a row are different units of work.
+
+In Reader the row group statistics report this outcome (abridged).
+
+```text
+row_groups_pruned_statistics: 3 total → 3 matched -> 2 fully matched
+```
+
+All three groups remain possible. Two are certain to match in full.
+The limit can be met by one of those certain groups.
+The result starts with ID 5, the first ID in the second group.
+
+A separate metric records the groups removed by this optimization (abridged).
+
+```text
+limit_pruned_row_groups: 2 total → 0 matched
+```
+
+This counter can be confusing. The implementation adds the number of groups it discarded to the pruned count.
+It does not register every retained group as a match in that metric.
+The two discarded groups leave one group available. The zero at the end cannot mean the scan found no rows.
 
 ## In real engines
 
-DataFusion exposes a limit argument in its TableProvider scan interface. Its contract explicitly
-distinguishes exact and inexact filter pushdown: the planner cannot use a limit that would truncate
-rows before a residual filter removes false positives. The provider can return more than the requested
-minimum when it cannot stop at that exact boundary. The physical plan must enforce the final count.
+### DataFusion 56.0.0
 
-Spark's physical limit operators distinguish LocalLimitExec (per partition) and GlobalLimitExec
-(single global result); CollectLimitExec handles a limit at collection. The exact physical plan depends
-on the query, planner version and connector capabilities. A data-source limit hint is not a substitute
-for the global operator unless the planner can prove the source fully enforces the limit.
+The logical rule `PushDownLimit` handles a source that advertises support for skipping.
+The optimized Offset plan records the requested skip on the table scan.
 
-Inspect EXPLAIN for the actual plan, and EXPLAIN ANALYZE or the engine's execution metrics for rows
-scanned, rows returned, bytes fetched, tasks launched and work canceled. A limit node alone is not
-evidence that the storage reader stopped early.
+```text
+Limit: skip=0, fetch=2
+  TableScan: orders projection=[id], fetch=2, skip=4
+```
+
+In the physical plan a global operator performs the skip (abridged).
+
+```text
+GlobalLimitExec: skip=4, fetch=2
+```
+
+The source underneath carries `limit=6`.
+The six scan output rows reconcile the two views. The logical source accepted the skip, and the physical implementation uses a parent to finish it.
+
+For Parent, the physical limit sits on the filter (abridged).
+
+```text
+FilterExec: id@0 >= 3, fetch=2
+```
+
+For Reader, `RowGroupAccessPlanFilter::prune_by_limit` accumulates the row counts of fully matched groups.
+When those groups suffice, it builds a new access plan using the chosen groups.
+The Parquet opener guards that step with a check on order preservation.
+
+Ordered instead shows a bounded sort (abridged).
+
+```text
+SortExec: TopK(fetch=2), expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+```
+
+The scan emits all eight matching IDs in this recording.
+Bounding the number of retained winners does not force the input to stop after two rows.
+
+### A ranking that skips a group
+
+Largest asks for the biggest quantities and breaks ties by ID.
+
+```sql
+SELECT id, units FROM orders ORDER BY units DESC NULLS LAST, id LIMIT 2
+```
+
+IDs 8 and 9 both have nine units. They occur in different row groups.
+The physical scan shows `reverse_row_groups=true` and a dynamic filter.
+A **dynamic filter** can change while the query runs as the sort discovers better candidates.
+
+Once two nines are available, a group whose largest quantity is two cannot improve the answer.
+The recorded dynamic filter counter credits one skipped group.
+The scan emits five rows and the sort returns two.
+The static group statistics counter alone shows all three groups surviving its test.
+
+### DuckDB 2.0.1 and Spark 4.3.0
+
+The Python companion repeats the SQL. The Parent and Reader labels describe DataFusion settings only.
+Both companion engines returned IDs 3 and 4 for the unordered filtered query.
+
+| Query | DuckDB physical plan | Spark physical plan |
+| --- | --- | --- |
+| Two | `Streaming Limit` | `CollectLimit 2` |
+| Offset | `Streaming Limit` inside a larger plan | `CollectLimit 6, 4` |
+| Ordered | `Top N` | `TakeOrderedAndProject` |
+| Largest | `Top N` | `TakeOrderedAndProject` |
+
+Spark's ordered choice includes the ranking expression (abridged).
+
+```text
+TakeOrderedAndProject(limit=2, orderBy=[id#0L ASC NULLS FIRST], output=[id#0L])
+```
+
+Spark prints a different default placement for NULL IDs than DataFusion here.
+The ID column contains none, so both plans select the same pair.
+For Largest the SQL explicitly places missing quantities last.
 
 ## Costs and trade-offs
 
-If qualifying rows are independent with probability s greater than zero, an unbounded serial
-stream needs K/s row inspections in expectation to find K successes. For K = 100 and s = 0.01,
-that is 10,000 inspections on average, not 100. Finite input, clustering and skew invalidate that
-simple estimate; when matches are scarce the entire scan may be necessary.
+A local cap can reduce how many rows each parallel producer sends upstream.
+If every producer independently supplies the entire allowance, their combined output can exceed the requested count.
+A global operator still needs to enforce the final cap.
 
-A small batch reduces surplus decoding and cancellation waste but increases per-batch overhead.
-More workers can reduce latency to the first K matches, but may launch more I/O and decode more
-rows before cancellation propagates. A shared counter reduces overproduction at the cost of
-coordination. These are cost-model predictions, not measured speedups.
+For an ordered query each producer can retain its local best K under the same ordering.
+A row below that local cutoff already has K competitors ahead of it in its own partition.
+It cannot outrank them in the combined result.
+The consumer must still compare the local winners and account for any offset.
+
+[Prefetching](../async-i-o-and-prefetching/) complicates the savings.
+A scan that stops producing rows can already have outstanding reads.
+To evaluate early termination, compare result count, scan output, bytes and evidence of skipped groups.
+None of these counters measures elapsed time here.
 
 ## In Rust
 
-This dependency-free model uses nullable signed integers and counts logical inspections, not
-Parquet reads. Copy it to limit.rs and run rustc --test limit.rs -o limit-test, then ./limit-test.
-It models serial scanning and the final cap over a specified arrival order; it does not implement
-thread scheduling or cancellation.
+Run from `lab/` with DuckDB 2.0.1 and PySpark 4.3.0 available for the comparison.
 
-```rust title="limit.rs"
-type Row = (u32, Option<i64>);
-
-fn scan(rows: &[Row], k: usize) -> (Vec<u32>, usize) {
-    let mut ids = Vec::new();
-    let mut inspected = 0;
-    for &(id, amount) in rows {
-        if ids.len() == k {
-            break;
-        }
-        inspected += 1;
-        if amount.is_some_and(|v| v >= 30) {
-            ids.push(id);
-        }
-    }
-    (ids, inspected)
-}
-
-fn merge(batches: &[Vec<u32>], k: usize) -> Vec<u32> {
-    batches.iter().flatten().copied().take(k).collect()
-}
-
-#[test]
-fn fixture() {
-    let p0 = [(1, Some(5)), (2, None),
-              (3, Some(40)), (4, Some(8))];
-    let p1 = [(5, Some(70)), (6, Some(60)),
-              (7, Some(100)), (8, Some(0))];
-    let all: Vec<_> = p0.iter().chain(p1.iter()).copied().collect();
-    assert_eq!(scan(&all, 3), (vec![3, 5, 6], 6));
-    assert_eq!(scan(&all[..3], 3).0, vec![3]); // wrong raw cap
-    let a = scan(&p0, 3).0;
-    let b = scan(&p1, 3).0;
-    assert_eq!(a, vec![3]);
-    assert_eq!(b, vec![5, 6, 7]);
-    assert_eq!(merge(&[a.clone(), b.clone()], 3), vec![3, 5, 6]);
-    assert_eq!(merge(&[b, a], 3), vec![5, 6, 7]);
-    assert_eq!(scan(&all, 0), (vec![], 0));
-    assert_eq!(scan(&all, 9), (vec![3, 5, 6, 7], 8));
-    assert_eq!(scan(&[], 3), (vec![], 0));
-    assert_eq!(scan(&[(1, None)], 3), (vec![], 1));
-    assert_eq!(scan(&[(1, Some(30)); 2], 2).0, vec![1, 1]);
-}
+```sh
+cargo run -p m07-scans --example stop
+python3 crates/m07-scans/python/stop.py
 ```
 
-The assertions specify expected correctness, not benchmark observations.
+The Rust case loop changes reader filtering while keeping the same file.
+
+```rust
+        let mut config = SessionConfig::new();
+        config.options_mut().execution.parquet.pushdown_filters = enabled;
+        let ctx = file.session(config).await?;
+        let result = observe(&ctx, name, sql, counters::counters).await?;
+```
+
+When checking an unordered limit, verify that the returned rows qualify and that the count is right.
+Requiring the exact same two IDs across physical strategies would reject a legal execution.
+For Ordered, the unique ID key makes an exact comparison appropriate.
 
 ## Check yourself
 
 <details>
-<summary>Why is LIMIT 3 on the first three raw rows wrong for our filtered query?</summary>
+<summary>Why can the reader return 5 and 6 when 3 and 4 also pass?</summary>
 
-Only ID 3 qualifies; later matches are lost. Count qualifying rows after the exact filter.
+Without an ordering requirement the two rows can come from a fully matching group. The SQL gives earlier file positions no priority.
+
 </details>
 
 <details>
-<summary>Eight partitions each have 100 matches. Can a local limit of 10 replace a global limit of 10?</summary>
+<summary>Why does Offset emit six rows from the scan?</summary>
 
-No. Up to 80 candidates can arrive. The global operator must keep exactly ten.
+The global limit discards four and keeps two. Its child must supply enough for both operations.
+
 </details>
 
 <details>
-<summary>Why is dividing a global limit equally among workers unsafe?</summary>
+<summary>Could Parent cap the raw scan at two rows?</summary>
 
-Matches may be concentrated in just one partition. A worker with a small quota may stop while
-other workers exhaust their data without using theirs.
+The first two IDs both fail the predicate. The stopping decision needs to count qualifying rows.
+
 </details>
 
 <details>
-<summary>What changes for LIMIT 3 OFFSET 2?</summary>
+<summary>Why might a group tying the current top quantity still matter?</summary>
 
-The unordered query needs up to five qualifying rows before dropping two; the fixture has only
-four, so it returns two. With ORDER BY, the skipped prefix must also respect that order.
+A row with the same quantity and a smaller ID can win the secondary comparison.
+
 </details>
 
 <details>
-<summary>Why can an unordered scan stop before ID 7 but a descending top-K cannot?</summary>
+<summary>Does the Zero case report zero scanned bytes?</summary>
 
-ID 7 has amount 100 and belongs in the ordered answer. Without a proof about unseen values, stopping
-at an arbitrary prefix loses it.
+Its physical plan is EmptyExec. There is no scan from which to obtain a byte counter.
+
 </details>
 
 ## Further reading
 
-- Apache DataFusion, [TableProvider scan contract](https://docs.rs/datafusion/latest/datafusion/datasource/trait.TableProvider.html#tymethod.scan) and [custom table providers](https://datafusion.apache.org/library-user-guide/custom-table-providers.html).
-- Apache Spark, [physical limit operators](https://github.com/apache/spark/blob/master/sql/core/src/main/scala/org/apache/spark/sql/execution/limit.scala).
-- PostgreSQL, [LIMIT and OFFSET](https://www.postgresql.org/docs/current/queries-limit.html).
+- [DataFusion 56.0.0, PushDownLimit](https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/push_down_limit.rs) and [global and local limits](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/limit.rs)
+- [DataFusion 56.0.0, fully matched groups and prune_by_limit](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/row_group_filter.rs)
+- [DataFusion 56.0.0, Parquet opener](https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/opener/mod.rs) and [sort dynamic filters](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/sorts/sort.rs)
+- [DuckDB 2.0, LIMIT and OFFSET](https://duckdb.org/docs/2.0/sql/query_syntax/limit)
+- [Spark 4.3.0, LIMIT](https://spark.apache.org/docs/4.3.0/sql-ref-syntax-qry-select-limit.html)

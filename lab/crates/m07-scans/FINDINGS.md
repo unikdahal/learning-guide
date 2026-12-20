@@ -94,3 +94,10 @@ Run the commands from `lab/`. Each entry links to the recorded evidence. These a
 - [Validation code](https://github.com/apache/datafusion/blob/56.0.0/datafusion/execution/src/cache/cache_manager.rs) compares size and mtime for file metadata, plus schema identity for statistics. This test intentionally defeats those signals. It does not isolate one cache or imply normal timestamp-changing updates fail.
 - Run `python3 crates/m07-scans/python/reuse.py` for DuckDB 2.0.1 with VALIDATE_ALL. PyArrow 26.0.1 writes two 490-byte generations. DuckDB returns 3 with local caching off and on.
 - [Rust trace](recordings/reuse-56.txt) · [DuckDB controls](recordings/reuse-other.txt)
+
+## 13. Two legal answers for the same unordered LIMIT
+
+- Run `cargo run -p m07-scans --example stop` and `python3 crates/m07-scans/python/stop.py`. The query is `SELECT id FROM orders WHERE id >= 3 LIMIT 2`, with IDs 1 through 10 in groups of four, four and two.
+- DataFusion 56.0.0 returns 3 and 4 with reader filtering off, then 5 and 6 with it on. The latter plan can satisfy the limit entirely from a fully matching group. DuckDB 2.0.1 and Spark 4.3.0 return 3 and 4 in the recordings. All three return 3 and 4 with ORDER BY id.
+- The unordered query permits either pair. This is a behavior difference without a correctness failure. Tracker not checked.
+- [Rust trace](recordings/stop-56.txt) · [Companion runs](recordings/stop-other.txt)

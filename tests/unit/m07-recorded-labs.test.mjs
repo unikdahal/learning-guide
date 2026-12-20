@@ -247,3 +247,26 @@ test('A preserved mtime and size hide a replacement from the original 56.0.0 ses
   assert.equal(changed.result, fresh.result);
   assert.match(changed.full, /Modified: \+60 s/);
 });
+
+import { cases as stops } from '../../src/components/visuals/scans/stop-data.mjs';
+
+test('Unordered limits can substitute a fully matching group, ordered limits require the right rows', () => {
+  complete(stops, 8);
+  const [all, two, offset, parent, reader, ordered, largest, zero] = stops;
+  assert.match(all.full, /output_rows: 10/);
+  assert.match(two.physical, /limit=2/);
+  assert.match(offset.physical, /GlobalLimitExec: skip=4, fetch=2\n.*limit=6/);
+  assert.match(offset.full, /output_rows: 6/);
+  assert.equal(parent.sql, reader.sql);
+  assert.match(parent.physical, /FilterExec: id@0 >= 3, fetch=2/);
+  assert.match(parent.result, /\| 3 +\|\n\| 4 +\|/);
+  assert.match(reader.result, /\| 5 +\|\n\| 6 +\|/);
+  assert.match(reader.full, /3 matched -> 2 fully matched/);
+  assert.match(reader.full, /limit_pruned_row_groups: 2 total/);
+  assert.equal(parent.result, ordered.result);
+  assert.match(ordered.physical, /TopK\(fetch=2\)/);
+  assert.match(largest.full, /row_groups_pruned_dynamic_filter: 1/);
+  assert.match(largest.result, /\| 8 +\| 9 +\|\n\| 9 +\| 9 +\|/);
+  assert.match(zero.physical, /EmptyExec/);
+  assert.doesNotMatch(zero.full, /bytes_scanned/);
+});
