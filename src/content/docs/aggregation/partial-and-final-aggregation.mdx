@@ -8,314 +8,225 @@ pagefind: true
 sidebar:
   order: 5
 ---
-import ArticleMeta from '@components/ArticleMeta.astro';
-import PartialShuffleLab from '@components/visuals/aggregation/PartialShuffleLab.astro';
-import Figure from '@components/Figure.astro';
-import PartialFinal from '@components/visuals/PartialFinal.astro';
-import { Aside } from '@astrojs/starlight/components';
 
-<ArticleMeta module="09" slug="partial-and-final-aggregation" minutes={22} lab="m09-aggregation/src/lib.rs" />
+import ArticleMeta from '@components/ArticleMeta.astro';
+import PartialStatesLab from '@components/visuals/aggregation/PartialStatesLab.astro';
+
+<ArticleMeta module="09" slug="partial-and-final-aggregation" minutes={10} lab="m09-aggregation/examples/phases.rs" />
+
+Twelve transactions arrive from four shops. One layout produces four intermediate rows. A different layout of the same transactions produces twelve. Both runs return four identical daily averages.
+
+Counting the shops in the whole table misses what determines the intermediate work. Each partition has its own view of which shops exist.
 
 ## The question
 
-How can eight workers compute one GROUP BY without eight workers contending for the same hash table? And how can an engine reduce billions of rows before transferring them between machines, without changing the answer?
-
-The trick is to move **aggregate states**, not necessarily aggregate answers. A worker can summarize its own input; another worker can combine those summaries. The final value is calculated only after all contributions for its group have arrived.
-
-Prerequisites: [GROUP BY semantics](../../relational-model-and-sql/grouping-and-aggregation-semantics/), [hash aggregation](../hash-aggregation/), and [decomposable aggregates](../decomposable-and-holistic-aggregates/). You need to know why a group has one accumulator per aggregate, not how a particular engine lays out its hash table.
-
-## The idea: separate update, merge and finish
-
-Imagine two threads reading disjoint portions of an orders table. Each owns its hash table; a key maps to mutable aggregate state. Threads can update independently without locking a shared entry on every row. But the same customer or region may occur on both threads, so neither table alone is the result.
-
-<Figure caption="Two local tables produce state records. Route by the group key; the owner of a key merges all its states, then finishes. The drawing shows a single final owner for simplicity.">
-  <svg class="qe-diagram" width="350" viewBox="0 0 350 244" role="img" aria-label="Thread zero and thread one feed local states down to a key routing exchange, then to a merge and finish operator, then output">
-    <g class="build">
-      <rect class="qe-batch" x="12" y="8" width="153" height="35" rx="5" />
-      <rect class="qe-batch" x="185" y="8" width="153" height="35" rx="5" />
-    </g>
-    <text x="88" y="30" text-anchor="middle">Thread 0 rows</text>
-    <text x="261" y="30" text-anchor="middle">Thread 1 rows</text>
-    <path class="qe-edge build" d="M88 43 V63 M261 43 V63" />
-    <path class="qe-edge build" d="M84 58 L88 63 L92 58 M257 58 L261 63 L265 58" />
-    <rect class="qe-node" x="12" y="63" width="153" height="37" rx="5" />
-    <rect class="qe-node" x="185" y="63" width="153" height="37" rx="5" />
-    <text x="88" y="86" text-anchor="middle">Local states</text>
-    <text x="261" y="86" text-anchor="middle">Local states</text>
-    <path class="qe-edge probe" d="M88 100 V119 H175 M261 100 V119 H175 V133" />
-    <path class="qe-edge probe" d="M171 128 L175 133 L179 128" />
-    <rect class="qe-node" x="78" y="133" width="194" height="31" rx="5" />
-    <text x="175" y="153" text-anchor="middle">Route by group key</text>
-    <path class="qe-edge probe" d="M175 164 V181 M171 176 L175 181 L179 176" />
-    <rect class="qe-node" x="78" y="181" width="194" height="31" rx="5" />
-    <text x="175" y="201" text-anchor="middle">Merge → finish</text>
-    <path class="qe-edge emit" d="M175 212 V228 M171 223 L175 228 L179 223" />
-    <text x="175" y="241" text-anchor="middle">One result per key</text>
-  </svg>
-</Figure>
-
-There are four parts to an accumulator contract:
-
-| Operation | Input | Output or effect |
-| --- | --- | --- |
-| Initialize | No rows yet | Identity state |
-| Update | One value or batch of values | Mutate state |
-| Merge | Another compatible state | Combine contributions |
-| Finish | Complete state | SQL result |
-
-For integer AVG, use a pair (sum, count of known values). Its identity is (0, 0). Update with a known x adds (x, 1); a NULL adds (0, 0). Merge adds both fields independently. Finish divides sum by count if count is positive; otherwise return NULL. In this article we also keep a row count, so the state is (s, n, r).
-
-For disjoint bags A and B, the invariant is:
-
-```text
-state(A multiset-union B) = merge(state(A), state(B))
-merge((s1,n1,r1), (s2,n2,r2)) = (s1+s2,n1+n2,r1+r2)
-finish(s,n,r) = (r, n, NULL if n=0 else s, NULL if n=0 else s/n)
-```
-
-Associativity permits a tree of merges; commutativity permits arbitrary arrival order for this exact arithmetic model. The identity handles empty contributions. Neither property excuses duplicate delivery: adding the same nonempty state twice counts its rows twice. In a real engine, task retries and exchanges must provide the logical contributions exactly once to the successful execution.
-
-The group key is part of a state record. Only equal keys under SQL grouping equality may merge. A hash collision is not equality. A NULL grouping key is grouped with other NULL keys, whereas a NULL aggregate argument is skipped by SUM and AVG.
-
-## Worked example: unequal local populations
-
-Use this query, with the following seven rows split across two threads. The input partitioning is illustrative, not part of SQL semantics.
+How can workers calculate averages independently, route their unfinished results and still emit exactly one answer per shop?
 
 ```sql
-SELECT region, COUNT(*) AS rows, COUNT(amount) AS known,
-       SUM(amount) AS total, AVG(amount) AS mean
-FROM orders GROUP BY region ORDER BY region;
+SELECT shop, avg(amount) AS mean FROM sales GROUP BY shop ORDER BY shop
 ```
 
-| Row | Thread | Region | Amount |
-| --- | --- | --- | ---: |
-| r1 | 0 | A | 10 |
-| r2 | 0 | A | 20 |
-| r3 | 0 | B | NULL |
-| r4 | 1 | A | 90 |
-| r5 | 1 | B | 0 |
-| r6 | 1 | B | 0 |
-| r7 | 1 | C | NULL |
+The [first article](../decomposable-and-holistic-aggregates/) established what an average must remember. Here the problem is getting the right pieces together. Follow one shop through the physical plan, then count the messages for all four.
 
-Start with two empty maps. When a key first appears, insert an identity state even if the argument is NULL. Then increment the row count on every row, and update sum and known count only for non-NULL amounts.
+## Start with the reporting contract
 
-| Consumed row | State changed | Before | After (s,n,r) |
-| --- | --- | --- | --- |
-| r1 | T0 A | absent | (10,1,1) |
-| r2 | T0 A | (10,1,1) | (30,2,2) |
-| r3 | T0 B | absent | (0,0,1) |
-| r4 | T1 A | absent | (90,1,1) |
-| r5 | T1 B | absent | (0,1,1) |
-| r6 | T1 B | (0,1,1) | (0,2,2) |
-| r7 | T1 C | absent | (0,0,1) |
+A partition is a piece of the input that the engine can process independently. Think of a worker as the task consuming one such piece. The engine can run several tasks on a thread over time. Counting partitions alone won't tell you how many threads ran simultaneously.
 
-The engine can store fixed-size states in a row layout next to keys, or use group IDs indexing contiguous accumulator arrays. In a vectorized version, hash and compare keys in batches, gather the group IDs, and update the aggregate states. The example uses a map and one row per step to expose the invariant, not to model the physical memory layout of any engine.
+The example uses three transactions per shop. The amounts are signed integers. NULL means the amount is missing. Each transaction belongs to exactly one input partition.
 
-### Execute it yourself
+| Shop | Amounts | Required average |
+| --- | --- | ---: |
+| 1 | 2, 8, 20 | 10.0 |
+| 2 | 3, NULL, 9 | 6.0 |
+| 3 | NULL, NULL, NULL | NULL |
+| 4 | −1, 1, 0 | 0.0 |
 
-Advance through each input update, routing and merge. The simulator computes every frame from the selected input. Switch scenarios to see a NULL-only worker, or an entirely empty grouped input. Each state is explicitly labelled as a partial or merged state, not a final result.
+Suppose one worker sees shop 1's amounts of 2 and 8. Another sees 20. Each can start a [local hash table](../hash-aggregation/) keyed by shop. Neither knows whether a later worker has more sales for that shop.
 
-<PartialFinal />
+The first worker has a count of two and a sum of 10. The second has a count of one and a sum of 20. Adding the sums and counts separately gives 30 over three transactions. The mean is 10.
 
-After local updates, the exchange receives five state records (T0 A, T0 B, T1 A, T1 B, T1 C). In a partitioned final operator with two destinations, all A states must route to the same destination, all B states to the same destination, and so on. Different groups may share a destination. The simulator uses one destination to make each merge visible.
+If the workers had finished their averages locally, the two answers would have been 5 and 20. Averaging those answers would give 12.5. It would assign the sale of 20 as much influence as both other sales combined.
 
-| Incoming state | Final map entry after merge |
-| --- | --- |
-| T0 A (30,2,2) | A (30,2,2) |
-| T0 B (0,0,1) | B (0,0,1) |
-| T1 A (90,1,1) | A (120,3,3) |
-| T1 B (0,2,2) | B (0,2,3) |
-| T1 C (0,0,1) | C (0,0,1) |
+A *partial aggregate* emits the running state for each local key. A *final aggregate* combines those states for each global key and computes the answer. The distinction describes the meaning of the output, even if both stages use identical hash table code.
 
-Only now can we produce the result. Expected SQL output (not a captured engine run):
+## Bring matching states to the same owner
 
-| Region | rows | known | total | mean |
+The partial stage has reduced each worker's input to a set of keyed reports. It hasn't established that any one worker has everything needed to finish a shop.
+
+One solution is to send every report to a single worker. That worker can perform all the merges. With many shops, we can also split the final work. Assign each key a destination partition. Send every partial row for the same key to that destination.
+
+This redistribution is called an *exchange* or *shuffle*. A hash exchange computes the destination from a hash of the grouping key. The rule must be consistent across senders. If two workers disagree on where to send shop 1, two final workers could each publish an incomplete average.
+
+Different shops can safely reach the same destination. The receiver still groups by the actual key. The destination identifies who does the merge. The shop number identifies which states that worker should merge.
+
+Consider the proof for shop 2. Each present amount increments exactly one local count and contributes to exactly one local sum. Every partial for shop 2 goes to the same receiver, exactly once. Adding those fields therefore counts each present amount once. Dividing by the resulting count produces 6.
+
+Shop 3 adds an extra requirement. Workers must preserve the existence of the group even if they have no known amounts. Dropping every partial whose sum is absent would erase the shop. A report with a NULL average and a missing report are observably different.
+
+## Predict the number of partial rows
+
+Assume each partition emits one state per distinct local shop. A shop occurring in three partitions then produces three states, regardless of how many sales each partition holds.
+
+Draw a grid with a row for every source partition and a column for every shop. Mark a cell if that source saw at least one sale for the shop. The number of marked cells predicts the partial row count. Include sales with missing amounts.
+
+Here is the grid for the **Split** case. The cells show input row counts so you can check the assignment.
+
+| Source | Shop 1 | Shop 2 | Shop 3 | Shop 4 |
 | --- | ---: | ---: | ---: | ---: |
-| A | 3 | 3 | 120 | 40 |
-| B | 3 | 2 | 0 | 0 |
-| C | 1 | 0 | NULL | NULL |
+| P0 | 2 | 0 | 0 | 1 |
+| P1 | 1 | 2 | 0 | 0 |
+| P2 | 0 | 1 | 2 | 0 |
+| P3 | 0 | 0 | 1 | 2 |
 
-For A, averaging the local averages gives (15 + 90)/2 = 52.5, which is wrong. The correct weighted mean is (30 + 90)/(2 + 1) = 40. B demonstrates why zero is not NULL, and C demonstrates why a group with no known amounts must still exist. Duplicate zero-valued rows r5 and r6 both count.
+Each row has two occupied cells. Four partitions therefore produce eight partial rows. Summing down the columns gives the same answer because each shop occurs in two partitions.
 
-<Aside type="caution" title="A partial is not a SQL result">
-Do not finalize AVG before merging. Do not encode an all-NULL SUM as an ordinary numeric zero without a validity indicator. And do not filter a group with HAVING SUM(amount) greater than a threshold until its full state is available.
-</Aside>
+Now move each shop entirely into its own partition. The number of partitions stays at four. The input still has twelve transactions. Only four cells remain occupied.
 
-### Where the exchange belongs
+For this one-state-per-local-key algorithm, the global number of groups is a lower bound on the partial count. Each group must occur somewhere. The input row count is an upper bound because every occupied cell needs at least one transaction.
 
-A typical parallel physical plan, read from the bottom up, is:
+Check that assumption before using this calculation on another plan. A worker that flushes its table and starts again can emit multiple states for the same key. A worker can also [stop combining rows](../skipping-partial-aggregation-adaptively/) if the work isn't paying off.
+
+## Worked example: find both halves of shop 1
+
+Choose **Split** and open **States**. The program walks the physical plan from the result towards the source. It prints the final stage first. Find the partial stage below it and read back upwards.
+
+<PartialStatesLab />
+
+The partial trace includes these lines (abridged).
 
 ```text
-Final aggregate (merge and finish; one result per key)
-  Exchange (hash partition by region)
-    Partial aggregate (update and emit state)
-      Parallel scan
+Partial rows: 8
+shop | avg(sales.amount)[count] | avg(sales.amount)[sum]
+P0: 1 | 2 | 10.0
+P0: 4 | 1 | 0.0
+P1: 1 | 1 | 20.0
+P1: 2 | 1 | 3.0
 ```
 
-On one machine the exchange may be an in-process channel and the merge may be partition-wise, with each partition owned by one thread. Across machines it may be a shuffle, involving serialization, network buffers and possibly disk. An engine can also combine multiple partials before the shuffle (a merge tree), or omit the exchange if the input already has the required distribution. A global aggregate without group keys needs all partials combined into one logical final state, not necessarily one serial merge from the beginning.
+Shop 1 appears on the first and third data lines. Both reports eventually contribute to one result. Shop 4's first reported sum is 0.0, with a count of one. A genuine zero is a known transaction.
 
-The final operator can finish a group only when it knows no more states for that group will arrive. For unordered hash aggregation this normally means consuming the relevant input to completion. With suitable ordering or partition completion guarantees, groups can finish earlier. Partial operators can flush several states for the same key under memory pressure; downstream merging must accept this.
+Compare that with shop 3. In DataFusion 56.0.0 the partial average has NULL in both fields when no amount was present. Its shop key is still there. A final worker can distinguish that case from never receiving a state for the key.
 
-## Correctness and edge cases
+Switch to **Spread**. Every source sees one sale for each shop. Even the source with a missing price for shop 2 emits that key. There are twelve states for twelve transactions.
 
-| Situation | Required behavior |
-| --- | --- |
-| Worker has no rows | No grouped states; identity for an ungrouped accumulator |
-| All input empty, GROUP BY region | Zero result rows |
-| All input empty, no GROUP BY | One row: both counts 0, SUM and AVG NULL |
-| Known amounts sum to zero | SUM is zero, not NULL |
-| Duplicate rows | Each row contributes; DISTINCT has a different state contract |
-| NULL group key | Equal NULL grouping keys merge |
-| Skewed hot key | Many partials, all must reach the same logical final owner |
-| Floating-point input | Different reduction orders can change rounding |
-| Overflow | Use correct widened/checked state and engine-specific overflow policy |
+| Case | Source partitions | Partial rows | Final rows |
+| --- | ---: | ---: | ---: |
+| Local | 4 | 4 | 4 |
+| Split | 4 | 8 | 4 |
+| Spread | 3 | 12 | 4 |
+| Fewer | 2 | 8 | 4 |
+| Single | 1 | No partial stage | 4 |
 
-A fixed-size state is not universal. MIN and MAX can merge optional extrema; exact DISTINCT may need set union, since adding distinct counts double-counts values present on multiple workers. Exact median can be merged with a state retaining enough information (for example all values), but not by merging scalar medians. Approximate sketches may provide a compact mergeable state with error guarantees. Order-sensitive aggregates need ordering information; arbitrary merge order is not automatically correct.
+**Fewer** gives the same intermediate count as **Split** by a different route. Both partitions see all four shops. **Single** computes the results directly. An absent partial stage is different from a partial stage that ran and produced zero rows.
 
-With floating-point sum, associativity is only approximate because finite precision rounds after operations. A sum of large positive and negative magnitudes can lose small contributions differently depending on grouping and merge order. SQL types, decimal scale, overflow modes and reproducibility requirements determine the permitted behavior. Do not infer bitwise equality from the mathematical invariant.
+Don't match P0 in the lower half of the trace to P0 in the upper half. The partition numbers are local to each operator. The exchange between them changes what those numbers mean.
 
 ## In real engines
 
-**Apache Spark 3.5.8.** The planner's [AggUtils](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/AggUtils.scala) builds Partial and Final aggregate expressions for ordinary non-distinct grouped aggregation; the final stage requires distribution on the grouping attributes. Exchange insertion is handled by physical planning requirements. [Average.scala](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Average.scala) defines the sum/count buffer, merge expressions and final evaluation. Spark also has PartialMerge and Complete modes; those are not additional required stages for every query. Use EXPLAIN to inspect the actual operators and any exchange.
+Select **Physical** in **Local**. The middle of the DataFusion 56.0.0 plan reads as follows (abridged).
 
-**Apache DataFusion.** In this [source revision of the grouped hash aggregate](https://apache.googlesource.com/datafusion/+/51b6a658daa42241d3dd7bc5c0cd863814172f4d/datafusion/physical-plan/src/aggregates/row_hash.rs), the partial path emits accumulator state columns while the final paths merge batches of state columns using group indices. FinalPartitioned relies on correct grouping-key partitioning; a Single-mode aggregate can consume original values without intermediate state exchange. The [advanced UDAF example](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udaf.rs) illustrates the separate accumulator interfaces for updating, emitting state and merging. State fields and physical types must match between producers and consumers.
+```text
+      AggregateExec: mode=FinalPartitioned, gby=[shop@0 as shop], aggr=[avg(sales.amount)]
+        RepartitionExec: partitioning=Hash([shop@0], 4), input_partitions=4
+          AggregateExec: mode=Partial, gby=[shop@0 as shop], aggr=[avg(sales.amount)]
+            DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+```
 
-**DuckDB.** Its [parallel grouped aggregation design (2022)](https://duckdb.org/2022/03/07/aggregate-hashtable) uses thread-local tables followed by partition-wise merging. Partitioning the keys lets different threads combine different final partitions without constructing a single monolithic table. The [external aggregation design (2024)](https://duckdb.org/2024/03/29/external-aggregation) describes bounded local pre-aggregation and spillable partitioned state. These are descriptions of those published designs, not claims that every current execution uses exactly the same thresholds or table layout.
+Even **Local** has a repartition step. We placed all of each shop's sales together but never supplied a guarantee about the distribution of keys. The plan establishes the distribution it needs. Each source partition contains one record batch, which explains the four ones in `partition_sizes`.
 
-All three preserve the same logical invariant but differ in scheduling, representation, exchange and spill strategies.
+Look at the final stage's actual output partitions (abridged).
+
+```text
+FinalPartitioned rows: 4
+shop | avg(sales.amount)
+P0: 2 | 6.0
+P0: 4 | 0.0
+P1: 1 | 10.0
+P1: 3 | NULL
+```
+
+Only two destinations produced rows in this run. Four distinct keys hashed into four possible partitions don't have to occupy four separate partitions. The sort and merge above the final aggregate put the report into shop order.
+
+Spark 4.3.0's **Local** plan also includes an exchange. Its partial operator shows the two fields in a different order (abridged).
+
+```text
+                        +- Exchange hashpartitioning(shop#0L, 4), ENSURE_REQUIREMENTS, [plan_id=40]
+                           +- *(1) HashAggregate(keys=[shop#0L], functions=[partial_avg(amount#1L)], output=[shop#0L, sum#6, count#7L])
+```
+
+Spark's `Average.scala` declares the buffer as sum followed by count. DataFusion's `AvgGroupsAccumulator` returns count followed by sum. The mathematical operation agrees. A program reading the intermediate columns must still respect the schema from its own engine.
+
+DuckDB 2.0.1 shows `Perfect Hash Group By` with `avg(#1)` for the same input. That plan doesn't expose a separate exchange between local and final stages. We can't infer the number of internal partial states from that display. DuckDB and both Spark layouts returned the same four answers as DataFusion.
 
 ## Costs and trade-offs
 
-Let N be the number of input rows, T the number of local workers, G the number of global groups, and g_i the number of groups seen by worker i. For one flush per worker, P = sum of g_i is the number of partial records. For nonempty grouped input:
+The exchange carries rows with a different schema from the original sales. A source transaction has a shop and an amount. The partial row here has a shop, a count and a sum. When **Spread** saves no rows, it still adds a field to each row.
 
-```text
-G <= P <= min(N, T * G)
-expected hash update work: O(N)
-expected final merge work: O(P)
-local state memory: O(P * state width) plus keys and hash metadata
-final state memory: O(G * state width) across destinations
-```
+This is a reason to measure actual bytes before predicting a benefit. Column widths, validity buffers, batching and serialization all affect the result. The Rust program counts rows within one process. It doesn't measure network traffic or elapsed time.
 
-These are expected hash-table costs with bounded-size states, not worst-case collision guarantees. More flushes can increase P beyond T times G (for this model, never above N if every emitted nonempty state summarizes at least one disjoint row).
-
-Compare projected input row width W with state record width S, both including the group key. If 1,000,000 rows collapse to 4,000 partial records, W = 16 bytes and S = 32 bytes, the idealized transfer is 16,000,000 bytes without local aggregation versus 128,000 bytes with it: 125 times less payload. This is arithmetic, not a benchmark; actual serialization, compression, headers, routing and skew change the result.
-
-High cardinality can erase the benefit: with nearly one key per row, P approaches N, and states can be wider than projected raw rows. Local tables add allocation, hashing and memory overhead. In that situation an adaptive engine might avoid some pre-aggregation if it can preserve the state schema and correctness.
-
-Thread-local updates avoid lock contention on hot entries and often improve cache locality, but duplicate keys across threads increase state memory. Final partitioning spreads work, yet a skewed key or poorly distributed hashes can concentrate merge work in one partition. When states exceed memory, spilling increases I/O and may cause extra merge passes. Measure input rows, partial rows, state bytes, per-partition sizes and spill rather than assuming a speedup from the number of threads alone.
+Distribution matters on the receiving side too. A busy shop can appear in many partial reports, but all its reports converge on one final partition. Additional source parallelism can increase the number of states to merge without spreading the work for that particular shop.
 
 ## In Rust
 
-This standalone educational model uses a map per worker and exact small integer sum/count states. It is deliberately sequential: the partitions represent thread ownership, not measured parallel speed. It supports nullable integer amounts and non-NULL string keys only. A production implementation must account for engine-specific types, grouping equality, overflow and memory reservations.
+Run the programs from `lab/`. The companion needs DuckDB 2.0.1 and PySpark 4.3.0. It inspects Spark's input partitions for **Local** and **Spread** before executing the report.
 
-```rust title="partial_final.rs"
-use std::collections::BTreeMap;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct State {
-    sum: i128,
-    known: u64,
-    rows: u64,
-}
-impl State {
-    fn update(&mut self, value: Option<i64>) {
-        self.rows = self.rows.checked_add(1).unwrap();
-        if let Some(x) = value {
-            self.sum = self.sum.checked_add(i128::from(x)).unwrap();
-            self.known = self.known.checked_add(1).unwrap();
-        }
-    }
-    fn merge(&mut self, rhs: Self) {
-        self.sum = self.sum.checked_add(rhs.sum).unwrap();
-        self.known = self.known.checked_add(rhs.known).unwrap();
-        self.rows = self.rows.checked_add(rhs.rows).unwrap();
-    }
-    fn finish(self) -> (u64, u64, Option<i128>, Option<f64>) {
-        if self.known == 0 {
-            (self.rows, 0, None, None)
-        } else {
-            (self.rows, self.known, Some(self.sum),
-             Some(self.sum as f64 / self.known as f64))
-        }
-    }
-}
-type Row = (&'static str, Option<i64>);
-type Table = BTreeMap<&'static str, State>;
-
-fn partial(rows: &[Row]) -> Table {
-    let mut map = Table::new();
-    for &(key, value) in rows {
-        map.entry(key).or_default().update(value);
-    }
-    map
-}
-fn combine(dst: &mut Table, src: Table) {
-    for (key, state) in src {
-        dst.entry(key).or_default().merge(state);
-    }
-}
-fn main() {
-    let a = [("A", Some(10)), ("A", Some(20)), ("B", None)];
-    let b = [("A", Some(90)), ("B", Some(0)),
-             ("B", Some(0)), ("C", None)];
-    let mut final_map = partial(&a);
-    combine(&mut final_map, partial(&b));
-    assert_eq!(final_map["A"].finish(), (3, 3, Some(120), Some(40.0)));
-    assert_eq!(final_map["B"].finish(), (3, 2, Some(0), Some(0.0)));
-    assert_eq!(final_map["C"].finish(), (1, 0, None, None));
-
-    let all = [a.as_slice(), b.as_slice()].concat();
-    for split in 0..=all.len() {
-        let mut left = partial(&all[..split]);
-        combine(&mut left, partial(&all[split..]));
-        assert_eq!(left, final_map);
-    }
-    assert!(partial(&[]).is_empty());
-    assert_eq!(State::default().finish(), (0, 0, None, None));
-}
+```bash
+cargo run -p m09-aggregation --example phases
+python3 crates/m09-aggregation/python/phases.py
 ```
 
-Save as partial_final.rs and run rustc partial_final.rs followed by the executable. The assertions are the expected correctness checks; this example has not been compiled here. BTreeMap makes output order predictable for the demonstration; production hash aggregation generally does not guarantee order. Conversion to f64 at finish can round large integers. The chosen overflow behavior is a panic, not a SQL engine policy.
+The Rust example routes each input row by its position. The following lines keep the shop and amount paired while selecting one source partition.
 
-<PartialShuffleLab />
+```rust
+            let indices = (0..amounts.len()).filter(|&i| routing[i] == p);
+            let keys = Int64Array::from_iter_values(indices.clone().map(|i| (i / 3 + 1) as i64));
+            let values = Int64Array::from_iter(indices.map(|i| amounts[i]));
+```
+
+The program locates each `AggregateExec` and re-executes its subtree after resetting the plan. `collect_partitioned` preserves the partition boundaries. The printer sorts lines within a partition for comparison. This shows where the recorded states appeared without claiming an arrival order.
+
+Try changing a single entry in the **Local** routing array. Move one sale of shop 1 into shop 2's partition. Count the occupied cells again before running the program. The first shop now needs a second partial state even though its final average hasn't changed.
 
 ## Check yourself
 
 <details>
-<summary>Worker 0 averages two values to 15; worker 1 averages one value to 90. What must they send?</summary>
+<summary>Why do Local and Split differ when both have four shops and four partitions?</summary>
 
-Send sums and known counts: (30,2) and (90,1). Merge to (120,3) and finish to 40. Averaging the two local means yields 52.5.
+Local has one occupied partition per shop. Split has two. Each occupied shop and partition pair generates a partial row in these runs.
+
 </details>
 
 <details>
-<summary>Two workers each see only NULL for key X. Can the engine discard their states?</summary>
+<summary>Why can't the receiver average 5 and 20 for shop 1?</summary>
 
-No, not if that loses the group. The result has X with COUNT(*) = 2, COUNT(amount) = 0 and SUM/AVG NULL.
+The first mean covers two sales. The second covers one. Add the partial sums and divide by the combined count of three.
+
 </details>
 
 <details>
-<summary>Why does a final hash partition need every partial for a key?</summary>
+<summary>What would happen if workers discarded every NULL average state?</summary>
 
-Otherwise each partition computes only a subset of the group and could produce duplicate result keys or incomplete aggregates. Routing must use consistent grouping equality and hashing.
+Shop 3 would disappear. The query requires a row for that shop even though its mean is NULL.
+
 </details>
 
 <details>
-<summary>When might local aggregation make a query slower?</summary>
+<summary>Why did only two final partitions emit rows in Local?</summary>
 
-Nearly unique grouping keys, large accumulator states, or memory pressure can make the partial phase expensive while barely reducing exchange traffic. Compare measured partial record and byte counts with raw input.
+Shops 2 and 4 reached one destination. Shops 1 and 3 reached another. Hash routing can assign several different keys to the same partition.
+
 </details>
 
 <details>
-<summary>Can you merge two COUNT(DISTINCT user_id) scalars by adding them?</summary>
+<summary>Does a fall from twelve input rows to eight partials prove fewer bytes moved?</summary>
 
-Not generally: overlapping users would be counted twice. Merge exact sets (or an appropriate approximate sketch), then compute cardinality.
+No. The partials have an extra field. You need the sizes of the actual representations at the exchange boundary.
+
 </details>
 
 ## Further reading
 
-- [PostgreSQL aggregate semantics](https://www.postgresql.org/docs/18/functions-aggregate.html), for NULL and empty-input behavior.
-- [Spark 3.5.8 aggregate planner](https://github.com/apache/spark/blob/v3.5.8/sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/AggUtils.scala) and [average buffer implementation](https://github.com/apache/spark/blob/v3.5.8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Average.scala).
-- [DataFusion grouped aggregate implementation](https://apache.googlesource.com/datafusion/+/51b6a658daa42241d3dd7bc5c0cd863814172f4d/datafusion/physical-plan/src/aggregates/row_hash.rs).
-- [DuckDB parallel grouped aggregation](https://duckdb.org/2022/03/07/aggregate-hashtable) and [external aggregation](https://duckdb.org/2024/03/29/external-aggregation).
-
-Remember the separation: **update raw rows locally, route compatible states, merge all contributions, then finish once per group.** This is the basis of both multicore and distributed aggregation.
+- [DataFusion 56.0.0 aggregate modes](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/mod.rs) describe input and output states.
+- [DataFusion hash aggregation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/hash_stream.rs) documents the two stages around the exchange.
+- [DataFusion grouped averages](https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate/src/average.rs) and [Spark 4.3.0 averages](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Average.scala) expose the two buffer layouts.
+- [DuckDB 2.0.1 physical aggregate planning](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/physical_plan/plan_aggregate.cpp) includes the perfect hash alternative.

@@ -26,3 +26,9 @@ Run these commands from `lab/`. The recorded outputs include versions and plans.
 - Run `cargo run -p m09-aggregation --example runs`. DataFusion 56.0.0 returns five rows in Control and Prefix. Invalid advertises (shop, day) order even though the first shop has days 1, 2, 1, 2. The same input then produces seven rows. Both days appear twice. The [provider documentation](https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog/src/memory/table.rs) warns about incorrect results on this contract violation. This is a negative control. No bug inferred or tracker checked.
 - Run `python3 crates/m09-aggregation/python/runs.py`. On an ordered subquery DuckDB 2.0.1 retains the inner sort and Spark 4.3.0 removes it. Both still use hash aggregation and return the same five correct rows.
 - [Ordering and batches](recordings/runs-56.txt) · [Companion plans](recordings/runs-other.txt)
+
+## 5. Twelve rows, four keys and three possible partial row counts
+
+- Run `cargo run -p m09-aggregation --example phases`. Local and Split both use four source partitions. DataFusion 56.0.0 emits four and eight partial rows. Spread uses three partitions and produces twelve partials. Even an all-NULL group carries its key. The four final means agree in every case.
+- Run `python3 crates/m09-aggregation/python/phases.py` for Spark 4.3.0 and DuckDB 2.0.1. Spark exposes sum then count in its partial output. DataFusion emits count then sum. No correctness discrepancy. Tracker not checked.
+- [Per-partition states](recordings/phases-56.txt) · [Companion plans](recordings/phases-other.txt)

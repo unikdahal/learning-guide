@@ -166,6 +166,7 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Ungrouped aggregation | `cargo run -p m09-aggregation --example whole` and `python3 crates/m09-aggregation/python/whole.py` |
 | Hash aggregation | `cargo run -p m09-aggregation --example hash_groups` and `python3 crates/m09-aggregation/python/hash_groups.py` |
 | Sort-based aggregation | `cargo run -p m09-aggregation --example runs` and `python3 crates/m09-aggregation/python/runs.py` |
+| Partial and final aggregation | `cargo run -p m09-aggregation --example phases` and `python3 crates/m09-aggregation/python/phases.py` |
 | What an optimizer is for | `cargo run -p m12-logical-opt --example empty_input` and `python3 crates/m12-logical-opt/python/empty_input.py` |
 | Rule-based rewriting | `cargo run -p m12-logical-opt --example one_rule` and `python3 crates/m12-logical-opt/python/one_rule.py` |
 | Pushing predicates through joins | `cargo run -p m12-logical-opt --example join_filters` and `python3 crates/m12-logical-opt/python/join_filters.py` |

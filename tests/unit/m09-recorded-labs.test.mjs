@@ -79,3 +79,23 @@ test('Declared order changes completed groups and a false guarantee splits them'
   assert.equal((invalid.result.match(/\| 1 +\| 1 +\| 1 \|/g) ?? []).length, 2);
   assert.notEqual(invalid.result, control.result);
 });
+
+import { cases as phases } from '../../src/components/visuals/aggregation/phases-data.mjs';
+
+test('Local overlap determines the partial row count for fixed input', () => {
+  complete(phases, 5);
+  for (const [i, c] of phases.entries()) {
+    assert.equal(c.result, phases[0].result);
+    if (i === 4) {
+      assert.match(c.full, /Single rows: 4/);
+      assert.doesNotMatch(c.physical, /RepartitionExec/);
+    } else {
+      assert.match(c.full, /FinalPartitioned rows: 4/);
+      assert.ok(c.full.includes('Partial rows: ' + [4, 8, 12, 8][i] + '\n'));
+      assert.match(c.physical, /mode=FinalPartitioned[\s\S]*RepartitionExec[\s\S]*mode=Partial/);
+    }
+  }
+  assert.ok(phases[1].full.includes('P0: 1 | 2 | 10.0'));
+  assert.ok(phases[1].full.includes('P1: 1 | 1 | 20.0'));
+  assert.ok(phases[2].full.includes('P1: 2 | NULL | NULL'));
+});
