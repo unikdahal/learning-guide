@@ -9,69 +9,168 @@ sidebar:
   order: 5
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import PartitionEvolutionLab from '../../../components/visuals/table-formats/PartitionEvolutionLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/partitions-data.mjs';
 
-<ArticleMeta module="18" slug="hidden-partitioning-and-partition-evolution" minutes={18} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="hidden-partitioning-and-partition-evolution" minutes={9} lab="m18-table-formats/examples/partitions.rs" />
 
-In legacy Hive-style tables, partitioning is a physical directory convention (`dt=2026-01-15/`) that leaks directly into every SQL query. If an analyst writes `WHERE event_ts >= TIMESTAMP '2026-01-15 00:00:00'` without also repeating a redundant predicate on the synthetic `dt` partition column, the query engine performs a full table scan. Worse, if data volume grows 10x and monthly partitions become too coarse, changing to daily partitioning requires rewriting the entire historical dataset and breaking every downstream query that hardcodes the old partition column.
+In a Hive-style table, orders live in folders named `order_date=2026-03-05`. A new analyst filters on the
+timestamp column `ts` and scans the whole table, because the engine does not know that `order_date` comes from `ts`.
 
-Apache Iceberg solves both problems with **hidden partitioning** and **partition evolution**. Instead of storing partition values as separate user-facing columns, a table's `partition-spec` declares deterministic transforms over real data columns: `year(ts)`, `month(ts)`, `day(ts)`, `hour(ts)`, `bucket(N, col)`, `truncate(W, col)`, and `identity(col)`. When a query filters on `event_ts`, the Iceberg planner automatically projects the predicate through the transform (`day(event_ts) >= 2026-01-15`) and prunes manifests and data files with zero help from the SQL author.
+A year later the daily folders are too small and you want monthly ones. That means rewriting the table and every query
+that mentions `order_date`. Iceberg removes both problems by treating the partitioning as metadata.
 
-### How partition evolution avoids rewriting history
+## The question
 
-Every partition spec in `metadata.json` carries a monotonic integer `spec-id`. Each manifest file records the `partition_spec_id` under which its data files were written. When you evolve a table from `months(event_ts)` (`spec-id = 0`) to `days(event_ts)` (`spec-id = 1`), Iceberg appends the new spec to `metadata.json` and flips `default-spec-id = 1`. Existing Parquet files remain untouched in object storage under `spec-id = 0`, while new commits write files partitioned under `spec-id = 1`.
+How can a table be split by a value that no query mentions? And how can that rule change while old files stay where they are?
 
-```sql
--- Evolving partitioning is a metadata-only O(1) operation
-ALTER TABLE analytics.events
-  DROP PARTITION FIELD months(event_ts);
-ALTER TABLE analytics.events
-  ADD PARTITION FIELD days(event_ts);
+## Store the rule, not just the result
+
+A **partition spec** lists partition fields. Each field has a source column and a **transform**, a function that turns a column value
+into a partition value.
+
+| Transform | Input | Partition value |
+| --- | --- | --- |
+| `month(ts)` | 2026-03-05 18:30 | 674, months since January 1970 |
+| `day(ts)` | 2026-03-05 18:30 | 20517, days since 1 January 1970 |
+| `hour(ts)` | 2026-03-05 18:30 | 492426 |
+| `bucket[16](id)` | 34 | 3, a hash modulo 16 |
+| `truncate[10](id)` | -1 | -10 |
+| `truncate[3](city)` | `iceberg` | `ice` |
+
+PyIceberg produced every value in that table. Because the rule is stored, two things follow.
+
+**Writers cannot get it wrong.** The engine computes the partition value from the row. Nobody fills in an `order_date` column by hand.
+
+**Readers need not know.** A filter on `ts` is enough. The planner applies the same transform to the filter, as
+[Manifest-level pruning](../manifest-level-pruning/) showed. This is what **hidden partitioning** means.
+
+### Buckets
+
+Partitioning by a column with millions of values, such as a customer ID, would make millions of partitions. `bucket[N]` hashes
+the value into N groups. The spec fixes the hash function (32-bit Murmur3), so a row lands in the same bucket whichever engine writes
+it. Two tables bucketed the same way on their join key can be joined bucket by bucket.
+
+A bucket helps with `id = 34` and does nothing for `id > 34`, because hashing destroys order.
+
+## Evolution: a new rule for new files
+
+Changing the partitioning adds a spec to the table metadata and makes it the default. Existing files keep the spec they were written with, and
+each manifest records which spec that was. Nothing is rewritten.
+
+A query then has one row filter but several partition filters, one for each spec:
+
+```text
+ts >= 2026-02-07
+spec 0, month(ts):  ts_month >= 673
+spec 1, day(ts):    ts_day >= 20491
 ```
 
-At read time, Iceberg's scan planner binds the query's filter predicate independently against each manifest's `partition_spec_id`. Old manifests are pruned using monthly bounds; new manifests are pruned using daily bounds.
+Each manifest is tested with the filter for its own spec. Column bounds work as before, because they do not depend on
+partitioning at all.
 
-### Trade-offs and pitfall boundaries
+## Worked example: from months to days
 
-- **Mixed-spec joins and bucket changes**: Evolving `bucket(16, user_id)` to `bucket(64, user_id)` means old and new files hash `user_id` differently, so storage-partitioned joins cannot assume uniform bucketing across the spec boundary unless old partitions are selectively rewritten.
-- **High-cardinality transforms**: Choosing `hour(ts)` on a low-volume table creates thousands of tiny Parquet files and bloats manifest lists, degrading planning latency.
+This table took two monthly commits, January and February. Then the spec changed to daily, and a third commit added three days of
+March. The change itself rewrote no data files.
 
-<PartitionEvolutionLab />
+<TableFilesLab id="partitions" heading="Which files does each query read?" source="PyIceberg 0.12.0. DuckDB 2.0.0 returned the same number of rows for every query." cases={cases} pick="Query" />
 
-## Check your understanding
+Compare **Mar 6** and **Feb 6**. Both ask for one day and both return two rows. The March query reads a file with only that day.
+The February query reads all of February and filters the rows.
+
+So evolution keeps old data correct, not optimal. If February is queried by day often enough, rewrite it. A compaction job writes its output
+with the current spec, so [compacting old partitions](../compaction-and-table-maintenance/) also upgrades them.
+
+## In real engines
+
+Spark creates and changes partitioning in SQL:
+
+```sql
+CREATE TABLE shop.orders (id BIGINT, ts TIMESTAMP, city STRING)
+USING iceberg PARTITIONED BY (month(ts));
+
+ALTER TABLE shop.orders REPLACE PARTITION FIELD ts_month WITH day(ts);
+```
+
+PyIceberg does the same through `update_spec()`, which is what the lab uses. Each partition field has its own ID. In the recorded
+table `ts_month` is field 1000 and `ts_day` is field 1001, so a manifest from either spec can be read without confusion.
+
+Delta Lake takes a different route. Its partition columns are fixed for the table, and changing them means rewriting it.
+For flexible layouts it offers clustered tables, where the clustering columns can be changed later and affect new writes.
+[Sorting, clustering and Z-order](../sorting-clustering-and-z-order/) compares the approaches.
+
+## Costs and trade-offs
+
+**Too many partitions is the classic mistake.** Splitting by hour and by 256 buckets makes up to 6,144 partitions a day. If a day has
+10 GB, files average under 2 MB. Choose the partitioning so that one partition holds at least one file of a healthy size, and usually many.
+
+**Writers need the rows grouped.** A task that receives rows for 300 partitions has to keep 300 files open or sort first. Engines often
+shuffle rows by partition before writing, which costs a pass over the network.
+
+**Column bounds may be enough.** If data arrives in time order, files already have narrow bounds on `ts`. Pruning by bounds can then do most
+of what day partitioning would. Partitions still help delete old data cheaply, because dropping a whole partition only changes metadata.
+
+**Transforms work in UTC.** `day(ts)` uses UTC days. For users in India, a local day spans two partitions.
+
+## In Rust
+
+The lab implements the transforms from the spec, including Murmur3.
+
+```sh
+cargo run -p m18-table-formats --example partitions
+```
+
+```text
+month 674  day 20517
+bucket[16](34) = 3
+bucket[16]('iceberg') = 9
+truncate[10](-1) = -10
+ts >= 2026-02-07 becomes month >= 673 or day >= 20491
+```
+
+Two details catch many first attempts. The bucket drops the sign bit before taking the remainder, so it can never be negative:
+
+```rust
+(murmur3(bytes) & 0x7fff_ffff) % n
+```
+
+And truncation uses a remainder that is always positive. Rust's `rem_euclid` gives -10 for -1, where plain `%` would give 0.
+The tests check the hash against the values printed in the spec.
+
+## Check yourself
 
 <details>
-<summary>Why does Hive partitioning cause accidental full table scans?</summary>
+<summary>Why does an int column hash as if it were a long?</summary>
 
-Hive treats partition columns as independent columns unrelated to the timestamp column they were derived from, so filtering only on the raw timestamp cannot prune directories.
+The column may be widened to long later. Hashing both the same way means old files stay in the right buckets.
+
 </details>
 
 <details>
-<summary>What happens to existing Parquet files when you run ALTER TABLE ADD PARTITION FIELD in Iceberg?</summary>
+<summary>After evolving to daily partitions, a query for one day in January reads a whole month. Is that a bug?</summary>
 
-Nothing — existing files remain untouched under their original `spec-id`. Only newly written files use the new default partition spec.
+No. The January file was written under the monthly rule. The result is correct because the scan filters the rows.
+
 </details>
 
 <details>
-<summary>How does the Iceberg scan planner prune a table that has multiple historical partition specs?</summary>
+<summary>A table has 16 buckets on customer_id. Why does that not help the filter customer_id BETWEEN 100 AND 200?</summary>
 
-Each manifest records its `partition_spec_id`, and the planner evaluates the query's filter predicate using the transform defined by that specific manifest's spec.
+Neighbouring values hash to unrelated buckets. The range could be in any bucket, so no file can be ruled out by its partition.
+
 </details>
 
 <details>
-<summary>When does evolving a bucket transform affect storage-partitioned joins?</summary>
+<summary>What would a planner do with a transform it does not recognise?</summary>
 
-When old files use `bucket(16, k)` and new files use `bucket(64, k)`, the same key lands in different bucket numbers across specs, preventing zero-shuffle bucketed joins across the boundary.
-</details>
+It must treat the partition filter as true and keep the file. Guessing could lose rows.
 
-<details>
-<summary>Which transform is best for prefix-range filtering on high-cardinality string keys?</summary>
-
-`truncate(W, col)` preserves lexicographical order on the first `W` characters, enabling range pruning, whereas `bucket(N, col)` only supports equality and IN predicates.
 </details>
 
 ## Further reading
 
-- Apache Iceberg Specification: Partitioning and Partition Evolution (iceberg.apache.org/spec)
-- Ryan Blue, Iceberg Hidden Partitioning Design Notes
+- [Iceberg spec: partition transforms](https://iceberg.apache.org/spec/#partition-transforms) and [partition evolution](https://iceberg.apache.org/spec/#partition-evolution)
+- [Iceberg spec, appendix B: 32-bit hash requirements](https://iceberg.apache.org/spec/#appendix-b-32-bit-hash-requirements)
+- [Iceberg docs: partitioning](https://iceberg.apache.org/docs/latest/partitioning/)
