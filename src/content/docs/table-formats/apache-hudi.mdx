@@ -1,6 +1,6 @@
 ---
 title: "Apache Hudi"
-description: "Timeline, file groups, and Hudi's approach to upserts."
+description: "Timelines, file groups, indexes and Hudi's approach to upserts."
 level: I
 module: "18"
 status: published
@@ -9,71 +9,155 @@ sidebar:
   order: 13
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import HudiTableLab from '../../../components/visuals/table-formats/HudiTableLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/hudi_table-data.mjs';
 
-<ArticleMeta module="18" slug="apache-hudi" minutes={18} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="apache-hudi" minutes={9} lab="m18-table-formats/examples/hudi_merge.rs" />
 
-Whereas Iceberg and Delta Lake grew out of batch analytical warehouses and later added row-level mutations, **Apache Hudi** (Hadoop Upserts Deletes and Incrementals, originally built at Uber) was designed from day one around **high-throughput streaming upserts and incremental change-data-capture (CDC) pipelines**.
+An update for order 2 arrives. Then, a minute later, an *older* update for order 2 arrives, delayed by a slow network.
 
-### The Hudi Timeline
+In most table formats the last write wins, and the old value replaces the new one. A Hudi table with an ordering field keeps the newer value, without any special code in the job that writes.
 
-Every action on a Hudi table is recorded on an ordered **Timeline** under `.hoodie/` stamped with an instant time (`YYYYMMDDHHmmssSSS`), action type (`commit`, `deltacommit`, `compaction`, `clean`, `clustering`), and state (`REQUESTED -> INFLIGHT -> COMPLETED`). The timeline enables both snapshot queries and **incremental queries** that pull only records mutated between two instants without scanning the full table.
+## The question
 
-### File Groups, File Slices, and Record Indexing
+Hudi was built for tables that receive a constant stream of changes to existing rows. What does a format look like if "find the row with this key and change it" is the main operation?
 
-Hudi partitions each physical partition into stable **File Groups**, each identified by a `fileId`. Inside a File Group, data evolves as a sequence of **File Slices**:
-- A base columnar file (`.parquet` or `.orc`), plus
-- Zero or more row-oriented **delta log files** (`.log` in Avro/Parquet blocks) in Merge-on-Read (MOR) tables.
+## Every row has a key and a home
 
-Because Hudi enforces a primary **record key**, writers maintain an **index** (Bloom filters embedded in Parquet footers, a Bucket Index, or a centralized Record-Level Index in Hudi's internal Metadata Table) that maps incoming upsert keys directly to the exact `fileId` that owns them.
+A Hudi table normally has a **record key**, such as the order ID. Rows are stored in **file groups**. The central rule is that each key belongs to one file group at a time, and stays there.
+
+This gives an update an address. The writer looks up which group holds key 2, and only that group is affected. Iceberg and Delta have no such rule. There, a writer finds the row by joining the changes with the table.
+
+A file group consists of **file slices**, one for each time the group was rewritten. A slice has one **base file** (such as Parquet) and maybe some **log files** with changes that came later.
 
 ```text
-Partition dt=2026-06-01/
-  FileGroup(id=fg-01):
-    Slice v1: fg-01_t1.parquet + fg-01_t1.log.1 + fg-01_t1.log.2  <-- MOR delta logs
-    Slice v2: fg-01_t2.parquet                                     <-- After compaction
+file group 1
+  slice from t1:  base file + log from t2 + log from t3
+  slice from t4:  base file          (the logs merged in)
 ```
 
-### COW vs MOR in Hudi
+A reader takes the newest suitable slice of each group and merges its logs into the base by record key.
 
-In **Copy-on-Write**, upserts locate the target `fileId` via the index and immediately rewrite the Parquet base file. In **Merge-on-Read**, upserts simply append to the File Group's `.log` file in milliseconds; readers offer two modes: **Snapshot view** (merges base + delta logs on the fly) and **Read-Optimized view** (reads only the latest compacted base Parquet files for maximum scan speed).
+## Two table types
 
-<HudiTableLab />
+**Copy-on-write** tables have only base files. An update rewrites the base file of its group.
 
-## Check your understanding
+**Merge-on-read** tables append changes to a log file in the group. **Compaction** later merges base and logs into a new base file.
+
+The [trade-off](../copy-on-write-vs-merge-on-read/) is the one you know. What differs is where the changes live. A Hudi log file belongs to one file group, so a reader never has to work out which data files a change might apply to.
+
+## Worked example: an update, then a late one
+
+Four orders are inserted with `ts = 1`. Then an upsert changes order 2 (`ts = 2`) and adds order 5. Last comes a late version of order 2 with amount 52 and `ts = 1`. The lab does it once for each table type.
+
+<TableFilesLab id="hudi-table" heading="Which files hold each change?" source="hudi 0.7.0 for Python (hudi-rs), table version 9. Every row set was read back from the table." cases={cases} pick="Table and step" />
+
+After the late event, both tables still say 202 for order 2. The field `ts` was declared as the **ordering field**. When two rows have the same key, the larger `ts` wins, whatever order they arrived in.
+
+The copy-on-write table wrote a complete new base file for this event although no value changed. The merge-on-read table wrote a log file that readers will find and reject on each read until compaction.
+
+Order 5 is a new key. In the merge-on-read table it went to a new file group. Real writers often place inserts in existing small groups first, to avoid many tiny files.
+
+## Finding the group: indexes
+
+The step "which group holds key 2" happens for every row of every upsert. Hudi therefore treats the **index** as part of the table and offers several kinds.
+
+- **Bloom filters** in the base files. Good when keys carry time, so that most files can be excluded by their key range.
+- **Bucket index.** A hash of the key decides the group. No lookup at all, but the number of buckets must be planned.
+- **Record index.** An explicit map from key to file group, kept in the table's own **metadata table**. Useful for random keys in large tables.
+
+The metadata table is itself a merge-on-read Hudi table, stored in `.hoodie/metadata`. It also holds file listings and column statistics.
+
+## The timeline
+
+All actions on the table are recorded on the **timeline** in the `.hoodie` folder. An action moves through three states: *requested*, *inflight* and *completed*. These are the files from the lab's copy-on-write table, with the times shortened:
+
+```text
+T1.commit.requested
+T1.inflight
+T1_T2.commit
+```
+
+The last name has two times: when the action started and when it completed. Readers go by completion. An action that is requested but never completed is visible to nobody, and a later job can clean up after it.
+
+To publish an action, writers take a lock for a short time, check for conflicts and write the completed file. Hudi also has a **non-blocking** mode, in which several writers may append logs to the same file group.
+Rows are then resolved by the ordering rules at merge time.
+
+## Table services
+
+Hudi treats maintenance as part of the system. **Compaction** merges logs into base files. **Cleaning** removes old slices. **Clustering** rewrites groups in a better order. They can run inside the writing job or beside it, and they appear on the
+timeline like any other action.
+
+In the lab, compaction produced the slice at `t4`, and the older slice stayed on disk until cleaning.
+
+## Costs and trade-offs
+
+**The index is not free.** Each upsert pays for the lookup, and an explicit index must be updated in the same commit.
+
+**More to decide.** Table type, key, ordering field, index and compaction schedule all matter. For a table that only grows, most of this buys nothing.
+
+**A good ordering field is required.** If two changes have the same `ts`, or if clocks of the sources disagree, "newest" is no longer well defined. A sequence number from the source database is safer than a wall clock.
+
+**Support differs between engines.** Reading a merge-on-read table correctly means implementing the merge. Check that each engine you use supports your table type and table version, not only "Hudi".
+
+## In Rust
+
+Merging a slice comes down to one map from key to newest row:
+
+```rust
+for new in self.logs.iter().copied().flatten() {
+    let kept = rows.entry(new.id).or_insert(*new);
+    // On a tie the later commit wins.
+    if new.ts >= kept.ts {
+        *kept = *new;
+    }
+}
+```
+
+```sh
+cargo run -p m18-table-formats --example hudi_merge
+```
+
+```text
+before compaction: [(1, 101), (2, 202), (3, 103), (4, 104)]
+after compaction:  1 base file, 0 logs, same rows
+```
+
+The order of the logs affects the result only for ties. A test swaps the two logs and gets the same rows.
+
+## Check yourself
 
 <details>
-<summary>What primary workload drove Apache Hudi's original architecture?</summary>
+<summary>Why does a file group keep its ID when its base file is rewritten?</summary>
 
-High-frequency streaming upserts, deletes, and incremental downstream ETL pipelines with primary-key semantics.
+The keys stay in the same group. The index can keep pointing at the group although the file inside it has changed.
+
 </details>
 
 <details>
-<summary>What is a Hudi File Slice inside a File Group?</summary>
+<summary>A query engine reads only the base files of a merge-on-read table. What does it miss?</summary>
 
-A specific version of a File Group consisting of one columnar base file (Parquet) and, in MOR tables, any subsequent delta log files written before the next compaction.
+Every change since each group's last compaction. Hudi calls this a read-optimized query. It is fast and possibly out of date.
+
 </details>
 
 <details>
-<summary>How does Hudi avoid scanning an entire partition to locate which file contains a key being upserted?</summary>
+<summary>An action has requested and inflight files but no completed file. What do readers do?</summary>
 
-It consults a key index (such as Bloom filters, Bucket Index, or the Metadata Table's Record-Level Index) that maps each record key to its owning `fileId`.
+They ignore its files. The action never completed, so its data is not part of the table.
+
 </details>
 
 <details>
-<summary>What is the difference between Hudi's Snapshot query and Read-Optimized query on an MOR table?</summary>
+<summary>Your keys are random UUIDs and the table has 100,000 files. Why is the Bloom filter index a poor fit?</summary>
 
-Snapshot queries merge base Parquet files with uncompacted delta logs for fresh data; Read-Optimized queries read only compacted Parquet base files for lower read latency at the cost of slight staleness.
-</details>
+Every file covers nearly the whole key range, so none can be excluded that way. The writer has to check a filter in almost every file. A record or bucket index avoids that.
 
-<details>
-<summary>What three states does an instant transition through on the Hudi Timeline?</summary>
-
-`REQUESTED`, `INFLIGHT`, and `COMPLETED`.
 </details>
 
 ## Further reading
 
-- Apache Hudi Architecture & Technical Deep Dive (hudi.apache.org)
-- Vinoth Chandar, Apache Hudi Design and Evolution
+- [Apache Hudi technical specification](https://hudi.apache.org/learn/tech-specs)
+- [Hudi docs: timeline](https://hudi.apache.org/docs/timeline), [table types](https://hudi.apache.org/docs/table_types) and [indexes](https://hudi.apache.org/docs/indexes)
+- [Hudi docs: concurrency control](https://hudi.apache.org/docs/concurrency_control)
