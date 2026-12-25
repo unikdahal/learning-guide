@@ -1,6 +1,6 @@
 ---
 title: "Sorting, clustering and Z-order"
-description: "Laying out data so statistics prune well, and space-filling curves."
+description: "Data layouts that make pruning effective, including space-filling curves."
 level: A
 module: "18"
 status: published
@@ -9,65 +9,171 @@ sidebar:
   order: 15
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import ZOrderLab from '../../../components/visuals/table-formats/ZOrderLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/layout-data.mjs';
 
-<ArticleMeta module="18" slug="sorting-clustering-and-z-order" minutes={20} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="sorting-clustering-and-z-order" minutes={10} lab="m18-table-formats/examples/layout.rs" />
 
-Min/max statistics (zone maps) in Parquet footers and Iceberg manifests only skip files when the value ranges of different files **do not overlap**. If rows arrive in random order, every file spans nearly the full `[min, max]` domain of every column, and pruning skips 0% of files. Data layout optimization—sorting, Z-ordering, and Liquid Clustering—organizes rows physically so each file covers a tight, localized bounding box in query-filter space.
+The same 65,536 rows are written into 64 files in two different orders. A query for `y = 100` reads 64 files from the first table and 8 from the second.
 
-### Linear sort vs space-filling curves
+The statistics are of the same kind and equally correct in both. The only difference is which rows are neighbours.
 
-Sorting a table linearly by `(customer_id, order_date)` gives near-perfect pruning on `customer_id`, because each file covers a disjoint range of customer IDs. However, a query filtering *only* on `order_date` sees every file spanning the entire date range and prunes almost nothing.
+## The question
 
-**Space-filling curves**—specifically **Z-order (Morton codes)** and **Hilbert curves**—solve multi-dimensional locality by mapping multiple columns onto a single 1D sort key. Z-order interleaves the bits of normalized column values:
+[Manifest-level pruning](../manifest-level-pruning/) skips a file when its lowest and highest values rule it out. How should rows be placed so that this works for the queries you have, and what if queries filter on two different columns?
+
+## Narrow files are skippable files
+
+A file's bounds are a range. For a filter `x = 100`, the reader keeps each file whose range contains 100. So the goal of a layout is simple: **each file should cover a small range of the columns you filter on.**
+
+Rows in arrival order rarely do. If `x` has nothing to do with time, each file holds a bit of everything and its range is nearly the full range. No statistic can help then.
+
+Sorting by `x` before writing gives every file its own small slice. `x = 100` now needs one file. This is the strongest layout there is, for one column.
+
+## Why the second column gets nothing
+
+Sort by `x, y` and look at one file. It holds four values of `x`, and for each of them all the values of `y`. Its range of `y` is the full range.
+
+This is like a phone book. It is sorted by last name, then first name. Finding all people named *Smith* is quick. Finding everyone called *Anna* means reading the whole book.
+
+The sort key's first column gets everything. Later columns help only when the earlier ones are fixed to one value or have few distinct values.
+
+## Sharing: space-filling curves
+
+Picture the rows as points on a square, with `x` across and `y` up. Each file covers the points it contains. Sorting cuts the square into 64 thin vertical strips. A horizontal line, `y = 100`, crosses all of them.
+
+Cut the square into an 8 by 8 grid of small squares instead. Any vertical line crosses 8 squares, and so does any horizontal line. Neither column is perfect, and both are good.
+
+A **space-filling curve** gives each point one number, so that points with close numbers are mostly close in the square. Sort by that number, cut the result into files, and each file covers a compact area.
+
+**Z-order** builds the number by taking bits from each column in turn:
 
 ```text
-col_A = 0b1011,  col_B = 0b0110
-Z-key = 0b10_01_11_10   (interleaved bits: a3 b3 a2 b2 a1 b1 a0 b0)
+x = 5 = 101
+y = 3 = 011
+take x, y, x, y, x, y  ->  1 0 0 1 1 1  =  39
 ```
 
-Sorting by the Z-key groups rows that are close in *both* `col_A` and `col_B` into the same Parquet files. A query filtering on `col_A` alone, `col_B` alone, or both simultaneously prunes the vast majority of files. Hilbert curves improve locality slightly further by avoiding the sharp spatial "jumps" Z-order makes at power-of-two boundaries.
+**Hilbert** curves follow a path whose steps always go to a neighbouring cell. Z-order sometimes jumps across the square.
 
-### Diminishing returns and Liquid Clustering
+## Worked example: 64 files, four orders
 
-The curse of dimensionality hits space-filling curves hard: beyond **3–4 clustering columns**, the bounding box per file expands rapidly and pruning effectiveness drops. Furthermore, traditional Z-order requires rewriting an entire partition whenever new data arrives. **Liquid Clustering** (Delta Lake) and incremental **Iceberg clustering** replace rigid static partitions with incremental Hilbert-clustered file groups, rewriting only unclustered or skewed file cubes without forcing full-partition rewrites.
+The table has every pair of `x` and `y` from 0 to 255 exactly once. Each layout is the same data written in a different order.
 
-<ZOrderLab />
+<TableFilesLab id="layout" heading="How many files survive each filter?" source="Tables written with PyIceberg 0.12.0. Planned files match the files DuckDB 2.0.0 read in every case." cases={cases} pick="Layout" />
 
-## Check your understanding
+| Files read of 64 | `x = 100` | `y = 100` | Both | Quarter of `x` | Quarter of `y` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Arrival order | 64 | 64 | 64 | 64 | 64 |
+| Sorted by `x, y` | 1 | 64 | 1 | 16 | 64 |
+| Z-order | 8 | 8 | 1 | 16 | 16 |
+
+If all queries filter on `x`, Z-order is eight times *worse* than sorting. If half filter on `y`, sorting is eight times worse for those. The right layout is a statement about the queries.
+
+The 8 is no accident. With `F` files and two columns, a filter on one column keeps about √F of them. With three columns it is F to the power of 2/3, so 16 out of 64. With each further column, every filter gets weaker. Two or three columns is a
+sensible maximum.
+
+### The convenient size
+
+The 64 files each held 1,024 rows, exactly one 32 by 32 square. Real files do not line up like that. **Z-order, 1,000 rows** uses the same order with a slightly different file size:
+
+| Files read of 66 | `x = 100` | `y = 100` | Both |
+| --- | ---: | ---: | ---: |
+| Z-order, 1,000 rows | 12 | 16 | 4 |
+
+Some files now contain the end of one square and the start of another far away, where the Z curve jumps. Their bounds cover the whole area in between. It still beats 64, but the neat numbers in many explanations, including the table above, are the best case. A Hilbert curve has no jumps, which is why some systems prefer it.
+
+## In real engines
+
+**Iceberg** tables can have a *sort order* that writers follow. To rewrite existing data, Spark's `rewrite_data_files` accepts a normal sort order or `zorder(c1, c2)`. The current documentation also lists `hilbert(c1, c2)`:
+
+```sql
+CALL catalog.system.rewrite_data_files(
+  table => 'shop.orders',
+  strategy => 'sort',
+  sort_order => 'zorder(customer_id, product_id)');
+```
+
+**Delta Lake** has `OPTIMIZE ... ZORDER BY (...)`. Newer *clustered tables* store the clustering columns as part of the table. The columns can be changed later without rewriting what is already there, but the table then cannot have partition columns.
+
+**Warehouse systems** such as Snowflake recluster in the background, by some measure of how much the ranges of files overlap.
+
+The bits need preparation. Columns must be turned into numbers of comparable range first. If `x` goes up to a billion and `y` up to 10, a naive interleaving would be decided by `x` alone. Engines map values to ranks or ranges for that reason.
+
+## Costs and trade-offs
+
+**Sorting needs a shuffle.** All rows must be exchanged to bring close values together. For a large table that is the most expensive part of maintenance.
+
+**Order decays.** New commits arrive in arrival order. The clustered part shrinks as a share of the table until you rewrite again.
+
+**Start with partitions.** If all queries filter by day, [partition by day](../hidden-partitioning-and-partition-evolution/) and use sorting or Z-order *within* a day.
+
+**It also helps inside the file.** Sorted data gives narrow row group and page statistics, and it compresses better.
+
+**Low-cardinality columns gain little from a curve.** With four cities, a partition or the first position in the sort key is simpler and stronger.
+
+## In Rust
+
+Interleaving takes one line per bit:
+
+```rust
+fn z_order(x: u32, y: u32) -> u32 {
+    (0..8).fold(0, |key, bit| {
+        key | ((x >> bit) & 1) << (2 * bit + 1) | ((y >> bit) & 1) << (2 * bit)
+    })
+}
+```
+
+The program sorts all points by each order, cuts them into 64 files, and averages the files kept over all possible filters.
+
+```sh
+cargo run -p m18-table-formats --example layout
+```
+
+```text
+layout             x = ?   y = ? x and y = ?
+Arrival order       64.0    64.0        64.0
+Sorted by x          1.0    64.0         1.0
+Sorted by x, y       1.0    64.0         1.0
+Z-order              8.0     8.0         1.0
+Hilbert              8.0     8.0         1.0
+```
+
+With files that fit the squares, Z-order and Hilbert are equal. A test confirms that neighbouring Hilbert positions always touch.
+
+## Check yourself
 
 <details>
-<summary>Why does linear sorting on `(A, B)` fail to prune files for queries filtering only on `B`?</summary>
+<summary>A table is sorted by country, then day. There are five countries. Does a filter on day alone help?</summary>
 
-Unless `A` has very low cardinality, values of `B` repeat across every range of `A`, making every file's `[min(B), max(B)]` span nearly the full domain.
+Yes, somewhat. The first column has few values, so within each country the days are in order. A filter on one day keeps about one stretch of files in each country.
+
 </details>
 
 <details>
-<summary>How does a Z-order (Morton) curve combine two columns into a single sort key?</summary>
+<summary>Why not Z-order by ten columns to help every query?</summary>
 
-By normalizing each column into fixed-width integer bits and interleaving their bits from most significant to least significant.
+The files are shared between ten columns. With 1,000 files, a filter on one of ten columns would still keep about half of them. Each column gets very little.
+
 </details>
 
 <details>
-<summary>Why does a Hilbert curve generally outperform Z-order slightly for range queries?</summary>
+<summary>All your queries filter on customer_id. Is Z-order by customer_id and day better than sorting by customer_id?</summary>
 
-Hilbert curves preserve 2D/3D spatial locality continuously without the long diagonal jumps that Z-order exhibits at binary quadrant boundaries.
+Not for those queries. Sorting gives the filtered column the full benefit. Z-order would give part of it away to a column nobody filters on.
+
 </details>
 
 <details>
-<summary>Why should you avoid Z-ordering on 8 or 10 columns simultaneously?</summary>
+<summary>Pruning was excellent after a rewrite and is poor a month later. Statistics are fine. What happened?</summary>
 
-Each additional dimension exponentially shrinks the resolution per column in the interleaved key, causing file bounding boxes to overlap heavily across all dimensions.
-</details>
+New files arrived unsorted and each covers a wide range. Rewrite the recent files in the chosen order.
 
-<details>
-<summary>What operational pain point does Liquid Clustering solve compared to static Hive/Iceberg partitioning + Z-order?</summary>
-
-It eliminates the need to pick rigid partition boundaries up front and clusters new data incrementally instead of rewriting entire partitions.
 </details>
 
 ## Further reading
 
-- Databricks Engineering: Data Skipping and Z-Order Curves
-- Apache Iceberg Sort Orders and Clustering Specification
+- [Iceberg docs: `rewrite_data_files`](https://iceberg.apache.org/docs/latest/spark-procedures/#rewrite_data_files)
+- [Delta Lake protocol: clustered table](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#clustered-table)
+- Moon et al., [Analysis of the Clustering Properties of the Hilbert Space-Filling Curve](https://doi.org/10.1109/69.908985), IEEE TKDE 2001
