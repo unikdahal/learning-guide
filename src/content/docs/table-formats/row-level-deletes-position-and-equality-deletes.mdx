@@ -9,66 +9,192 @@ sidebar:
   order: 7
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import RowDeletesLab from '../../../components/visuals/table-formats/RowDeletesLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/deletes-data.mjs';
 
-<ArticleMeta module="18" slug="row-level-deletes-position-and-equality-deletes" minutes={20} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="row-level-deletes-position-and-equality-deletes" minutes={11} lab="m18-table-formats/examples/deletes.rs" />
 
-Object stores like S3, GCS, and ADLS are immutable: you cannot open a 256 MB Parquet file and zero out three rows in place for a GDPR erasure or CDC update. Iceberg v2 introduced **delete files** so writers can record row-level deletions without rewriting entire data files immediately. There are two fundamentally different delete file formats, each trading write-side simplicity against read-side CPU cost.
+A streaming job receives an update: order 3 is now in Surat. It writes the new row and a tiny file that says
+"delete id 3". Both go into one commit.
 
-### Position delete files
+The table then holds two rows with id 3 and an instruction to delete id 3. The old row must disappear and the new one must stay.
+One small number decides which is which.
 
-A **position delete file** stores sorted `(file_path, pos)` tuples pinpointing the exact 0-based row offset inside a specific data file. Because both the data file and the position delete file are ordered by row position, a reader applies position deletes with a **streaming sorted merge** (or bitset lookup) in $O(N + D)$ time and negligible memory. The catch is on the write side: before writing a position delete, the writer must first scan or index the target data file to discover the exact `(file_path, pos)` of every matching row.
+## The question
 
-### Equality delete files
+Parquet files cannot be edited in place. How can a table delete one row without rewriting its file, and how does a reader know
+exactly which rows each delete covers?
 
-An **equality delete file** stores column values (e.g., `user_id = 42918`) identified by `equality_ids` along with a `sequence_number`. Streaming CDC writers (such as Flink ingesting Debezium) love equality deletes because they can emit a delete immediately without reading any existing Parquet files. However, the cost shifts dramatically to **every reader**: any data file with a `sequence_number` lower than the equality delete file must evaluate an **anti-join** against all applicable equality delete files in that partition (or globally if unpartitioned).
+## Two ways to name a dead row
+
+A **position delete** names a file and a row number, counted from 0:
 
 ```text
-Read-time merge for DataFile(seq = 12):
-  1. Position deletes targeting DataFile.path with seq > 12 -> sorted row-pos skip
-  2. Equality deletes in same partition with seq > 12       -> hash anti-join on equality_ids
+file A, row 1
 ```
 
-### Controlling read amplification
+A reader of file A skips row 1. It does not need to look at any value. The *writer* has more to do, because it must first find where the
+row is. That means scanning the table, or asking an index.
 
-If equality deletes accumulate across hundreds of streaming micro-batches, query latency degrades rapidly because readers must build hash tables over every active equality delete file before emitting a single row. Production lakehouses therefore run periodic **delete compaction** to convert accumulated equality deletes into position deletes or rewrite the affected data files cleanly.
+An **equality delete** names a value:
 
-<RowDeletesLab />
+```text
+id = 3
+```
 
-## Check your understanding
+The writer needs to know nothing about the table. It can write this the moment the update arrives. The *reader* pays instead. It has to
+load the deleted values, read the `id` column even if the query did not ask for it, and check every row.
+
+| | Position delete | Equality delete |
+| --- | --- | --- |
+| Names | File and row number | Column values |
+| Writer must find the row | Yes | No |
+| Reader must read key columns | No | Yes |
+| Covers | One file per entry | Every older file in scope |
+| Typical writer | `DELETE`, `UPDATE` and `MERGE` in batch engines | Streaming upserts |
+
+## The number that decides
+
+Every commit has a sequence number, and every file belongs to the commit that added it. The spec turns that into two rules.
+
+- A **position delete** applies to its data file when the file's sequence number is **less than or equal to** the delete's.
+- An **equality delete** applies to a data file when the file's sequence number is **strictly less than** the delete's.
+
+The difference is on purpose. An upsert writes the delete and the new row in one commit, so both get the same number. With "strictly less", the
+delete reaches all older copies of order 3 and leaves the new one alone.
+
+A position delete names a specific file, so it can safely hit a file from its own commit. A streaming writer needs that when the same key arrives
+twice before a commit: it deletes the row it just wrote.
+
+Partitions matter too. Both kinds normally apply only to data files with the same partition spec and partition values. An equality delete written
+under an *unpartitioned* spec is the exception. It is global and applies to every partition.
+
+## Worked example: four commits
+
+Step through the commits. The trace gives the rows the table returns.
+
+<TableFilesLab id="deletes" heading="Which delete reaches which file?" source="Metadata and delete files written by the lab script with fastavro. The rows come from DuckDB 2.0.0." cases={cases} pick="Commit" />
+
+**Commit 3** is the upsert. File A has sequence 1, so `id = 3` applies. File B has sequence 3, so it does not.
+
+**Commit 4** shows that equality deletes do not enforce uniqueness. File C brings another row with id 3 and no delete. The table now returns two rows with id 3.
+Iceberg has no primary key that would stop this. Keeping keys unique is the writer's job.
+
+The lab also recorded a wrong order: commit the new row first, and the equality delete one commit later. The new row now has a smaller sequence number
+than the delete, so it disappears as well:
+
+```text
+[(1, 'Pune'), (2, 'Delhi'), (4, 'Agra')]
+```
+
+Order 3 is gone. The files are valid, the engine is right, and the data is lost.
+
+## Applying deletes while scanning
+
+For position deletes, a reader gathers the row numbers for its data file, usually into a [bitmap](../deletion-vectors/). It drops those rows as batches come out of the
+file.
+
+One trap is worth knowing. Row numbers count from the start of the *file*. If [predicate pushdown](../../scans-and-pruning/predicate-pushdown/) skips a row group, the first row
+that comes out is not row 0. The reader must keep track of the original position of each row.
+
+For equality deletes, the reader builds a hash set of deleted values and runs an anti join against it. Nulls need care: in an equality delete, null matches null, unlike the `=`
+operator in SQL.
+
+One file can have both kinds, and several of each. A row is dead if any of them covers it, so the order of applying them does not matter.
+
+## In real engines
+
+**DuckDB 2.0.0** returned the right rows for all four commits.
+
+**PyIceberg 0.12.0** read the position deletes and refused the table once it had an equality delete:
+
+```text
+ValueError: PyIceberg does not yet support equality deletes
+```
+
+Refusing is the correct behaviour for a reader that lacks a feature. Ignoring the file would return deleted rows. If a streaming job writes equality deletes, check every
+reader of that table first.
+
+**Flink** writes equality deletes in upsert mode. For format version 3 tables, its maintenance jobs can convert them to deletion vectors after the commit.
+
+**The direction of the format** is clear. Version 3 forbids new position delete files and uses [deletion vectors](../deletion-vectors/) for the same job. The draft of version 4 also
+forbids new equality deletes. Existing ones must still be read, so the rules above will matter for years.
+
+## Costs and trade-offs
+
+**Deletes slow every read until compaction.** The reader opens the delete files, holds them in memory and checks rows. The next articles measure
+[the files](../deletion-vectors/) and [the scans](../copy-on-write-vs-merge-on-read/).
+
+**Equality deletes add up.** A job that commits every minute can leave 1,440 of them a day, in every partition it touches. All of them apply to all older data in the partition.
+A planner can sometimes skip one by comparing column bounds, but random keys rarely allow that.
+
+**Statistics become approximate.** A data file's row count and bounds still describe all its rows, including dead ones. An engine cannot answer `count(*)` from data file
+metadata alone when an equality delete is present, because nobody knows how many rows it matches.
+
+**Deleted data is still there.** The row is hidden, not erased. Compact, then expire old snapshots, if it must really go.
+
+## In Rust
+
+The scope rules are two match guards:
+
+```rust
+Delete::Positions(sequence, path, rows)
+    if *path == file.path && file.sequence <= *sequence => { /* add rows */ }
+Delete::Ids(sequence, values) if file.sequence < *sequence => ids.extend(values),
+```
+
+```sh
+cargo run -p m18-table-formats --example deletes
+```
+
+```text
+A (sequence 1): [(1, "Pune"), (4, "Agra")]
+B (sequence 3): [(3, "Surat")]
+C (sequence 4): [(3, "Delhi"), (5, "Pune")]
+```
+
+The tests compare these rows with DuckDB's, and check both rules at equal sequence numbers. Change `<` to `<=` in the second guard and order 3 loses its new city.
+
+## Check yourself
 
 <details>
-<summary>What columns are stored inside an Iceberg v2 position delete file?</summary>
+<summary>A data file and an equality delete have the same sequence number. Does the delete apply?</summary>
 
-The target `file_path` string and the 0-based `pos` (long) row index, optionally accompanied by the deleted row payload.
+No. Equality deletes only reach strictly older data. That is what lets an upsert commit both files together.
+
 </details>
 
 <details>
-<summary>Why do streaming Flink CDC pipelines prefer equality deletes over position deletes?</summary>
+<summary>Compaction rewrites file A into a new file D. Which sequence number should D's rows have, if an equality delete was committed while compaction ran?</summary>
 
-Equality deletes require zero read-before-write lookup: the writer emits the deleted primary key directly without locating its Parquet file and row offset.
+D must keep a data sequence number from before that delete. With a fresh, higher number, the delete would no longer reach D and dead rows would return. The spec allows a rewrite to keep the older number for this reason.
+
 </details>
 
 <details>
-<summary>How does Iceberg prevent an equality delete from accidentally deleting a newly re-inserted row with the same key?</summary>
+<summary>Why does an equality delete force a reader to fetch columns that the query did not select?</summary>
 
-Every data file and delete file carries a commit `sequence_number`; an equality delete only applies to data files with a strictly lower sequence number.
+It must compare each row's key with the deleted values. The key column has to be read, and is dropped again before the rows are returned.
+
 </details>
 
 <details>
-<summary>Why are equality deletes significantly more expensive at read time than position deletes?</summary>
+<summary>A reader skips the first row group, then applies position deletes using a counter that starts at 0. What goes wrong?</summary>
 
-Readers must build a hash anti-join over the equality delete keys and probe every row of every older data file in scope, whereas position deletes are a fast per-file sorted offset skip.
+It deletes the wrong rows. Positions count from the start of the file, so the counter must start at the number of rows it skipped.
+
 </details>
 
 <details>
-<summary>How do production teams bound read amplification from accumulated delete files?</summary>
+<summary>Would a unique key on id be guaranteed if every writer used equality deletes?</summary>
 
-By scheduling background compaction jobs that fold equality and position deletes into rewritten data files and expire obsolete delete manifests.
+Only if writers never race and always write the delete with the row. The format itself does not check. Two writers can each insert the same new key.
+
 </details>
 
 ## Further reading
 
-- Apache Iceberg v2 Format Specification: Row-level Deletes
-- Apache Flink + Iceberg CDC Upsert Architecture
+- [Iceberg spec: delete formats](https://iceberg.apache.org/spec/#delete-formats) and [scan planning, scope rules](https://iceberg.apache.org/spec/#scan-planning)
+- [PyIceberg issue 6568: a scan returned deleted rows, which is why it now refuses](https://github.com/apache/iceberg/issues/6568)
+- [Iceberg docs: Flink maintenance](https://iceberg.apache.org/docs/latest/flink-maintenance/)
