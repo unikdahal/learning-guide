@@ -1,6 +1,6 @@
 ---
 title: "Commits and optimistic concurrency"
-description: "Atomic swaps of metadata pointers, conflicts and retries."
+description: "Atomic metadata swaps, conflict detection and retries."
 level: A
 module: "18"
 status: published
@@ -9,67 +9,177 @@ sidebar:
   order: 10
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import OccCommitLab from '../../../components/visuals/table-formats/OccCommitLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/races-data.mjs';
 
-<ArticleMeta module="18" slug="commits-and-optimistic-concurrency" minutes={18} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="commits-and-optimistic-concurrency" minutes={11} lab="m18-table-formats/examples/races.rs" />
 
-Unlike a traditional RDBMS with a central lock manager holding row locks during transactions, a lakehouse table spans thousands of immutable Parquet files in object storage written by independent distributed engines (Spark, Flink, Trino, DataFusion). Locking the entire table for the duration of a 10-minute ETL job would stall all concurrent writers. Instead, Iceberg and Delta Lake implement **Optimistic Concurrency Control (OCC)** over immutable snapshots.
+Two jobs read version 2 of a table. One appends order 7, the other order 8. Both finish at the same moment.
 
-### The three-phase OCC commit protocol
+If both simply write "version 3", one order disappears. Nobody sees an error. This is called a **lost update**, and avoiding it takes one small promise from the catalog.
 
-1. **Read current state**: Writer reads the current metadata pointer `v_k` from the catalog (or `_delta_log` head) and plans its work against snapshot `v_k`.
-2. **Write data files speculatively**: Writer writes new Parquet data files and manifest files to object storage with unique UUID paths. No other reader can see these files yet.
-3. **Atomic Compare-and-Swap (CAS)**: Writer creates `v_{k+1}.metadata.json` pointing to its new snapshot and asks the catalog to atomically swap `current_metadata_location` from `v_k` to `v_{k+1}`.
+## The question
 
-If another writer already committed `v_{k+1}` in the meantime, the CAS fails. Rather than aborting immediately and discarding 10 minutes of Parquet writes, the writer **re-reads `v_{k+1}` and runs conflict validation**.
+Writers run for minutes and must not block each other. How can they all start from the same version and still produce a correct table? When must one of them fail?
 
-### Serializable vs Snapshot Isolation conflict rules
+## Work first, check at the end
 
-| Concurrent operations | Conflict? | Resolution |
+The common answer for databases is to lock the table while you change it. A job that writes for an hour would then stop everybody for an hour.
+
+Table formats use **optimistic concurrency**. It assumes that conflicts are rare:
+
+1. Read the current version. Remember which one it was: the *base*.
+2. Do all the slow work. Write data files that no reader can see yet.
+3. Ask the catalog: "if the table is still at my base, switch it to my new version".
+4. If the answer is no, somebody else committed. Look at what they did and decide what to do.
+
+Step 3 is a **compare-and-swap**. It is one tiny operation and the only point where writers meet. The catalog has to guarantee that two writers can never both get "yes" for the same base.
+
+## Losing the swap is not always a conflict
+
+When a swap fails, there are two very different situations.
+
+**The change still makes sense.** Two appends do not depend on each other. The loser keeps its data files, builds new metadata on top of the winner's version, and tries again. This costs little, because the
+slow work is already done.
+
+**The change no longer makes sense.** The loser decided what to do by reading rows that have now changed. Trying again with the old decision would give a wrong table. It must start over from the new version, or fail.
+
+Telling them apart is called **validation**. The writer checks what was committed since its base against what its own change relied on.
+
+| My change | Harmless if others | A conflict if others |
 | --- | --- | --- |
-| **Append + Append** | No | Re-parent new manifest onto `v_{k+1}` and retry CAS (0 data rewritten) |
-| **Compaction + Append** | No | Compaction only replaces old files; new append files remain intact |
-| **Delete + Delete (disjoint partitions)** | No | Validate no overlapping files were touched; retry CAS |
-| **Update/Delete + Update/Delete (same file)** | **Yes** | Abort with `CommitFailedException` to prevent lost updates |
+| Append | Did almost anything | Changed the schema in a way my files break |
+| Delete rows where X | Changed files that cannot match X | Added rows that match X, or rewrote a file I replace |
+| Replace files A and B (compaction) | Added other files | Removed A or B, or deleted rows in them |
 
-Under **Snapshot Isolation**, Iceberg validates that no concurrent commit deleted a data file that this commit also tries to delete. Under **Serializable Isolation**, Iceberg also validates that no concurrent commit *added* new data files matching this transaction's filter predicate (preventing phantom rows).
+## Worked example: seven races
 
-<OccCommitLab />
+In each case, writers 1 and 2 load the table before either commits. Writer 1 always commits first. The question is what happens to writer 2.
 
-## Check your understanding
+<TableFilesLab id="races" heading="Can writer 2 still commit?" source="PyIceberg 0.12.0 with a SQL catalog. Every outcome was recorded from two real table handles." cases={cases} pick="Race" />
+
+| Race | Writer 2 | Retries |
+| --- | --- | ---: |
+| Two appends | Commits | 1 |
+| Two appends, retries off | Fails on the swap | 0 |
+| Deletes in the same file | Fails validation | 1 |
+| Deletes in two files | Commits | 1 |
+| Append, then an unrelated delete | Commits | 1 |
+| Append of a row the delete covers | Fails validation | 1 |
+| Schema change, then append | Commits | 0 |
+
+Two of them deserve a closer look.
+
+**Deletes in the same file.** Writer 1 deleted order 1, writer 2 deleted order 2. Different rows, so where is the conflict? Both used copy-on-write and both rewrote the file with orders 1 to 3. Writer 2's
+new file still contains order 1. Committing it would undo writer 1's delete.
+
+**Append of a match.** Writer 2 deletes everything with `id >= 5`, and writer 1 adds order 9. If writer 2 committed, order 9 would remain. Is that wrong? It depends on what you promise.
+Under **serializable** isolation, the result must match some order of running the jobs one after another. "Append, then delete" would remove order 9, while "delete, then append" would keep it. The second order is possible, but a strict check
+rejects the commit rather than reason about it. Under **snapshot** isolation this case is allowed.
+
+Column bounds help here. PyIceberg could prove that writer 1's file held no id that matched `id = 2`, so that delete went through. A filter on an unsorted column would match nearly every new file by its
+bounds and fail more often than strictly needed.
+
+## Requirements, not versions
+
+In the last race, a schema change was committed first and the append needed no retry at all. The swap was not "the table is at version 2". It was a list of requirements:
+
+```text
+the table is still the same table
+branch main still points to snapshot S
+```
+
+Adding a column changes neither. Naming only what you depend on avoids false conflicts. [Catalogs](../catalogs-rest-polaris-glue-and-hive/) shows the messages that carry these requirements.
+
+## In real engines
+
+**Iceberg's Java library** retries a failed commit four times by default (`commit.retry.num-retries`), waiting from 100 ms up to a minute between attempts. For `DELETE`, `UPDATE` and `MERGE` in Spark, the isolation level comes from
+`write.delete.isolation-level` and its siblings. The default is `serializable`. `snapshot` allows more jobs to succeed and gives a weaker promise.
+
+**Delta Lake** commits by creating the next numbered log file. The storage must refuse to create a file that already exists. If the name is taken, the writer reads the new entries and runs similar checks.
+
+**The spec warns about file systems.** Iceberg once described tables that commit by renaming a file, with no catalog. That method is now deprecated. On object stores a rename is not atomic, and two
+writers can both believe they won.
+
+## Costs and trade-offs
+
+**Many writers waste work.** If eight jobs commit at the same moment, one wins and seven retry. Appends survive this well. Long rewrites do not, because a failed validation can throw away an hour of computing.
+
+**Compaction competes with your pipeline.** It replaces many files and runs for a long time, so any delete in those files makes it fail. Compact partitions that have stopped changing.
+
+**Unknown outcomes.** A network error during the swap leaves the writer not knowing whether it committed. It must not delete its files until it has checked. Iceberg separates this *commit state unknown* error from an ordinary failure for that reason.
+
+**Atomic for one table.** Each table has its own pointer. Changing two tables together needs a catalog that supports it.
+
+## In Rust
+
+The swap in the lab holds a lock only for the comparison:
+
+```rust
+fn swap(&self, base: &Version, next: Version) -> bool {
+    let mut current = self.current.lock().unwrap();
+    let same = current.number == base.number;
+    if same {
+        *current = Arc::new(next);
+    }
+    same
+}
+```
+
+`commit` loops around it: validate, build the next version, swap, and reload if the swap failed. Eight threads load version 1, wait for each other, then append:
+
+```sh
+cargo run -p m18-table-formats --example races
+```
+
+```text
+version 9, 9 files, attempts [1, 2, 2, 2, 2, 2, 2, 3]
+delete, rewrites a: Committed { attempts: 1 }
+delete, rewrites a too: Conflict
+```
+
+The attempts change from run to run. The version is always 9 and there are always 9 files, so no append is ever lost. The second delete fails because the file it wants to replace is gone.
+
+## Check yourself
 
 <details>
-<summary>Why do lakehouse table formats use Optimistic Concurrency Control instead of pessimistic table locks?</summary>
+<summary>Why does a retried append not write its data file again?</summary>
 
-Analytical writes can run for minutes across distributed engines; pessimistic locks would block concurrent streaming and batch writers and risk orphaned locks if a driver crashes.
+The data file does not depend on the version of the table. Only the metadata that connects it to the table must be rebuilt.
+
 </details>
 
 <details>
-<summary>What makes an Iceberg commit atomic across multiple engines?</summary>
+<summary>Two merge-on-read deletes remove different rows from the same data file. Is this still a conflict in format version 2?</summary>
 
-An atomic Compare-and-Swap (CAS) on the single `current_metadata_location` pointer stored in the catalog (or conditional `PUT If-None-Match` on object stores that support it).
+Not on the rows: each adds its own position delete file, and both can apply. In version 3 both want to replace the file's single deletion vector, so the second must merge and retry.
+
 </details>
 
 <details>
-<summary>When two append-only jobs commit concurrently, does the losing writer have to rewrite its Parquet files?</summary>
+<summary>A job reads the table, computes a total, and appends that total to the same table. Another job appends rows in between. Will a plain append detect that?</summary>
 
-No — it only rewrites the lightweight metadata/manifest list referencing the new parent snapshot and retries the CAS.
+No. An append declares no dependence on what it read, so it commits. If the total must match the table, the job has to check for new data itself.
+
 </details>
 
 <details>
-<summary>What is the difference between Snapshot Isolation and Serializable Isolation during Iceberg conflict validation?</summary>
+<summary>Compaction fails validation every night at 02:00. What would you look at first?</summary>
 
-Snapshot Isolation checks that files being modified were not concurrently removed; Serializable Isolation additionally checks that no newly appended files match the transaction's filter predicate.
+Which job commits deletes or updates to the same files at that time. Then move the compaction, or restrict it to partitions that no longer change.
+
 </details>
 
 <details>
-<summary>What happens to Parquet files written by a transaction that ultimately fails validation and aborts?</summary>
+<summary>A commit request times out. Why is it wrong to delete the new files and try again?</summary>
 
-They become unreferenced orphan files in object storage and are later cleaned up by an `expire_snapshots` / `remove_orphan_files` maintenance job.
+The commit may have succeeded. Deleting its files would break the table. Reload the metadata and look for your snapshot first.
+
 </details>
 
 ## Further reading
 
-- Apache Iceberg Specification: Optimistic Concurrency and Isolation Levels
-- Delta Lake: Concurrency Control and Optimistic Transactions
+- [Iceberg spec: optimistic concurrency](https://iceberg.apache.org/spec/#optimistic-concurrency) and [commit conflict resolution](https://iceberg.apache.org/spec/#commit-conflict-resolution-and-retry)
+- [Iceberg docs: table behavior properties](https://iceberg.apache.org/docs/latest/configuration/#table-behavior-properties)
+- Kung and Robinson, [On Optimistic Methods for Concurrency Control](https://doi.org/10.1145/319566.319567), ACM TODS 1981
