@@ -9,76 +9,165 @@ sidebar:
   order: 6
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import SchemaEvolutionLab from '../../../components/visuals/table-formats/SchemaEvolutionLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/schema-data.mjs';
 
-<ArticleMeta module="18" slug="schema-evolution" minutes={16} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="schema-evolution" minutes={8} lab="m18-table-formats/examples/schema.rs" />
 
-In raw Parquet or Hive tables, columns are resolved either by **name** or by **ordinal position**. Both break catastrophically under routine schema changes. Positional resolution silently swaps values when you drop a column and add a new one. Name-based resolution resurrects stale data ("zombie columns") if you drop `price` and later add a brand-new `price` column with different semantics, because old Parquet files still contain a column named `price`.
+Last year someone dropped the `note` column from the orders table because it held private messages. Today someone adds
+a new column, also called `note`, for warehouse remarks.
 
-Iceberg eliminates both failure modes by assigning every column—including nested struct fields, list elements, and map keys/values—a unique, immutable integer **field ID** stored both in `metadata.json` and inside every Parquet file's schema footer (`field_id`).
+In a folder of Parquet files, the old messages come back. The old files still contain a column named `note`, and a reader that
+matches names has no reason to ignore it.
 
-### How field IDs make schema changes O(1) metadata operations
+## The question
 
-Every schema operation updates the mapping between field IDs and logical names/types in `metadata.json` without rewriting a single byte of Parquet data:
+Files written years apart have different columns. How does a table present them as one set of rows, without rewriting old files
+and without mixing up columns that happened to share a name?
 
-| Operation | Metadata change | Reader behavior on older files |
+## Give every column a number
+
+Iceberg gives each column a **field ID** when it is added. The ID never changes and is never used again.
+The name is only a label in the current schema. Parquet files store the ID beside each column.
+
+To read a file, take the table's columns one by one and look for each **ID** in the file.
+
+- Found: read it, under whatever name the table uses now.
+- Not found: the file is older than the column. Return null, or the column's default.
+- In the file but not in the table: the column was dropped. Ignore it.
+
+Each kind of change then needs only new metadata.
+
+| Change | What happens to the ID | Old files |
 | --- | --- | --- |
-| **Add column** | Assign fresh `last-column-id + 1` | Missing field ID returns `NULL` (or Iceberg v3 initial default) |
-| **Rename column** | Update name mapped to existing field ID | Reads old Parquet column via matching field ID |
-| **Drop column** | Remove field ID from active schema | Ignores field ID in old files; ID is never reused |
-| **Widen type** | Promote `int` to `long`, `float` to `double`, or widen `decimal(P, S)` precision | Upcasts decoded Arrow column on the fly |
+| Rename | Stays the same | Found under the old name |
+| Add | A new ID | Not found, reads as null |
+| Drop | Retired for good | Still there, never read |
+| Drop, then add the same name | A new ID | Old values stay hidden |
+| Reorder | Stays the same | Order in the file does not matter |
+| Widen int to long | Stays the same | Values converted while reading |
 
-```json
-{
-  "type": "struct",
-  "schema-id": 2,
-  "fields": [
-    { "id": 1, "name": "order_id", "required": true, "type": "long" },
-    { "id": 4, "name": "net_amount_cents", "required": false, "type": "long" }
-  ]
-}
+## Worked example: four changes, one old file
+
+The first commit wrote two orders with columns `id`, `price`, `note` and `units`. The file has not been touched since.
+The lab reads it after each schema change, once by ID and once by name.
+
+<TableFilesLab id="schema" heading="What does the old file return under the new schema?" source="PyIceberg 0.12.0 for the lookup by ID. The lookup by name reads the same Parquet file directly." cases={cases} pick="Change" />
+
+**Rename** shows the first failure of matching by name: every old price becomes null. That is silent data loss.
+
+**Drop, then add** shows the second: deleted notes reappear in a new column. For private data this is worse than a missing value.
+
+Finally the lab appended a third order under the newest schema. PyIceberg and DuckDB both read the two files together:
+
+```text
+units  id  amount  note
+1      1   9.5     null
+2      2   20.0    null
+3      3   7.25    new
 ```
 
-### Safe vs unsafe type changes
+## Which type changes are allowed
 
-Iceberg strictly enforces **projection-safe type promotions**: `int` to `long`, `float` to `double`, and `decimal(P, S)` to `decimal(P2, S)` where `P2 > P`. Narrowing (`long` to `int`), changing scale, or converting `string` to `int` is rejected at commit time because historical Parquet pages could overflow or fail parsing at read time. For Delta Lake, **Column Mapping (`delta.columnMapping.mode = 'name'`)** introduces a parallel physical-name / field-ID indirection layer to achieve the same rewrite-free renames and drops.
+A type may change only when every old value still fits exactly. In format versions 1 and 2 that means `int` to `long`,
+`float` to `double`, and a decimal with more digits but the same scale. Version 3 adds a few, such as `date` to `timestamp`.
 
-<SchemaEvolutionLab />
+Asking PyIceberg to turn the `amount` column from `double` into `long` fails:
 
-## Check your understanding
+```text
+ValidationError: Cannot change column type: amount: double -> long
+```
+
+This is more than caution. Old files are not rewritten, so each read would have to convert 9.5 to a whole number, and different
+engines might round differently.
+
+One detail affects planners. Column bounds in old manifests are not rewritten either. After `int` becomes `long`, some bounds are 4 bytes
+and others 8. A reader has to use the length to know which it has, which is what `int_bound` in the lab crate does.
+
+## Default values
+
+Before version 3, a new column was always null in old rows. Version 3 lets a column carry two defaults.
+The **initial default** is what old files return, and it can never change. The **write default** is what new rows get when a writer leaves the column out,
+and it can change later. Keeping them apart means that changing the default for new orders does not alter old ones.
+
+## In real engines
+
+**Iceberg metadata keeps every schema.** After this experiment the table has five, and each snapshot records which was current. Time travel to an old
+snapshot can therefore show the old column names too.
+
+**Files without IDs.** Parquet files that some other tool wrote have no field IDs. Iceberg can use a *name mapping* stored in the table's
+properties: a list of names for each ID. This is how a Hive table is adopted without rewriting its files.
+
+**Delta Lake** starts from names. Its *column mapping* feature adds a stable ID and a separate physical name for each column. Renaming or dropping without a rewrite needs that
+feature turned on.
+
+## Costs and trade-offs
+
+**Dropped data is still in the files.** Dropping a column hides it. The bytes stay in old files until something rewrites them.
+For a legal deletion, drop the column, rewrite the files, and expire the old snapshots.
+
+**Old files keep old costs.** A dropped column takes storage and no read time, since a column reader skips it.
+
+**Changes in meaning are not covered.** If `amount` switches from rupees to paise, the ID, name and type stay the same and every reader will
+mix the two. Add a new column instead.
+
+**Consumers still use names.** Renaming a column is safe for the data and still breaks every dashboard whose SQL uses the old name.
+
+## In Rust
+
+The reader's job fits in one function. It takes the rule for "same column" as an argument, so the program can compare both.
+
+```rust
+table.iter().map(|want| {
+    let at = file.iter().position(|have| same(have, want));
+    at.and_then(|i| widen(&row[i], want.ty)).unwrap_or(Cell::Null)
+})
+```
+
+```sh
+cargo run -p m18-table-formats --example schema
+```
+
+```text
+by ID   [Long(1), Long(1), Double(9.5), Null]
+by name [Long(1), Long(1), Null, Text("gift")]
+```
+
+One row, one file, two answers. Only the first is right.
+
+## Check yourself
 
 <details>
-<summary>Why do zombie columns happen in name-based Parquet tables?</summary>
+<summary>Why must a retired field ID never be used again?</summary>
 
-If you drop a column named `status` and later add a new column also named `status`, readers match by name and silently read obsolete values from older Parquet files.
+Old files still contain that ID. A new column with the same ID would read the dropped column's values.
+
 </details>
 
 <details>
-<summary>How does Iceberg prevent zombie columns when a column is dropped and re-added with the same name?</summary>
+<summary>A column is renamed from price to amount. Does time travel to an old snapshot show price or amount?</summary>
 
-Dropped field IDs are never reused; the newly added column receives a strictly higher integer field ID, so old files lack that ID and yield NULL/default.
+It depends on which schema the engine uses. The snapshot records its schema ID, so an engine can show the old names. The values are the same either way, because the ID did not change.
+
 </details>
 
 <details>
-<summary>Which numeric type promotions are allowed without rewriting data files?</summary>
+<summary>Why is long to int refused even if every current value is small?</summary>
 
-`int` to `long`, `float` to `double`, and `decimal(P, S)` to `decimal(P2, S)` with strictly larger precision and identical scale.
+The schema is a promise about all files, including ones not yet written and ones from old snapshots. Checking the values would mean reading all the data, and the next append could break it.
+
 </details>
 
 <details>
-<summary>Where are Iceberg field IDs stored so native readers can resolve columns unambiguously?</summary>
+<summary>After adding a column with initial default 0, you change the write default to 1. What do rows from before the column was added return?</summary>
 
-In both the Iceberg table `metadata.json` schema definition and inside each Parquet file's embedded schema metadata (`field_id`).
-</details>
+Still 0. The initial default covers files written before the column existed, and it cannot change.
 
-<details>
-<summary>What Delta Lake table property enables rewrite-free column renames and drops?</summary>
-
-Delta Column Mapping (`delta.columnMapping.mode = 'name'` or `'id'`), which decouples logical column names from physical Parquet column names.
 </details>
 
 ## Further reading
 
-- Apache Iceberg Specification: Schema Evolution and Field IDs
-- Delta Lake Protocol: Column Mapping Specification
+- [Iceberg spec: schema evolution](https://iceberg.apache.org/spec/#schema-evolution), [column projection](https://iceberg.apache.org/spec/#column-projection) and [default values](https://iceberg.apache.org/spec/#default-values)
+- [Iceberg docs: evolution](https://iceberg.apache.org/docs/latest/evolution/)
+- [Delta Lake protocol: column mapping](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#column-mapping)
