@@ -1,6 +1,6 @@
 ---
 title: "Reading Iceberg from a native engine"
-description: "iceberg-rust, planning file scans, applying deletes, and integration with DataFusion."
+description: "How iceberg-rust plans a scan and turns it into Arrow record batches."
 level: A
 module: "18"
 status: published
@@ -9,69 +9,184 @@ sidebar:
   order: 16
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import IcebergRustScanLab from '../../../components/visuals/table-formats/IcebergRustScanLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/native-data.mjs';
 
-<ArticleMeta module="18" slug="reading-iceberg-from-a-native-engine" minutes={20} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="reading-iceberg-from-a-native-engine" minutes={11} lab="iceberg-native/src/main.rs" />
 
-For years, reading an Apache Iceberg table meant spinning up a JVM—even if your execution engine was written in C++ or Rust. Today, **`iceberg-rust`** provides a pure-Rust, zero-JVM implementation of the Iceberg specification that integrates directly with **Apache DataFusion**, `arrow-rs`, and `parquet-rs` (via `object_store` and `opendal`).
+An engine written in Rust can read Parquet very fast. Point it at the data files of an Iceberg table and it returns wrong rows, just as fast.
 
-### The native scan planning pipeline
+It has skipped the manifests, so it reads files that are no longer in the table. It has ignored the delete files, so dead rows come back. It matched columns by name, so a renamed column is null. Everything in this
+module has to happen between "here is a table" and "here is a batch".
 
-When DataFusion executes a SQL query against an Iceberg `TableProvider`, the pipeline flows through four clean, asynchronous stages:
+## The question
 
-1. **Catalog resolution**: `iceberg-rust` fetches the table metadata from a REST/Polaris, Glue, or HMS catalog and resolves the target snapshot (or time-travel snapshot ID).
-2. **Distributed / async manifest pruning**: The `TableScan` pushes DataFusion `Expr` filters down into Iceberg `Predicate` expressions, pruning manifest lists via partition summaries and manifest entries via per-column `lower_bounds` / `upper_bounds` and `null_value_counts`.
-3. **FileScanTask emission**: Planning yields a stream of `FileScanTask` structs—each pairing one Parquet data file path, projected field IDs, row-group predicate pushdown hints, and any attached delete files or v3 Deletion Vectors.
-4. **Vectorized Arrow execution**: DataFusion's `IcebergTableScan` physical operator fans `FileScanTask`s across Tokio worker partitions, streaming Parquet row groups straight into Arrow `RecordBatch`es, mapping Parquet `field_id`s to the target Iceberg schema, and applying position/equality/DV delete masks before passing batches downstream.
+What exactly must a native reader do, in which order, and where are the places it can go wrong without an error?
 
-```rust
-// Conceptual iceberg-rust + DataFusion registration
-let catalog = RestCatalog::new(RestCatalogConfig::builder().uri(url).build());
-let provider = IcebergTableProvider::try_new(Arc::new(catalog), namespace, "orders").await?;
-ctx.register_table("orders", Arc::new(provider))?;
-let df = ctx.sql("SELECT region, SUM(amount) FROM orders WHERE order_date >= '2026-01-01' GROUP BY 1").await?;
+## The path from table to batch
+
+```text
+catalog  ->  metadata  ->  snapshot  ->  manifests  ->  tasks  ->  record batches
+└──────────────── planning ───────────────────────┘   └── reading ──┘
 ```
 
-### Handling deletes and schema evolution natively
+**Planning** reads only metadata. Its result is a list of **scan tasks**. A task is everything a worker needs to read one data file, or a part of one:
 
-Because `iceberg-rust` resolves columns by **field ID** rather than Parquet column index, schema evolution (renamed columns, widened types, missing columns filled with NULL/defaults) happens at zero-copy Arrow projection time. Delete files are applied lazily per `FileScanTask`—using Roaring Bitmap bitmasks for v3 Deletion Vectors or sorted row-position filters for v2 position deletes—keeping memory bounded even on terabyte-scale tables.
+- the path and the range of bytes to read;
+- the delete files and vectors that apply to this file;
+- the schema the query expects, with field IDs;
+- what remains of the filter.
 
-<IcebergRustScanLab />
+**Reading** turns one task into Arrow record batches. Tasks do not depend on each other, so they can run on different cores or different machines.
 
-## Check your understanding
+This border is important in distributed engines. The coordinator plans, tasks travel over the network, and workers read. A worker never needs the catalog.
+
+## Reading one task correctly
+
+Here is an order that works.
+
+1. **Load the deletes** that the task names.
+2. **Open the Parquet file** and read its footer.
+3. **Match columns by field ID**, not by name. Work out which are missing and which must be [widened](../schema-evolution/).
+4. **Add the key columns** that equality deletes need, even if the query did not ask for them.
+5. **Prune** row groups and pages with the filter.
+6. **Decode**, keeping track of each row's position in the *file*.
+7. **Drop dead rows**, by position and by value.
+8. **Apply the rest of the filter**, remove helper columns and convert types.
+
+Step 6 has the classic mistake. If pruning skips the first row group of 100,000 rows, the first decoded row has position 100,000. Counting from 0 deletes the wrong rows. The result has the right number of columns, a plausible number of rows and no error.
+
+## Worked example: iceberg-rust plans six tables
+
+The lab builds small tables with every kind of delete and reads them with `iceberg-rust` 0.11.0. The program prints the tasks first and then the rows. Look at which deletes each task receives.
+
+<TableFilesLab id="native" heading="Which deletes travel with each task?" source="iceberg-rust 0.11.0. DuckDB 2.0.0 returned the same rows for all six tables." cases={cases} pick="Table" />
+
+**Position delete.** The delete file P contains a row of file A only, and yet the task for file B received it too. The manifest entry does not say which data file P refers to, so the planner cannot know. It is correct, because P's rows name their file, but B's task opens a
+file for nothing. Writers can avoid this by filling in `referenced_data_file`.
+
+**Deletion vector.** Here the entry must name its data file. Only A's task gets it. That is a practical benefit of [version 3](../deletion-vectors/): planning knows exactly where each delete belongs.
+
+**Equality delete.** File C was committed together with the delete. Its sequence number is equal and not lower, so its task has no deletes. The [scope rule](../row-level-deletes-position-and-equality-deletes/) is applied once, while planning, and workers
+do not need to know about sequence numbers.
+
+**Null city.** The delete says `city = 'Pune'`. A row with a null city must survive. In SQL, `city <> 'Pune'` is not true for null, so a reader that turns the delete into that filter would drop the row. iceberg-rust kept it.
+
+## The code
+
+This is close to all of the program. The table is opened from a metadata file, without a catalog:
+
+```rust
+let table = StaticTable::from_metadata_file(&metadata, ident, io).await?;
+
+let scan = table
+    .scan()
+    .select(["id", "city"])
+    .with_filter(Reference::new("id").greater_than_or_equal_to(Datum::long(4)))
+    .build()?;
+
+// Planning: a stream of tasks.
+let tasks: Vec<_> = scan.plan_files().await?.try_collect().await?;
+
+// Reading: a stream of Arrow record batches, deletes applied.
+let batches: Vec<_> = scan.to_arrow().await?.try_collect().await?;
+```
+
+Both steps return streams. A real engine would not collect them. It would start reading the first tasks while later manifests are still being planned.
+
+Two runs of the program can return batches in a different order, because files are read concurrently. In the recorded output, rows from file B came before those from file A. If your query needs an order, it has to sort.
+
+## In real engines
+
+There are three ways to build this.
+
+**Use the library for everything.** `iceberg-rust` plans and reads, and the engine consumes batches. This is the simplest. The engine gives up control of I/O, caching and late decoding.
+
+**Plan with the library, read yourself.** The engine takes the tasks and uses its own Parquet reader. It then has to do steps 1 to 8 itself, and gets full control in return.
+
+**Plan elsewhere, read natively.** DataFusion Comet speeds up Spark this way. Iceberg's Java code in Spark plans the scan, and Comet sends the tasks to its Rust reader. According to its documentation this is on by default, and scans it does not support go back to the JVM reader.
+Its list of such cases is a good checklist for anybody who writes a reader: Avro and ORC files, columns with initial defaults, tables in format version 4, and others.
+
+That fallback is the most important design rule in this article. **A reader must recognise what it does not support and stop.** The alternative is wrong data.
+
+## How to test a reader
+
+Compare it with a second engine that shares no code with it. The lab checks all six tables against DuckDB. Cases that find real mistakes:
+
+- a position delete in a file whose first row group is pruned;
+- an equality delete on a column the query does not select;
+- a delete and new data in the same commit;
+- nulls in the deleted column, both in the data and in the delete;
+- a column that was renamed, or dropped and added again;
+- files written before a partition or type change.
+
+The lab covers only some of these. Its files are tiny and have a single row group, so it does not test the position mistake described above.
+
+## Costs and trade-offs
+
+**Deletes cost memory.** Each worker holds the deletes for its tasks. If many tasks share one large equality delete, load it once and share it.
+
+**Small tasks waste, large tasks wait.** One file per task is simple. Engines split large files by row group and combine small files, so that tasks take a similar time.
+
+**Going native is not a speedup by itself.** If planning opens 5,000 manifests or each task fetches ten delete files, decoding speed hardly matters. [Compact the table](../compaction-and-table-maintenance/) first.
+
+## Run it
+
+This program needs the real library, so it lives in its own crate beside the lab workspace. The Python script writes the tables, runs the reader and compares it with DuckDB:
+
+```sh
+python3 crates/m18-table-formats/python/native.py
+```
+
+To read a table of your own, pass a metadata file and optionally a smallest ID:
+
+```sh
+cd iceberg-native
+cargo run --release -- /path/to/v3.metadata.json 4
+```
+
+The program selects columns called `id` and `city`, so change that line for other tables.
+
+## Check yourself
 
 <details>
-<summary>What is a `FileScanTask` in `iceberg-rust`?</summary>
+<summary>Why is the sequence number rule applied while planning and not by each worker?</summary>
 
-A self-contained unit of scan work bundling a Parquet data file path, projected field IDs, pushed-down predicates, and the exact delete files/DVs applicable to that file.
+The planner has all manifests and sees all sequence numbers. A worker then just applies what its task lists, and cannot get the rule wrong.
+
 </details>
 
 <details>
-<summary>How does DataFusion integrate with `iceberg-rust`?</summary>
+<summary>A query selects only city. The table has an equality delete on id. Which columns are read from the file?</summary>
 
-Through `IcebergTableProvider` implementing DataFusion's `TableProvider` trait, which translates DataFusion SQL filter expressions into Iceberg manifest/file predicates and produces a custom `ExecutionPlan`.
+Both. The reader needs `id` to find the dead rows, and removes it from the output afterwards.
+
 </details>
 
 <details>
-<summary>Why is field-ID projection essential when `parquet-rs` decodes historical Iceberg files?</summary>
+<summary>Your reader does not support deletion vectors. What should it do with a table that has one?</summary>
 
-Older Parquet files may have renamed, reordered, or missing columns; matching by Iceberg `field_id` ensures every Arrow array aligns with the current table schema.
+Return an error, or hand the scan to a reader that supports them. Skipping the vector would bring deleted rows back.
+
 </details>
 
 <details>
-<summary>At which stage are Iceberg partition and min/max statistics evaluated?</summary>
+<summary>In the filter case all three files were planned although file A has only one matching row. Why?</summary>
 
-During `TableScan::plan_files()`, before any Parquet data file footer is opened over the network.
+The manifests in that test table carry no column bounds. Without them, the planner cannot rule out any file and has to keep all three.
+
 </details>
 
 <details>
-<summary>What makes a native Rust Iceberg reader faster to start than a JVM-based reader?</summary>
+<summary>Counts match between your engine and DuckDB. Is the reader correct?</summary>
 
-Zero JVM startup/JIT warm-up, direct async HTTP range reads via `opendal`/`object_store`, and zero-copy Arrow `RecordBatch` streaming without JNI serialization.
+Not necessarily. Deleting the wrong row by position gives the same count. Compare the values too.
+
 </details>
 
 ## Further reading
 
-- Apache Iceberg Rust (github.com/apache/iceberg-rust)
-- Apache DataFusion TableProvider & Custom ExecutionPlan Guide
+- [iceberg-rust documentation](https://rust.iceberg.apache.org/) and [the `iceberg` crate, version 0.11.0](https://docs.rs/iceberg/0.11.0/iceberg/)
+- [Iceberg spec: scan planning](https://iceberg.apache.org/spec/#scan-planning) and [column projection](https://iceberg.apache.org/spec/#column-projection)
+- [DataFusion Comet: accelerating Iceberg scans](https://datafusion.apache.org/comet/user-guide/latest/iceberg.html)
