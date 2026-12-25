@@ -34,6 +34,8 @@ DataFusion 55.2. Modules 05, 06 and 12 select DataFusion 56 in their own manifes
 | `m09-aggregation` | Module 09: DataFusion 56 aggregate states and cross-engine comparisons. See [recorded findings](crates/m09-aggregation/FINDINGS.md). |
 | `m10-sorting-windows` | Module 10: recorded sorting and window plans in DataFusion 56 and other engines. See [findings](crates/m10-sorting-windows/FINDINGS.md). |
 | `m12-logical-opt` | Module 12: logical optimization, DataFusion 56 plans and cross-engine comparisons |
+| `m18-table-formats` | Module 18: tables written by PyIceberg, delta-rs and hudi-rs, checked with DuckDB, and a small Iceberg metadata reader from scratch. See [findings](crates/m18-table-formats/FINDINGS.md). |
+| `iceberg-native` | Module 18, article 16: a scan with iceberg-rust. It is its own Cargo workspace, because it needs a different Arrow version. |
 
 Each article's code is an example in its module crate's `examples/` folder. Shared code lives in the crate's
 `src/`. Benchmarks use Criterion and live in `benches/`.
@@ -200,6 +202,22 @@ Each article's code is an example in its module crate's `examples/` folder. Shar
 | Eager aggregation | `cargo run -p m12-logical-opt --example eager` and `python3 crates/m12-logical-opt/python/eager.py` |
 | Rule ordering and fixpoints | `cargo run -p m12-logical-opt --example passes` and `python3 crates/m12-logical-opt/python/passes.py` |
 | Lab: writing optimizer rules in DataFusion | `cargo run -p m12-logical-opt --example self_filter` and `python3 crates/m12-logical-opt/python/self_filter.py` |
+| Why table formats exist | `cargo run -p m18-table-formats --example gap` and `python3 crates/m18-table-formats/python/gap.py` |
+| The Apache Iceberg metadata tree | `cargo run -p m18-table-formats --example tree` and `python3 crates/m18-table-formats/python/tree.py` |
+| Snapshots and time travel | `cargo run -p m18-table-formats --example history` and `python3 crates/m18-table-formats/python/history.py` |
+| Manifest-level pruning | `cargo run -p m18-table-formats --example prune` and `python3 crates/m18-table-formats/python/prune.py` |
+| Hidden partitioning and partition evolution | `cargo run -p m18-table-formats --example partitions` and `python3 crates/m18-table-formats/python/partitions.py` |
+| Schema evolution | `cargo run -p m18-table-formats --example schema` and `python3 crates/m18-table-formats/python/schema.py` |
+| Row-level deletes: position and equality deletes | `cargo run -p m18-table-formats --example deletes` and `python3 crates/m18-table-formats/python/deletes.py` |
+| Deletion vectors | `cargo run -p m18-table-formats --example vectors` and `python3 crates/m18-table-formats/python/vectors.py` |
+| Copy-on-write vs merge-on-read | `cargo run -p m18-table-formats --example updates` and `python3 crates/m18-table-formats/python/updates.py` |
+| Commits and optimistic concurrency | `cargo run -p m18-table-formats --example races` and `python3 crates/m18-table-formats/python/races.py` |
+| Catalogs: REST, Polaris, Glue and Hive | `cargo run -p m18-table-formats --example catalogs` and `python3 crates/m18-table-formats/python/catalogs.py` |
+| The Delta Lake transaction log | `cargo run -p m18-table-formats --example delta_log` and `python3 crates/m18-table-formats/python/delta_log.py` |
+| Apache Hudi | `cargo run -p m18-table-formats --example hudi_merge` and `python3 crates/m18-table-formats/python/hudi_table.py` |
+| Compaction and table maintenance | `cargo run -p m18-table-formats --example compact` and `python3 crates/m18-table-formats/python/compact.py` |
+| Sorting, clustering and Z-order | `cargo run -p m18-table-formats --example layout` and `python3 crates/m18-table-formats/python/layout.py` |
+| Reading Iceberg from a native engine | `python3 crates/m18-table-formats/python/native.py` (builds `iceberg-native`) |
 
 The Module 02 examples measure the hardware, so run them one at a time on an otherwise idle machine; `storage` writes a 1 GiB file under `data/`. Timings depend on your machine. The articles say what hardware produced theirs; compare shapes and
 ratios, not absolute numbers.

@@ -1,148 +1,199 @@
-//! Module 18: Open table format metadata tree, snapshot time travel, and manifest pruning.
+//! Module 18: a small Iceberg metadata reader, built from scratch.
+//!
+//! It follows the pointers of a v2 table: table metadata (JSON), manifest list (Avro), manifests
+//! (Avro), data files. It stops at file names and statistics, which is what scan planning needs.
+//! Each article's program lives in `examples/`; tables written by real engines are in `fixtures/`.
 
-use std::collections::HashSet;
+pub mod avro;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DataFileEntry {
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Error, Result};
+use std::path::{Path, PathBuf};
+
+/// One row of a manifest list.
+#[derive(Debug, Clone)]
+pub struct Manifest {
     pub path: String,
-    pub partition_day: i32,
-    pub min_key: i64,
-    pub max_key: i64,
+    pub bytes: i64,
+    pub spec_id: i64,
+    /// 0 lists data files, 1 lists delete files.
+    pub content: i64,
+    pub sequence: i64,
+    pub added_snapshot: i64,
+    pub live_files: i64,
+    /// Lower and upper bound for each partition field, still in binary form.
+    pub partitions: Vec<Summary>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Summary {
+    pub contains_null: bool,
+    pub lower: Option<Vec<u8>>,
+    pub upper: Option<Vec<u8>>,
+}
+
+/// One row of a manifest, after sequence number inheritance.
 #[derive(Debug, Clone)]
-pub struct ManifestFile {
-    pub id: u64,
-    pub min_partition_day: i32,
-    pub max_partition_day: i32,
-    pub entries: Vec<DataFileEntry>,
+pub struct Entry {
+    /// 0 existing, 1 added, 2 deleted.
+    pub status: i64,
+    pub sequence: i64,
+    /// 0 data, 1 position deletes, 2 equality deletes.
+    pub content: i64,
+    pub path: String,
+    pub partition: Value,
+    pub rows: i64,
+    pub bytes: i64,
+    pub nulls: BTreeMap<i64, i64>,
+    pub lower: BTreeMap<i64, Vec<u8>>,
+    pub upper: BTreeMap<i64, Vec<u8>>,
+    pub equality_ids: Vec<i64>,
 }
 
-/// Two-stage Iceberg-style manifest pruning:
-/// 1) Skip entire manifests whose `[min_partition_day, max_partition_day]` misses `[day_lo, day_hi]`.
-/// 2) Within surviving manifests, skip data files whose `[min_key, max_key]` misses `[key_lo, key_hi]`.
-pub fn prune_manifest_tree(
-    manifests: &[ManifestFile],
-    day_lo: i32,
-    day_hi: i32,
-    key_lo: i64,
-    key_hi: i64,
-) -> (usize, Vec<String>) {
-    let mut manifests_read = 0usize;
-    let mut surviving_files = Vec::new();
-
-    for m in manifests {
-        if m.max_partition_day < day_lo || m.min_partition_day > day_hi {
-            continue;
-        }
-        manifests_read += 1;
-        for f in &m.entries {
-            let day_ok = f.partition_day >= day_lo && f.partition_day <= day_hi;
-            let key_ok = f.max_key >= key_lo && f.min_key <= key_hi;
-            if day_ok && key_ok {
-                surviving_files.push(f.path.clone());
-            }
-        }
-    }
-    (manifests_read, surviving_files)
+pub struct Table {
+    root: PathBuf,
+    pub metadata: Value,
 }
 
-#[derive(Debug, Clone)]
-pub struct Snapshot {
-    pub snapshot_id: u64,
-    pub timestamp_ms: u64,
-    pub data_files: Vec<String>,
+fn long(value: &Value) -> i64 {
+    value.as_i64().unwrap_or(0)
 }
 
-/// Simulates Iceberg snapshot expiration: retains all snapshots with
-/// `timestamp_ms >= older_than_ms` (and always keeps the latest snapshot),
-/// returning `(retained_snapshot_ids, orphan_files_safe_to_delete)`.
-pub fn expire_snapshots(snapshots: &[Snapshot], older_than_ms: u64) -> (Vec<u64>, Vec<String>) {
-    if snapshots.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let latest_id = snapshots.iter().map(|s| s.snapshot_id).max().unwrap();
-    let mut retained_ids = Vec::new();
-    let mut live_files: HashSet<&str> = HashSet::new();
-    let mut all_files: HashSet<&str> = HashSet::new();
+fn raw(value: &Value) -> Option<Vec<u8>> {
+    let items = value.as_array()?;
+    Some(items.iter().map(|b| long(b) as u8).collect())
+}
 
-    for s in snapshots {
-        for f in &s.data_files {
-            all_files.insert(f.as_str());
-        }
-        if s.timestamp_ms >= older_than_ms || s.snapshot_id == latest_id {
-            retained_ids.push(s.snapshot_id);
-            for f in &s.data_files {
-                live_files.insert(f.as_str());
-            }
-        }
+/// Iceberg stores integer-keyed maps in Avro as arrays of key and value records.
+fn pairs<T>(value: &Value, read: impl Fn(&Value) -> Option<T>) -> BTreeMap<i64, T> {
+    let rows = value.as_array().into_iter().flatten();
+    rows.filter_map(|p| Some((long(&p["key"]), read(&p["value"])?)))
+        .collect()
+}
+
+impl Table {
+    /// Open a table from a directory and the name of one metadata file inside `metadata/`.
+    pub fn open(root: impl AsRef<Path>, metadata_file: &str) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let bytes = fs::read(root.join("metadata").join(metadata_file))?;
+        let metadata = serde_json::from_slice(&bytes)?;
+        Ok(Self { root, metadata })
     }
 
-    let mut deletable: Vec<String> = all_files
-        .difference(&live_files)
-        .map(|s| (*s).to_string())
-        .collect();
-    deletable.sort();
-    (retained_ids, deletable)
-}
+    /// Metadata stores full URIs. Fixtures have moved, so swap the recorded location for ours.
+    pub fn resolve(&self, uri: &str) -> PathBuf {
+        let location = self.metadata["location"].as_str().unwrap_or_default();
+        let relative = uri.strip_prefix(location).unwrap_or(uri);
+        self.root.join(relative.trim_start_matches('/'))
+    }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    pub fn snapshots(&self) -> &[Value] {
+        self.metadata["snapshots"].as_array().map_or(&[], |s| s)
+    }
 
-    #[test]
-    fn manifest_pruning_skips_disjoint_manifests_and_files() {
-        let m1 = ManifestFile {
-            id: 1,
-            min_partition_day: 1,
-            max_partition_day: 10,
-            entries: vec![DataFileEntry {
-                path: "p1.parquet".into(),
-                partition_day: 5,
-                min_key: 1,
-                max_key: 500,
-            }],
+    pub fn current_snapshot(&self) -> Option<&Value> {
+        self.snapshot(long(&self.metadata["current-snapshot-id"]))
+    }
+
+    pub fn snapshot(&self, id: i64) -> Option<&Value> {
+        self.snapshots()
+            .iter()
+            .find(|s| long(&s["snapshot-id"]) == id)
+    }
+
+    pub fn manifests(&self, snapshot: &Value) -> Result<Vec<Manifest>> {
+        let uri = snapshot["manifest-list"].as_str().unwrap_or_default();
+        let rows = avro::read(&fs::read(self.resolve(uri))?)?;
+        let summary = |s: &Value| Summary {
+            contains_null: s["contains_null"].as_bool().unwrap_or(true),
+            lower: raw(&s["lower_bound"]),
+            upper: raw(&s["upper_bound"]),
         };
-        let m2 = ManifestFile {
-            id: 2,
-            min_partition_day: 11,
-            max_partition_day: 20,
-            entries: vec![
-                DataFileEntry {
-                    path: "p2_a.parquet".into(),
-                    partition_day: 15,
-                    min_key: 1,
-                    max_key: 99,
-                },
-                DataFileEntry {
-                    path: "p2_b.parquet".into(),
-                    partition_day: 15,
-                    min_key: 100,
-                    max_key: 200,
-                },
-            ],
-        };
-        let (read_cnt, files) = prune_manifest_tree(&[m1, m2], 14, 16, 150, 160);
-        assert_eq!(read_cnt, 1);
-        assert_eq!(files, vec!["p2_b.parquet".to_string()]);
+        Ok(rows
+            .iter()
+            .map(|r| Manifest {
+                path: r["manifest_path"].as_str().unwrap_or_default().to_owned(),
+                bytes: long(&r["manifest_length"]),
+                spec_id: long(&r["partition_spec_id"]),
+                content: long(&r["content"]),
+                sequence: long(&r["sequence_number"]),
+                added_snapshot: long(&r["added_snapshot_id"]),
+                live_files: long(&r["added_files_count"]) + long(&r["existing_files_count"]),
+                partitions: r["partitions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(summary)
+                    .collect(),
+            })
+            .collect())
     }
 
-    #[test]
-    fn snapshot_expiry_only_deletes_unreferenced_files() {
-        let snaps = vec![
-            Snapshot {
-                snapshot_id: 1,
-                timestamp_ms: 1000,
-                data_files: vec!["f1.parquet".into(), "shared.parquet".into()],
-            },
-            Snapshot {
-                snapshot_id: 2,
-                timestamp_ms: 5000,
-                data_files: vec!["shared.parquet".into(), "f2.parquet".into()],
-            },
-        ];
-        let (retained, deletable) = expire_snapshots(&snaps, 3000);
-        assert_eq!(retained, vec![2]);
-        assert_eq!(deletable, vec!["f1.parquet".to_string()]);
+    /// Every entry of one manifest, including those marked deleted.
+    pub fn entries(&self, manifest: &Manifest) -> Result<Vec<Entry>> {
+        let rows = avro::read(&fs::read(self.resolve(&manifest.path))?)?;
+        rows.iter()
+            .map(|r| {
+                let file = &r["data_file"];
+                let path = file["file_path"].as_str();
+                Ok(Entry {
+                    status: long(&r["status"]),
+                    // A new entry stores null and inherits the manifest's number.
+                    sequence: r["sequence_number"].as_i64().unwrap_or(manifest.sequence),
+                    content: long(&file["content"]),
+                    path: path
+                        .ok_or_else(|| Error::other("entry has no path"))?
+                        .to_owned(),
+                    partition: file["partition"].clone(),
+                    rows: long(&file["record_count"]),
+                    bytes: long(&file["file_size_in_bytes"]),
+                    nulls: pairs(&file["null_value_counts"], Value::as_i64),
+                    lower: pairs(&file["lower_bounds"], raw),
+                    upper: pairs(&file["upper_bounds"], raw),
+                    equality_ids: file["equality_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(long)
+                        .collect(),
+                })
+            })
+            .collect()
     }
+
+    /// Every live file of a snapshot.
+    pub fn live(&self, snapshot: &Value) -> Result<Vec<Entry>> {
+        let mut out = vec![];
+        for manifest in self.manifests(snapshot)? {
+            out.extend(
+                self.entries(&manifest)?
+                    .into_iter()
+                    .filter(|e| e.status != 2),
+            );
+        }
+        Ok(out)
+    }
+}
+
+/// Decode a 4-byte (int, date) or 8-byte (long, timestamp) little-endian bound.
+pub fn int_bound(bytes: &[u8]) -> Option<i64> {
+    match bytes.len() {
+        4 => Some(i32::from_le_bytes(bytes.try_into().ok()?).into()),
+        8 => Some(i64::from_le_bytes(bytes.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// The last path component, which is all a reader of a trace needs.
+pub fn name(uri: &str) -> &str {
+    uri.rsplit('/').next().unwrap_or(uri)
+}
+
+/// Where the checked-in tables live.
+pub fn fixture(table: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(table)
 }
