@@ -9,76 +9,167 @@ sidebar:
   order: 3
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import SnapshotTimeTravelLab from '../../../components/visuals/table-formats/SnapshotTimeTravelLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/history-data.mjs';
 
-<ArticleMeta module="18" slug="snapshots-and-time-travel" minutes={11} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="snapshots-and-time-travel" minutes={8} lab="m18-table-formats/examples/history.rs" />
 
-Because every commit in Iceberg or Delta Lake creates a brand-new immutable **Snapshot** (by structural sharing of unchanged manifests and data files) rather than overwriting files in place, every historical version of your table remains intact on object storage until explicitly expired. That single architectural property unlocks **Snapshot Isolation**, **Time Travel**, **instant zero-copy Rollback**, and **reproducible ML / audit queries**.
+Order 2 was deleted an hour ago, and the finance team wants to know what the total was before that.
+In an Iceberg table you can still ask. The old file is on disk, and an old snapshot still names it.
 
-## How immutable snapshots power time travel and rollback
+Then the storage bill arrives. The table holds one terabyte of live data and three terabytes of files that only old
+snapshots use. Both facts come from the same design.
 
-Every commit appends a new entry to the snapshot log (`snapshot_id`, `parent_snapshot_id`, `timestamp_ms`, `manifest_list`):
+## The question
 
-- **Snapshot Isolation for concurrent queries**: When a 30-minute analytical query starts at 10:00 AM, it pins `snapshot_id = 18`. Even if 50 streaming commits advance the table to `snapshot_id = 68` while the query runs, the reader continues reading `snapshot_id = 18`'s exact immutable manifests and files—seeing a 100% consistent point-in-time view with zero locks!
-- **Time-Travel SQL**:
-  ```sql
-  SELECT COUNT(*) FROM prod.orders VERSION AS OF 18;
-  SELECT COUNT(*) FROM prod.orders TIMESTAMP AS OF '2026-12-17 09:00:00';
-  ```
-- **Instant O(1) Rollback**: If a buggy ETL job corrupts Snapshot 19, `CALL system.rollback_to_snapshot('prod.orders', 18)` simply resets the catalog's `current-snapshot-id` pointer back to 18 in **milliseconds**—zero data copying!
-- **Incremental reads (Change Data Capture)**: Comparing the manifest diff between `snapshot_id = 18` and `snapshot_id = 24` reveals the exact set of newly added or deleted files since the last downstream pipeline run!
+What does the table keep when it changes, who can still read it, and when is it safe to delete a file?
 
-<SnapshotTimeTravelLab />
+## A version is a set of files
 
-## Snapshot expiration & orphan file garbage collection
+A **snapshot** is one committed version of a table. It names a manifest list, and through it a fixed set of files.
+Neither the snapshot nor its files ever change, so a query that starts on snapshot 12 gives the same answer an hour
+later, even if ten commits have happened since. Readers do not lock anything.
 
-Immutability comes with a cloud storage bill: if you rewrite or compact a 10 TB table every day and *never* expire old snapshots, you keep paying S3 storage for every superseded Parquet file forever!
+Each snapshot also records its parent, the time it was committed, its sequence number and an **operation**:
 
-Table maintenance runs two distinct cleanup procedures:
+| Operation | Meaning |
+| --- | --- |
+| `append` | Data files were added, nothing was removed |
+| `overwrite` | Files were added and removed, and the rows changed |
+| `delete` | Files or rows were removed |
+| `replace` | Files were added and removed, but the rows are the same, as in compaction |
 
-1. **`expire_snapshots(older_than => ..., retain_last => N)`**:
-   - Removes snapshot entries older than the retention window (e.g., 7 days) from `metadata.json`.
-   - Computes the set difference between files referenced by expired snapshots and files **still referenced by any retained snapshot** (or branch/tag!), and deletes **only** the unreferenced data/manifest files!
-   ```rust
-   // Excerpt from lab/crates/m18-table-formats/src/lib.rs
-   let mut deletable: Vec<String> = all_files
-       .difference(&live_files)
-       .map(|s| (*s).to_string())
-       .collect();
-   ```
-2. **`remove_orphan_files`**:
-   - Scans the table's S3 prefix for stray Parquet files left behind by *failed/crashed* Spark jobs that never committed to any snapshot, deleting files older than a safe grace period (e.g., 3 days—never 0 minutes, or you will delete in-flight files from currently running writers!).
+**Time travel** means reading a snapshot other than the current one. You can choose it by ID or by time. A time picks the
+last snapshot committed at or before that moment.
 
-## Self-check questions
+## Worked example: four versions of ten orders
+
+Four commits: append orders 1 to 4, append 5 to 8, delete order 2, append 9 and 10. Step through the versions and
+watch which files each one uses. Finish with **After expiry**.
+
+<TableFilesLab id="history" heading="Which files belong to each version?" source="PyIceberg 0.12.0. DuckDB 2.0.0 returned the same counts and sums for each version." cases={cases} pick="Version" />
+
+Version 3 is the interesting one. Deleting one row did not touch `data-1`. PyIceberg wrote `data-3` with the three
+remaining rows and left `data-1` out of the new snapshot. Versions 1 and 2 still use it.
+
+DuckDB reads any of the versions through their snapshot IDs:
+
+```sql
+SELECT count(*), sum(amount)
+FROM iceberg_scan('current.metadata.json', snapshot_from_id := <id>);
+```
+
+| Version | Rows | Sum |
+| --- | ---: | ---: |
+| 1 | 4 | 100 |
+| 2 | 8 | 360 |
+| 3 | 7 | 340 |
+| 4 | 9 | 530 |
+
+So the answer for finance is 360, and it takes one query.
+
+## Expiry: forgetting on purpose
+
+Keeping every version means keeping every file any version used. **Expiring** a snapshot removes it from the table
+metadata. A file may be deleted once no remaining snapshot needs it.
+
+In the lab, expiring versions 1 to 3 frees exactly one file. `data-2` and `data-3` were written before the current version,
+but the current version still uses them. Age does not decide this. Reachability does.
+
+A useful consequence: expiring only version 1 frees nothing, because version 2 still needs `data-1`. The Rust program
+below shows that.
+
+After expiry, asking for version 1 is an error. PyIceberg answers `Snapshot not found`. There is no undo.
+
+## Branches and tags
+
+A table can name snapshots. A **tag** is a fixed name for one snapshot, such as `end-of-2026`. A **branch** is a name that
+moves when you commit to it. The current version is simply the branch called `main`.
+
+Names protect snapshots from expiry. The spec's retention rules start with every branch and tag, keep the snapshots
+they name, then walk back through each branch's ancestors until the age and count limits are both met. That makes a tag the right
+tool for "keep the year-end numbers", and a very long retention window the wrong one.
+
+## In real engines
+
+The Iceberg documentation gives these defaults for expiry: snapshots older than five days
+(`history.expire.max-snapshot-age-ms`), while always keeping at least one (`history.expire.min-snapshots-to-keep`).
+They only apply when someone runs the expiry job. Nothing expires by itself in a plain table.
+
+Engines differ in what expiry does to files. Spark's `expire_snapshots` procedure deletes files that are no longer
+needed. In this experiment PyIceberg 0.12.0 changed only the metadata: all four data files were still on disk
+afterwards, one of them unreferenced. Check what your tool does before relying on it to reduce storage or to erase data.
+
+## Costs and trade-offs
+
+**Storage follows churn, not size.** Appends share everything with older versions, so history is almost free.
+A job that rewrites the whole table every night adds a full copy each night until those snapshots expire.
+
+**Deleting a row does not erase it.** Old snapshots still return order 2. If the law or a customer requires removal, you must delete the row, expire
+every snapshot that contains it, and make sure the files are gone.
+
+**Long queries need old files.** If expiry removes the files of a snapshot that a running query is still reading, that query fails.
+Keep the retention window longer than your longest query.
+
+**Time travel is not a backup.** All versions share files. Lose `data-2` and versions 2, 3 and 4 are all damaged.
+
+## In Rust
+
+The rule for expiry is a set difference: files of the expired snapshots, minus files of the retained ones.
+
+```rust
+files(false).difference(&files(true)).copied().collect()
+```
+
+```sh
+cargo run -p m18-table-formats --example history
+```
+
+```text
+as of 50: version None
+as of 250: version Some(2)
+as of 400: version Some(4)
+expire [1]: may delete {}
+expire [1, 2]: may delete {"data-1"}
+expire [1, 2, 3]: may delete {"data-1"}
+```
+
+Real implementations avoid loading every file of every snapshot. They look at the entries marked *deleted* in each
+snapshot's manifests, which say directly when a file left the table.
+
+## Check yourself
 
 <details>
-<summary>1. Why does `expire_snapshots` NOT delete every Parquet file belonging to an expired snapshot?</summary>
-Because Iceberg uses structural sharing: many Parquet files from an older snapshot are still actively referenced by newer retained snapshots (or tags/branches), so only files referenced by *zero* retained snapshots may be safely deleted.
+<summary>A query asks for the table as of a time before the first commit. What should happen?</summary>
+
+It should fail. No snapshot existed at that time. The Rust example returns `None`.
+
 </details>
 
 <details>
-<summary>2. Why can rolling back a 100 TB Iceberg table to yesterday's snapshot complete in under a second?</summary>
-Because yesterday's snapshot metadata and immutable data files are still intact on object storage; rollback merely updates the `current-snapshot-id` pointer in the metadata file without moving or rewriting data files.
+<summary>Why can data-2 stay when the snapshot that added it expires?</summary>
+
+The current snapshot also uses it. A file can go only when no retained snapshot reaches it.
+
 </details>
 
 <details>
-<summary>3. What happens to a long-running query pinned to Snapshot 18 if a maintenance job expires Snapshot 18 and deletes its files mid-query?</summary>
-The running query fails with `FileNotFoundException` when trying to read deleted Parquet files—which is why snapshot retention windows must always exceed the maximum duration of any running query (e.g., 24+ hours).
+<summary>You must keep the 31 December version for seven years but want daily expiry. What do you do?</summary>
+
+Tag that snapshot. Expiry keeps snapshots that a tag names, and other snapshots can still follow the normal limits.
+
 </details>
 
 <details>
-<summary>4. Why must `remove_orphan_files` always enforce a generous minimum age threshold (such as 24–72 hours)?</summary>
-Because active writers upload Parquet files to the table's storage directory *before* committing them to a snapshot; running orphan cleanup with a tiny grace period would mistake in-flight uncommitted files for orphans and delete them!
-</details>
+<summary>Compaction creates a replace snapshot. Do time travel queries before and after it return different rows?</summary>
 
-<details>
-<summary>5. How do Iceberg Tags and Branches interact with `expire_snapshots`?</summary>
-Named tags (e.g., `audit_q4_2026`) and branches pin their referenced snapshots with custom retention policies, preventing `expire_snapshots` from garbage-collecting those snapshots or their data files even after the default table retention window passes.
+No. A replace changes files but not rows. The earlier snapshot reads the old files and the later one reads the new files.
+
 </details>
 
 ## Further reading
 
-- Apache Iceberg Maintenance (`expire_snapshots`, `remove_orphan_files`, Tags & Branches).
-- `lab/crates/m18-table-formats/src/lib.rs` (`expire_snapshots` implementation and unit tests).
-- Delta Lake `VACUUM` and `delta.deletedFileRetentionDuration` safety rules.
+- [Iceberg spec: snapshots](https://iceberg.apache.org/spec/#snapshots) and [snapshot retention policy](https://iceberg.apache.org/spec/#snapshot-retention-policy)
+- [Iceberg docs: branching and tagging](https://iceberg.apache.org/docs/latest/branching/)
+- [Iceberg docs: expire snapshots](https://iceberg.apache.org/docs/latest/spark-procedures/#expire_snapshots)
