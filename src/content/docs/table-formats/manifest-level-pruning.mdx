@@ -9,82 +9,165 @@ sidebar:
   order: 4
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import ManifestPruningLab from '../../../components/visuals/table-formats/ManifestPruningLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/prune-data.mjs';
 
-<ArticleMeta module="18" slug="manifest-level-pruning" minutes={12} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="manifest-level-pruning" minutes={9} lab="m18-table-formats/examples/prune.rs" />
 
-Reading a Parquet file's footer from S3 costs an HTTP `GET` round-trip (~15–40 ms) plus footer parsing CPU. If a table has **10,000 Parquet files** and your query filters `WHERE order_date BETWEEN '2026-12-14' AND '2026-12-16' AND customer_id = 48291`, opening 10,000 S3 files just to discover that 9,980 of them don't contain `customer_id = 48291` wastes minutes before the first row is even processed!
+A table has 24 data files. A query asks for the large orders of March 5. The engine reads one file.
 
-**Manifest-level pruning** eliminates almost all of those files **inside the query planner on the driver** using metadata already cached in Iceberg's Avro manifests—never issuing a single S3 request for skipped files.
+It never opened the other 23, not even their footers. Every one of them was ruled out from metadata, in three steps that
+each look at something finer than the last.
 
-## Two-stage pruning inside the Iceberg planner
+## The question
 
-Given a filter predicate `P`, Iceberg's `InclusiveMetricsEvaluator` prunes in two nested passes:
+[Zone maps](../../scans-and-pruning/zone-maps-and-min-max-statistics/) let a reader skip parts of a Parquet file, but only after it
+fetches that file's footer. How does a table format rule out whole files earlier, and what limits how well it works?
 
-1. **Pass 1 — Manifest List partition-summary pruning**:
-   - Each entry in the Manifest List holds `partitions[k].lower_bound`, `upper_bound`, `contains_null`, and `contains_nan` aggregated across all data files in that manifest.
-   - Iceberg projects `P` through the table's hidden partition transforms (e.g., `order_ts >= '2026-12-14 00:00:00'` -> `days(order_ts) >= 2026-12-14`) and skips any manifest whose partition summary cannot overlap.
-   - Result: 90% of manifests are **never even downloaded or opened**!
-2. **Pass 2 — Manifest Entry per-file column-bound pruning**:
-   - Inside each surviving manifest, every `DataFile` row carries per-column `lower_bounds[field_id]`, `upper_bounds[field_id]`, `null_value_counts[field_id]`, and `value_counts[field_id]`.
-   - For `customer_id = 48291`, any file where `48291 < lower_bound` or `48291 > upper_bound`—or where `null_value_counts == value_counts` (all-null column)—is pruned immediately!
-   - For `IS NULL`, any file with `null_value_counts == 0` is pruned immediately!
+## Three questions, from coarse to fine
+
+The [metadata tree](../the-apache-iceberg-metadata-tree/) stores statistics at two levels.
+
+- Each row of the **manifest list** summarises one manifest. For every partition field it stores the lowest and highest value
+  among that manifest's files, and whether any is null.
+- Each entry of a **manifest** describes one data file. It stores the file's partition value, its row count, and for its columns
+  the null count and the lower and upper bounds.
+
+Planning asks three questions in order.
+
+1. **Could this manifest contain a matching file?** Compare the filter with the partition ranges in the manifest list.
+   If not, the manifest is never opened.
+2. **Could this file's partition match?** Compare the filter with the file's own partition value.
+3. **Could this file's rows match?** Compare the filter with the file's column bounds.
+
+A file that survives all three *may* contain matching rows. The scan still checks each row. A mistake in the safe
+direction costs time, while a mistake in the other direction loses rows. So when a statistic is missing, the answer is always "maybe".
+
+## Turning a row filter into a partition filter
+
+The query filters on `ts`, a timestamp. The table is partitioned by `day(ts)`. The planner has to translate.
+
+```text
+ts >= 2026-03-05 18:00 and ts < 2026-03-06      the query
+ts_day >= 20517 and ts_day <= 20517             the partition filter
+```
+
+Day 20517 is March 5, counted from the start of 1970. The translated filter is looser than the original: it accepts all of March 5, not
+only the evening. The spec calls this an **inclusive projection**. If a row matches the query, its partition must match the
+translated filter. The reverse does not have to hold.
+
+A condition on a column that is not part of the partitioning, such as `amount >= 150`, translates to "true". It cannot
+help in the first two steps, and gets its chance in the third.
+
+## Worked example: 24 files in 8 manifests
+
+Eight commits wrote this table. Each covers three days, with one file for each day. Commits alternate between small
+orders (0 to 75) and large ones (100 to 175). Try the queries in order.
+
+<TableFilesLab id="prune" heading="How many files survive planning?" source="PyIceberg 0.12.0 planning, checked against the number of files DuckDB 2.0.0 read." cases={cases} pick="Query" />
+
+| Query | Manifests opened | Entries examined | After partition | After bounds |
+| --- | ---: | ---: | ---: | ---: |
+| One day | 2 of 8 | 6 | 2 | 2 |
+| Day and amount | 2 of 8 | 6 | 2 | 1 |
+| Afternoon | 2 of 8 | 6 | 2 | 0 |
+| Amount only | 8 of 8 | 24 | 24 | 12 |
+| City only | 8 of 8 | 24 | 24 | 24 |
+| Next month | 0 of 8 | 0 | 0 | 0 |
+
+**Afternoon** shows why the third step matters even for the partition column. The partition only knows the day.
+The bounds on `ts` know that the last order of March 5 was at noon, so nothing needs to be read.
+
+**City only** shows the limit. Each file holds Agra, Delhi, Pune and Surat. Its bounds are Agra and Surat, and Pune lies between
+them. Statistics are correct and useless at the same time. The cure is a different [data layout](../sorting-clustering-and-z-order/),
+not better statistics.
+
+PyIceberg and DuckDB agree on the number of files in every case.
+
+## In real engines
+
+**Which columns have bounds.** By default Iceberg writers collect metrics for the first 100 columns
+(`write.metadata.metrics.max-inferred-column-defaults`). A filter on column 140 of a wide table gets no help from step 3.
+You can turn metrics on for a particular column.
+
+**Strings are cut short.** The default mode is `truncate(16)`. A lower bound of 16 characters is still a valid lower bound. The upper
+bound must be rounded *up* after cutting, or it would exclude longer values. Long common prefixes, such as URLs that all start
+with `https://www.`, leave very little to tell files apart.
+
+**Large tables plan in parallel.** Manifests are independent of each other, so engines read them concurrently. Spark can also spread
+planning over the cluster when there are many.
+
+**What the reader does next.** A surviving file still has row group and page statistics inside.
+[Predicate pushdown](../../scans-and-pruning/predicate-pushdown/) continues where manifest pruning stops.
+
+## Costs and trade-offs
+
+**Pruning depends on how commits group files.** Step 1 worked here because each manifest covered three neighbouring days. If every
+commit wrote a few rows for every day, all manifests would cover the whole range and all would be opened.
+Rewriting manifests, grouped by partition, repairs that without touching the data.
+
+**Statistics cost space.** Every tracked column adds bounds to every entry. A table with hundreds of columns can have manifests
+dominated by bounds nobody filters on.
+
+**Fewer, larger files prune more coarsely.** One large file for the whole month would survive every query about any day in it.
+
+## In Rust
+
+The planner in the lab does all three steps on the same table, using only the crate's own Avro reader.
+
+```sh
+cargo run -p m18-table-formats --example prune
+```
+
+The heart of it is one overlap test, used at every level:
 
 ```rust
-// Excerpt from lab/crates/m18-table-formats/src/lib.rs
-for m in manifests {
-    if m.max_partition_day < day_lo || m.min_partition_day > day_hi {
-        continue;
-    }
-    manifests_read += 1;
-    for f in &m.entries {
-        let day_ok = f.partition_day >= day_lo && f.partition_day <= day_hi;
-        let key_ok = f.max_key >= key_lo && f.min_key <= key_hi;
-        if day_ok && key_ok {
-            surviving_files.push(f.path.clone());
-        }
-    }
+fn overlaps(want: &RangeInclusive<i64>, low: Option<i64>, high: Option<i64>) -> bool {
+    high.is_none_or(|h| h >= *want.start()) && low.is_none_or(|l| l <= *want.end())
 }
 ```
 
-<ManifestPruningLab />
+`is_none_or` is the safety rule from above: a missing bound keeps the file. The unit test compares every count
+with PyIceberg's:
 
-## Three gotchas that silently disable manifest pruning
+```text
+Day and amount: Funnel { manifests: 8, opened: 2, entries: 6, by_partition: 2, by_bounds: 1 }
+```
 
-1. **Unsorted / unclustered writes**: If `customer_id` is randomly scattered across all 1,000 files in a day's partition, every file has `[min=1, max=9_999_999]` and column-bound pruning skips **0% of files**! Sorting or Z-ordering / Hilbert-clustering files during writes or compaction (`rewrite_data_files`) tightens `[min, max]` intervals and unlocks 95%+ file skipping.
-2. **Wide tables exceeding default metrics column limit**: By default, Iceberg only collects column min/max bounds for the **first 100 columns** (`write.metadata.metrics.max-inferred-column-defaults = 100`) and truncates string bounds to 16 characters (`truncate(16)`). A filter on column #145 gets **zero** manifest pruning unless you explicitly configure metrics for that column!
-3. **NaN values in floating-point columns**: Because IEEE-754 `NaN` breaks total ordering, if a file has `nan_value_counts > 0`, strict inequalities must handle `NaN` carefully so `InclusiveMetricsEvaluator` never falsely skips a matching file.
-
-## Self-check questions
+## Check yourself
 
 <details>
-<summary>1. What is the difference between Manifest List pruning and Manifest Entry pruning in Apache Iceberg?</summary>
-Manifest List pruning uses partition-level summary bounds to skip opening entire Avro manifest files; Manifest Entry pruning uses per-file column `lower_bounds`/`upper_bounds` and null counts inside surviving manifests to skip opening individual Parquet files.
+<summary>Why is the partition filter for "after 18:00 on March 5" the whole of March 5?</summary>
+
+The partition value only records the day. Any row after 18:00 on March 5 lives in the March 5 partition, so that partition must be kept.
+
 </details>
 
 <details>
-<summary>2. Why does manifest column-bound pruning skip almost 0% of files on an unsorted table even when column metrics are populated?</summary>
-Because when keys are randomly distributed across every file, each file's `[lower_bound, upper_bound]` interval spans nearly the full domain, overlapping almost any point or range predicate.
+<summary>A manifest covers March 1 to March 30, but has files only for those two days. The query wants March 15. Is it opened?</summary>
+
+Yes. The summary only has the lowest and highest value, and March 15 lies between them. Step 2 then rejects both files.
+
 </details>
 
 <details>
-<summary>3. Why does Iceberg cap default column metrics collection at 100 columns and truncate string bounds to 16 characters?</summary>
-To keep Avro manifest files compact and fast to parse on the driver; storing full un-truncated min/max bounds for 500 wide JSON/text columns would bloat manifests to gigabytes and slow down query planning.
+<summary>An old file has no bounds for amount. What does the planner do for amount >= 150?</summary>
+
+It keeps the file. Without a bound it cannot prove that no row matches.
+
 </details>
 
 <details>
-<summary>4. How does Iceberg prune files for a predicate like `WHERE error_code IS NULL`?</summary>
-It checks each file's `null_value_counts[field_id]` in the manifest and skips every data file where `null_value_counts == 0`.
-</details>
+<summary>Which step would you expect to improve if you sort each day's rows by city?</summary>
 
-<details>
-<summary>5. How does manifest-level pruning complement Parquet row-group pruning?</summary>
-Manifest pruning skips entire Parquet files on the driver with zero S3 `GET` requests, while Parquet footer/page pruning narrows reads even further inside the few surviving files that workers actually open.
+Only the third, and only if a day has several files. Each file would then hold fewer cities and get narrower bounds.
+
 </details>
 
 ## Further reading
 
-- Apache Iceberg `InclusiveMetricsEvaluator` & `ManifestFilterManager` source code.
-- `lab/crates/m18-table-formats/src/lib.rs` (`prune_manifest_tree` implementation and unit tests).
-- Iceberg `write.metadata.metrics.*` configuration guide.
+- [Iceberg spec: scan planning](https://iceberg.apache.org/spec/#scan-planning)
+- [Iceberg docs: performance and metadata filtering](https://iceberg.apache.org/docs/latest/performance/)
+- [Iceberg docs: table properties for metrics](https://iceberg.apache.org/docs/latest/configuration/#write-properties)
+- Zimmerer et al., [Pruning in Snowflake: Working Smarter, Not Harder](https://arxiv.org/abs/2504.11540), SIGMOD 2025
