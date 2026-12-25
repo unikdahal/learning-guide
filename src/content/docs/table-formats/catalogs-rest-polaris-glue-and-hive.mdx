@@ -1,6 +1,6 @@
 ---
 title: "Catalogs: REST, Polaris, Glue and Hive"
-description: "What a catalog stores, the Iceberg REST catalog, and credential vending."
+description: "What a catalog does, the Iceberg REST spec, and how credentials are vended."
 level: I
 module: "18"
 status: published
@@ -9,58 +9,152 @@ sidebar:
   order: 11
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import CatalogCompareLab from '../../../components/visuals/table-formats/CatalogCompareLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/catalogs-data.mjs';
 
-<ArticleMeta module="18" slug="catalogs-rest-polaris-glue-and-hive" minutes={16} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="catalogs-rest-polaris-glue-and-hive" minutes={10} lab="m18-table-formats/examples/catalogs.rs" />
 
-Object storage alone provides durability and throughput, but it does not provide namespaces, table discovery, RBAC governance, or cross-table atomic transactions. That is the job of the **catalog**. In Iceberg, the catalog's minimal responsibility is surprisingly small: map `(namespace, table_name) -> current_metadata_location` and execute atomic Compare-and-Swap updates on that pointer. Yet the choice of catalog implementation shapes security, multi-engine interoperability, and operational overhead.
+Strip an Iceberg catalog to its core and one string is left for each table: the location of the current metadata file.
 
-### Evolution from Hive Metastore to the Iceberg REST Catalog
+Yet the choice of catalog decides who can commit safely, who can see the data, and whether a Python script needs keys to your whole storage bucket.
 
-- **Hive Metastore (HMS)**: Stores the `metadata_location` string inside a Hive table property in a relational DB (MySQL/Postgres). While ubiquitous in legacy Hadoop/Spark shops, HMS speaks Thrift, tightly couples clients to Hive JARs, and lacks native fine-grained storage credential vending.
-- **AWS Glue Data Catalog**: A managed serverless catalog using DynamoDB-backed optimistic locking (`VersionId`). Great inside AWS, but binds clients to AWS IAM SDKs and complicates cross-cloud or non-AWS engines.
-- **Iceberg REST Catalog (IRC) & Apache Polaris**: Standardizes catalog operations behind a language-neutral **OpenAPI HTTP specification**. Any engine—Spark, Trino, DuckDB, DataFusion, `iceberg-rust`, Snowflake, or PyIceberg—speaks the exact same REST API without bundling vendor-specific catalog JARs.
+## The question
 
-### Credential vending and zero-trust storage access
+Everything else about an Iceberg table is a file. Why can this one string not be a file as well, and what do modern catalogs do beyond storing it?
 
-A defining capability of modern REST catalogs like **Apache Polaris** and Unity Catalog is **storage credential vending**. Instead of handing every query engine broad IAM roles or static S3/ADLS keys with access to the entire data lake, the engine authenticates to the catalog via OAuth2/OIDC. When the engine requests `GET /v1/namespaces/sales/tables/orders`, the catalog verifies RBAC permissions and returns both the metadata pointer and a **short-lived, prefix-scoped STS/SAS token** valid only for that specific table's storage prefix.
+## The one job no file can do
 
-<CatalogCompareLab />
+A catalog must do two things:
 
-## Check your understanding
+1. **Find.** Turn `shop.orders` into the location of its current metadata file.
+2. **Swap.** Replace that location, but only if it is still the one the writer started from.
+
+The second is the compare-and-swap from [Commits and optimistic concurrency](../commits-and-optimistic-concurrency/). Any system with a conditional update can offer it, such as a relational database, DynamoDB or a small web service.
+
+A catalog backed by SQL shows how little is needed. The lab reads PyIceberg's own table after a commit:
+
+```text
+shop.orders
+current:  .../metadata/00001-<uuid>.metadata.json
+previous: .../metadata/00000-<uuid>.metadata.json
+```
+
+A commit is one `UPDATE ... WHERE metadata_location = <the old one>`. If it changes no rows, somebody else was first.
+
+## Clients that know too much
+
+With a catalog like that, the client does the rest. It writes the metadata file, holds the database password, and has keys to the storage.
+
+This causes trouble as a company grows. Spark, Trino, Flink and Python each need code for every kind of catalog. A bug in any client can write bad metadata. And access rules on a table mean little if
+every client can read the bucket directly.
+
+The **Iceberg REST catalog** turns this around. It is an HTTP API with a published OpenAPI description. The client says what it wants to change, and the server does the change.
+
+## Worked example: the messages
+
+The lab runs PyIceberg's REST client against a small teaching server and records the requests. Look at **Commit** and then **Conflict**.
+
+<TableFilesLab id="catalogs" heading="What do client and catalog say to each other?" source="PyIceberg 0.12.0. The SQL case is its real catalog table. The REST server is a small stub written for this lab, without authentication." cases={cases} pick="Exchange" />
+
+A commit has two lists:
+
+```text
+requires  assert-ref-snapshot-id   main is still <id>
+requires  assert-table-uuid        this is still the same table
+update    add-snapshot
+update    set-snapshot-ref         main becomes <new id>
+```
+
+The client still writes data files, manifests and the manifest list. It no longer writes the metadata JSON. The server checks the requirements, applies the updates and does the swap.
+
+If a requirement fails, the answer is `409 Conflict`. The client in the lab then loaded the table again, rebuilt its snapshot on the new parent, and sent a second request that succeeded.
+
+This has two advantages. The server can accept changes that do not affect each other, such as a new column and an append. It can also refuse changes that a policy forbids, because it sees *what* is changing and not
+just a new file name.
+
+## Credential vending
+
+The storage keys remain a problem. If a client needs keys to the bucket in order to read `shop.orders`, it can read everything else in the bucket too.
+
+With **credential vending**, the load response also contains storage credentials. They are temporary and limited to that table's files. The client needs an identity at the catalog and no keys of its own.
+A client asks for this with the header `X-Iceberg-Access-Delegation: vended-credentials`. The credentials expire, so a long job has to fetch new ones on the way.
+
+There is a second way, **remote signing**. The client sends each storage request to the catalog, which signs it. No credential ever reaches the client, at the price of an extra call for each request.
+
+Either way, the catalog becomes the place where access is decided. It works only if nobody has another way into the bucket.
+
+## The main options
+
+**Hive Metastore.** Stores the metadata location as a table property. It fits where a metastore already runs. Commits use the metastore's locks, or a conditional update where the version supports it.
+
+**AWS Glue.** A managed service. Iceberg's integration uses Glue's optimistic locking: each table has a version ID, and an update succeeds only if it has not changed. Glue also archives old table versions if asked, but Iceberg
+turns that off by default, since a streaming job would create a huge number of them.
+
+**REST catalogs.** A protocol and not a product. Many services implement it, so a client needs one piece of code for all of them.
+
+**Apache Polaris.** An open-source server for the REST protocol. It adds access control and credential vending. Privileges such as reading a table's data are granted to a *catalog role*, the catalog role to a *principal role*,
+and the principal role to a principal, meaning a user or a service. Two levels of roles let one team manage "what this role may do in my catalog" and another "who has this job".
+
+## Costs and trade-offs
+
+**The catalog must be up.** Queries that have loaded a table can finish without it. New queries and all commits need it. Back it up: without its pointers, you have to work out which metadata file was the latest for every table.
+
+**One catalog should own a table.** If you register the same metadata in two catalogs and both accept writes, each moves its own pointer and the histories split. Let one accept writes, and treat others as read-only.
+
+**Fine-grained rules need trusted engines.** Vended credentials work for whole files. A rule such as "hide the phone number column" cannot be enforced by storage. The engine that reads the file must apply it.
+
+**Loading can be slow for a messy table.** The response contains the full metadata. A table with thousands of snapshots sends all of them unless the client asks for only the ones that branches and tags use, which the protocol allows.
+
+## In Rust
+
+The lab models the server's side of a commit: check all requirements, and only then apply all updates.
+
+```sh
+cargo run -p m18-table-formats --example catalogs
+```
+
+```text
+append, based on 1            Ok(())
+append, still based on 1      Err("409: main has moved")
+add a column, based on 1      Ok(())
+append, rebased on 2          Ok(())
+```
+
+The third line is the interesting one. That client also started from the old state, but it requires only that the *schema* has not changed. That is still true, so it does not conflict with the append.
+
+## Check yourself
 
 <details>
-<summary>What is the single minimal piece of mutable state an Iceberg catalog must store per table?</summary>
+<summary>Why is a file named "latest" in object storage a poor replacement for a catalog?</summary>
 
-The `current_metadata_location` URI pointing to the latest `metadata.json` file, updated via atomic Compare-and-Swap.
+Without a conditional write, two writers can both replace it and one commit is lost. Even with one, you would still have to find tables, manage access and make every client follow the same convention.
+
 </details>
 
 <details>
-<summary>Why is the Iceberg REST Catalog transformative for native Rust and C++ engines like DataFusion and DuckDB?</summary>
+<summary>In the REST protocol, who writes the new metadata JSON file?</summary>
 
-It replaces JVM-bound Thrift/Hive client JARs with a standard OpenAPI HTTP protocol that any language can implement cleanly.
+The server. The client sends requirements and updates.
+
 </details>
 
 <details>
-<summary>How does credential vending improve lakehouse security?</summary>
+<summary>What does credential vending protect that a rule inside Spark does not?</summary>
 
-Engines never hold broad static object-store keys; the catalog mints short-lived, table-prefix-scoped STS/SAS credentials per request after checking RBAC.
+The files themselves. A user could leave Spark and read the bucket with another tool. With vending, users never have general access to the bucket.
+
 </details>
 
 <details>
-<summary>What is Apache Polaris?</summary>
+<summary>The catalog's database is lost but the bucket is fine. Is the data lost?</summary>
 
-An open-source implementation of the Iceberg REST Catalog specification providing multi-engine governance, RBAC, and credential vending.
-</details>
+No, but the pointers are. You can register each table again from its newest valid metadata file. Finding the right one is manual work and can be wrong if the last commits failed halfway.
 
-<details>
-<summary>Can an Iceberg REST Catalog support atomic commits across multiple tables?</summary>
-
-Yes — the REST Catalog spec defines a `/v1/transactions/commit` endpoint that lets the catalog server commit multiple table pointer swaps atomically.
 </details>
 
 ## Further reading
 
-- Apache Iceberg REST Catalog OpenAPI Specification
-- Apache Polaris (Incubating) Architecture Documentation
+- [Iceberg REST catalog API description](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml)
+- [Iceberg docs: AWS integrations, Glue catalog](https://iceberg.apache.org/docs/latest/aws/#glue-catalog)
+- [Apache Polaris 1.7.0 documentation](https://polaris.apache.org/releases/1.7.0/) and its [vended credentials reference](https://polaris.apache.org/releases/1.7.0/vended-credentials/)
