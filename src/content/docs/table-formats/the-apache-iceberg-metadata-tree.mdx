@@ -9,69 +9,185 @@ sidebar:
   order: 2
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import IcebergTreeLab from '../../../components/visuals/table-formats/IcebergTreeLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/tree-data.mjs';
 
-<ArticleMeta module="18" slug="the-apache-iceberg-metadata-tree" minutes={12} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="the-apache-iceberg-metadata-tree" minutes={10} lab="m18-table-formats/examples/tree.rs" />
 
-Apache Iceberg achieves $O(\log N)$-style metadata planning across millions of Parquet files using a **three-tier immutable metadata tree** rooted in a single atomic catalog pointer. Because every file in the tree is write-once immutable, readers never acquire locks and commits never overwrite existing metadata in place.
+Append nine orders to a new Iceberg table in three commits. The table now holds three small Parquet files.
+Beside them sit ten metadata files, and together they are larger than the data.
 
-## The four layers from Catalog to Data Files
+That looks wasteful for nine rows. The point of the design only shows in what the third commit did *not* do:
+it left every existing file untouched and wrote four new ones.
 
-1. **Catalog Pointer (Atomic Root)**:
-   - A catalog (REST Catalog, Nessie, Polaris, AWS Glue, Hive Metastore, or JDBC) stores **one single pointer** per table: `current-metadata-location -> s3://bucket/db/orders/metadata/v42.metadata.json`.
-   - Committing a new transaction is a **single Compare-And-Swap (CAS)** updating that pointer from `v42` to `v43`!
-2. **Table Metadata File (`v42.metadata.json`)**:
-   - A small JSON document containing the table's UUID, schema history (with integer Field IDs), partition specs, sort orders, and the list of **Snapshots**—each pointing to one **Manifest List** Avro file.
-3. **Manifest List (`snap-88123-...avro`) — 1 per Snapshot**:
-   - An Avro file containing **one row per Manifest File** belonging to that snapshot, along with **partition-level summary bounds** (`lower_bound`, `upper_bound`, `contains_null`) for each manifest!
-   - A reader evaluates partition predicates against this single tiny file first, **skipping 80%–99% of manifest files without ever opening them**.
-4. **Manifest Files (`m-01.avro`, `m-02.avro`, ...) — Lists of Data/Delete Files**:
-   - Each manifest is an Avro file listing hundreds to thousands of Parquet/ORC data files (or delete files), storing each file's exact URI, partition tuple, record count, file size, and **per-column `lower_bounds`, `upper_bounds`, `null_value_counts`, and `value_counts`**.
-   - Surviving manifests are read in parallel to prune individual Parquet files *before* issuing a single Parquet footer `GET` request!
+## The question
 
-<IcebergTreeLab />
+How can a table with a hundred thousand files accept a small change without rewriting a list of a hundred
+thousand names? And how does a reader get from a table name to exactly the right files?
 
-## How a commit adds data without rewriting the whole tree
+## Four levels, each naming the next
 
-Suppose an hourly job appends 10 new Parquet files to a 500,000-file Iceberg table:
-1. Write the 10 new Parquet data files to S3.
-2. Write **1 new small Manifest File** listing just those 10 files (reusing all existing manifest files untouched!).
-3. Write **1 new Manifest List** referencing all existing manifests + the 1 new manifest.
-4. Write `v43.metadata.json` pointing to the new Snapshot and Manifest List.
-5. Perform a **single atomic CAS** in the Catalog from `v42` -> `v43`.
+[Why table formats exist](../why-table-formats-exist/) ended with one list and one pointer. A single list has a cost:
+every commit would rewrite all of it. Iceberg splits the list into a tree.
 
-If another writer raced and committed `v43` first, the CAS fails cleanly—the losing writer simply reads `v43`, checks for conflicts (optimistic concurrency control), writes a fresh Manifest List + `v44.metadata.json` without re-writing the 10 Parquet data files, and retries the CAS!
+| Level | Format | What it holds | How many |
+| --- | --- | --- | --- |
+| Table metadata | JSON | Schemas, partition rules, properties and all kept snapshots | One new file for each commit |
+| Manifest list | Avro | The manifests of one snapshot, with a summary of each | One for each snapshot |
+| Manifest | Avro | Data files or delete files, with counts and column bounds | Shared between snapshots |
+| Data file | Parquet, ORC or Avro | Rows | Shared between snapshots |
 
-## Self-check questions
+A **snapshot** is one version of the table. It names one manifest list, which names manifests, which name data files.
+Above the tree, a **catalog** maps the table's name to its current metadata file.
+
+Files are never edited after they are written. A commit builds new nodes and points them at old ones where nothing
+changed. Programmers know this as a *persistent tree*: the new version shares most of its structure with the old one.
+
+## Worked example: three appends
+
+The lab shows every file that PyIceberg wrote, commit by commit. Choose **Append 1**, then **Append 2** and **Append 3**.
+Look at which tiles are new.
+
+<TableFilesLab id="tree" heading="Which files does each commit write?" source="PyIceberg 0.12.0, format version 2, unpartitioned table, three rows per commit. Sizes are exact." cases={cases} pick="Commit" />
+
+After the third append, a reader that wants the current version follows this path:
+
+1. Ask the catalog for `shop.orders`. It answers with the location of `metadata-4`.
+2. Read `metadata-4`. The field `current-snapshot-id` picks one of three snapshots, and that snapshot names `list-3`.
+3. Read `list-3`. It has three rows, one for each manifest.
+4. Read the manifests that might matter. Each lists one data file here.
+5. Read the data files.
+
+Two details in the sizes are worth noticing.
+
+**Table metadata grows with history.** The JSON file went from 743 to 3,027 bytes in three commits, because it carries
+every kept snapshot. A table that commits every minute and never expires snapshots pays for that on every load.
+
+**The manifest list grows with the number of manifests.** Each append added one. This is cheap for the writer.
+After thousands of small appends it is expensive for readers, who may have to open thousands of manifests.
+Writers can merge manifests as they go, and [maintenance jobs](../compaction-and-table-maintenance/) can rewrite them.
+
+## Entries say where a file came from
+
+A manifest does more than list paths. Each entry has a **status**: added (1), existing (0) or deleted (2).
+A deleted entry records that this snapshot removed the file. Readers skip it, and cleanup jobs use it.
+
+Each entry also has a **sequence number**, which says how old the file is. Every commit gets the next number.
+[Row-level deletes](../row-level-deletes-position-and-equality-deletes/) depend on it, because a delete must only affect
+older data.
+
+There is a catch. A writer does not know its sequence number until the commit succeeds. So new entries store `null`,
+and readers fill in the number from the manifest's row in the manifest list. The spec calls this **inheritance**.
+When a commit loses a race and has to retry, the manifest can be reused as it is. Only the small manifest list must be
+written again.
+
+## In real engines
+
+### DuckDB 2.0.0
+
+DuckDB's Iceberg extension can start from a metadata file directly. On the table above it returns all nine rows:
+
+```sql
+SELECT count(*), sum(amount) FROM iceberg_scan('metadata/00003-<uuid>.metadata.json');
+-- 9, 450
+```
+
+Its `iceberg_metadata` function prints the manifest entries, which is a quick way to look inside a table.
+
+### Finding the current version
+
+Handing an engine a metadata path skips the catalog, so you read whichever version that file describes.
+Two people using two paths can get two answers, and both are right for their version. For the *current* table, ask the
+catalog.
+
+### What version 4 changes
+
+Format versions 1 to 3 are complete and in use. Version 4 is still being developed. The draft replaces the
+manifest list with a root manifest that can list data files directly, so that a small commit writes fewer files.
+Everything in this article describes versions 1 to 3.
+
+## Costs and trade-offs
+
+**Reading takes several trips, one after another.** You cannot fetch a manifest before reading the list that names it.
+On object storage each trip has real latency, so engines cache metadata and read manifests in parallel. Because the files
+never change, a cached copy is never out of date.
+
+**Small tables pay the most.** Here a scan opened five metadata files to find three data files. With 10,000 large data files in
+100 manifests, the metadata would be a tiny share of the work.
+
+**Paths are absolute.** In versions 1 to 3 the metadata stores full locations. Copying a table folder somewhere else
+leaves metadata that still points at the old place. The Rust walker below has to work around that for its fixture.
+
+## In Rust
+
+The lab crate contains a small Iceberg reader written from scratch: an Avro decoder in `src/avro.rs` and the tree
+walk in `src/lib.rs`. This program walks the table above from a copy stored in the repository.
+
+```sh
+cargo run -p m18-table-formats --example tree
+```
+
+```text
+format version 2
+snapshot 3 of 3, sequence number 3
+manifest deccf0d0 (4353 bytes), added at sequence 3
+  data file with 3 rows, 1306 bytes, sequence 3
+manifest df972b8b (4358 bytes), added at sequence 2
+  data file with 3 rows, 1309 bytes, sequence 2
+manifest 927f66de (4359 bytes), added at sequence 1
+  data file with 3 rows, 1309 bytes, sequence 1
+3 data files, 9 rows, found by opening 5 metadata files
+```
+
+Inheritance is one line. If the entry has no number, take the manifest's:
+
+```rust
+sequence: r["sequence_number"].as_i64().unwrap_or(manifest.sequence),
+```
+
+To rebuild the tables with PyIceberg, run `python3 crates/m18-table-formats/python/tree.py`.
+
+## Check yourself
 
 <details>
-<summary>1. What makes an Apache Iceberg commit atomic across 10,000 newly written Parquet files?</summary>
-The commit prepares all data files, manifests, manifest list, and new `metadata.json` out-of-band, then atomically swaps the single `current-metadata-location` pointer in the Catalog via Compare-And-Swap (CAS).
+<summary>Append 3 wrote four files. Would it write more if the table already had 100,000 data files?</summary>
+
+Not for that reason. It still writes one data file, one manifest, one manifest list and one metadata file.
+The manifest list would be larger, because it has a row for every manifest.
+
 </details>
 
 <details>
-<summary>2. Why does Iceberg separate the Manifest List from individual Manifest Files instead of storing every data file in one giant JSON file?</summary>
-Splitting file listings into multiple Manifest Files lets incremental commits reuse unchanged manifests (structural sharing) and lets readers prune entire manifests via partition summaries in the Manifest List before reading file-level entries.
+<summary>Why is it safe to cache a manifest forever?</summary>
+
+It is never changed after it is written. A new version of the table uses new files with new names.
+
 </details>
 
 <details>
-<summary>3. Why are Manifest Lists and Manifest Files encoded in Apache Avro rather than JSON?</summary>
-Avro is a compact, splittable binary format with schema support that parses orders of magnitude faster than JSON and supports efficient parallel reading across hundreds of thousands of file entries.
+<summary>Why do new entries store null instead of a sequence number?</summary>
+
+The number is only settled when the commit succeeds. Leaving it out lets a retry reuse the same manifest and change only the manifest list.
+
 </details>
 
 <details>
-<summary>4. What happens during optimistic concurrency control (OCC) when two append-only jobs race to commit to the same Iceberg table?</summary>
-The second job's Catalog CAS fails because the pointer already moved to `v43`; it validates that the concurrent append does not conflict, writes a new Manifest List combining both commits' manifests (reusing its already-written Parquet files), and retries CAS to `v44`.
+<summary>What does a reader do with an entry whose status is deleted?</summary>
+
+It ignores the entry. The file is not part of this snapshot. Cleanup jobs use the entry to learn when the file left the table.
+
 </details>
 
 <details>
-<summary>5. Why do frequent 1-minute streaming commits eventually degrade Iceberg planning latency unless compacted?</summary>
-Each tiny commit adds a new small manifest file; after thousands of commits, the Manifest List points to thousands of tiny manifests that must be opened and merged—which is why Iceberg provides `rewrite_manifests` maintenance jobs to compact them.
+<summary>You copy a table folder to another bucket and point DuckDB at the copied metadata file. What goes wrong?</summary>
+
+The copied metadata still names files in the old bucket. The reader goes there, and fails if it has no access or if the files are gone.
+
 </details>
 
 ## Further reading
 
-- Apache Iceberg Table Format V2/V3 Specification (`metadata.json`, Manifest Lists, Manifests).
-- `lab/crates/m18-table-formats/src/lib.rs` (`prune_manifest_tree` implementation).
-- Iceberg REST Catalog OpenAPI specification (atomic multi-table commits).
+- [Iceberg spec: manifests](https://iceberg.apache.org/spec/#manifests), [manifest lists](https://iceberg.apache.org/spec/#manifest-lists) and [table metadata](https://iceberg.apache.org/spec/#table-metadata)
+- [Iceberg spec: sequence number inheritance](https://iceberg.apache.org/spec/#sequence-number-inheritance)
+- [DuckDB Iceberg extension](https://duckdb.org/docs/stable/core_extensions/iceberg/overview)
