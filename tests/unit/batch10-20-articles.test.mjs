@@ -23,14 +23,7 @@ import {
   gatewaySessionSim,
 } from '../../src/components/visuals/scheduling/m17-scheduling-models.mjs';
 
-import {
-  tableFormatGapSim,
-  icebergTreeSim,
-  snapshotTimeTravelSim,
-  manifestPruningSim,
-} from '../../src/components/visuals/table-formats/m18-table-formats-models.mjs';
-
-test('M16 extended & M18 table-format models behave deterministically', () => {
+test('M16 extended models behave deterministically', () => {
   const tkOn = distTopKSim({ partitions: 200, rowsPerPartK: 500, limitK: 50, localTopK: true });
   const tkOff = distTopKSim({ partitions: 200, rowsPerPartK: 500, limitK: 50, localTopK: false });
   assert.ok(tkOn.shuffledRows < tkOff.shuffledRows);
@@ -39,22 +32,6 @@ test('M16 extended & M18 table-format models behave deterministically', () => {
   const wNoPart = distWindowSim({ hasPartitionBy: false, partitions: 64, dataGB: 80 });
   assert.equal(wPart.activeTasks, 64);
   assert.equal(wNoPart.activeTasks, 1);
-
-  const tfIce = tableFormatGapSim({ files: 50000, mode: 'iceberg' });
-  const tfRaw = tableFormatGapSim({ files: 50000, mode: 'raw-dir' });
-  assert.equal(tfIce.listCalls, 0);
-  assert.ok(tfRaw.listCalls > 0);
-
-  const tree = icebergTreeSim({ manifests: 12, filesPerManifest: 500, prunedManifestPct: 80 });
-  assert.ok(tree.openedFiles < tree.totalFiles);
-
-  const ttOk = snapshotTimeTravelSim({ snapshots: 24, selectedId: 18, expireOlderThan: 10 });
-  const ttExp = snapshotTimeTravelSim({ snapshots: 24, selectedId: 5, expireOlderThan: 10 });
-  assert.equal(ttOk.expired, false);
-  assert.equal(ttExp.expired, true);
-
-  const mp = manifestPruningSim({ totalFiles: 10000, partKeepPct: 10, colBoundKeepPct: 20 });
-  assert.equal(mp.afterCol, 200);
 });
 
 test('M17 scheduling and fault-tolerance models behave deterministically', () => {

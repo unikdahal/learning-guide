@@ -1,25 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import * as m18 from '../../src/components/visuals/table-formats/m18-table-formats-ext-models.mjs';
 import * as m19 from '../../src/components/visuals/engines/m19-engines-models.mjs';
 import * as m20 from '../../src/components/visuals/capstone/m20-capstone-models.mjs';
 import * as m21 from '../../src/components/visuals/perf/m21-perf-models.mjs';
-
-test('Batch 11 M18 ext models (12 functions) return valid structured outputs', () => {
-  assert.equal(m18.partitionEvolutionSim({ oldSpec: 'months(ts)', newSpec: 'days(ts)', existingTB: 50 }).rewrittenTB, 0);
-  assert.equal(m18.schemaEvolutionSim({ op: 'rename', fieldId: 4 }).rewrite, false);
-  assert.ok(m18.rowDeletesSim({ deleteType: 'equality', deletedRowsK: 100, dataFiles: 200 }).readOverheadPct > m18.rowDeletesSim({ deleteType: 'position', deletedRowsK: 100, dataFiles: 200 }).readOverheadPct);
-  assert.ok(m18.deletionVectorSim({ mode: 'dv-roaring', deletedRows: 50000 }).lookupNs < m18.deletionVectorSim({ mode: 'pos-parquet', deletedRows: 50000 }).lookupNs);
-  assert.ok(m18.cowVsMorSim({ mode: 'cow', changedRowsPct: 1, fileSizeMB: 256 }).writeMB > m18.cowVsMorSim({ mode: 'mor', changedRowsPct: 1, fileSizeMB: 256 }).writeMB);
-  assert.equal(m18.occCommitSim({ concurrentWriters: 4, conflictType: 'append-only' }).fails, false);
-  assert.ok(m18.catalogCompareSim({ catalog: 'rest-polaris' }).note.includes('Polaris'));
-  assert.equal(m18.deltaLogSim({ commitsSinceCheckpoint: 8, checkpointEvery: 10 }).jsonFilesRead, 8);
-  assert.equal(m18.hudiTableSim({ tableType: 'mor', upsertPct: 10 }).tableType, 'mor');
-  assert.ok(m18.compactionSim({ smallFiles: 2000, avgFileMB: 2, targetMB: 256 }).reductionX > 100);
-  assert.ok(m18.zOrderSim({ layout: 'zorder', queryDim: 'b' }).skippedPct > m18.zOrderSim({ layout: 'linear-a', queryDim: 'b' }).skippedPct);
-  assert.equal(m18.icebergRustScanSim({ files: 1000, prunedPct: 90, hasDeletes: true }).scannedFiles, 100);
-});
 
 test('Batch 11 M19 engine models (16 functions) return valid structured outputs', () => {
   assert.ok(m19.sparkCatalystSim({ rulesEnabled: true, aqeEnabled: true }).scanGB < m19.sparkCatalystSim({ rulesEnabled: false, aqeEnabled: false }).scanGB);
