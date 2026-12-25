@@ -1,6 +1,6 @@
 ---
 title: "Compaction and table maintenance"
-description: "Small files, rewriting data and manifests, and expiring snapshots."
+description: "Small files, compaction, snapshot expiry and orphan cleanup."
 level: A
 module: "18"
 status: published
@@ -9,74 +9,176 @@ sidebar:
   order: 14
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import CompactionLab from '../../../components/visuals/table-formats/CompactionLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/compact-data.mjs';
 
-<ArticleMeta module="18" slug="compaction-and-table-maintenance" minutes={18} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="compaction-and-table-maintenance" minutes={10} lab="m18-table-formats/examples/compact.rs" />
 
-Streaming ingestion and frequent `MERGE` jobs leave behind a trail of structural debt: thousands of 1–5 MB Parquet files, fragmented delete files, bloated manifest lists, and obsolete historical snapshots pinning terabytes of dead storage. Without automated table maintenance, even a well-designed lakehouse slows to a crawl and racks up runaway object-store bills.
+A job commits 500 rows, 200 times. The table now has 100,000 rows, less than a megabyte of data. Planning a query takes 163 ms and reading takes 89 ms.
 
-### The four pillars of lakehouse maintenance
+One rewrite later, the same query plans in 2 ms and reads in 4 ms. The rows are identical.
 
-1. **Data file compaction (`rewrite_data_files`)**:
-   - **Bin-packing**: Fast, low-CPU strategy that merges many small files into target-sized files (typically 128–512 MB) while folding in active position/equality deletes and Deletion Vectors.
-   - **Sort / Z-Order compaction**: Higher CPU cost, rewrites files sorted or clustered on high-selectivity filter columns to maximize min/max pruning.
-2. **Manifest compaction (`rewrite_manifests`)**:
-   - Frequent micro-batch commits create hundreds of tiny manifest files, forcing query planners to issue hundreds of sequential metadata GETs. Rewriting manifests merges them into balanced ~8 MB manifests aligned with partition boundaries.
-3. **Snapshot expiration (`expire_snapshots`)**:
-   - Removes snapshot pointers older than the retention window (e.g., 7 days) and physically deletes data/delete/manifest files that are no longer referenced by *any* remaining snapshot or branch/tag.
-4. **Orphan file cleanup (`remove_orphan_files`)**:
-   - Lists storage paths and deletes files not referenced in `metadata.json` that are older than a safety grace period (typically 24–72 hours) so in-flight writers are never clobbered.
+## The question
 
-```sql
--- Example Iceberg maintenance procedures (Spark SQL)
-CALL catalog.system.rewrite_data_files(
-  table => 'sales.orders',
-  strategy => 'binpack',
-  options => map('target-file-size-bytes', '268435456')
-);
-CALL catalog.system.expire_snapshots(
-  table => 'sales.orders',
-  older_than => TIMESTAMP '2026-06-01 00:00:00',
-  retain_last => 5
-);
+Table formats never edit files, so every change adds some. Which kinds of leftovers build up, which job removes each kind, and in what order should those jobs run?
+
+## Five kinds of leftovers
+
+| What builds up | Why it hurts | The job that helps |
+| --- | --- | --- |
+| Small data files | One request, footer and task for each | Compaction (`rewrite_data_files`) |
+| Delete files and vectors | Merged on every read | The same compaction, or a rewrite of the delete files |
+| Manifests | All relevant ones are read while planning | `rewrite_manifests` |
+| Old snapshots | Keep replaced files alive, and grow the metadata JSON | `expire_snapshots` |
+| Files nobody references | Storage cost only | `remove_orphan_files` |
+
+The names on the right are Iceberg's Spark procedures. The first three make queries faster. The last two mostly save storage.
+
+## Worked example: 200 small commits
+
+Follow one table through three stages.
+
+<TableFilesLab id="compact" heading="What does each maintenance step remove?" source="PyIceberg 0.12.0 with manifest merging off, scanned by DuckDB 2.0.0. Times are from one machine with local files." cases={cases} pick="Stage" />
+
+| | After 200 commits | Data rewritten | Snapshots expired |
+| --- | ---: | ---: | ---: |
+| Data files in the table | 200 | 1 | 1 |
+| Data bytes in the table | 748,530 | 327,595 | 327,595 |
+| Manifests | 200 | 1 | 1 |
+| Metadata JSON | 136,480 bytes | 137,694 bytes | 16,648 bytes |
+| Planning | 163.2 ms | 1.8 ms | 1.8 ms |
+| Scan | 89.0 ms | 3.8 ms | 2.5 ms |
+| Data files on disk | 200 | 201 | 201 |
+
+**The metadata was larger than the data.** 200 manifests took 873 KB for 749 KB of rows. Each manifest has a fixed cost and here described one file.
+
+**Compaction made the data smaller too.** One large file needs one footer and compresses better than 200 small ones.
+
+**Compaction added a file.** The last row is easy to miss. Storage went *up*, because the 200 old files still belong to old snapshots. Only expiry makes them removable.
+
+**Expiry did not delete them here.** PyIceberg 0.12.0 removed the snapshots from the metadata and left 200 files that nothing references. Spark's `expire_snapshots` deletes them as part of the job. Know which behaviour your tool has.
+
+Writers can also help themselves. With manifest merging turned on, the same 200 appends ended with 10 manifests, not 200.
+
+## Planning a rewrite
+
+Compaction should not rewrite everything. It selects files that gain from it and packs them into groups near the target size. Iceberg's Spark procedure has these defaults:
+
+- The target is 512 MB (`write.target-file-size-bytes`).
+- Files below 75% or above 180% of the target are candidates.
+- A file whose deleted rows reach 30% is a candidate as well.
+- A group with at least five files is rewritten.
+
+Packing files into groups is the *bin packing* problem. An exact answer is expensive, and a simple greedy method is good enough: sort by size and put each file into the first group with room.
+
+A rewrite can also **sort** the rows, which narrows the bounds and helps [pruning](../manifest-level-pruning/). That costs a shuffle. [Sorting, clustering and Z-order](../sorting-clustering-and-z-order/) looks at when it pays.
+
+## Compaction is a commit too
+
+Compaction reads files, works for a while and commits a replacement. Other jobs keep running. If one of them deletes rows from a file that is being rewritten, the new file still contains those rows.
+
+The lab tried it. A delete of order 5 was committed while a rewrite was in progress, and the rewrite then failed:
+
+```text
+ValidationException: Added data files were found matching the filter
 ```
 
-<CompactionLab />
+Order 5 stayed deleted. The failure protected the table, at the price of the work. Rewriting in many small groups with separate commits limits what you can lose. So does leaving out partitions that are still being changed.
 
-## Check your understanding
+## A sensible order
+
+1. **Rewrite data files**, in partitions that have settled.
+2. **Expire snapshots**, with a limit longer than your longest query and any time travel you promised.
+3. **Rewrite manifests**, if there are many or they are poorly grouped.
+4. **Remove orphan files**, rarely.
+
+Step 2 after step 1, because step 1 creates the replaced files. How often depends on commits, not on size. A table with one commit a day needs little. A table with one a minute needs all of it regularly.
+
+## Orphans: the dangerous one
+
+An **orphan** is a file in the table's folder that no metadata mentions, such as the output of a crashed job. The cleanup lists the folder, subtracts every file the metadata knows, and deletes the rest.
+
+Think about a job that is running *now*. It has written data files and not committed yet. To the cleanup these look exactly like orphans. If they are deleted, the job then commits a snapshot that names missing files.
+
+That is why `remove_orphan_files` only looks at files older than three days by default. Shorten that only if you are sure no job runs that long. Run it with `dry_run => true` first and look at the list.
+
+The other danger is a path written in two ways, such as `s3://` and `s3a://`. A simple text comparison would see every live file as an orphan. The procedure stops with an error on such mismatches by default. Do not switch that off without
+understanding the cause.
+
+## Costs and trade-offs
+
+**Compaction is paid by somebody.** It reads and writes the data again. If a file is rewritten every hour as it grows, the total written is many times its size. Wait until a partition is finished where you can.
+
+**Bigger is not always better.** A file is the smallest unit that metadata can skip. Very large files prune less well and make copy-on-write updates more expensive.
+
+**Avoiding small files is cheaper than repairing them.** Commit less often, write with fewer tasks, or group rows by partition before writing.
+
+## In Rust
+
+The planner applies the thresholds above to a list of files, then packs them.
+
+```rust
+fn needs_rewrite(file: &DataFile) -> bool {
+    file.mb < TARGET_MB * 3 / 4 || file.mb > TARGET_MB * 9 / 5 || file.deleted_share >= 0.3
+}
+```
+
+```sh
+cargo run -p m18-table-formats --example compact
+```
+
+```text
+121 files, 5 groups, 2080 MB to rewrite of 12080
+  3 files, 512 MB
+  32 files, 512 MB
+  32 files, 512 MB
+  32 files, 512 MB
+  2 files, 32 MB
+```
+
+The input has 100 files of 16 MB, 20 healthy files of 500 MB, and one file of 480 MB with 40% deleted rows. The healthy files stay as they are, so 17% of the table is rewritten. The first group shows the bin packing: the worn file has 32 MB of room, and
+two small files fill it.
+
+## Check yourself
 
 <details>
-<summary>Why do thousands of 2 MB Parquet files destroy query performance on S3/GCS?</summary>
+<summary>You compact a table and storage use goes up. Is something wrong?</summary>
 
-Each file incurs an HTTP GET round-trip (20–80 ms), Parquet footer parsing, small compression dictionaries, and inflated manifest planning overhead.
+No. The old files still belong to old snapshots. Storage drops after those expire and their files are deleted.
+
 </details>
 
 <details>
-<summary>What is the difference between bin-pack compaction and sort compaction?</summary>
+<summary>Why is it dangerous to remove orphan files that are ten minutes old?</summary>
 
-Bin-pack simply concatenates small files to reach the target byte size with minimal CPU; sort compaction globally orders rows by key columns to improve future min/max pruning.
+They may belong to a job that has not committed yet. Deleting them breaks the table as soon as that job commits.
+
 </details>
 
 <details>
-<summary>Why must `remove_orphan_files` enforce a safety grace period (e.g., 24+ hours)?</summary>
+<summary>A table has 50 data files of 500 MB and 40,000 manifests. Which job do you run?</summary>
 
-Files written by currently running, uncommitted jobs are not yet referenced in `metadata.json`; deleting recent unreferenced files would corrupt active writers.
+Rewrite the manifests. The data files are fine. Compacting them would cost a lot, and planning is what is slow.
+
 </details>
 
 <details>
-<summary>Does `expire_snapshots` delete a Parquet file that is still referenced by the current snapshot?</summary>
+<summary>Why does compaction fail when another job deletes rows in the same files, but not when it only appends?</summary>
 
-No — it computes the union of all files referenced by retained snapshots, tags, and branches, and only deletes files with zero remaining references.
+An append does not change the files being rewritten. A delete does, and the new file would bring the deleted rows back.
+
 </details>
 
 <details>
-<summary>When does manifest compaction matter even if data files are already 256 MB?</summary>
+<summary>Every night a job compacts the whole table, including years that never change. What is wasted?</summary>
 
-When frequent append commits create hundreds of tiny manifest files, causing query planning time to dominate execution time.
+Usually little work, if the planner skips healthy files. If the job rewrites everything, it copies unchanged data each night, and the old copies stay until their snapshots expire.
+
 </details>
 
 ## Further reading
 
-- Apache Iceberg Documentation: Maintenance Procedures
-- Delta Lake Documentation: OPTIMIZE and VACUUM
+- [Iceberg docs: maintenance](https://iceberg.apache.org/docs/latest/maintenance/)
+- [Iceberg docs: Spark procedures](https://iceberg.apache.org/docs/latest/spark-procedures/), with all options for `rewrite_data_files` and `remove_orphan_files`
+- [Delta Lake docs: compaction and Z-ordering with OPTIMIZE](https://docs.delta.io/latest/optimizations-oss.html)
