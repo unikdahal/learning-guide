@@ -9,65 +9,179 @@ sidebar:
   order: 8
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import DeletionVectorLab from '../../../components/visuals/table-formats/DeletionVectorLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/vectors-data.mjs';
 
-<ArticleMeta module="18" slug="deletion-vectors" minutes={18} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="deletion-vectors" minutes={11} lab="m18-table-formats/examples/vectors.rs" />
 
-Iceberg v2 position delete files solved immutable-storage updates, but they suffered from two structural bottlenecks at scale. First, a single data file could accumulate dozens of separate position delete Parquet files across successive `DELETE` or `MERGE` commits, forcing readers to open, decompress, and merge multiple delete files for every data file. Second, storing the full `file_path` string repeatedly—even with Parquet dictionary encoding—added metadata bloat and decoding overhead.
+To delete one row from a file, an Iceberg v2 writer produces a Parquet file of 1,149 bytes. An Iceberg v3 writer produces 42 bytes for the same row.
 
-**Deletion Vectors (DVs)**, pioneered in Delta Lake and standardized in **Iceberg v3** (stored inside Puffin binary blobs), replace Parquet position delete files with compact **64-bit Roaring Bitmaps** mapped 1-to-1 to each data file.
+The size is the smaller half of the story. A v2 reader may find ten such files for one data file and must combine them. A v3 reader finds at most one.
 
-### Why Roaring Bitmaps win on both space and CPU
+## The question
 
-A 64-bit Roaring Bitmap splits row indices into 16-bit chunks and picks the most compact container per 65,536-row block: a sorted `u16` array for sparse deletes, a fixed 8 KB bitset for dense deletes, or run-length intervals for contiguous deleted ranges. The result is dramatic:
+[Row-level deletes](../row-level-deletes-position-and-equality-deletes/) introduced lists of file names and row numbers. What is a better shape for the
+answer to "is row 742 of this file dead?", and what does a writer have to promise for it to stay cheap?
 
-- **1-to-1 invariant**: In Iceberg v3 and Delta Lake, each data file has **at most one** active Deletion Vector at any snapshot. When a second delete hits the same file, the writer merges the tiny bitmaps in memory and writes a single replacement DV blob.
-- **Sub-nanosecond vectorized filtering**: Instead of decoding Parquet pages and running a sorted merge, a native engine loads the Roaring Bitmap into L1/L2 cache and converts it directly into an Arrow boolean selection mask (or skips entire Parquet pages whose row range is 100% set in the bitmap).
-- **Compact storage**: 50,000 scattered deletes occupy roughly 60–100 KB in a Roaring Bitmap, and multiple data files' DVs can be packed into a single shared Puffin/bin file with byte-range offsets recorded in the manifest/log.
+## A set of row numbers
+
+A **deletion vector** (DV) is the set of deleted row numbers for one data file. The file name does not have to be repeated for every row, because the
+whole vector belongs to one file.
+
+A plain bitmap would use one bit for each row. A million rows need 125 KB, even with a single deletion. A sorted list of 4-byte numbers is tiny for one deletion and takes 1.2 MB
+for 300,000. Neither is good everywhere, so the format uses a **Roaring bitmap**, which chooses for each part of the file.
+
+It splits row numbers into blocks of 65,536 and stores each block in the cheapest of three forms:
+
+| Form | Stores | Good for |
+| --- | --- | --- |
+| List | Each row number in 2 bytes | Up to 4,096 deletions in the block |
+| Bitmap | One bit for each row, 8 KB in total | Many scattered deletions |
+| Run | Start and length of each stretch | Rows deleted side by side |
+
+4,096 is where a list of 2-byte numbers reaches 8 KB, the size of the bitmap.
+
+## Worked example: five patterns, three encodings
+
+The lab deletes rows from a file of one million, then stores the same set three ways: as a v2 position delete file with PyArrow's default encoding, as the same file with delta encoding for the
+row numbers, and as a v3 deletion vector.
+
+<TableFilesLab id="vectors" heading="How big is the same set of deletions?" source="PyArrow 27.0.0 for Parquet, pyroaring for the bitmap. Exact sizes for one data file of 1,000,000 rows." cases={cases} pick="Deleted rows" />
+
+| Deleted rows | Parquet, default | Parquet, delta | Deletion vector |
+| --- | ---: | ---: | ---: |
+| 1 | 1,149 | 1,111 | **42** |
+| 100 random | 1,635 | 1,353 | **360** |
+| 10,000 random | 34,248 | **12,509** | 20,160 |
+| 300,000 random | 576,292 | **128,149** | 131,232 |
+| 300,000 in a row | 568,494 | 5,603 | **99** |
+
+The bold cells do not all fall in one column. For 10,000 scattered rows, a well-encoded Parquet file is *smaller* than the vector, because delta encoding spends about
+one byte on each gap where the list spends two.
+
+So size alone does not explain why the format changed. Two other things do.
+
+**The vector is ready to use.** Turning each form into a mask of rows took about 0.5 ms from Parquet and 0.02 ms from the vector for small sets. At 300,000 rows it was about 4.5 ms against
+0.6 ms. These are timings on one machine, and yours will differ, but the reason is general. A Roaring bitmap in the file has nearly the same layout as in memory. A Parquet file must be opened, decoded and turned
+into a set.
+
+**There is only one.** This is a rule of the format, described next.
+
+## One vector for each data file
+
+Version 3 says that a snapshot may contain **at most one deletion vector for a data file**. A writer that deletes more rows must read the current vector, add the new rows, write the
+merged vector and remove the old one, all in the same commit.
 
 ```text
-Manifest Entry (Iceberg v3):
-  data_file: s3://bucket/data/part-0042.parquet
-  dv_blob:   s3://bucket/data/dv-991.puffin [offset=4096, length=1840, cardinality=1420]
+commit 5   file A  ->  dv-1 {row 7}
+commit 6   file A  ->  dv-2 {row 7, row 90}      dv-1 is no longer used
 ```
 
-<DeletionVectorLab />
+This moves work from readers to writers. A v2 table with 40 commits that each delete one row from file A may have 40 delete files for it, and every reader opens all of them. In v3 there is one vector, and each writer paid for one small merge.
 
-## Check your understanding
+When a table is upgraded from v2, old position delete files stay valid. The first vector written for a data file must also contain the rows from those older files. The reader can then ignore them for that data file.
+
+## Where the bytes live
+
+Iceberg puts vectors in **Puffin** files. Puffin is a simple container for blobs, and one file can hold vectors for many data files. That avoids thousands of tiny objects when a `DELETE` touches thousands
+of files.
+
+A reader does not even need the Puffin footer. The manifest entry gives the path, the offset and the length of the vector. One ranged read gets exactly those bytes. In the lab, one Puffin file held two vectors at offsets 4 and 48.
+
+Inside the blob, the bytes look like this:
+
+```text
+4 bytes   length, big-endian
+4 bytes   D1 D3 39 64, a fixed marker
+8 bytes   number of 32-bit bitmaps, little-endian
+          for each bitmap: 4-byte key, then a standard Roaring bitmap
+4 bytes   CRC-32 checksum, big-endian
+```
+
+A standard Roaring bitmap covers 32-bit numbers. The outer level adds a key with the high 32 bits, so positions beyond four billion work.
+
+The mix of byte orders looks like a mistake, and is deliberate. Delta Lake already stored its vectors with this frame. Iceberg accepted the odd layout so that both formats can share the same bytes.
+
+## In real engines
+
+**Delta Lake** had deletion vectors first. A table needs the `deletionVectors` feature, with reader version 3 and writer version 7. The `add` action for a data file carries a small descriptor that says where the vector is.
+Tiny vectors can sit inside the log entry itself.
+
+**Iceberg v3** requires them. New position delete files are not allowed in v3 tables.
+
+**DuckDB 2.0.0 and PyIceberg 0.12.0** both read the lab's v3 table correctly, including after the vector was replaced.
+
+An old reader that does not know the feature must refuse the table. Ignoring a vector would quietly return deleted rows. Before you turn the feature on, check that all your engines can read it.
+
+## Costs and trade-offs
+
+**Writers must read before they write.** Merging needs the current vector. Two writers that delete different rows from the *same* data file now both replace the same vector, so one has to retry or fail.
+
+**Dead rows still cost I/O.** The mask is applied to decoded rows. A page whose rows are all dead may be skipped, but a page with one live row is read in full. When a large share of a file is dead, rewrite it.
+
+**Puffin files keep old vectors.** When `dv-1` is replaced, its bytes stay in a shared Puffin file until no snapshot uses any vector in it.
+
+## In Rust
+
+The lab encodes and decodes the blob without a Roaring library, using lists and bitmaps but not runs.
+
+```sh
+cargo run -p m18-table-formats --example vectors
+```
+
+```text
+rows 1 and 3: 44 bytes
+00 00 00 24 d1 d3 39 64 01 00 00 00 00 00 00 00 00 00 00 00
+3a 30 00 00 01 00 00 00 00 00 01 00 10 00 00 00 01 00 03 00 68 34 97 a9
+every 1000th row:    1000 rows,    2160 bytes
+every  100th row:   10000 rows,   20160 bytes
+every   10th row:  100000 rows,  126432 bytes
+every    2th row:  500000 rows,  131232 bytes
+```
+
+Find `d1 d3 39 64`, then `01 00 03 00` near the end: rows 1 and 3, two bytes each. From 100,000 to 500,000 deleted rows the size hardly moves, because most blocks are already
+8 KB bitmaps. A test checks these bytes against the ones pyroaring produced.
+
+## Check yourself
 
 <details>
-<summary>What invariant makes Deletion Vectors much simpler for readers than Iceberg v2 position delete files?</summary>
+<summary>Why switch from a list to a bitmap at 4,096 entries?</summary>
 
-At most one active Deletion Vector exists per data file in any snapshot, eliminating multi-file delete merging at read time.
+A list uses 2 bytes for each entry, so 4,096 entries take 8,192 bytes. A bitmap for 65,536 rows also takes 8,192 bytes, whatever the number of entries.
+
 </details>
 
 <details>
-<summary>What data structure underpins Deletion Vectors in both Delta Lake and Iceberg v3?</summary>
+<summary>A writer adds a vector for file A that contains only the newly deleted rows. An older position delete file covers other rows of A. What happens?</summary>
 
-64-bit Roaring Bitmaps, which adaptively store sparse arrays, dense bitsets, or runs per 65,536-row chunk.
+The older rows come back. Readers that find a vector ignore position delete files for that data file, so the new vector must include them.
+
 </details>
 
 <details>
-<summary>How do Deletion Vectors avoid creating thousands of tiny object-store files when many data files have deletes?</summary>
+<summary>Why can a deletion vector be read without opening the Puffin footer?</summary>
 
-Multiple Deletion Vectors are packed into a single shared binary file (a Puffin file in Iceberg v3), and each manifest entry records the exact byte offset and length.
+The manifest entry stores the blob's offset and length, so the reader can request those bytes directly.
+
 </details>
 
 <details>
-<summary>How can a vectorized Parquet reader exploit a Deletion Vector beyond row-by-row masking?</summary>
+<summary>Two jobs delete different rows from the same data file at the same time. Can both commit in v3?</summary>
 
-If a Parquet page's entire row-index range is marked deleted in the bitmap, the reader can skip decoding that page entirely.
+Not without extra work. Each wants to replace the file's only vector. The second must load the first one's vector, merge and try again, or fail.
+
 </details>
 
 <details>
-<summary>What happens when a second DELETE statement removes more rows from a data file that already has a Deletion Vector?</summary>
+<summary>The table above shows Parquet beating the vector for 10,000 random rows. Why use the vector anyway?</summary>
 
-The writer reads the existing compact bitmap, computes the bitwise OR with the newly deleted positions, and writes a single updated Deletion Vector.
+It loads faster, can be fetched in one ranged read, and there is only one of it. The size difference is a few kilobytes on a data file of many megabytes.
+
 </details>
 
 ## Further reading
 
-- Apache Iceberg v3 Specification: Deletion Vectors in Puffin Files
-- Delta Lake Protocol: Deletion Vectors Specification
-- Daniel Lemire et al., Roaring Bitmaps: Implementation of an Optimized Software Library
+- [Iceberg spec: deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) and [Puffin spec: `deletion-vector-v1`](https://iceberg.apache.org/puffin-spec/#deletion-vector-v1-blob-type)
+- [Delta Lake protocol: deletion vectors](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vectors)
+- [Roaring bitmap format specification](https://github.com/RoaringBitmap/RoaringFormatSpec)
