@@ -9,71 +9,180 @@ sidebar:
   order: 1
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import TableFormatGapLab from '../../../components/visuals/table-formats/TableFormatGapLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/gap-data.mjs';
 
-<ArticleMeta module="18" slug="why-table-formats-exist" minutes={11} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="why-table-formats-exist" minutes={8} lab="m18-table-formats/examples/gap.rs" />
 
-For ten years, data lakes defined a "table" as **a directory of Parquet files on S3/HDFS** (the classic Hive table model). A partition was a subdirectory like `/orders/dt=2026-12-17/`, and to plan a query, the engine asked the Hive Metastore for partition paths and then ran thousands of `S3 LIST` calls to discover every file inside those directories.
+A nightly job writes two Parquet files into a folder of orders. It crashes after the first one.
+Someone restarts it, and it writes both files again.
 
-That directory-based model works fine for immutable, single-writer append-only batch dumps—and **breaks catastrophically** the moment you need concurrent readers/writers, row-level `UPDATE`/`DELETE`, safe schema evolution, or millisecond query planning across 100,000 files.
+The next morning the sales report is wrong by 110. No file is damaged and no query failed.
+The folder simply contains one file too many, and nothing in it says so.
 
-## The five fatal flaws of raw file directories
+## The question
 
-1. **No atomic commits (partial reads & dirty data)**:
-   - Object stores (S3, GCS, ADLS) have **no atomic directory rename**! When a Spark job writes 500 Parquet files to overwrite a partition, concurrent Trino readers see a half-deleted, half-written mess—or crash with `FileNotFoundException`!
-2. **Slow `LIST` metadata bottlenecks**:
-   - Planning a query across 50,000 files in a Hive directory requires 50+ paginated `S3 LIST` HTTP calls (1,000 keys per call) and opening thousands of Parquet footers just to check min/max stats.
-3. **Fragile positional schema evolution**:
-   - Dropping a column and adding a new column with the same name—or reordering columns—silently corrupts reads across older Parquet files because Hive matches columns by name/position rather than immutable **field IDs**.
-4. **No row-level `UPDATE`, `DELETE`, or `MERGE`**:
-   - Deleting 1 GDPR user across 100 daily partitions requires rewriting 100 entire directories non-atomically.
-5. **Leaky physical partitioning**:
-   - Users must manually write `WHERE dt = '2026-12-17'` in addition to `WHERE event_ts >= TIMESTAMP '2026-12-17'` because Hive treats partition directories as separate physical columns!
+Parquet describes the rows inside one file very well. What has to exist above the files before a folder
+of them behaves like a table, with readers and writers working at the same time?
 
-<TableFormatGapLab />
+## A folder is a list that anyone can change
 
-## What open table formats (Iceberg, Delta Lake, Hudi) add on top
+Suppose the rule is "the table is every file in this folder". To run a query, an engine lists the folder
+and reads what it finds. The rule is easy to implement, and for data that never changes it works.
 
-Open table formats place a **lightweight, ACID metadata layer** directly above immutable Parquet/ORC/Avro data files:
+It breaks as soon as a change needs more than one file operation, which is nearly always.
+Loading a day of data writes many files. Correcting a price writes a new file and removes the old one,
+because Parquet files are not edited in place. Between the first operation and the last one, the folder
+holds something that was never meant to be a table.
 
-| Capability | Raw Hive Directory | Open Table Format (Iceberg / Delta) |
-|---|---|---|
-| **File discovery** | Expensive `S3 LIST` across directories | Read immutable manifest/log listing exact active files (0 `LIST` calls) |
-| **Atomicity & isolation** | None (partial writes visible) | ACID **Snapshot Isolation** via single atomic catalog pointer swap |
-| **Schema evolution** | Error-prone name/position matching | Safe **Field-ID** tracking (rename, add, drop, widen types with zero rewrite) |
-| **Statistics & pruning** | Must open every Parquet footer | Per-file partition + column min/max bounds stored inside manifests |
-| **Row mutations & time travel** | Full partition overwrite only | `MERGE`/`UPDATE`/`DELETE` + immutable historical snapshots |
+A reader that lists the folder in that window has no way to notice. There is no marker that says
+"still writing", and no record of which files belong together.
 
-## Self-check questions
+## Worked example: one crash, one correction
+
+The lab below runs that story with real files. PyArrow reads the folder after each step.
+Watch the sum, and compare **After retry** with **Cleaned up**.
+
+<TableFilesLab id="gap" heading="What does a reader see at each moment?" source="PyArrow 27.0.0 and PyIceberg 0.12.0 on local files. Every sum comes from a real scan." cases={cases} pick="Moment" />
+
+| Moment | Rows | Sum | What a correct table would say |
+| --- | ---: | ---: | --- |
+| Before | 4 | 100 | 100 |
+| Mid-load | 6 | 210 | 100 or 360 |
+| After retry | 10 | 470 | 360 |
+| Cleaned up | 8 | 360 | 360 |
+| Mid-update | 12 | 450 | 360 or 350 |
+| Updated | 8 | 350 | 350 |
+
+Two of the six readings match no state that the owner of the data intended. A third, **After retry**, stays
+wrong until a person finds the extra file.
+
+The last case repeats the crash and retry in an Iceberg table. The leftover file is on disk, and reading the
+folder directly still gives 470. Reading the *table* gives 360.
+
+## The idea: name the files, then switch the name
+
+A **table format** replaces "every file in this folder" with "every file this list names". The list is
+itself a file. To change the table, a writer does the following:
+
+1. Write the new data files. No list names them yet, so no reader can see them.
+2. Write a new list that names the files of the new version.
+3. Switch one small pointer from the old list to the new list.
+
+Only the third step changes what readers see, and it is a single operation. A reader that arrives before
+the switch gets the whole old version. A reader that arrives after gets the whole new one.
+If the job dies during steps 1 or 2, it leaves unused files behind but no wrong answers.
+
+That one change fixes the crash, the half-finished load and the half-finished correction together.
+Once a list exists, it can carry more.
+
+| Problem with a bare folder | What the list adds |
+| --- | --- |
+| Changes become visible file by file | All files of a change appear in one switch |
+| Two writers can undo each other's work | The switch fails if someone else moved the pointer first |
+| Yesterday's version is gone | Old lists still describe old versions |
+| Each file has its own idea of the columns | One schema for the table, with stable column IDs |
+| Finding files means listing storage | The list already has every path |
+| Skipping a file means opening its footer | The list stores each file's row count and value ranges |
+
+The rest of this module takes these one at a time.
+
+## In real engines
+
+Three open formats dominate, and they store the list differently.
+
+- **Apache Iceberg** keeps a tree of metadata files. The pointer lives in a [catalog](../catalogs-rest-polaris-glue-and-hive/).
+  The next article walks through [that tree](../the-apache-iceberg-metadata-tree/).
+- **Delta Lake** keeps a numbered log of changes. Version 7 is whatever you get by replaying entries 0 to 7.
+  Creating the next numbered file is the commit. See [The Delta Lake transaction log](../the-delta-lake-transaction-log/).
+- **Apache Hudi** keeps a timeline of actions, and groups files by record key so updates find their rows quickly.
+  See [Apache Hudi](../apache-hudi/).
+
+Older Hive tables sit in between. The metastore knows the table's columns and its partition folders, but the
+files inside each folder are still found by listing. Changes within a partition have the problem shown above.
+
+A table format is not a database server. It is a set of rules about files. Spark, Trino, DuckDB and a Python
+script can share one table because each of them follows the same rules, not because they talk to each other.
+
+## Costs and trade-offs
+
+**More files to read before the data.** A query now fetches metadata first. For a tiny table that can take longer
+than scanning the rows. The [metadata tree article](../the-apache-iceberg-metadata-tree/) counts those files.
+
+**Leftovers.** Failed jobs and old versions leave files that no current list names. They cost storage until a
+cleanup job removes them. [Compaction and table maintenance](../compaction-and-table-maintenance/) covers that work.
+
+**Everyone must follow the rules.** Deleting a file from the folder by hand now breaks the table, because the list still
+names it. Copying a file in does nothing, because no list names it.
+
+If your data is written once by one job and never corrected, plain Parquet in a folder may be all you need.
+
+## In Rust
+
+The program below builds the smallest possible table format: text files, a list for each version, and a file
+called `CURRENT` that names the list to use.
+
+```sh
+cargo run -p m18-table-formats --example gap
+```
+
+The commit writes the new pointer beside the old one, then renames it over the top.
+
+```rust
+    let name = format!("v{version}.list");
+    fs::write(dir.join(&name), files.join("\n"))?;
+    fs::write(dir.join("CURRENT.tmp"), name)?;
+    fs::rename(dir.join("CURRENT.tmp"), dir.join("CURRENT"))
+```
+
+It prints what each kind of reader sees at the same moments:
+
+```text
+day 1 committed              listing  100   pointer  100
+day 2, first file written    listing  210   pointer  100
+day 2, second file written   listing  360   pointer  100
+day 2 committed              listing  360   pointer  360
+replacement written          listing  450   pointer  360
+replacement committed        listing  450   pointer  350
+```
+
+The pointer reader only ever reports 100, 360 or 350. The listing reader is still wrong at the end, because the
+replaced file has not been deleted. This toy has a gap of its own: two writers could both write version 2.
+[Commits and optimistic concurrency](../commits-and-optimistic-concurrency/) closes it.
+
+## Check yourself
 
 <details>
-<summary>1. Why do concurrent readers see corrupt or missing files when a Spark job overwrites a raw Hive Parquet directory on S3?</summary>
-Because S3/object storage lacks atomic directory rename and multi-file transactions; deleting old files and uploading new ones takes seconds to minutes, exposing intermediate half-written states to concurrent readers.
+<summary>Why does deleting the old file first, then writing the new one, not fix the correction?</summary>
+
+It only changes the error. A reader in the gap would now miss day 1 completely instead of counting it twice.
+
 </details>
 
 <details>
-<summary>2. How do open table formats eliminate `S3 LIST` calls during query planning?</summary>
-They maintain an explicit, immutable list of active data files inside metadata manifests (Iceberg) or a transaction log (Delta Lake), so planners read exact file paths directly from metadata without listing object-storage buckets.
+<summary>The crashed job's file is still on disk in the Iceberg case. Why is the answer right?</summary>
+
+The reader takes its file names from committed metadata. No commit ever named that file, so the reader never opens it.
+
 </details>
 
 <details>
-<summary>3. Why does tracking columns by immutable integer Field IDs make schema evolution safe?</summary>
-Renaming a column or dropping `col_a` (ID 4) and adding a brand-new `col_a` (ID 9) never collides with older Parquet files, because readers bind columns by unique ID rather than recycled column names or positions.
+<summary>Which step of a commit must be atomic, and which need not be?</summary>
+
+Only the pointer switch. Writing data files and the new list can be slow, or fail halfway, without any reader noticing.
+
 </details>
 
 <details>
-<summary>4. What is "hidden partitioning" in Apache Iceberg, and what Hive bug does it eliminate?</summary>
-Iceberg derives partition values automatically from a data column via transforms (like `days(event_ts)`); analysts simply filter `WHERE event_ts >= ...` and Iceberg prunes partitions automatically without requiring an extra manual `dt` partition column.
-</details>
+<summary>Someone copies a good Parquet file into an Iceberg table's data folder. What happens to queries?</summary>
 
-<details>
-<summary>5. Do open table formats replace Parquet?</summary>
-No! Iceberg and Delta Lake sit *above* file formats like Parquet, ORC, and Avro—storing immutable data in Parquet while managing table-level ACID transactions, schemas, snapshots, and file-level statistics on top.
+Nothing changes. The file must be added through a commit before any reader will see it.
+
 </details>
 
 ## Further reading
 
-- Apache Iceberg Specification (`iceberg.apache.org/spec/`).
-- Armbrust et al., *Delta Lake: High-Performance ACID Table Storage over Cloud Object Stores*, VLDB 2020.
-- Blue (Netflix), *Apache Iceberg: Architectural Look Under the Covers*.
+- [Apache Iceberg, table spec: goals and overview](https://iceberg.apache.org/spec/#overview)
+- [Delta Lake protocol: overview](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#overview)
+- [Apache Hudi, technical specification](https://hudi.apache.org/learn/tech-specs)
