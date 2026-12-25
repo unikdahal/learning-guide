@@ -1,6 +1,6 @@
 ---
 title: "Copy-on-write vs merge-on-read"
-description: "Write amplification vs read amplification for updates and deletes."
+description: "The write/read cost trade-off in updates, and choosing a strategy."
 level: A
 module: "18"
 status: published
@@ -9,66 +9,162 @@ sidebar:
   order: 9
 ---
 
-import ArticleMeta from '../../../components/ArticleMeta.astro';
-import CowVsMorLab from '../../../components/visuals/table-formats/CowVsMorLab.astro';
+import ArticleMeta from '@components/ArticleMeta.astro';
+import TableFilesLab from '@components/visuals/table-formats/TableFilesLab.astro';
+import { cases } from '@components/visuals/table-formats/updates-data.mjs';
 
-<ArticleMeta module="18" slug="copy-on-write-vs-merge-on-read" minutes={18} lab="m18-table-formats/src/lib.rs" />
+<ArticleMeta module="18" slug="copy-on-write-vs-merge-on-read" minutes={9} lab="m18-table-formats/examples/updates.rs" />
 
-Every lakehouse table format—Iceberg, Delta Lake, and Hudi—faces the exact same fundamental physics of immutable columnar files: when a `MERGE`, `UPDATE`, or `DELETE` touches 0.5% of rows inside a 256 MB Parquet file, do you pay the cost **now** (at write time) or **later** (at read time)?
+An `UPDATE` changes 100 rows in a table of one million. One strategy writes 15 MB, the whole table. The other writes 5 KB.
 
-### Copy-on-Write (COW)
+The second looks like an easy choice until you count what it leaves for every later query to do.
 
-Under **Copy-on-Write**, any mutation to even a single row in a data file forces the writer to read the entire 256 MB Parquet file, apply the change in memory, and write a brand-new 256 MB Parquet file. The commit atomically swaps the old file pointer for the new file pointer.
+## The question
 
-- **Write amplification**: Extreme for sparse updates. Updating 1 MB of rows scattered across 100 files rewrites 25.6 GB of Parquet.
-- **Read amplification**: Zero. Readers scan clean, contiguous Parquet files with accurate min/max statistics and zero delete-file joins.
+A changed row lives in a file that cannot be edited. Should the writer replace the file now, or leave a note and let readers combine the pieces? How do you
+decide for a real table?
 
-### Merge-on-Read (MOR)
+## Two ways to change a row
 
-Under **Merge-on-Read**, the writer leaves the original 256 MB Parquet file untouched and emits only a small delete file (or Deletion Vector) plus any newly inserted/updated rows in a fresh delta file.
+**Copy-on-write** (CoW) reads each file that holds a changed row, writes a full new copy with the changes, and drops the old file from the table. Readers see only plain data files.
 
-- **Write amplification**: Minimal — proportional only to the mutated rows. Commits finish in seconds, making MOR essential for high-frequency CDC and streaming upserts.
-- **Read amplification**: Readers must merge base files with delete vectors/files on the fly, and min/max statistics on base files still reflect deleted rows until compaction runs.
+**Merge-on-read** (MoR) writes the new versions of the rows to a small file and marks the old versions as deleted, with a [delete file or deletion vector](../row-level-deletes-position-and-equality-deletes/).
+Readers combine data and deletes on every scan.
 
-### Choosing per-operation strategies
+The amount of work differs in what it depends on:
 
-Modern Iceberg tables allow configuring COW vs MOR independently per DML verb (`write.delete.mode`, `write.update.mode`, `write.merge.mode`). A common production pattern is **MOR with Deletion Vectors** for frequent operational upserts paired with **asynchronous compaction** that rewrites hot partitions once their deleted-row ratio crosses a threshold (typically 10–20%).
+- CoW writes **the files that contain a changed row**, in full.
+- MoR writes **the changed rows**, plus the marks.
 
-<CowVsMorLab />
+So the number of changed rows matters less than how they are spread. This cost is called **write amplification**: bytes written divided by bytes changed.
 
-## Check your understanding
+## Worked example: 100 rows, two layouts
+
+The table has one million rows in ten files, 14.95 MB together. Each commit changes 100 rows. In the *scattered* case they fall across all files, and in the *clustered* case they
+all sit in one. The lab ran each strategy for one and for ten commits.
+
+<TableFilesLab id="updates" heading="Who pays for an update?" source="PyArrow 27.0.0 files read by DuckDB 2.0.0. Scan times are medians on one machine." cases={cases} pick="Workload" />
+
+| After ten commits | CoW wrote | MoR wrote | CoW scan | MoR scan |
+| --- | ---: | ---: | ---: | ---: |
+| Scattered | 149,580,543 bytes | 51,816 bytes | 4.5 ms | 7.2 ms |
+| Clustered | 14,998,828 bytes | 50,913 bytes | 4.5 ms | 6.7 ms |
+
+Three readings from this table:
+
+1. **Spread decides the cost of CoW.** Same 100 rows, ten times the bytes.
+2. **MoR does not care about spread when writing.** It wrote about 5 KB for each commit either way.
+3. **MoR scans got slower with each commit.** The scan opens 20 data files and 10 delete files where CoW opens 10.
+
+Then compaction merged the MoR table back into ten files. It wrote 14.96 MB, and scans returned to 4.5 ms.
+
+That last number is the key to the whole trade. **MoR does not avoid the rewrite. It postpones it, so that one rewrite pays for many commits.** Here one rewrite covered ten commits. CoW did ten.
+
+## How spread turns into files
+
+With changed rows at random over many files, how many files are hit? Think of throwing balls into boxes. With `n` files and `k` changed rows, the expected number of files hit is:
+
+```text
+n × (1 − (1 − 1/n)^k)
+```
+
+The Rust program uses this for a larger table: 1,000 files of 256 MB with five million rows each.
+
+| Changed rows | Where they fall | Files hit | CoW writes | MoR writes |
+| ---: | --- | ---: | ---: | ---: |
+| 100 | Anywhere | 95 | 24 GB | 5 KB |
+| 100 | In 10% of files | 63 | 16 GB | 5 KB |
+| 10,000 | Anywhere | 1,000 | 256 GB | 0.5 MB |
+| 10,000 | In 1% of files | 10 | 2.6 GB | 0.5 MB |
+
+These are calculated, not measured. The MoR column leaves out the delete marks. Look at the first row: changing 100 rows out of five billion rewrites almost a tenth of the table.
+
+## Choosing
+
+| Your table | Likely choice |
+| --- | --- |
+| Changed once a night, read all day | CoW |
+| Small changes every few minutes | MoR, with regular compaction |
+| Changes only touch recent partitions | CoW is often affordable, because few files are hit |
+| Random keys across the whole table | MoR |
+| Nobody will run compaction | CoW, since MoR would only get slower |
+
+You can turn this into arithmetic. Add the bytes CoW rewrites per day. Compare that with MoR's writes plus its daily compaction, plus the extra scan time multiplied by the number of scans. The answer is
+usually clear long before you need precise numbers.
+
+A better layout helps both. If updates mostly hit recent orders, [partitioning by day](../hidden-partitioning-and-partition-evolution/) confines them to a few files.
+
+## In real engines
+
+**Iceberg** has one setting for each command: `write.delete.mode`, `write.update.mode` and `write.merge.mode`. The documented default for all three is `copy-on-write`.
+They are hints to the engine that writes. Not every engine supports both modes.
+
+**Hudi** makes it a table type, chosen when the table is created. Its merge-on-read tables put changes in log files beside the base file. [Apache Hudi](../apache-hudi/) covers them.
+
+**Delta Lake** uses copy-on-write unless deletion vectors are enabled. With them, a `DELETE` can mark rows without rewriting the file.
+
+Some deletes need neither. If a filter covers whole files, such as dropping a day from a table partitioned by day, every format just removes those files from the metadata.
+
+## Costs and trade-offs
+
+**Conflicts.** CoW replaces large files and takes longer, so two jobs are more likely to touch the same file at the same time. The loser throws its work away.
+See [Commits and optimistic concurrency](../commits-and-optimistic-concurrency/).
+
+**Storage.** CoW keeps each replaced file until its snapshot expires. Ten nightly rewrites with ten days of history hold ten extra copies.
+
+**Compaction is part of MoR.** Without it, reads get slower every day. Plan it as part of the pipeline, not as something for later.
+
+**A small lab hides object storage.** The scans above read local files. In a data lake, 20 extra small files mean 20 extra requests, so the MoR penalty can be larger than these numbers suggest.
+
+## In Rust
+
+The model has three small functions. This is the formula from above:
+
+```rust
+fn touched(&self) -> f64 {
+    let candidates = (self.files * self.spread).max(1.0);
+    candidates * (1.0 - (1.0 - 1.0 / candidates).powf(self.changed))
+}
+```
+
+```sh
+cargo run -p m18-table-formats --example updates
+```
+
+To repeat the measurements, run `python3 crates/m18-table-formats/python/updates.py`.
+
+## Check yourself
 
 <details>
-<summary>Why does Copy-on-Write suffer severe write amplification on random point updates?</summary>
+<summary>An update changes every row of one partition. Which strategy writes less?</summary>
 
-Modifying even a single row inside a 256 MB immutable Parquet file requires reading, decompressing, re-encoding, and rewriting the entire 256 MB file.
+They are about equal. Both write all the new rows. MoR also writes delete marks and makes later reads merge them, so CoW is the better choice.
+
 </details>
 
 <details>
-<summary>Why can Merge-on-Read degrade Parquet min/max statistics pruning over time?</summary>
+<summary>Why did clustering not reduce what merge-on-read wrote?</summary>
 
-The original base file's footer statistics still include values from rows that have been logically deleted, so files may fail to prune until compacted.
+It writes only the changed rows and their positions. That amount is the same wherever the rows live.
+
 </details>
 
 <details>
-<summary>Which workloads strongly favor Copy-on-Write?</summary>
+<summary>Merge-on-read wrote 5 KB in each commit, and compaction wrote 15 MB. When is that better than copy-on-write?</summary>
 
-Read-heavy BI/reporting tables that undergo infrequent, bulk batch updates (such as nightly partition refreshes).
+When compaction runs less often than commits. After ten scattered commits, CoW had written 150 MB against 15 MB. If you compacted after every commit, the two would be about the same.
+
 </details>
 
 <details>
-<summary>Which workloads require Merge-on-Read?</summary>
+<summary>A dashboard reads the table 50,000 times a day, and it changes twice a day. What would you choose?</summary>
 
-Low-latency CDC ingestion, frequent GDPR deletes, and streaming upsert pipelines where rewriting full Parquet files would miss SLAs.
-</details>
+Copy-on-write. Two rewrites are a fixed cost, while any extra time per scan would be paid 50,000 times.
 
-<details>
-<summary>How do Deletion Vectors shift the crossover point between COW and MOR?</summary>
-
-Because Roaring-bitmap DVs reduce read-side merge overhead to a few percent, MOR with DVs becomes viable even for read-heavy tables when paired with scheduled compaction.
 </details>
 
 ## Further reading
 
-- Apache Iceberg Documentation: Copy-on-Write vs Merge-on-Read
-- Apache Hudi Documentation: Table Types (COW vs MOR)
+- [Iceberg docs: write properties](https://iceberg.apache.org/docs/latest/configuration/#write-properties)
+- [Apache Hudi: table types](https://hudi.apache.org/docs/table_types)
+- [Delta Lake docs: deletion vectors](https://docs.delta.io/latest/delta-deletion-vectors.html)
